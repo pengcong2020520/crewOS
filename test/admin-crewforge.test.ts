@@ -337,6 +337,8 @@ test('one proposal generates three complete roles, workflow, wiki and candidate 
     assert.equal(doctorCheckExecution(pack).ok, true);
     const host = JSON.parse(await readFile(path.resolve('docs/reference/host-environment.example.json'), 'utf8'));
     assert.equal(doctorCheckEnv(pack.manifest.environmentContract, host).ok, true);
+    assert.equal(doctorCheckEnv(pack.manifest.environmentContract,
+      { ...host, crewosVersion: '0.2.0-mvp.0' }).ok, false);
     const harness = await runPackHarness(pack);
     assert.equal(harness.nodes.length, 3);
     const evalDraft = YAML.parse(await readFile(path.join(packDir, 'evals/promptfooconfig.yaml'), 'utf8'));

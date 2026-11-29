@@ -13,7 +13,7 @@ const proposalTemplate: ForgeGoalProposal = {
     { id: 'auditor', purpose: '独立检查交付质量', duty: 'audit', skills: ['review'], wikiTopics: ['验收标准'] },
   ],
   workflow: { nodes: ['clarify_scope', 'gate_scope', 'build', 'audit', 'done'], humanGates: ['gate_scope'] },
-  environmentContract: { crewosCompat: '>=0.2.0-0', requiredModelCapabilities: { default: ['tool_use'] },
+  environmentContract: { crewosCompat: '>=0.2.0-mvp.1 <0.3.0-0', requiredModelCapabilities: { default: ['tool_use'] },
     requiredMcpTools: [], sandboxProfile: 'py-node-calc' },
 };
 
