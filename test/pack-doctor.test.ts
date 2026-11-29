@@ -32,6 +32,17 @@ test('active packs reject ACP ids without a router while reference packs retain 
   await writeFile(file, YAML.stringify(manifest));
   const candidate = await loadCrewPack(dir);
   assert.match(doctorCheckExecution(candidate).issues.join(' '), /acp:codex 已有候选适配器.*外部验收尚未完成/);
+  assert.match(doctorCheckExecution(candidate, { purpose: 'runtime-test' }).issues.join(' '), /acp:codex 未在候选服务中启用/);
+  assert.deepEqual(doctorCheckExecution(candidate,
+    { purpose: 'runtime-test', availableRuntimes: new Set(['messages-tool-use', 'acp:codex']) }), { ok: true, issues: [] });
+  assert.deepEqual(doctorCheckExecution(candidate, { purpose: 'offline-eval' }), { ok: true, issues: [] });
+  manifest.roles[0]!.runtime = 'harness';
+  await writeFile(file, YAML.stringify(manifest));
+  const offline = await loadCrewPack(dir);
+  assert.match(doctorCheckExecution(offline).issues.join(' '), /harness 仅供 CLI eval/);
+  assert.match(doctorCheckExecution(offline,
+    { purpose: 'runtime-test', availableRuntimes: new Set(['harness']) }).issues.join(' '), /harness 仅供 CLI eval/);
+  assert.deepEqual(doctorCheckExecution(offline, { purpose: 'offline-eval' }), { ok: true, issues: [] });
 });
 
 test('pack parser rejects missing validator outputs and invalid release evidence before execution', async () => {

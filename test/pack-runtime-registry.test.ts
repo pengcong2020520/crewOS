@@ -84,3 +84,32 @@ test('rejects a tampered pinned snapshot and a reference-only pack', async () =>
     await assert.rejects(registry.forChat('chat-reference'), /PACK_NOT_EXECUTABLE/);
   } finally { db.close(); }
 });
+
+test('resident registry rejects offline harness and scopes opt-in runtimes to one test chat', async () => {
+  const { root, db, registry } = await setup();
+  try {
+    const manifestFile = path.join(root, 'crews', briefId, 'crew.yaml');
+    const original = await readFile(manifestFile, 'utf8');
+    await writeFile(manifestFile, original.replace('runtime: messages-tool-use', 'runtime: harness'));
+    await assert.rejects(registry.forChat('chat-brief'), /harness 仅供 CLI eval/);
+
+    await writeFile(manifestFile, original.replace('runtime: messages-tool-use', 'runtime: pi'));
+    await assert.rejects(registry.forChat('chat-brief'), /外部验收尚未完成/);
+    const testRegistry = new PackRuntimeRegistry(db, root, (pack) => ({ id: pack.manifest.id }),
+      { chatId: 'chat-brief', availableRuntimes: new Set(['messages-tool-use', 'pi']) });
+    const runtime = await testRegistry.forChat('chat-brief');
+    assert.equal(runtime.pack.manifest.roles[0]?.runtime, 'pi');
+    await assert.rejects(testRegistry.forChat('chat-full'), /RUNTIME_TEST_CHAT_SCOPE_INVALID/);
+    await assert.rejects(Promise.resolve().then(() => testRegistry.seedChannel('chat-other', 'feishu', 'Other', briefId, 3, 0.5)),
+      /RUNTIME_TEST_CHAT_SCOPE_INVALID/);
+    const project = db.createProject({
+      title: 'Foreign chat', demand: 'Synthetic', chatId: 'chat-full', rootId: 'root', ownerId: 'owner',
+      packId: briefId, packVersion: runtime.pack.manifest.version, packHash: runtime.packHash,
+      entryNodeId: runtime.pack.workflow.entry, budgetLimitUsd: 3, stepLimitUsd: 0.5,
+    });
+    await assert.rejects(testRegistry.forProject(project.id), /RUNTIME_TEST_CHAT_SCOPE_INVALID/);
+    const disabled = new PackRuntimeRegistry(db, root, (pack) => ({ id: pack.manifest.id }),
+      { chatId: 'chat-brief', availableRuntimes: new Set(['messages-tool-use']) });
+    await assert.rejects(disabled.forChat('chat-brief'), /pi 未在候选服务中启用/);
+  } finally { db.close(); }
+});

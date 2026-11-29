@@ -10,6 +10,8 @@
 
 PR07 的三条运行时相互独立：`openclaw` 走 Gateway RPC，`acp:codex` 走 ACP stdio，`pi` 走 Pi SDK。它们共用 CrewOS 工作流、角色空间、预算和取消契约，但不互相冒充完成。2026-11-29 核对的版本为 `@openclaw/gateway-client@2026.11.12` 与它精确依赖的 `@openclaw/gateway-protocol@2026.11.12`，以及独立的 `@earendil-works/pi-coding-agent@1.7.0`；这些版本须在同一 Gateway/模型环境实测后才标记验收。参考 [Gateway 客户端](https://docs.openclaw.ai/gateway/clients)、[会话控制](https://docs.openclaw.ai/gateway/protocol/rpc-session-control)、[Pi SDK](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sdk.md)。
 
+飞书候选联调对三个适配器分别 opt-in，并额外要求显式测试模式、唯一的准入测试群 ID 和独立数据库；缺任何一项都保持默认发布门禁。该群 ID 既用于入口事件过滤，也用于团队包 registry 的 `forChat`、`forProject` 复核。候选模式只证明受控测试链路可运行，正式 CrewPack 发布仍取决于各运行时的外部验收。
+
 Gateway 连接由宿主持有设备身份及 token 存储，按最小 `operator` scope 握手。每个项目 × 角色使用不同物理 session；服务启动/重连核对会话归属和未完成 run，事件以远端 ID 去重。`sessions.create`、`agent` 与 `agent.wait` 使用持久幂等键；已发送但结果未知的请求先核对远端状态，不盲目重发。`sessions.abort` 指向准确 run/session，并清理排队输入；`request` 的 AbortSignal 只取消等待，不能代替远端中止。
 远端连接只接受 `wss:`；明文 `ws:` 只允许本机回环地址，URL 不承载用户名或密码。
 

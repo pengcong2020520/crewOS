@@ -4,6 +4,14 @@ export class RuntimeExecutorRouter implements RoleExecutor {
   constructor(readonly runtimes: { messages: RoleExecutor; acpCodex?: RoleExecutor;
     openclaw?: RoleExecutor; pi?: RoleExecutor }) {}
 
+  availableRuntimeIds(): ReadonlySet<string> {
+    const ids = new Set(['messages-tool-use']);
+    if (this.runtimes.acpCodex) ids.add('acp:codex');
+    if (this.runtimes.openclaw) ids.add('openclaw');
+    if (this.runtimes.pi) ids.add('pi');
+    return ids;
+  }
+
   execute(input: Parameters<RoleExecutor['execute']>[0]): ReturnType<RoleExecutor['execute']> {
     const runtime = input.pack.manifest.roles.find((role) => role.id === input.node.role)?.runtime;
     const executor = runtime === 'messages-tool-use' ? this.runtimes.messages

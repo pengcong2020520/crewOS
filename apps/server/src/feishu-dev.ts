@@ -18,6 +18,7 @@ import { IncidentHealer } from './ops/incident-healer.js';
 import { DailyMaintenanceScheduler, ServiceWorkGate } from './ops/service-work-gate.js';
 import { RoleDiscussion } from './agents/role-discussion.js';
 import { consoleEnabled, startConsoleServer, type ConsoleHandle } from './web/console-server.js';
+import { resolveRuntimeTestPolicy } from './ops/runtime-test-policy.js';
 
 async function main(): Promise<void> {
   const appId = process.env.FEISHU_APP_ID;
@@ -31,6 +32,12 @@ async function main(): Promise<void> {
   if (!baseUrl || !apiKey || !model) throw new Error('MODEL_BASE_URL, MODEL_API_KEY and MODEL_NAME are required for the real workflow');
   const repoRoot = process.cwd();
   const defaultPackId = process.env.CREWOS_DEFAULT_PACK_ID ?? path.basename(process.env.CREWOS_PACK_DIR ?? 'crews/mvp-fullstack-crew');
+  const gatewayUrl = process.env.CREWOS_OPENCLAW_GATEWAY_URL;
+  const plannedRuntimes = new Set(['messages-tool-use']);
+  if (process.env.CREWOS_ACP_CODEX_ENABLED === '1') plannedRuntimes.add('acp:codex');
+  if (gatewayUrl) plannedRuntimes.add('openclaw');
+  if (process.env.CREWOS_PI_ENABLED === '1') plannedRuntimes.add('pi');
+  const plannedTestPolicy = await resolveRuntimeTestPolicy(process.env, repoRoot, chatIds, plannedRuntimes);
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
   const lanes = new Lanes();
   const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
@@ -39,7 +46,6 @@ async function main(): Promise<void> {
   const acpCodex = process.env.CREWOS_ACP_CODEX_ENABLED === '1'
     ? new AcpCodexExecutor(db, { credential: process.env.CREWOS_ACP_CODEX_API_KEY }) : undefined;
   if (acpCodex && !process.env.CREWOS_ACP_CODEX_API_KEY) throw new Error('ACP_CODEX_API_KEY_REQUIRED');
-  const gatewayUrl = process.env.CREWOS_OPENCLAW_GATEWAY_URL;
   let gateway: OpenClawGatewayTransport | undefined;
   let openclaw: OpenClawGatewayExecutor | undefined;
   if (gatewayUrl) {
@@ -62,9 +68,12 @@ async function main(): Promise<void> {
     sandbox,
   }) : undefined;
   const executor = new RuntimeExecutorRouter({ messages, acpCodex, openclaw, pi });
+  const runtimeTestPolicy = plannedTestPolicy
+    ? { ...plannedTestPolicy, availableRuntimes: executor.availableRuntimeIds() } : undefined;
   const roleDiscussion = new RoleDiscussion(db, { baseUrl, apiKey, model, repoRoot });
   const docSink = new FeishuDocSink(db, appId, appSecret, domain);
-  const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, executor, lanes, sandbox, docSink));
+  const runtimes = new PackRuntimeRegistry(db, repoRoot,
+    (pack) => new WorkflowRunner(db, repoRoot, pack, executor, lanes, sandbox, docSink), runtimeTestPolicy);
   if (!/^[a-z][a-z0-9-]*$/.test(defaultPackId)) throw new Error('CREWOS_DEFAULT_PACK_ID_INVALID');
   const unconfigured = chatIds.filter((chatId) => !db.raw.prepare('SELECT 1 FROM channels WHERE chat_id=?').get(chatId));
   if (unconfigured.length) {

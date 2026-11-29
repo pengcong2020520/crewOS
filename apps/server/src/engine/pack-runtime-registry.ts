@@ -5,6 +5,7 @@ import { loadCrewPack, type CrewPack } from '../../../../packages/protocol/src/c
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { doctorCheckExecution, validatePackAssets } from '../../../../packages/cli/src/doctor.js';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
+import type { RuntimeTestPolicy } from '../ops/runtime-test-policy.js';
 
 export interface ChannelSettings {
   chat_id: string;
@@ -25,10 +26,16 @@ const hashPattern = /^[a-f0-9]{64}$/;
 // always resolve their pinned pack from a checked local snapshot instead.
 export class PackRuntimeRegistry<T> {
   private readonly runners = new Map<string, PackRuntime<T>>();
-  constructor(readonly db: CrewDb, readonly repoRoot: string, readonly createRunner: (pack: CrewPack) => T) {}
+  constructor(readonly db: CrewDb, readonly repoRoot: string, readonly createRunner: (pack: CrewPack) => T,
+    private readonly testPolicy?: RuntimeTestPolicy) {}
+
+  private requireTestChat(chatId: string): void {
+    if (this.testPolicy && chatId !== this.testPolicy.chatId) throw new Error('RUNTIME_TEST_CHAT_SCOPE_INVALID');
+  }
 
   seedChannel(chatId: string, domain: 'feishu' | 'lark', name: string, defaultPackId: string,
     projectBudgetUsd: number, stepBudgetUsd: number): void {
+    this.requireTestChat(chatId);
     if (!chatId || !packIdPattern.test(defaultPackId) || !Number.isFinite(projectBudgetUsd) || projectBudgetUsd <= 0
       || !Number.isFinite(stepBudgetUsd) || stepBudgetUsd <= 0) throw new Error('CHANNEL_CONFIG_INVALID');
     this.db.raw.prepare(`INSERT INTO channels
@@ -38,6 +45,7 @@ export class PackRuntimeRegistry<T> {
   }
 
   getChannel(chatId: string): ChannelSettings {
+    this.requireTestChat(chatId);
     const row = this.db.raw.prepare('SELECT * FROM channels WHERE chat_id=?').get(chatId) as unknown as ChannelSettings | undefined;
     if (!row) throw new Error(`CHANNEL_NOT_CONFIGURED: ${chatId}`);
     if (!packIdPattern.test(row.default_pack_id) || !Number.isFinite(row.default_budget_usd) || row.default_budget_usd <= 0
@@ -53,6 +61,7 @@ export class PackRuntimeRegistry<T> {
   async forProject(projectId: string): Promise<PackRuntime<T>> {
     const project = this.db.getProject(projectId);
     if (!project) throw new Error('PROJECT_NOT_FOUND');
+    this.requireTestChat(project.feishu_chat_id);
     const key = this.key(project.pack_id, project.pack_version, project.pack_hash);
     const cached = this.runners.get(key);
     if (cached) {
@@ -101,7 +110,9 @@ export class PackRuntimeRegistry<T> {
   }
 
   private requireRunnable(pack: CrewPack): void {
-    const execution = doctorCheckExecution(pack);
+    const execution = doctorCheckExecution(pack, this.testPolicy
+      ? { purpose: 'runtime-test', availableRuntimes: this.testPolicy.availableRuntimes }
+      : { purpose: 'publish' });
     if (!execution.ok) throw new Error(`PACK_NOT_EXECUTABLE: ${execution.issues.join('; ')}`);
   }
 

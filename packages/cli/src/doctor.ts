@@ -10,6 +10,10 @@ export interface HostEnvironment {
   sandboxProfiles: string[];
 }
 export interface DoctorResult { ok: boolean; issues: string[] }
+export interface ExecutionCheckOptions {
+  purpose?: 'publish' | 'offline-eval' | 'runtime-test';
+  availableRuntimes?: ReadonlySet<string>;
+}
 
 export function skillContentIssues(body: string, rel: string): string[] {
   const issues: string[] = [];
@@ -21,12 +25,19 @@ export function skillContentIssues(body: string, rel: string): string[] {
   return issues;
 }
 
-export function doctorCheckExecution(pack: CrewPack): DoctorResult {
+export function doctorCheckExecution(pack: CrewPack, options: ExecutionCheckOptions = {}): DoctorResult {
   const issues: string[] = [];
+  const purpose = options.purpose ?? 'publish';
   if (pack.manifest.executionMode === 'reference-only') issues.push('reference-only 标杆包不可作为运行时或正式安装包');
   for (const role of pack.manifest.roles) {
     if (!isKnownRuntimeId(role.runtime)) issues.push(`${role.id} 运行时 ${role.runtime} 尚未实现`);
-    else if (!['harness', 'messages-tool-use'].includes(role.runtime)) {
+    else if (role.runtime === 'harness' && purpose !== 'offline-eval') {
+      issues.push(`${role.id} 运行时 harness 仅供 CLI eval 离线评测，不可进入常驻服务或正式发布包`);
+    } else if (role.runtime !== 'harness' && role.runtime !== 'messages-tool-use'
+      && purpose === 'runtime-test' && !options.availableRuntimes?.has(role.runtime)) {
+      issues.push(`${role.id} 运行时 ${role.runtime} 未在候选服务中启用`);
+    } else if (role.runtime !== 'harness' && role.runtime !== 'messages-tool-use'
+      && purpose === 'publish') {
       issues.push(`${role.id} 运行时 ${role.runtime} 已有候选适配器，但外部验收尚未完成，不能发布正式包`);
     }
   }
