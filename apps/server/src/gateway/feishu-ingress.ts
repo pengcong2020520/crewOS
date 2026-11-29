@@ -19,7 +19,7 @@ export interface InboundGroupMessage {
 export type IngressResult =
   | { kind: 'ignored'; reason: string }
   | { kind: 'slash'; text: string }
-  | { kind: 'project'; project: ProjectRow; isRoot: boolean };
+  | { kind: 'project'; project: ProjectRow; isRoot: boolean; inThread: boolean; shouldReply: boolean };
 
 export interface IngressConfig {
   allowedGroupChats: ReadonlySet<string>;
@@ -36,28 +36,43 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
 
   const text = message.text.trim();
   const threadRoot = message.rootId || message.messageId;
-  const slash = message.mentionedBusinessBot
-    ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: threadRoot, actorId: message.senderUnionId })
+  const inThread = Boolean(message.rootId && message.rootId !== message.messageId);
+  const current = inThread ? db.getProjectByThread(message.chatId, threadRoot) : db.recentProjectForOwner(message.chatId, message.senderUnionId, 10 * 60_000);
+  const slash = (message.mentionedBusinessBot || Boolean(inThread && current))
+    ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: inThread ? threadRoot : undefined,
+      actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id) })
     : { handled: false as const };
   if (slash.handled) return { kind: 'slash', text: slash.text ?? '' };
   if (!text) return { kind: 'ignored', reason: 'EMPTY_DEMAND' };
 
-  if (message.rootId && message.rootId !== message.messageId) {
-    const project = db.getProjectByThread(message.chatId, message.rootId);
+  if (inThread) {
+    const project = current;
     if (!project) return { kind: 'ignored', reason: 'UNKNOWN_THREAD' };
-    db.emitEvent(project.id, 'thread_message', { messageId: message.messageId, actorUnionId: message.senderUnionId, text }, `message:${message.messageId}`);
-    return { kind: 'project', project, isRoot: false };
+    const recorded = db.emitEvent(project.id, 'thread_message', { messageId: message.messageId, actorUnionId: message.senderUnionId, text }, `message:${message.messageId}`);
+    db.touchProject(project.id);
+    return { kind: 'project', project, isRoot: false, inThread: true, shouldReply: recorded && (message.mentionedBusinessBot || project.owner_union_id === message.senderUnionId) };
   }
 
   if (!message.mentionedBusinessBot) return { kind: 'ignored', reason: 'BOT_NOT_MENTIONED' };
 
+  if (current && !text.startsWith('/new ')) {
+    const recorded = db.emitEvent(current.id, 'group_message', { messageId: message.messageId, actorUnionId: message.senderUnionId, text }, `message:${message.messageId}`);
+    db.touchProject(current.id);
+    return { kind: 'project', project: current, isRoot: false, inThread: false, shouldReply: recorded };
+  }
+
+  const demand = text.startsWith('/new ') ? text.slice(5).trim() : text;
+  if (!demand) return { kind: 'ignored', reason: 'EMPTY_DEMAND' };
+
   const pack = config.pack.manifest;
+  const existing = db.getProjectByThread(message.chatId, threadRoot);
   const project = db.createProject({
-    title: text.slice(0, 80), demand: text,
+    title: demand.slice(0, 80), demand,
     domain: message.domain, chatId: message.chatId, rootId: threadRoot, ownerId: message.senderUnionId,
     packId: pack.id, packVersion: pack.version, packHash: config.packHash,
     entryNodeId: config.pack.workflow.entry, budgetLimitUsd: pack.budget.defaultProjectLimitUsd,
     stepLimitUsd: pack.budget.defaultStepLimitUsd,
   });
-  return { kind: 'project', project, isRoot: true };
+  db.emitEvent(project.id, 'project_message', { messageId: message.messageId, actorUnionId: message.senderUnionId, text: demand }, `message:${message.messageId}`);
+  return { kind: 'project', project, isRoot: true, inThread: false, shouldReply: !existing };
 }

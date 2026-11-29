@@ -14,6 +14,8 @@
 2. 核实实际 SDK v4 接口；实现适配层和超时/取消；不得退化为本地模板。
 3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
 
+开发期已接入 Anthropic 兼容 Messages API 的直接角色会话适配器，验证真实角色身份提示和用量；声明 Skill 只作为提示文本，没有工具调用。该适配器不替代本模块最终要求的 OpenClaw Gateway 协议验收。映射见[旧项目调研](../implementation/legacy-agent-handoff.md)。
+
 ## Harness 验收
 
 五角色逐一握手；同节点重试不双写；取消在限定时间生效；角色错误和 token 用量可追踪。

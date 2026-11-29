@@ -63,3 +63,32 @@ test('ingress fails closed on untrusted chats, private messages, absent mention 
     assert.equal(db.raw.prepare('SELECT count(*) AS n FROM projects').get()!.n, 0);
   } finally { db.close(); }
 });
+
+test('group followups stay in the owner project, role switches and budget work in the main group', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-group-chat-'));
+  const db = new CrewDb(path.join(root, 'db.sqlite'));
+  try {
+    const pack = await loadCrewPack(path.join(process.cwd(), 'crews/fullstack-product-crew'));
+    const config = { allowedGroupChats: new Set(['chat-a']), pack, packHash: await hashPack(pack.dir) };
+    const lanes = new Lanes();
+    const base: InboundGroupMessage = { domain: 'feishu', chatId: 'chat-a', chatType: 'group', messageId: 'm1', senderUnionId: 'owner', mentionedBusinessBot: true, text: '设计一个产品' };
+    const first = ingestBusinessMessage(db, lanes, config, base);
+    assert.equal(first.kind, 'project');
+    if (first.kind !== 'project') return;
+    const followup = ingestBusinessMessage(db, lanes, config, { ...base, messageId: 'm2', text: '补充：移动端优先' });
+    assert.equal(followup.kind, 'project');
+    if (followup.kind !== 'project') return;
+    assert.equal(followup.project.id, first.project.id);
+    assert.equal(followup.inThread, false);
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM projects').get()!.n, 1);
+    const switched = ingestBusinessMessage(db, lanes, config, { ...base, messageId: 'm3', text: '/role spec-architect' });
+    assert.equal(switched.kind, 'slash');
+    assert.equal(db.selectedRole(first.project.id, 'coordinator'), 'spec-architect');
+    const budget = ingestBusinessMessage(db, lanes, config, { ...base, messageId: 'm4', text: '/budget' });
+    assert.equal(budget.kind, 'slash');
+    if (budget.kind === 'slash') assert.match(budget.text, /模型估算费用/);
+    const newProject = ingestBusinessMessage(db, lanes, config, { ...base, messageId: 'm5', text: '/new 另一项需求' });
+    assert.equal(newProject.kind, 'project');
+    if (newProject.kind === 'project') assert.notEqual(newProject.project.id, first.project.id);
+  } finally { db.close(); }
+});

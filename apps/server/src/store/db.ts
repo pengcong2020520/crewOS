@@ -83,14 +83,53 @@ export class CrewDb {
   listActiveProjects(chatId: string): ProjectRow[] {
     return this.raw.prepare("SELECT * FROM projects WHERE feishu_chat_id=? AND status NOT IN ('done','stopped') ORDER BY created_at DESC").all(chatId) as unknown as ProjectRow[];
   }
+  recentProjectForOwner(chatId: string, ownerId: string, withinMs: number): ProjectRow | undefined {
+    const cutoff = new Date(Date.now() - withinMs).toISOString();
+    return this.raw.prepare(`SELECT * FROM projects WHERE feishu_chat_id=? AND owner_union_id=?
+      AND status NOT IN ('done','stopped','failed') AND updated_at>=? ORDER BY updated_at DESC LIMIT 1`)
+      .get(chatId, ownerId, cutoff) as unknown as ProjectRow | undefined;
+  }
+  touchProject(id: string): void {
+    this.raw.prepare('UPDATE projects SET updated_at=? WHERE id=?').run(new Date().toISOString(), id);
+  }
+  projectConversation(id: string): Array<{ role: 'user' | 'assistant'; content: string }> {
+    const rows = this.raw.prepare(`SELECT kind,payload_json FROM project_events WHERE project_id=?
+      AND kind IN ('project_message','thread_message','group_message','agent_reply') ORDER BY seq DESC LIMIT 12`).all(id) as Array<{ kind: string; payload_json: string }>;
+    const turns = rows.reverse().flatMap((row) => {
+      const payload = JSON.parse(row.payload_json) as { text?: string };
+      return payload.text ? [{ role: row.kind === 'agent_reply' ? 'assistant' as const : 'user' as const, content: payload.text }] : [];
+    });
+    return turns.reduce<Array<{ role: 'user' | 'assistant'; content: string }>>((joined, turn) => {
+      const prior = joined.at(-1);
+      if (prior?.role === turn.role) prior.content += `\n${turn.content}`;
+      else joined.push({ ...turn });
+      return joined;
+    }, []);
+  }
+  selectedRole(id: string, fallback: string): string {
+    const row = this.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='role_selected' ORDER BY seq DESC LIMIT 1")
+      .get(id) as { payload_json: string } | undefined;
+    return row ? (JSON.parse(row.payload_json) as { roleId: string }).roleId : fallback;
+  }
+  modelUsage(id: string): { inputTokens: number; outputTokens: number; replies: number } {
+    const rows = this.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_reply'").all(id) as Array<{ payload_json: string }>;
+    return rows.reduce((usage, row) => {
+      const payload = JSON.parse(row.payload_json) as { inputTokens?: number; outputTokens?: number };
+      usage.inputTokens += payload.inputTokens ?? 0;
+      usage.outputTokens += payload.outputTokens ?? 0;
+      usage.replies++;
+      return usage;
+    }, { inputTokens: 0, outputTokens: 0, replies: 0 });
+  }
   setProjectState(id: string, nodeId: string, status: string, errorMessage: string | null = null): void {
     this.raw.prepare('UPDATE projects SET current_node_id=?, status=?, error_message=?, updated_at=? WHERE id=?')
       .run(nodeId, status, errorMessage, new Date().toISOString(), id);
   }
-  emitEvent(projectId: string, kind: string, payload: unknown, dedupKey?: string): void {
-    this.raw.prepare(`INSERT OR IGNORE INTO project_events
+  emitEvent(projectId: string, kind: string, payload: unknown, dedupKey?: string): boolean {
+    const result = this.raw.prepare(`INSERT OR IGNORE INTO project_events
       (project_id,dedup_key,kind,actor_name,payload_json,created_at) VALUES (?,?,?,?,?,?)`)
       .run(projectId, dedupKey ?? null, kind, 'crewos', JSON.stringify(payload), new Date().toISOString());
+    return result.changes > 0;
   }
   hasCheckpoint(projectId: string, nodeId: string, lineage: string): boolean {
     return Boolean(this.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done' AND input_lineage_sha=?")
