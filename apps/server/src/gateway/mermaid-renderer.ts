@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
-export interface MermaidRenderer { render(code: string): Promise<Buffer> }
+export interface MermaidRenderer { render(code: string, signal?: AbortSignal): Promise<Buffer> }
 const run = promisify(execFile);
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const rendererEnvironment = () => Object.fromEntries([
@@ -13,29 +13,32 @@ const rendererEnvironment = () => Object.fromEntries([
 ].flatMap((key) => process.env[key] ? [[key, process.env[key]!]] : []));
 
 export class MmdcRenderer implements MermaidRenderer {
-  private checked?: Promise<void>;
+  private checked = false;
   constructor(readonly executablePath: string) {
     if (!path.isAbsolute(executablePath)) throw new Error('MERMAID_RENDERER_PATH_NOT_ABSOLUTE');
   }
-  private async checkVersion(): Promise<void> {
-    this.checked ??= (async () => {
-      const { stdout } = await run(this.executablePath, ['--version'], { timeout: 10_000, maxBuffer: 32_000, env: rendererEnvironment() });
-      if (stdout.trim() !== '12.2.0') throw new Error('MERMAID_RENDERER_VERSION_MISMATCH');
-    })();
-    await this.checked;
+  private async checkVersion(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    if (this.checked) return;
+    const { stdout } = await run(this.executablePath, ['--version'], { timeout: 10_000, maxBuffer: 32_000, env: rendererEnvironment(), signal });
+    if (stdout.trim() !== '12.2.0') throw new Error('MERMAID_RENDERER_VERSION_MISMATCH');
+    this.checked = true;
   }
-  async render(code: string): Promise<Buffer> {
+  async render(code: string, signal?: AbortSignal): Promise<Buffer> {
+    signal?.throwIfAborted();
     if (!code.trim() || code.length > 30_000 || /%%\{|(?:https?|file|data|javascript):|<\/?[a-z!]|^\s*click\b/mi.test(code)) {
       throw new Error('MERMAID_RENDERER_INPUT_REJECTED');
     }
-    await this.checkVersion();
+    await this.checkVersion(signal);
+    signal?.throwIfAborted();
     const dir = await mkdtemp(path.join(tmpdir(), 'crewos-mermaid-'));
     const input = path.join(dir, 'diagram.mmd');
     const output = path.join(dir, 'diagram.png');
     try {
-      await writeFile(input, code, { mode: 0o600 });
-      await run(this.executablePath, ['-i', input, '-o', output, '-b', 'white', '-s', '2'], { timeout: 30_000, maxBuffer: 100_000, env: rendererEnvironment() });
-      const bytes = await readFile(output);
+      await writeFile(input, code, { mode: 0o600, signal });
+      signal?.throwIfAborted();
+      await run(this.executablePath, ['-i', input, '-o', output, '-b', 'white', '-s', '2'], { timeout: 30_000, maxBuffer: 100_000, env: rendererEnvironment(), signal });
+      const bytes = await readFile(output, { signal });
       if (bytes.length <= pngSignature.length || bytes.length > 20_000_000 || !bytes.subarray(0, pngSignature.length).equals(pngSignature)) {
         throw new Error('MERMAID_RENDERER_PNG_INVALID');
       }

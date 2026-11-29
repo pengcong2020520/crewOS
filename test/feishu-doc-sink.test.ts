@@ -17,6 +17,7 @@ function block(id: string, content: string): FakeBlock {
 }
 class FakeDocx {
   revision = 1;
+  gets = 0;
   rootBlocks: FakeBlock[] = [];
   creates = 0;
   shares = 0;
@@ -37,7 +38,7 @@ class FakeDocx {
   constructor() {
     this.client = { docx: { v1: { document: {
       create: async () => { this.creates++; return { code: 0, data: { document: { document_id: 'doc-one', revision_id: this.revision } } }; },
-      get: async () => ({ code: 0, data: { document: { revision_id: this.revision } } }),
+      get: async () => { this.gets++; return { code: 0, data: { document: { revision_id: this.revision } } }; },
       rawContent: async () => ({ code: 0, data: { content: this.rootBlocks.map((item) => item.text.elements[0]!.text_run.content).join('\n') } }),
       convert: async ({ data }: { data: { content: string } }) => {
         const blocks = data.content.split('\n').filter((line) => line.trim()).map((line) => block(`temp-${this.nextTempId++}`, line));
@@ -346,10 +347,51 @@ test('Docx adapter does not start a second SDK call after stop during document c
   } } } } as unknown as Client;
   const sink = new FeishuDocSink(db, 'app', 'secret', 'feishu', client);
   try {
-    await assert.rejects(sink.sync(project, 'delivery_handbook', '# 说明', 'hash', controller.signal), /PROJECT_STOPPED/);
+    await assert.rejects(sink.sync(project, 'delivery_handbook', '# 说明', sha('# 说明'), controller.signal), /PROJECT_STOPPED/);
     assert.equal(shares, 0);
     const binding = db.raw.prepare('SELECT feishu_doc_id FROM feishu_doc_bindings WHERE project_id=?').get(project.id) as { feishu_doc_id: string };
     assert.equal(binding.feishu_doc_id, 'created-before-stop');
+  } finally { db.close(); }
+});
+
+test('stop after section insertion keeps pending state and skips the next SDK read', async () => {
+  const { db, fake, project, sink, sync, state } = await setup();
+  try {
+    await sync(first);
+    const before = state().map.sections;
+    const controller = new AbortController();
+    let readsAtInsert = -1;
+    fake.afterInsert = () => { readsAtInsert = fake.gets; controller.abort(new Error('PROJECT_STOPPED')); };
+    await assert.rejects(sink.sync(project, 'delivery_handbook', changed, sha(changed), controller.signal), /PROJECT_STOPPED/);
+    assert.equal(fake.gets, readsAtInsert);
+    assert.equal(fake.inserts, 2);
+    assert.equal(fake.deletes, 0);
+    assert.equal((state().map.pending as { kind: string }).kind, 'insert');
+    await sync(changed);
+    assert.equal(fake.inserts, 2);
+    assert.equal(fake.deletes, 1);
+    assert.deepEqual(state().map.sections[0], before[0]);
+    assert.deepEqual(state().map.sections[2], before[2]);
+  } finally { db.close(); }
+});
+
+test('stop after image upload skips revision and patch; retry keeps one visible image', async () => {
+  const { db, fake, project, state } = await setup();
+  const controller = new AbortController();
+  const renderer = { render: async () => tinyPng };
+  const sink = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, renderer);
+  try {
+    let readsAtUpload = -1;
+    fake.afterUpload = () => { readsAtUpload = fake.gets; controller.abort(new Error('PROJECT_STOPPED')); };
+    await assert.rejects(sink.sync(project, 'delivery_handbook', withMermaid, sha(withMermaid), controller.signal), /PROJECT_STOPPED/);
+    assert.equal(fake.gets, readsAtUpload);
+    assert.equal(fake.imageCreates, 1);
+    assert.equal(fake.imagePatches, 0);
+    assert.equal((state().map.pending as { kind: string }).kind, 'image_upload');
+    await sink.sync(project, 'delivery_handbook', withMermaid, sha(withMermaid));
+    assert.equal(fake.imageCreates, 1);
+    assert.equal(fake.imagePatches, 1);
+    assert.equal(fake.rootBlocks.filter((block) => block.block_type === 27).length, 1);
   } finally { db.close(); }
 });
 

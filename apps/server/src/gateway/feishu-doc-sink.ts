@@ -23,12 +23,14 @@ interface RootBlock { id: string; type: number; text: string; imageToken?: strin
 
 type DescendantData = NonNullable<Parameters<Client['docx']['v1']['documentBlockDescendant']['create']>[0]>['data'];
 
-async function safeCall<T extends { code?: number; msg?: string }>(operation: string, call: () => Promise<T>): Promise<T> {
+async function safeCall<T extends { code?: number; msg?: string }>(operation: string, call: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   try {
+    signal?.throwIfAborted();
     const result = await call();
     if (result.code !== 0) throw new Error(`FEISHU_DOC_${operation}_${result.code ?? 'UNKNOWN'}`);
     return result;
   } catch (error) {
+    if (signal?.aborted) signal.throwIfAborted();
     if (error instanceof Error && error.message.startsWith('FEISHU_DOC_')) throw error;
     const response = error && typeof error === 'object' && 'response' in error ? error.response : undefined;
     const body = response && typeof response === 'object' && 'data' in response ? response.data : undefined;
@@ -150,20 +152,22 @@ export class FeishuDocSink implements DeliveryDocSink {
     this.renderer = renderer ?? (process.env.CREWOS_MERMAID_CLI_PATH ? new MmdcRenderer(process.env.CREWOS_MERMAID_CLI_PATH) : undefined);
   }
 
-  private async reserveSlot(kind: 'read' | 'edit'): Promise<void> {
+  private async reserveSlot(kind: 'read' | 'edit', signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     if (!this.throttleEnabled) return;
     const now = Date.now();
     const scheduled = kind === 'read' ? this.nextReadAt : this.nextEditAt;
     const start = Math.max(now, scheduled);
     if (kind === 'read') this.nextReadAt = start + 220;
     else this.nextEditAt = start + 370;
-    if (start > now) await sleep(start - now);
+    if (start > now) await sleep(start - now, undefined, { signal });
   }
-  private async renderDiagram(diagram: DiagramInput): Promise<Buffer> {
+  private async renderDiagram(diagram: DiagramInput, signal?: AbortSignal): Promise<Buffer> {
+    signal?.throwIfAborted();
     if (!this.renderer) throw new Error('FEISHU_DOC_MERMAID_RENDERER_UNAVAILABLE');
     let png = this.diagramCache.get(diagram.sha256);
     if (!png) {
-      png = await this.renderer.render(diagram.code);
+      png = await this.renderer.render(diagram.code, signal);
       if (!Buffer.isBuffer(png) || png.length < 9 || png.length > 20_000_000 ||
         !png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) throw new Error('FEISHU_DOC_MERMAID_PNG_INVALID');
       this.diagramCache.set(diagram.sha256, png);
@@ -172,14 +176,15 @@ export class FeishuDocSink implements DeliveryDocSink {
     return png;
   }
 
-  async sync(project: ProjectRow, artifactId: string, markdown: string, contentHash: string): Promise<{ docId: string; url: string; revision: number }> {
+  async sync(project: ProjectRow, artifactId: string, markdown: string, contentHash: string, signal?: AbortSignal): Promise<{ docId: string; url: string; revision: number }> {
+    signal?.throwIfAborted();
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(artifactId) || !markdown.trim() || markdown.length > 60_000 ||
       markdown.includes('CrewOS-Section:') || hash(markdown) !== contentHash) {
       throw new Error('FEISHU_DOC_INPUT_INVALID');
     }
     const key = `${project.id}:${artifactId}`;
     const prior = this.locks.get(key) ?? Promise.resolve();
-    const current = prior.catch(() => {}).then(() => this.syncUnlocked(project, artifactId, markdown, contentHash));
+    const current = prior.catch(() => {}).then(() => this.syncUnlocked(project, artifactId, markdown, contentHash, signal));
     this.locks.set(key, current);
     try { return await current; }
     finally { if (this.locks.get(key) === current) this.locks.delete(key); }
@@ -197,22 +202,22 @@ export class FeishuDocSink implements DeliveryDocSink {
     if (changed !== 1) throw new Error('FEISHU_DOC_LOCAL_CONFLICT');
     return { ...row, last_doc_rev_id: revision, last_synced_ver: row.last_synced_ver + (completed ? 1 : 0), section_map_json: json };
   }
-  private async revision(docId: string): Promise<number> {
-    await this.reserveSlot('read');
-    const remote = await safeCall('GET', () => this.client.docx.v1.document.get({ path: { document_id: docId } }));
+  private async revision(docId: string, signal?: AbortSignal): Promise<number> {
+    await this.reserveSlot('read', signal);
+    const remote = await safeCall('GET', () => this.client.docx.v1.document.get({ path: { document_id: docId } }), signal);
     const revision = remote.data?.document?.revision_id;
     if (revision === undefined) throw new Error('FEISHU_DOC_REVISION_MISSING');
     return revision;
   }
-  private async roots(docId: string, revision: number): Promise<RootBlock[]> {
+  private async roots(docId: string, revision: number, signal?: AbortSignal): Promise<RootBlock[]> {
     const items: RootBlock[] = [];
     let pageToken: string | undefined;
     const seen = new Set<string>();
     do {
-      await this.reserveSlot('read');
+      await this.reserveSlot('read', signal);
       const response = await safeCall('LIST_BLOCKS', () => this.client.docx.v1.documentBlockChildren.get({
         path: { document_id: docId, block_id: docId }, params: { document_revision_id: revision, page_size: 500, page_token: pageToken },
-      }));
+      }), signal);
       for (const block of response.data?.items ?? []) {
         if (!block.block_id || seen.has(block.block_id)) throw new Error('FEISHU_DOC_BLOCK_TREE_INVALID');
         seen.add(block.block_id);
@@ -278,8 +283,8 @@ export class FeishuDocSink implements DeliveryDocSink {
     this.save(project.id, artifactId, row, state);
     return { docId: preview.docId, revision: preview.revision, sections: preview.sections.length };
   }
-  private async convert(markdown: string): Promise<DescendantData> {
-    const converted = await safeCall('CONVERT', () => this.client.docx.v1.document.convert({ data: { content_type: 'markdown', content: markdown } }));
+  private async convert(markdown: string, signal?: AbortSignal): Promise<DescendantData> {
+    const converted = await safeCall('CONVERT', () => this.client.docx.v1.document.convert({ data: { content_type: 'markdown', content: markdown } }), signal);
     const blocks = converted.data?.blocks;
     const roots = converted.data?.first_level_block_ids;
     if (!blocks?.length || !roots?.length || roots.length > 1000 || blocks.length > 1000) throw new Error('FEISHU_DOC_BLOCK_LIMIT');
@@ -293,50 +298,50 @@ export class FeishuDocSink implements DeliveryDocSink {
     });
     return { children_id: roots, descendants, index: -1 } as DescendantData;
   }
-  private async insert(docId: string, baseRevision: number, token: string, index: number, markdown: string): Promise<number> {
-    const data = await this.convert(markdown);
+  private async insert(docId: string, baseRevision: number, token: string, index: number, markdown: string, signal?: AbortSignal): Promise<number> {
+    const data = await this.convert(markdown, signal);
     data.index = index;
-    await this.reserveSlot('edit');
+    await this.reserveSlot('edit', signal);
     const response = await safeCall('INSERT', () => this.client.docx.v1.documentBlockDescendant.create({
       path: { document_id: docId, block_id: docId }, params: { document_revision_id: baseRevision, client_token: token }, data,
-    }));
-    const next = await this.revision(docId);
+    }), signal);
+    const next = await this.revision(docId, signal);
     if (next !== baseRevision + 1 || (response.data?.document_revision_id !== undefined && response.data.document_revision_id !== next)) {
       throw new Error('FEISHU_DOC_REVISION_CONFLICT');
     }
     return next;
   }
-  private async delete(docId: string, baseRevision: number, token: string, index: number, count: number): Promise<number> {
-    await this.reserveSlot('edit');
+  private async delete(docId: string, baseRevision: number, token: string, index: number, count: number, signal?: AbortSignal): Promise<number> {
+    await this.reserveSlot('edit', signal);
     const response = await safeCall('DELETE', () => this.client.docx.v1.documentBlockChildren.batchDelete({
       path: { document_id: docId, block_id: docId }, params: { document_revision_id: baseRevision, client_token: token },
       data: { start_index: index, end_index: index + count },
-    }));
-    const next = await this.revision(docId);
+    }), signal);
+    const next = await this.revision(docId, signal);
     if (next !== baseRevision + 1 || (response.data?.document_revision_id !== undefined && response.data.document_revision_id !== next)) {
       throw new Error('FEISHU_DOC_REVISION_CONFLICT');
     }
     return next;
   }
-  private async createImage(docId: string, baseRevision: number, token: string, index: number): Promise<number> {
-    await this.reserveSlot('edit');
+  private async createImage(docId: string, baseRevision: number, token: string, index: number, signal?: AbortSignal): Promise<number> {
+    await this.reserveSlot('edit', signal);
     const response = await safeCall('IMAGE_CREATE', () => this.client.docx.v1.documentBlockChildren.create({
       path: { document_id: docId, block_id: docId }, params: { document_revision_id: baseRevision, client_token: token },
       data: { children: [{ block_type: 27, image: {} }], index },
-    }));
-    const next = await this.revision(docId);
+    }), signal);
+    const next = await this.revision(docId, signal);
     if (next !== baseRevision + 1 || (response.data?.document_revision_id !== undefined && response.data.document_revision_id !== next)) {
       throw new Error('FEISHU_DOC_REVISION_CONFLICT');
     }
     return next;
   }
-  private async patchImage(docId: string, blockId: string, fileToken: string, baseRevision: number, token: string): Promise<number> {
-    await this.reserveSlot('edit');
+  private async patchImage(docId: string, blockId: string, fileToken: string, baseRevision: number, token: string, signal?: AbortSignal): Promise<number> {
+    await this.reserveSlot('edit', signal);
     const response = await safeCall('IMAGE_PATCH', () => this.client.docx.v1.documentBlock.patch({
       path: { document_id: docId, block_id: blockId }, params: { document_revision_id: baseRevision, client_token: token },
       data: { replace_image: { token: fileToken } },
-    }));
-    const next = await this.revision(docId);
+    }), signal);
+    const next = await this.revision(docId, signal);
     if (next !== baseRevision + 1 || (response.data?.document_revision_id !== undefined && response.data.document_revision_id !== next)) {
       throw new Error('FEISHU_DOC_REVISION_CONFLICT');
     }
@@ -355,12 +360,13 @@ export class FeishuDocSink implements DeliveryDocSink {
     if (start !== roots.length || mapped.some((section) => !section.blockIds.length)) throw new Error('FEISHU_DOC_WRITE_NOT_VERIFIED');
     return mapped;
   }
-  private async syncUnlocked(project: ProjectRow, artifactId: string, markdown: string, contentHash: string): Promise<{ docId: string; url: string; revision: number }> {
+  private async syncUnlocked(project: ProjectRow, artifactId: string, markdown: string, contentHash: string, signal?: AbortSignal): Promise<{ docId: string; url: string; revision: number }> {
+    signal?.throwIfAborted();
     const desired = splitSections(markdown);
     if (!desired.length) throw new Error('FEISHU_DOC_INPUT_INVALID');
     let row = this.load(project.id, artifactId);
     if (!row) {
-      const created = await safeCall('CREATE', () => this.client.docx.v1.document.create({ data: { title: `CrewOS · ${project.title.slice(0, 60)} · ${project.id.slice(0, 8)}` } }));
+      const created = await safeCall('CREATE', () => this.client.docx.v1.document.create({ data: { title: `CrewOS · ${project.title.slice(0, 60)} · ${project.id.slice(0, 8)}` } }), signal);
       const document = created.data?.document;
       if (!document?.document_id) throw new Error('FEISHU_DOC_ID_MISSING');
       const revision = document.revision_id ?? 1;
@@ -376,16 +382,16 @@ export class FeishuDocSink implements DeliveryDocSink {
     if (!parsed || typeof parsed !== 'object') throw new Error('FEISHU_DOC_SECTION_MAP_INVALID');
     if (!parsed.shared) {
       await safeCall('SHARE', () => this.client.drive.v1.permissionMember.batchCreate({ path: { token: docId }, params: { type: 'docx', need_notification: false },
-        data: { members: [{ member_type: 'openchat', member_id: project.feishu_chat_id, type: 'chat', perm: 'edit' }] } }));
+        data: { members: [{ member_type: 'openchat', member_id: project.feishu_chat_id, type: 'chat', perm: 'edit' }] } }), signal);
       parsed = { ...parsed, shared: true };
       row = this.save(project.id, artifactId, row, parsed);
     }
-    let remoteRevision = await this.revision(docId);
+    let remoteRevision = await this.revision(docId, signal);
     let state: BindingState;
     if (!isV2(parsed)) {
       if (row.last_synced_ver === 0 && !parsed.lastHash) {
         if (remoteRevision === row.last_doc_rev_id + 1) {
-          const raw = await safeCall('RAW', () => this.client.docx.v1.document.rawContent({ path: { document_id: docId } }));
+          const raw = await safeCall('RAW', () => this.client.docx.v1.document.rawContent({ path: { document_id: docId } }), signal);
           if (!raw.data?.content?.includes(`CrewOS-Sync:${project.id}:${contentHash}`)) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
           row = this.save(project.id, artifactId, row, { ...parsed, lastHash: contentHash }, remoteRevision, true);
           return { docId, url, revision: remoteRevision };
@@ -395,7 +401,7 @@ export class FeishuDocSink implements DeliveryDocSink {
         row = this.save(project.id, artifactId, row, state);
       } else {
         if (parsed.lastHash !== contentHash) throw new Error('FEISHU_DOC_LEGACY_MAP_REQUIRED');
-        const raw = await safeCall('RAW', () => this.client.docx.v1.document.rawContent({ path: { document_id: docId } }));
+        const raw = await safeCall('RAW', () => this.client.docx.v1.document.rawContent({ path: { document_id: docId } }), signal);
         if (!raw.data?.content?.includes(`CrewOS-Sync:${project.id}:${contentHash}`) || remoteRevision > row.last_doc_rev_id + 1) {
           throw new Error('FEISHU_DOC_REVISION_CONFLICT');
         }
@@ -421,7 +427,7 @@ export class FeishuDocSink implements DeliveryDocSink {
       const inputs = state.pending.kind === 'insert'
         ? desired.filter((section) => section.anchorKey === (state.pending as InsertPending).section.anchorKey)
         : desired;
-      ({ row, state, revision: remoteRevision } = await this.resume(project.id, artifactId, docId, row, state, remoteRevision, inputs));
+      ({ row, state, revision: remoteRevision } = await this.resume(project.id, artifactId, docId, row, state, remoteRevision, inputs, signal));
     } else if (remoteRevision !== row.last_doc_rev_id) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
     const missingVisuals = this.renderer && desired.some((section) => {
       const mapped = state.sections.find((item) => item.anchorKey === section.anchorKey);
@@ -429,14 +435,14 @@ export class FeishuDocSink implements DeliveryDocSink {
     });
     if (state.lastHash === contentHash && !missingVisuals) return { docId, url, revision: remoteRevision };
     if (!state.sections.length && row.last_synced_ver === 0) {
-      const preexisting = await this.roots(docId, remoteRevision);
+      const preexisting = await this.roots(docId, remoteRevision, signal);
       if (preexisting.some((block) => block.type !== 2 || block.text.trim())) throw new Error('FEISHU_DOC_INITIAL_BLOCKS_UNEXPECTED');
       const pending: InitialPending = { kind: 'initial', targetHash: contentHash, baseRevision: remoteRevision,
         token: stableToken(project.id, artifactId, 'initial', contentHash), preexistingIds: preexisting.map((block) => block.id),
         sections: desired.map(({ anchorKey, sha256 }) => ({ anchorKey, sha256 })) };
       state = { ...state, pending };
       row = this.save(project.id, artifactId, row, state);
-      ({ row, state, revision: remoteRevision } = await this.resume(project.id, artifactId, docId, row, state, remoteRevision, desired));
+      ({ row, state, revision: remoteRevision } = await this.resume(project.id, artifactId, docId, row, state, remoteRevision, desired, signal));
     } else {
       const oldCommon = state.sections.filter((section) => desired.some((next) => next.anchorKey === section.anchorKey)).map((section) => section.anchorKey);
       const nextCommon = desired.filter((section) => state.sections.some((old) => old.anchorKey === section.anchorKey)).map((section) => section.anchorKey);
@@ -444,7 +450,7 @@ export class FeishuDocSink implements DeliveryDocSink {
       for (const section of desired) {
         const old = state.sections.find((item) => item.anchorKey === section.anchorKey);
         if (old?.sha256 === section.sha256) continue;
-        const roots = await this.roots(docId, remoteRevision);
+        const roots = await this.roots(docId, remoteRevision, signal);
         const knownIds = flatIds(state.sections);
         if (!sameIds(roots.map((item) => item.id), knownIds)) throw new Error('FEISHU_DOC_SECTION_MAP_CONFLICT');
         let index: number;
@@ -458,11 +464,11 @@ export class FeishuDocSink implements DeliveryDocSink {
           section: { anchorKey: section.anchorKey, sha256: section.sha256 }, index, oldBlockIds: old?.blockIds ?? [] };
         state = { ...state, pending };
         row = this.save(project.id, artifactId, row, state);
-        ({ row, state, revision: remoteRevision } = await this.resume(project.id, artifactId, docId, row, state, remoteRevision, [section]));
+        ({ row, state, revision: remoteRevision } = await this.resume(project.id, artifactId, docId, row, state, remoteRevision, [section], signal));
       }
       for (const old of [...state.sections]) {
         if (desired.some((section) => section.anchorKey === old.anchorKey)) continue;
-        const roots = await this.roots(docId, remoteRevision);
+        const roots = await this.roots(docId, remoteRevision, signal);
         const knownIds = flatIds(state.sections);
         if (!sameIds(roots.map((item) => item.id), knownIds)) throw new Error('FEISHU_DOC_SECTION_MAP_CONFLICT');
         const index = knownIds.indexOf(old.blockIds[0]!);
@@ -471,7 +477,7 @@ export class FeishuDocSink implements DeliveryDocSink {
           anchorKey: old.anchorKey, oldBlockIds: old.blockIds, index };
         state = { ...state, pending };
         row = this.save(project.id, artifactId, row, state);
-        ({ row, state, revision: remoteRevision } = await this.resume(project.id, artifactId, docId, row, state, remoteRevision));
+        ({ row, state, revision: remoteRevision } = await this.resume(project.id, artifactId, docId, row, state, remoteRevision, [], signal));
       }
     }
     if (!sameIds(state.sections.map((section) => section.anchorKey), desired.map((section) => section.anchorKey)) ||
@@ -481,8 +487,8 @@ export class FeishuDocSink implements DeliveryDocSink {
         for (const [diagramIndex, diagram] of section.diagrams.entries()) {
           const mapped = state.sections.find((item) => item.anchorKey === section.anchorKey)!;
           if (mapped.diagrams?.[diagramIndex]?.sha256 === diagram.sha256) continue;
-          await this.renderDiagram(diagram);
-          const roots = await this.roots(docId, remoteRevision);
+          await this.renderDiagram(diagram, signal);
+          const roots = await this.roots(docId, remoteRevision, signal);
           const known = flatIds(state.sections);
           if (!sameIds(roots.map((block) => block.id), known)) throw new Error('FEISHU_DOC_SECTION_MAP_CONFLICT');
           const index = known.indexOf(mapped.blockIds.at(-1)!);
@@ -492,32 +498,33 @@ export class FeishuDocSink implements DeliveryDocSink {
             anchorKey: section.anchorKey, diagramIndex, diagramHash: diagram.sha256, index };
           state = { ...state, pending };
           row = this.save(project.id, artifactId, row, state);
-          ({ row, state, revision: remoteRevision } = await this.resume(project.id, artifactId, docId, row, state, remoteRevision, desired));
+          ({ row, state, revision: remoteRevision } = await this.resume(project.id, artifactId, docId, row, state, remoteRevision, desired, signal));
         }
       }
     }
-    if (!sameIds((await this.roots(docId, remoteRevision)).map((block) => block.id), flatIds(state.sections))) throw new Error('FEISHU_DOC_SECTION_MAP_CONFLICT');
+    if (!sameIds((await this.roots(docId, remoteRevision, signal)).map((block) => block.id), flatIds(state.sections))) throw new Error('FEISHU_DOC_SECTION_MAP_CONFLICT');
     state = { ...state, lastHash: contentHash };
     row = this.save(project.id, artifactId, row, state, remoteRevision, true);
     return { docId, url, revision: row.last_doc_rev_id };
   }
   private async resume(projectId: string, artifactId: string, docId: string, row: BindingRow, state: BindingState,
-    remoteRevision: number, inputs: SectionInput[] = []): Promise<{ row: BindingRow; state: BindingState; revision: number }> {
+    remoteRevision: number, inputs: SectionInput[] = [], signal?: AbortSignal): Promise<{ row: BindingRow; state: BindingState; revision: number }> {
+    signal?.throwIfAborted();
     const pending = state.pending;
     if (!pending) return { row, state, revision: remoteRevision };
     if (pending.kind === 'image_create' || pending.kind === 'image_upload' || pending.kind === 'image_patch') {
-      return this.resumeImage(projectId, artifactId, docId, row, state, remoteRevision, inputs);
+      return this.resumeImage(projectId, artifactId, docId, row, state, remoteRevision, inputs, signal);
     }
-    const roots = await this.roots(docId, remoteRevision);
+    const roots = await this.roots(docId, remoteRevision, signal);
     const actual = roots.map((block) => block.id);
     const known = flatIds(state.sections);
     if (pending.kind === 'initial') {
       if (remoteRevision === pending.baseRevision) {
         if (!sameIds(actual, pending.preexistingIds) || !inputs.length) throw new Error('FEISHU_DOC_PENDING_RECOVERY_CONFLICT');
         const content = inputs.map((section) => `${section.raw}\n\n${marker(projectId, artifactId, section)}`).join('\n\n');
-        remoteRevision = await this.insert(docId, pending.baseRevision, pending.token, -1, content);
+        remoteRevision = await this.insert(docId, pending.baseRevision, pending.token, -1, content, signal);
       } else if (remoteRevision !== pending.baseRevision + 1) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
-      const written = await this.roots(docId, remoteRevision);
+      const written = await this.roots(docId, remoteRevision, signal);
       if (!sameIds(written.slice(0, pending.preexistingIds.length).map((block) => block.id), pending.preexistingIds)) {
         throw new Error('FEISHU_DOC_PENDING_RECOVERY_CONFLICT');
       }
@@ -530,9 +537,9 @@ export class FeishuDocSink implements DeliveryDocSink {
       if (remoteRevision === pending.baseRevision) {
         if (!sameIds(actual, known) || !inputs.length) throw new Error('FEISHU_DOC_PENDING_RECOVERY_CONFLICT');
         const content = `${inputs[0]!.raw}\n\n${marker(projectId, artifactId, pending.section)}`;
-        remoteRevision = await this.insert(docId, pending.baseRevision, pending.token, pending.index, content);
+        remoteRevision = await this.insert(docId, pending.baseRevision, pending.token, pending.index, content, signal);
       } else if (remoteRevision !== pending.baseRevision + 1) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
-      const written = await this.roots(docId, remoteRevision);
+      const written = await this.roots(docId, remoteRevision, signal);
       const ids = written.map((block) => block.id);
       const extra = ids.length - known.length;
       if (extra < 1 || pending.index < 0 || pending.index > known.length ||
@@ -548,7 +555,7 @@ export class FeishuDocSink implements DeliveryDocSink {
           anchorKey: pending.section.anchorKey, oldBlockIds: pending.oldBlockIds, newSection, index: pending.index + inserted.length };
         state = { ...state, pending: next };
         row = this.save(projectId, artifactId, row, state, remoteRevision);
-        return this.resume(projectId, artifactId, docId, row, state, remoteRevision);
+        return this.resume(projectId, artifactId, docId, row, state, remoteRevision, [], signal);
       }
       const position = state.sections.findIndex((section) => known.indexOf(section.blockIds[0]!) >= pending.index);
       const sections = [...state.sections];
@@ -567,9 +574,9 @@ export class FeishuDocSink implements DeliveryDocSink {
       if (!sameIds(actual, beforeDelete) || pending.index !== oldIndex + (pending.newSection?.blockIds.length ?? 0)) {
         throw new Error('FEISHU_DOC_PENDING_RECOVERY_CONFLICT');
       }
-      remoteRevision = await this.delete(docId, pending.baseRevision, pending.token, pending.index, pending.oldBlockIds.length);
+      remoteRevision = await this.delete(docId, pending.baseRevision, pending.token, pending.index, pending.oldBlockIds.length, signal);
     } else if (remoteRevision !== pending.baseRevision + 1) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
-    if (!sameIds((await this.roots(docId, remoteRevision)).map((block) => block.id), afterDelete)) throw new Error('FEISHU_DOC_PENDING_RECOVERY_CONFLICT');
+    if (!sameIds((await this.roots(docId, remoteRevision, signal)).map((block) => block.id), afterDelete)) throw new Error('FEISHU_DOC_PENDING_RECOVERY_CONFLICT');
     const sections = state.sections.filter((section) => section.anchorKey !== pending.anchorKey);
     if (pending.newSection) sections.splice(state.sections.findIndex((section) => section.anchorKey === pending.anchorKey), 0, pending.newSection);
     state = { ...state, sections, pending: undefined };
@@ -577,7 +584,8 @@ export class FeishuDocSink implements DeliveryDocSink {
     return { row, state, revision: remoteRevision };
   }
   private async resumeImage(projectId: string, artifactId: string, docId: string, row: BindingRow, state: BindingState,
-    remoteRevision: number, inputs: SectionInput[]): Promise<{ row: BindingRow; state: BindingState; revision: number }> {
+    remoteRevision: number, inputs: SectionInput[], signal?: AbortSignal): Promise<{ row: BindingRow; state: BindingState; revision: number }> {
+    signal?.throwIfAborted();
     const pending = state.pending;
     if (!pending || (pending.kind !== 'image_create' && pending.kind !== 'image_upload' && pending.kind !== 'image_patch')) {
       throw new Error('FEISHU_DOC_PENDING_RECOVERY_CONFLICT');
@@ -588,14 +596,14 @@ export class FeishuDocSink implements DeliveryDocSink {
     const mapped = state.sections.find((section) => section.anchorKey === pending.anchorKey);
     if (!mapped) throw new Error('FEISHU_DOC_SECTION_MAP_CONFLICT');
     const known = flatIds(state.sections);
-    const roots = await this.roots(docId, remoteRevision);
+    const roots = await this.roots(docId, remoteRevision, signal);
     const actual = roots.map((block) => block.id);
     if (pending.kind === 'image_create') {
       if (remoteRevision === pending.baseRevision) {
         if (!sameIds(actual, known) || known[pending.index] !== mapped.blockIds.at(-1)) throw new Error('FEISHU_DOC_PENDING_RECOVERY_CONFLICT');
-        remoteRevision = await this.createImage(docId, pending.baseRevision, pending.token, pending.index);
+        remoteRevision = await this.createImage(docId, pending.baseRevision, pending.token, pending.index, signal);
       } else if (remoteRevision !== pending.baseRevision + 1) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
-      const after = await this.roots(docId, remoteRevision);
+      const after = await this.roots(docId, remoteRevision, signal);
       const inserted = after[pending.index];
       if (!inserted || inserted.type !== 27 || inserted.imageToken || after.length !== known.length + 1 ||
         !sameIds([...after.slice(0, pending.index), ...after.slice(pending.index + 1)].map((block) => block.id), known)) {
@@ -608,34 +616,35 @@ export class FeishuDocSink implements DeliveryDocSink {
         baseRevision: remoteRevision, anchorKey: pending.anchorKey, diagramIndex: pending.diagramIndex,
         diagramHash: pending.diagramHash, blockId: inserted.id } };
       row = this.save(projectId, artifactId, row, state, remoteRevision);
-      return this.resumeImage(projectId, artifactId, docId, row, state, remoteRevision, inputs);
+      return this.resumeImage(projectId, artifactId, docId, row, state, remoteRevision, inputs, signal);
     }
     if (pending.kind === 'image_upload') {
       if (remoteRevision !== pending.baseRevision) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
       const image = roots.find((block) => block.id === pending.blockId);
       if (!sameIds(actual, known) || image?.type !== 27 || image.imageToken) throw new Error('FEISHU_DOC_PENDING_RECOVERY_CONFLICT');
-      const png = await this.renderDiagram(source);
+      const png = await this.renderDiagram(source, signal);
       let fileToken: string | undefined;
       try {
+        signal?.throwIfAborted();
         const uploaded = await this.client.drive.v1.media.uploadAll({ data: { file_name: `crewos-mermaid-${pending.diagramHash.slice(0, 16)}.png`,
           parent_type: 'docx_image', parent_node: pending.blockId, size: png.length, file: png } });
         fileToken = uploaded?.file_token;
-      } catch { throw new Error('FEISHU_DOC_IMAGE_UPLOAD_UNKNOWN'); }
+      } catch { if (signal?.aborted) signal.throwIfAborted(); throw new Error('FEISHU_DOC_IMAGE_UPLOAD_UNKNOWN'); }
       if (!fileToken) throw new Error('FEISHU_DOC_IMAGE_UPLOAD_TOKEN_MISSING');
-      if (await this.revision(docId) !== pending.baseRevision) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
+      if (await this.revision(docId, signal) !== pending.baseRevision) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
       state = { ...state, pending: { kind: 'image_patch', targetHash: pending.targetHash, baseRevision: pending.baseRevision,
         token: stableToken(projectId, artifactId, 'image_patch', pending.blockId, pending.diagramHash),
         anchorKey: pending.anchorKey, diagramIndex: pending.diagramIndex, diagramHash: pending.diagramHash,
         blockId: pending.blockId, fileToken } };
       row = this.save(projectId, artifactId, row, state);
-      return this.resumeImage(projectId, artifactId, docId, row, state, remoteRevision, inputs);
+      return this.resumeImage(projectId, artifactId, docId, row, state, remoteRevision, inputs, signal);
     }
     if (remoteRevision === pending.baseRevision) {
       const image = roots.find((block) => block.id === pending.blockId);
       if (!sameIds(actual, known) || image?.type !== 27 || image.imageToken) throw new Error('FEISHU_DOC_PENDING_RECOVERY_CONFLICT');
-      remoteRevision = await this.patchImage(docId, pending.blockId, pending.fileToken, pending.baseRevision, pending.token);
+      remoteRevision = await this.patchImage(docId, pending.blockId, pending.fileToken, pending.baseRevision, pending.token, signal);
     } else if (remoteRevision !== pending.baseRevision + 1) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
-    const after = await this.roots(docId, remoteRevision);
+    const after = await this.roots(docId, remoteRevision, signal);
     const image = after.find((block) => block.id === pending.blockId);
     if (!sameIds(after.map((block) => block.id), known) || image?.imageToken !== pending.fileToken ||
       (mapped.diagrams?.length ?? 0) !== pending.diagramIndex) throw new Error('FEISHU_DOC_PENDING_RECOVERY_CONFLICT');
