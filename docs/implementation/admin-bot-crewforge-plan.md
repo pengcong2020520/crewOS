@@ -21,7 +21,7 @@ PR15 兼容路径审查：当前管理员消息入口只调用 `start/get/review
 
 PR15 崩溃一致性修复：`forge_mutation_intents` 先于本体文件写入，记录预像、目标内容和前后包哈希。初始化中断后仅补齐与意图吻合的 starter；资产写入中断后仅在文件与整包处于意图的前态或后态时继续；冲突保留待处理。完成事务同时写入 `ontology_tuning_commits`、动作回执并删除意图。`recordScaffold` 逐条检查审计哈希链和实际包哈希，未决意图不得进入试跑。管理员服务启动时先恢复未决本体操作，再恢复正式发布。
 
-PR15 第 2 步消息入口已按[模块 20 规范](../modules/20-crewpack-forge.md#pr15--管家群第-2-步接线契约)接线。管理员提交受校验的角色/Skill/Workflow/Wiki/环境提案，逐文件编辑草稿后显式执行 `ready`；状态和操作回执回原造队话题。本地 harness 通过，飞书真实验收、模型试跑和审批发布仍是 PR15 Draft 的阻塞项。
+PR15 第 2 步消息入口已按[模块 20 规范](../modules/20-crewpack-forge.md#pr15--管家群第-2-步接线契约)接线。管理员提交受校验的角色/Skill/Workflow/Wiki/环境提案，逐文件编辑草稿后显式执行 `ready`；状态和操作回执回原造队话题。本地 harness 与[飞书隔离群入口、文件审计和负向门禁](../archive/acceptance/2026-11-30-admin-forge-online-stage2-live.md)已验收；完整草稿正向进入试跑、模型评测和审批发布仍是 PR15 Draft 的阻塞项。
 
 聚合告警卡在远端调用前持久保留发送意图，启动和计时器调用共用单飞执行；原位更新按同一内容重试。首次发送使用固定 UUID 和飞书官方 `im.v1.message.create`，依据[发送消息接口的一小时 UUID 去重约束](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US)在 55 分钟内只重试同一请求。超过窗口的未知结果保持待核对并阻止创建第二张卡。维护调用可给出消息 ID，由[获取指定消息接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/get)只读核对应用、群与完整卡片内容后补记回执；目前没有在线维护按钮，第二应用权限与真实卡片返回格式仍待验收。
 
