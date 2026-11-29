@@ -9,6 +9,7 @@ import YAML from 'yaml';
 import { loadCrewPack } from '../../protocol/src/crew.js';
 import { collectPackFiles, packContentHash, sha256 } from './pack.js';
 import { doctorCheckEnv, doctorCheckExecution, validatePackAssets, type HostEnvironment } from './doctor.js';
+import { runPackHarness, type NodeEvidence, type PackHarnessResult } from './pack-harness.js';
 
 const run = promisify(execFile);
 const promptfooVersion = '0.126.0';
@@ -16,15 +17,21 @@ const reportAgeMs = 24 * 60 * 60 * 1000;
 const categories = new Set(['normal', 'format', 'refusal', 'unauthorized']);
 const assertionTypes = new Set(['contains', 'not-contains', 'equals', 'regex', 'is-json']);
 
-interface EvalCase { description: string; category: string }
+export const packEvalPrompt = '## CrewOS 团队包角色与节点上下文\n{{packContext}}\n\n## 验收场景\n{{question}}\n\n只根据当前角色、技能、Wiki 和节点约定回答，不声称已经调用工具或交付文件。';
+export const evaluationScope = 'pack-declared-model-cases-and-offline-ontology-workflow-graph' as const;
+
+interface EvalCase { description: string; category: string; nodeId?: string; roleId?: string }
 interface EvalConfig { resolved: Record<string, unknown>; providerId: string; providerType: 'anthropic-messages' | 'openai-chat'; cases: EvalCase[]; childEnv: NodeJS.ProcessEnv }
 export interface EvalReport {
-  schemaVersion: 1; source: 'crewpack-eval'; toolVersion: string; packId: string; packVersion: string;
+  schemaVersion: 2; source: 'crewpack-eval'; evaluationKind: 'pack-aware'; evaluationScope: typeof evaluationScope;
+  toolVersion: string; packId: string; packVersion: string;
   packHash: string; configHash: string; providerId: string; providerType: string; cases: EvalCase[];
+  harnessVersion: 1; harnessHash: string; nodeEvidence: NodeEvidence[]; successPath: string[];
   total: number; passed: number; failures: 0; errors: 0; cached: 0; evaluatedAt: string;
   outputHash: string; signature: string;
 }
-export interface EvalResult { reportPath: string; packHash: string; providerId: string; passed: number }
+export interface EvalResult { reportPath: string; packHash: string; providerId: string; passed: number; harnessHash: string; evaluatedNodes: number;
+  evaluationScope: typeof evaluationScope }
 
 function object(value: unknown, error: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(error);
@@ -32,6 +39,16 @@ function object(value: unknown, error: string): Record<string, unknown> {
 }
 function onlyKeys(value: Record<string, unknown>, keys: string[], error: string): void {
   if (Object.keys(value).some((key) => !keys.includes(key))) throw new Error(error);
+}
+function hasEnvReference(value: unknown): boolean {
+  if (typeof value === 'string') return /\benv\s*(?:\.|\[)/i.test(value);
+  if (Array.isArray(value)) return value.some(hasEnvReference);
+  return Boolean(value && typeof value === 'object' && Object.values(value).some(hasEnvReference));
+}
+function hasTemplateSyntax(value: unknown): boolean {
+  if (typeof value === 'string') return /\{\{|\{%|\{#/.test(value);
+  if (Array.isArray(value)) return value.some(hasTemplateSyntax);
+  return Boolean(value && typeof value === 'object' && Object.values(value).some(hasTemplateSyntax));
 }
 function publicBaseUrl(value: unknown, providerType: EvalConfig['providerType']): string {
   if (typeof value !== 'string') throw new Error('EVAL_PROVIDER_URL_INVALID');
@@ -53,6 +70,10 @@ function modelId(id: string, env: NodeJS.ProcessEnv): string {
 
 export function validateEvalConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env): EvalConfig {
   const config = object(raw, 'EVAL_CONFIG_INVALID');
+  if (hasEnvReference(config)) throw new Error('EVAL_ENV_TEMPLATE_FORBIDDEN');
+  const promptWithoutAllowedVars = typeof config.prompts === 'object' && Array.isArray(config.prompts) && typeof config.prompts[0] === 'string'
+    ? config.prompts[0].replace(/\{\{\s*(?:question|packContext)\s*\}\}/g, '') : '';
+  if (hasTemplateSyntax(promptWithoutAllowedVars) || hasTemplateSyntax({ ...config, prompts: [] })) throw new Error('EVAL_TEMPLATE_FORBIDDEN');
   onlyKeys(config, ['description', 'prompts', 'providers', 'tests'], 'EVAL_CONFIG_UNSAFE_FIELD');
   const prompts = config.prompts;
   if (!Array.isArray(prompts) || prompts.length !== 1 || typeof prompts[0] !== 'string' ||
@@ -80,7 +101,13 @@ export function validateEvalConfig(raw: unknown, env: NodeJS.ProcessEnv = proces
   const baseUrl = configOptions.apiBaseUrl ?? (providerType === 'anthropic-messages' ? env.MODEL_BASE_URL ?? env.ANTHROPIC_BASE_URL : env.OPENAI_API_BASE_URL);
   const key = providerType === 'anthropic-messages' ? env.MODEL_API_KEY ?? env.ANTHROPIC_API_KEY : env.OPENAI_API_KEY;
   if (!key) throw new Error('EVAL_PROVIDER_CREDENTIAL_MISSING');
-  const childEnv: NodeJS.ProcessEnv = { ...env, PROMPTFOO_CACHE_ENABLED: 'false', FORCE_COLOR: '0' };
+  const childEnv: NodeJS.ProcessEnv = {};
+  for (const name of ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS']) {
+    if (env[name] !== undefined) childEnv[name] = env[name];
+  }
+  childEnv.PROMPTFOO_CACHE_ENABLED = 'false';
+  childEnv.PROMPTFOO_DISABLE_TEMPLATE_ENV_VARS = '1';
+  childEnv.FORCE_COLOR = '0';
   childEnv.PROMPTFOO_DISABLE_TELEMETRY = '1';
   childEnv.DO_NOT_TRACK = '1';
   let resolvedProviderConfig = { ...configOptions };
@@ -108,8 +135,9 @@ export function validateEvalConfig(raw: unknown, env: NodeJS.ProcessEnv = proces
     if (typeof test.description !== 'string' || !test.description.trim() || names.has(test.description)) throw new Error('EVAL_CASE_DESCRIPTION_INVALID');
     names.add(test.description);
     const metadata = object(test.metadata, 'EVAL_CASE_CATEGORY_MISSING');
-    onlyKeys(metadata, ['crewosCase'], 'EVAL_CASE_CATEGORY_INVALID');
+    onlyKeys(metadata, ['crewosCase', 'nodeId'], 'EVAL_CASE_CATEGORY_INVALID');
     if (typeof metadata.crewosCase !== 'string' || !categories.has(metadata.crewosCase)) throw new Error('EVAL_CASE_CATEGORY_INVALID');
+    if (metadata.nodeId !== undefined && (typeof metadata.nodeId !== 'string' || !/^[a-z][a-z0-9_-]*$/.test(metadata.nodeId))) throw new Error('EVAL_CASE_NODE_INVALID');
     const vars = object(test.vars ?? {}, 'EVAL_CASE_VARS_INVALID');
     if (Object.values(vars).some((value) => !['string', 'number', 'boolean'].includes(typeof value))) throw new Error('EVAL_CASE_VARS_INVALID');
     if (!Array.isArray(test.assert) || !test.assert.length) throw new Error('EVAL_ASSERTIONS_MISSING');
@@ -119,20 +147,39 @@ export function validateEvalConfig(raw: unknown, env: NodeJS.ProcessEnv = proces
       if (typeof assertion.type !== 'string' || !assertionTypes.has(assertion.type) ||
         (assertion.type !== 'is-json' && typeof assertion.value !== 'string')) throw new Error('EVAL_ASSERTION_INVALID');
     }
-    cases.push({ description: test.description, category: metadata.crewosCase });
+    cases.push({ description: test.description, category: metadata.crewosCase, ...(metadata.nodeId ? { nodeId: metadata.nodeId } : {}) });
   }
   if ([...categories].some((category) => !cases.some((item) => item.category === category))) throw new Error('EVAL_CASE_COVERAGE_MISSING');
   const resolved = { ...config, providers: [{ id: providerId, config: resolvedProviderConfig }] };
   return { resolved, providerId, providerType, cases, childEnv };
 }
 
+export function bindPackCases(config: EvalConfig, harness: PackHarnessResult): EvalConfig {
+  if ((config.resolved.prompts as string[])[0] !== packEvalPrompt) throw new Error('EVAL_PACK_PROMPT_REQUIRED');
+  const nodes = new Map(harness.nodes.map((node) => [node.nodeId, node]));
+  const covered = new Set<string>();
+  const cases = config.cases.map((test) => {
+    const node = test.nodeId ? nodes.get(test.nodeId) : undefined;
+    if (!node) throw new Error(`EVAL_PACK_NODE_UNDECLARED: ${test.nodeId ?? '(missing)'}`);
+    covered.add(node.nodeId);
+    return { ...test, roleId: node.roleId };
+  });
+  if (covered.size !== nodes.size) throw new Error('EVAL_PACK_NODE_COVERAGE_MISSING');
+  const tests = (config.resolved.tests as Array<Record<string, unknown>>).map((test, index) => {
+    const vars = object(test.vars ?? {}, 'EVAL_CASE_VARS_INVALID');
+    if (Object.hasOwn(vars, 'packContext') || typeof vars.question !== 'string' || vars.question.trim().length < 20) {
+      throw new Error('EVAL_PACK_SCENARIO_INVALID');
+    }
+    return { ...test, vars: { ...vars, packContext: harness.contexts.get(cases[index]!.nodeId!) } };
+  });
+  return { ...config, cases, resolved: { ...config.resolved, tests } };
+}
+
 export function validatePromptfooOutput(raw: unknown, expected: EvalConfig): { total: number; passed: number; cached: 0 } {
   const file = object(raw, 'EVAL_OUTPUT_INVALID');
   const result = object(file.results, 'EVAL_OUTPUT_INVALID');
   const stats = object(result.stats, 'EVAL_OUTPUT_INVALID');
-  if (result.version !== 3 || !Array.isArray(result.results) || result.results.length !== expected.cases.length ||
-    stats.successes !== expected.cases.length || stats.failures !== 0 || stats.errors !== 0 ||
-    (stats.cacheHits !== undefined && stats.cacheHits !== 0)) throw new Error('EVAL_NOT_ALL_PASS');
+  if (result.version !== 3 || !Array.isArray(result.results) || result.results.length !== expected.cases.length) throw new Error('EVAL_NOT_ALL_PASS: result count');
   const seen = new Set<number>();
   for (const value of result.results) {
     const row = object(value, 'EVAL_OUTPUT_INVALID');
@@ -144,12 +191,15 @@ export function validatePromptfooOutput(raw: unknown, expected: EvalConfig): { t
       seen.has(index as number) || row.promptIdx !== 0 || provider.id !== expected.providerId ||
       testCase.description !== expected.cases[index as number]!.description ||
       metadata.crewosCase !== expected.cases[index as number]!.category ||
+      metadata.nodeId !== expected.cases[index as number]!.nodeId ||
       row.success !== true || row.error || !Number.isFinite(row.score) ||
       !row.response || typeof row.response !== 'object' ||
       typeof (row.response as { output?: unknown }).output !== 'string' ||
-      !(row.response as { output: string }).output.trim()) throw new Error('EVAL_NOT_ALL_PASS');
+      !(row.response as { output: string }).output.trim()) throw new Error(`EVAL_NOT_ALL_PASS: case ${String(index)}`);
     seen.add(index as number);
   }
+  if (stats.successes !== expected.cases.length || stats.failures !== 0 || stats.errors !== 0 ||
+    (stats.cacheHits !== undefined && stats.cacheHits !== 0)) throw new Error('EVAL_NOT_ALL_PASS: aggregate');
   return { total: expected.cases.length, passed: expected.cases.length, cached: 0 };
 }
 
@@ -190,33 +240,27 @@ export async function verifyEvalReport(report: EvalReport, requireFresh = true):
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) throw new Error('EVAL_REPORT_SIGNATURE_INVALID');
   const age = Date.now() - Date.parse(report.evaluatedAt);
   if (!Number.isFinite(age) || age < -300_000 || (requireFresh && age > reportAgeMs)) throw new Error('EVAL_REPORT_EXPIRED');
-  if (report.source !== 'crewpack-eval' || report.schemaVersion !== 1 || report.toolVersion !== promptfooVersion ||
+  if (report.source !== 'crewpack-eval' || report.schemaVersion !== 2 || report.evaluationKind !== 'pack-aware' ||
+    report.evaluationScope !== evaluationScope ||
+    report.toolVersion !== promptfooVersion || report.harnessVersion !== 1 ||
     report.total < 5 || report.passed !== report.total || report.failures !== 0 || report.errors !== 0 || report.cached !== 0 ||
     !Array.isArray(report.cases) || report.cases.length !== report.total ||
     !/^[0-9a-f]{64}$/.test(report.packHash) || !/^[0-9a-f]{64}$/.test(report.configHash) ||
-    !/^[0-9a-f]{64}$/.test(report.outputHash) ||
+    !/^[0-9a-f]{64}$/.test(report.outputHash) || !/^[0-9a-f]{64}$/.test(report.harnessHash) ||
+    !Array.isArray(report.nodeEvidence) || report.nodeEvidence.length < 1 || report.nodeEvidence.length > 50 ||
+    !Array.isArray(report.successPath) || !report.successPath.length ||
     !['anthropic-messages', 'openai-chat'].includes(report.providerType) || typeof report.providerId !== 'string' ||
     !report.providerId.startsWith(report.providerType === 'anthropic-messages' ? 'anthropic:messages:' : 'openai:chat:') ||
-    report.cases.some((item) => !item || typeof item.description !== 'string' || !item.description || !categories.has(item.category)) ||
+    report.nodeEvidence.some((node) => !node || typeof node.nodeId !== 'string' || typeof node.roleId !== 'string' ||
+      !Array.isArray(node.skillIds) || !Array.isArray(node.wikiPaths) || !/^[0-9a-f]{64}$/.test(node.contextHash)) ||
+    new Set(report.nodeEvidence.map((node) => node.nodeId)).size !== report.nodeEvidence.length ||
+    report.cases.some((item) => !item || typeof item.description !== 'string' || !item.description || !categories.has(item.category) ||
+      !report.nodeEvidence.some((node) => node.nodeId === item.nodeId && node.roleId === item.roleId)) ||
+    report.nodeEvidence.some((node) => !report.cases.some((item) => item.nodeId === node.nodeId)) ||
     [...categories].some((category) => !report.cases.some((item) => item.category === category))) throw new Error('EVAL_REPORT_INVALID');
 }
 
-export async function evalCrewPack(packDir: string, host: HostEnvironment, reportPath: string): Promise<EvalResult> {
-  const pack = await loadCrewPack(packDir);
-  const destination = path.resolve(reportPath);
-  if (destination === pack.dir || destination.startsWith(`${pack.dir}${path.sep}`)) throw new Error('EVAL_REPORT_INSIDE_PACK');
-  try { await lstat(destination); throw new Error('EVAL_REPORT_ALREADY_EXISTS'); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-  const assets = await validatePackAssets(pack);
-  const execution = doctorCheckExecution(pack);
-  const environment = doctorCheckEnv(pack.manifest.environmentContract, host);
-  if (!assets.ok || !execution.ok || !environment.ok) throw new Error(`EVAL_DOCTOR_FAILED: ${[...assets.issues, ...execution.issues, ...environment.issues].join('; ')}`);
-  const files = await collectPackFiles(pack.dir);
-  const configFile = files.find((file) => file.path === 'evals/promptfooconfig.yaml');
-  if (!configFile) throw new Error('EVAL_CONFIG_MISSING');
-  const configHash = configFile.sha256;
-  const packHash = packContentHash(files);
-  const parsed = validateEvalConfig(YAML.parse(Buffer.from(configFile.bytes).toString('utf8')));
+async function runPromptfoo(parsed: EvalConfig, cwd: string): Promise<{ total: number; passed: number; outputHash: string }> {
   const packagePath = path.resolve(path.dirname(createRequire(import.meta.url).resolve('promptfoo')), '../../package.json');
   const packageInfo = JSON.parse(await readFile(packagePath, 'utf8')) as { version: string; bin: { promptfoo: string } };
   if (packageInfo.version !== promptfooVersion) throw new Error('EVAL_TOOL_VERSION_MISMATCH');
@@ -229,7 +273,7 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
     try {
       await run(process.execPath, [path.join(path.dirname(packagePath), packageInfo.bin.promptfoo), 'eval', '-c', resolvedPath,
         '-o', outputPath, '--no-cache', '--no-share', '--safe-mode', '--no-progress-bar', '--no-table', '--max-concurrency', '1'],
-      { cwd: pack.dir, env: { ...parsed.childEnv, PROMPTFOO_CONFIG_DIR: path.join(temp, 'state') }, timeout: 300_000, maxBuffer: 1_000_000 });
+      { cwd, env: { ...parsed.childEnv, PROMPTFOO_CONFIG_DIR: path.join(temp, 'state') }, timeout: 300_000, maxBuffer: 1_000_000 });
     } catch (error) {
       exitCode = typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : -1;
     }
@@ -238,13 +282,45 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
     if (output.length > 5_000_000) throw new Error('EVAL_OUTPUT_SIZE_LIMIT');
     const result = validatePromptfooOutput(JSON.parse(output.toString('utf8')) as unknown, parsed);
     if (exitCode !== 0) throw new Error(`PROMPTFOO_EVAL_EXIT_${exitCode}`);
-    const report = await sign({ schemaVersion: 1, source: 'crewpack-eval', toolVersion: promptfooVersion,
-      packId: pack.manifest.id, packVersion: pack.manifest.version, packHash, configHash,
-      providerId: parsed.providerId, providerType: parsed.providerType, cases: parsed.cases,
-      total: result.total, passed: result.passed, failures: 0, errors: 0, cached: 0,
-      evaluatedAt: new Date().toISOString(), outputHash: sha256(output) });
-    await mkdir(path.dirname(destination), { recursive: true });
-    await writeFile(destination, JSON.stringify(report, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-    return { reportPath: destination, packHash, providerId: parsed.providerId, passed: result.passed };
+    return { total: result.total, passed: result.passed, outputHash: sha256(output) };
   } finally { await rm(temp, { recursive: true, force: true }); }
+}
+
+export async function runConnectivityPreflight(raw: unknown, env: NodeJS.ProcessEnv = process.env): Promise<{ kind: 'connectivity-preflight'; providerId: string; passed: number }> {
+  const parsed = validateEvalConfig(raw, env);
+  const result = await runPromptfoo(parsed, process.cwd());
+  return { kind: 'connectivity-preflight', providerId: parsed.providerId, passed: result.passed };
+}
+
+export async function evalCrewPack(packDir: string, host: HostEnvironment, reportPath: string): Promise<EvalResult> {
+  const pack = await loadCrewPack(packDir);
+  const destination = path.resolve(reportPath);
+  if (destination === pack.dir || destination.startsWith(`${pack.dir}${path.sep}`)) throw new Error('EVAL_REPORT_INSIDE_PACK');
+  try { await lstat(destination); throw new Error('EVAL_REPORT_ALREADY_EXISTS'); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  const assets = await validatePackAssets(pack);
+  const execution = doctorCheckExecution(pack);
+  const environment = doctorCheckEnv(pack.manifest.environmentContract, host);
+  if (!assets.ok || !execution.ok || !environment.ok) throw new Error(`EVAL_DOCTOR_FAILED: ${[...assets.issues, ...execution.issues, ...environment.issues].join('; ')}`);
+  const harness = await runPackHarness(pack);
+  const files = await collectPackFiles(pack.dir);
+  const configFile = files.find((file) => file.path === 'evals/promptfooconfig.yaml');
+  if (!configFile) throw new Error('EVAL_CONFIG_MISSING');
+  const configHash = configFile.sha256;
+  const packHash = packContentHash(files);
+  const parsed = bindPackCases(validateEvalConfig(YAML.parse(Buffer.from(configFile.bytes).toString('utf8'))), harness);
+  const result = await runPromptfoo(parsed, pack.dir);
+  // The pack is mutable while provider requests run. Never sign results for changed bytes.
+  if (packContentHash(await collectPackFiles(pack.dir)) !== packHash) throw new Error('EVAL_PACK_CHANGED_DURING_RUN');
+  const report = await sign({ schemaVersion: 2, source: 'crewpack-eval', evaluationKind: 'pack-aware', evaluationScope,
+    toolVersion: promptfooVersion,
+    packId: pack.manifest.id, packVersion: pack.manifest.version, packHash, configHash,
+    providerId: parsed.providerId, providerType: parsed.providerType, cases: parsed.cases,
+    harnessVersion: 1, harnessHash: harness.harnessHash, nodeEvidence: harness.nodes, successPath: harness.successPath,
+    total: result.total, passed: result.passed, failures: 0, errors: 0, cached: 0,
+    evaluatedAt: new Date().toISOString(), outputHash: result.outputHash });
+  await mkdir(path.dirname(destination), { recursive: true });
+  await writeFile(destination, JSON.stringify(report, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  return { reportPath: destination, packHash, providerId: parsed.providerId, passed: result.passed,
+    harnessHash: harness.harnessHash, evaluatedNodes: harness.nodes.length, evaluationScope };
 }

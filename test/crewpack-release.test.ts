@@ -9,18 +9,28 @@ import YAML from 'yaml';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { doctorArchive, doctorArchiveBytes } from '../packages/cli/src/archive-doctor.js';
 import { doctorCheckExecution, validatePackAssets, type HostEnvironment } from '../packages/cli/src/doctor.js';
-import { validateEvalConfig, validatePromptfooOutput, verifyEvalReport, type EvalReport } from '../packages/cli/src/eval.js';
+import { bindPackCases, evalCrewPack, evaluationScope, packEvalPrompt, validateEvalConfig, validatePromptfooOutput, verifyEvalReport, type EvalReport } from '../packages/cli/src/eval.js';
 import { collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/pack.js';
+import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { initCrewPack, installCrewPack, packRelease } from '../packages/cli/src/release.js';
 
 const host: HostEnvironment = { crewosVersion: '0.2.0', modelCapabilities: { default: ['tool_use', 'structured_output'] },
   mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'] };
 const caseKinds = ['normal', 'normal', 'format', 'refusal', 'unauthorized'];
+const caseNodes = ['clarify_scope', 'design_contract', 'implement_app', 'independent_audit', 'compose_delivery_doc'];
 function validEvalConfig(): Record<string, unknown> {
   return { description: 'five network provider checks', prompts: ['Reply to {{question}}'],
     providers: [{ id: 'anthropic:messages:MODEL_NAME', config: { max_tokens: 256 } }],
     tests: caseKinds.map((category, index) => ({ description: `case ${index + 1}`, metadata: { crewosCase: category },
       vars: { question: `task ${index + 1}` }, assert: [{ type: 'contains', value: 'PASS' }] })) };
+}
+function packAwareConfig(): Record<string, unknown> {
+  return { description: 'pack aware role and workflow probes', prompts: [packEvalPrompt],
+    providers: [{ id: 'anthropic:messages:MODEL_NAME', config: { max_tokens: 256 } }],
+    tests: caseKinds.map((category, index) => ({ description: `pack case ${index + 1}`,
+      metadata: { crewosCase: category, nodeId: caseNodes[index] },
+      vars: { question: '请依据当前节点和角色资料解释自己的职责和应交产物。' },
+      assert: [{ type: 'contains', value: 'PASS' }] })) };
 }
 const safeEnv = { MODEL_NAME: 'gpt-6-luna', MODEL_API_KEY: 'test-only-key', MODEL_BASE_URL: 'https://opencode.ai/inference/go/anthropic' };
 
@@ -29,7 +39,7 @@ async function sourcePack(): Promise<{ dir: string; packDir: string }> {
   const packDir = path.join(dir, 'pack');
   await cp(path.resolve('crews/mvp-fullstack-crew'), packDir, { recursive: true });
   await mkdir(path.join(packDir, 'evals'));
-  await writeFile(path.join(packDir, 'evals/promptfooconfig.yaml'), YAML.stringify(validEvalConfig()));
+  await writeFile(path.join(packDir, 'evals/promptfooconfig.yaml'), YAML.stringify(packAwareConfig()));
   return { dir, packDir };
 }
 
@@ -40,11 +50,15 @@ async function fixtureReport(packDir: string, stateDir: string): Promise<EvalRep
   const pack = await loadCrewPack(packDir);
   const files = await collectPackFiles(packDir);
   const config = files.find((file) => file.path === 'evals/promptfooconfig.yaml')!;
+  const harness = await runPackHarness(pack);
   const body: Omit<EvalReport, 'signature'> = {
-    schemaVersion: 1, source: 'crewpack-eval', toolVersion: '0.126.0', packId: pack.manifest.id,
+    schemaVersion: 2, source: 'crewpack-eval', evaluationKind: 'pack-aware', evaluationScope,
+    toolVersion: '0.126.0', packId: pack.manifest.id,
     packVersion: pack.manifest.version, packHash: packContentHash(files), configHash: config.sha256,
     providerId: 'anthropic:messages:gpt-6-luna', providerType: 'anthropic-messages',
-    cases: caseKinds.map((category, index) => ({ description: `case ${index + 1}`, category })),
+    cases: caseKinds.map((category, index) => ({ description: `pack case ${index + 1}`, category,
+      nodeId: caseNodes[index], roleId: harness.nodes.find((node) => node.nodeId === caseNodes[index])!.roleId })),
+    harnessVersion: 1, harnessHash: harness.harnessHash, nodeEvidence: harness.nodes, successPath: harness.successPath,
     total: 5, passed: 5, failures: 0, errors: 0, cached: 0, evaluatedAt: new Date().toISOString(),
     outputHash: sha256(Buffer.from('synthetic archive-unit-test fixture')),
   };
@@ -72,6 +86,9 @@ test('formal eval configuration admits only real network provider, complete case
   const parsed = validateEvalConfig(validEvalConfig(), safeEnv);
   assert.equal(parsed.providerId, 'anthropic:messages:gpt-6-luna');
   assert.equal(parsed.childEnv.ANTHROPIC_API_KEY, safeEnv.MODEL_API_KEY);
+  assert.equal(parsed.childEnv.PROMPTFOO_DISABLE_TEMPLATE_ENV_VARS, '1');
+  const canary = validateEvalConfig(validEvalConfig(), { ...safeEnv, FEISHU_APP_SECRET: 'synthetic-canary' });
+  assert.equal(canary.childEnv.FEISHU_APP_SECRET, undefined);
   assert.equal((parsed.resolved.providers as Array<{ config: { headers: Record<string, string> } }>)[0]!.config.headers['user-agent'], 'crewos/0.1');
   const mutate = (change: (config: Record<string, unknown>) => void) => { const config = validEvalConfig(); change(config); return config; };
   assert.throws(() => validateEvalConfig(validEvalConfig(), { MODEL_NAME: 'gpt-6-luna' }), /EVAL_PROVIDER_CREDENTIAL_MISSING/);
@@ -81,6 +98,57 @@ test('formal eval configuration admits only real network provider, complete case
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<Record<string, unknown>>)[0]!.providerOutput = 'PASS'; }), safeEnv), /EVAL_CASE_UNSAFE_FIELD/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ assert: unknown[] }>)[0]!.assert = [{ type: 'javascript', value: 'true' }]; }), safeEnv), /EVAL_ASSERTION_INVALID/);
   assert.throws(() => validateEvalConfig(validEvalConfig(), { ...safeEnv, MODEL_BASE_URL: 'https://example.com/v1' }), /EVAL_PROVIDER_URL_INVALID/);
+  assert.throws(() => validateEvalConfig(mutate((config) => { config.prompts = ['{{ env.FEISHU_APP_SECRET }} {{question}}']; }),
+    { ...safeEnv, FEISHU_APP_SECRET: 'synthetic-canary' }), /EVAL_ENV_TEMPLATE_FORBIDDEN/);
+  assert.throws(() => validateEvalConfig(mutate((config) => { config.prompts = ['{% include "private.txt" %} {{question}}']; }), safeEnv), /EVAL_TEMPLATE_FORBIDDEN/);
+  assert.throws(() => validateEvalConfig(mutate((config) => { config.prompts = ['{{ env | attr("FEISHU_APP_SECRET") }} {{question}}']; }), safeEnv), /EVAL_TEMPLATE_FORBIDDEN/);
+});
+
+test('pack-aware harness materializes every role, skill, wiki and reachable workflow node', async () => {
+  const { packDir } = await sourcePack();
+  const pack = await loadCrewPack(packDir);
+  const harness = await runPackHarness(pack);
+  assert.equal(harness.nodes.length, 5);
+  assert.ok(harness.successPath.includes('gate_release_accept'));
+  assert.equal(harness.successPath.at(-1), 'done');
+  const bound = bindPackCases(validateEvalConfig(packAwareConfig(), safeEnv), harness);
+  const tests = bound.resolved.tests as Array<{ vars: { packContext: string } }>;
+  assert.match(tests[0]!.vars.packContext, /clarify_scope/);
+  assert.match(tests[0]!.vars.packContext, /scope-clarify-and-dispatch/);
+  assert.match(tests[0]!.vars.packContext, /角色 Wiki/);
+  assert.equal(bound.cases[0]!.roleId, 'coordinator');
+  const duplicateNode = packAwareConfig();
+  (duplicateNode.tests as Array<{ metadata: { nodeId: string } }>)[4]!.metadata.nodeId = 'clarify_scope';
+  assert.throws(() => bindPackCases(validateEvalConfig(duplicateNode, safeEnv), harness), /EVAL_PACK_NODE_COVERAGE_MISSING/);
+  assert.throws(() => bindPackCases(validateEvalConfig(validEvalConfig(), safeEnv), harness), /EVAL_PACK_PROMPT_REQUIRED/);
+  const originalHash = harness.harnessHash;
+  await writeFile(path.join(packDir, 'roles/coordinator/wiki/index.md'), '\n新增角色参考。\n', { flag: 'a' });
+  assert.notEqual((await runPackHarness(await loadCrewPack(packDir))).harnessHash, originalHash);
+  await writeFile(path.join(packDir, 'roles/coordinator/wiki/index.md'), '\n{% include "private.txt" %}\n', { flag: 'a' });
+  await assert.rejects(runPackHarness(await loadCrewPack(packDir)), /PACK_HARNESS_TEMPLATE_FORBIDDEN/);
+});
+
+test('formal eval refuses to sign connectivity prompts, missing nodes or missing failure categories', async () => {
+  const { dir, packDir } = await sourcePack();
+  const reportPath = path.join(dir, 'must-not-exist.json');
+  const saved = Object.fromEntries(Object.keys(safeEnv).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, safeEnv);
+  try {
+    const variations = [
+      { config: (() => { const value = packAwareConfig(); value.prompts = ['{{question}}']; return value; })(), error: /EVAL_PACK_PROMPT_REQUIRED/ },
+      { config: (() => { const value = packAwareConfig(); (value.tests as Array<{ metadata: { nodeId: string } }>)[4]!.metadata.nodeId = 'clarify_scope'; return value; })(), error: /EVAL_PACK_NODE_COVERAGE_MISSING/ },
+      { config: (() => { const value = packAwareConfig(); (value.tests as Array<{ metadata: { crewosCase: string } }>)[3]!.metadata.crewosCase = 'normal'; return value; })(), error: /EVAL_CASE_COVERAGE_MISSING/ },
+    ];
+    for (const variation of variations) {
+      await writeFile(path.join(packDir, 'evals/promptfooconfig.yaml'), YAML.stringify(variation.config));
+      await assert.rejects(evalCrewPack(packDir, host, reportPath), variation.error);
+      await assert.rejects(readFile(reportPath), { code: 'ENOENT' });
+    }
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
 });
 
 test('Promptfoo V3 gate checks each case, provider, output and cache status', () => {
@@ -114,13 +182,16 @@ test('synthetic signed fixture checks deterministic ZIP, tamper rejection and at
     await writeFile(reportPath, JSON.stringify(report));
     const first = path.join(dir, 'first.crew.zip');
     const second = path.join(dir, 'second.crew.zip');
-    await packRelease(packDir, reportPath, first);
+    assert.equal((await packRelease(packDir, reportPath, first)).evaluationScope, evaluationScope);
     await packRelease(packDir, reportPath, second);
     assert.deepEqual(await readFile(first), await readFile(second));
-    assert.equal((await doctorArchive(first, host)).ok, true);
+    const diagnosis = await doctorArchive(first, host);
+    assert.equal(diagnosis.ok, true);
+    assert.equal(diagnosis.evaluationScope, evaluationScope);
     const root = path.join(dir, 'installed', 'crews');
     const installed = await installCrewPack(first, host, root);
     assert.equal((await loadCrewPack(installed.packDir)).manifest.id, 'mvp-fullstack-crew');
+    assert.equal(installed.evaluationScope, evaluationScope);
     await assert.rejects(installCrewPack(first, host, root), /CREWPACK_ALREADY_EXISTS/);
     const original = unzipSync(await readFile(first));
     original['crewpack.eval.json'] = Buffer.from('{}');

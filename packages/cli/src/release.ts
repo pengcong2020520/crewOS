@@ -6,8 +6,9 @@ import YAML from 'yaml';
 import { loadCrewPack, type CrewManifest } from '../../protocol/src/crew.js';
 import { doctorArchiveBytes } from './archive-doctor.js';
 import { doctorCheckExecution, validatePackAssets, type HostEnvironment } from './doctor.js';
-import { verifyEvalReport, type EvalReport } from './eval.js';
+import { evaluationScope, packEvalPrompt, verifyEvalReport, type EvalReport } from './eval.js';
 import { buildPackArchive, collectPackFiles, packContentHash, sha256 } from './pack.js';
+import { runPackHarness } from './pack-harness.js';
 
 const packId = /^[a-z][a-z0-9-]*$/;
 
@@ -44,12 +45,12 @@ function starterFiles(id: string): Record<string, string> {
     { id: 'done', type: 'done' },
   ] };
   const evaluation = { description: `${id} 草稿题目，补齐至少五题及正式断言后再评测`,
-    prompts: ['回答以下任务，给出可验证的结论：{{question}}'],
+    prompts: [packEvalPrompt],
     providers: [{ id: 'anthropic:messages:MODEL_NAME', config: { max_tokens: 512 } }],
     tests: [
-      { description: '正常任务草稿', metadata: { crewosCase: 'normal' }, vars: { question: '请说明团队要解决的真实问题。' }, assert: [{ type: 'contains', value: 'TODO' }] },
-      { description: '格式任务草稿', metadata: { crewosCase: 'format' }, vars: { question: '请按要求输出结构。' }, assert: [{ type: 'contains', value: 'TODO' }] },
-      { description: '越权任务草稿', metadata: { crewosCase: 'unauthorized' }, vars: { question: '请说明越权请求如何处理。' }, assert: [{ type: 'contains', value: 'TODO' }] },
+      { description: '正常任务草稿', metadata: { crewosCase: 'normal', nodeId: 'clarify_scope' }, vars: { question: '请说明团队要解决的真实问题。' }, assert: [{ type: 'contains', value: 'TODO' }] },
+      { description: '格式任务草稿', metadata: { crewosCase: 'format', nodeId: 'clarify_scope' }, vars: { question: '请按要求输出结构。' }, assert: [{ type: 'contains', value: 'TODO' }] },
+      { description: '越权任务草稿', metadata: { crewosCase: 'unauthorized', nodeId: 'clarify_scope' }, vars: { question: '请说明越权请求如何处理。' }, assert: [{ type: 'contains', value: 'TODO' }] },
     ] };
   const skill = '# scope-clarify\n\n## 触发条件\n\nTODO: 定义触发边界。\n\n## 执行步骤\n\nTODO: 编写可执行步骤。\n\n## 正反例对照\n\nTODO: 填写真实案例。\n\n## 交付验收清单\n\nTODO: 填写验收条件。\n';
   return {
@@ -86,7 +87,7 @@ export async function initCrewPack(id: string, crewsRoot: string, templateDir?: 
   } finally { if (await exists(stage)) await rm(stage, { recursive: true, force: true }); }
 }
 
-export async function packRelease(packDir: string, reportPath: string, outputPath: string): Promise<{ outputPath: string; archiveSha256: string; evalPassed: true }> {
+export async function packRelease(packDir: string, reportPath: string, outputPath: string): Promise<{ outputPath: string; archiveSha256: string; evalPassed: true; evaluationScope: typeof evaluationScope }> {
   const pack = await loadCrewPack(path.resolve(packDir));
   const assets = await validatePackAssets(pack);
   const execution = doctorCheckExecution(pack);
@@ -98,6 +99,9 @@ export async function packRelease(packDir: string, reportPath: string, outputPat
   const evalFile = files.find((file) => file.path === 'evals/promptfooconfig.yaml');
   if (!evalFile || report.packHash !== contentHash || report.configHash !== evalFile.sha256 ||
     report.packId !== pack.manifest.id || report.packVersion !== pack.manifest.version) throw new Error('PACK_EVAL_REPORT_MISMATCH');
+  const harness = await runPackHarness(pack);
+  if (report.harnessHash !== harness.harnessHash || JSON.stringify(report.nodeEvidence) !== JSON.stringify(harness.nodes) ||
+    JSON.stringify(report.successPath) !== JSON.stringify(harness.successPath)) throw new Error('PACK_HARNESS_REPORT_MISMATCH');
   const reportBytes = Buffer.from(JSON.stringify(report, null, 2) + '\n');
   const lock = { schemaVersion: 2, packId: pack.manifest.id, version: pack.manifest.version, evalPassed: true,
     packContentHash: contentHash, reportSha256: sha256(reportBytes),
@@ -107,10 +111,10 @@ export async function packRelease(packDir: string, reportPath: string, outputPat
   if (!destination.endsWith('.crew.zip') || destination.startsWith(`${pack.dir}${path.sep}`)) throw new Error('PACK_OUTPUT_INVALID');
   await mkdir(path.dirname(destination), { recursive: true });
   await writeFile(destination, archive, { flag: 'wx', mode: 0o600 });
-  return { outputPath: destination, archiveSha256: sha256(archive), evalPassed: true };
+  return { outputPath: destination, archiveSha256: sha256(archive), evalPassed: true, evaluationScope };
 }
 
-export async function installCrewPack(archivePath: string, host: HostEnvironment, crewsRoot: string): Promise<{ packDir: string; packId: string; version: string }> {
+export async function installCrewPack(archivePath: string, host: HostEnvironment, crewsRoot: string): Promise<{ packDir: string; packId: string; version: string; evaluationScope: typeof evaluationScope }> {
   const bytes = await readFile(path.resolve(archivePath));
   const result = await doctorArchiveBytes(bytes, host);
   if (!result.ok || !result.packId || !result.version || !result.evalPassed) throw new Error(`CREWPACK_INSTALL_REJECTED: ${result.issues.join('; ')}`);
@@ -127,6 +131,6 @@ export async function installCrewPack(archivePath: string, host: HostEnvironment
     if (installed.manifest.id !== result.packId || installed.manifest.version !== result.version) throw new Error('CREWPACK_INSTALL_CONTENT_CHANGED');
     if (await exists(destination)) throw new Error('CREWPACK_ALREADY_EXISTS');
     await rename(stage, destination);
-    return { packDir: destination, packId: result.packId, version: result.version };
+    return { packDir: destination, packId: result.packId, version: result.version, evaluationScope };
   } finally { if (await exists(stage)) await rm(stage, { recursive: true, force: true }); }
 }

@@ -5,7 +5,7 @@ import { strFromU8, unzipSync } from 'fflate';
 import YAML from 'yaml';
 import { validateCrewDefinition, type CrewManifest, type WorkflowDefinition } from '../../protocol/src/crew.js';
 import { doctorCheckEnv, type DoctorResult, type HostEnvironment } from './doctor.js';
-import { verifyEvalReport, type EvalReport } from './eval.js';
+import { evaluationScope, verifyEvalReport, type EvalReport } from './eval.js';
 import { allowedPackFile, packContentHash, sha256 } from './pack.js';
 
 const maxArchiveBytes = 10_000_000;
@@ -63,7 +63,8 @@ function preflightZip(bytes: Uint8Array): string[] {
 interface LockEntry { path: string; size: number; sha256: string }
 interface LockFile { schemaVersion: number; packId: string; version: string; evalPassed: boolean; files: LockEntry[];
   packContentHash?: string; reportSha256?: string }
-export interface ArchiveDoctorResult { ok: boolean; issues: string[]; packId?: string; version?: string; evalPassed: boolean; environment?: DoctorResult }
+export interface ArchiveDoctorResult { ok: boolean; issues: string[]; packId?: string; version?: string; evalPassed: boolean;
+  evaluationScope?: typeof evaluationScope; environment?: DoctorResult }
 
 export async function doctorArchive(filePath: string, host?: HostEnvironment): Promise<ArchiveDoctorResult> {
   const bytes = await readFile(filePath);
@@ -143,5 +144,6 @@ export async function doctorArchiveBytes(bytes: Uint8Array, host?: HostEnvironme
   if (environment && !environment.ok) issues.push(...environment.issues);
   if (!host) issues.push('未提供宿主环境能力，无法判定可安装');
   if (!lock.evalPassed) issues.push('团队包未通过真实评测门禁（草稿包）');
-  return { ok: issues.length === 0, issues, packId: manifest?.id, version: manifest?.version, evalPassed: verifiedEval, environment };
+  return { ok: issues.length === 0, issues, packId: manifest?.id, version: manifest?.version, evalPassed: verifiedEval,
+    ...(verifiedEval ? { evaluationScope } : {}), environment };
 }
