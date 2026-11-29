@@ -8,11 +8,21 @@
 - **责任与外部契约**：通过真实 Gateway 协议运行角色节点，传递锁定包版本、隔离空间、远端幂等键和取消信号；失败明确返回。
 - **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
 
+PR07 的三条运行时相互独立：`openclaw` 走 Gateway RPC，`acp:codex` 走 ACP stdio，`pi` 走 Pi SDK。它们共用 CrewOS 工作流、角色空间、预算和取消契约，但不互相冒充完成。2026-11-29 核对的版本为 `@openclaw/gateway-client@2026.11.12` 与它精确依赖的 `@openclaw/gateway-protocol@2026.11.12`，以及独立的 `@earendil-works/pi-coding-agent@1.7.0`；这些版本须在同一 Gateway/模型环境实测后才标记验收。参考 [Gateway 客户端](https://docs.openclaw.ai/gateway/clients)、[会话控制](https://docs.openclaw.ai/gateway/protocol/rpc-session-control)、[Pi SDK](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sdk.md)。
+
+Gateway 连接由宿主持有设备身份及 token 存储，按最小 `operator` scope 握手。每个项目 × 角色使用不同物理 session；服务启动/重连核对会话归属和未完成 run，事件以远端 ID 去重。`sessions.create`、`agent` 与 `agent.wait` 使用持久幂等键；已发送但结果未知的请求先核对远端状态，不盲目重发。`sessions.abort` 指向准确 run/session，并清理排队输入；`request` 的 AbortSignal 只取消等待，不能代替远端中止。
+
+Gateway 主机须配置沙箱 `mode: all`、`scope: session`、`workspaceAccess: none`、会话可见性 `self` 且关闭跨 Agent 工具；这些配置仍需用真实五角色与恶意跨会话读写测试验证。[沙箱作用域](https://docs.openclaw.ai/gateway/sandboxing/modes-scope-and-backend)、[工作区访问](https://docs.openclaw.ai/gateway/sandboxing/workspace-access)、[会话工具](https://docs.openclaw.ai/gateway/config-tools/sessions-and-subagents)给出配置语义。输入仅传当前节点声明的内容；输出必须从该 session 的私有文件区取回、校验大小与路径再交给 `RoleToolWorkspace`。`sessions.files.set` 不是普通输入上传接口，不能据此设计写入链路。费用或使用量缺失时保守阻断，不能把未知当零。
+
+独立 Pi 路径显式建立每个项目 × 角色的 `createAgentSession`、私有 cwd 和内存会话，不自动发现宿主工具/Skill；只挂受控工具及资源加载器。`abort()` 后等待 `agent_settled`，检查费用和声明输出后才允许提交。这条路径不是 OpenClaw 内部的 Pi 别名，须单独验收。
+
 ## Plan / Tasks
 
 1. 固定输入输出类型、失败语义和持久化字段，并补对应测试夹具。
 2. 核实实际 SDK v4 接口；实现适配层和超时/取消；不得退化为本地模板。
 3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
+
+PR07 分段施工：先 ACP 进程与通用运行时路由，再 Gateway 连接/会话/幂等/中止，最后独立 Pi SDK。为每段写协议假服务契约测试；真实 Gateway 与 Pi 模型环境分别验收握手、五角色隔离、重连、停止、费用及输出，再更新状态。
 
 开发期已接入 Anthropic 兼容 Messages API 的直接角色会话适配器；本轮又接入受限的 `ModelToolExecutor`，在两角色飞书切片中实际调用 `load_skill`、`write_artifact` 和 `submit_questions`，验证真实工具事件和产物。它仍不替代本模块最终要求的 OpenClaw Gateway 协议验收。映射见[旧项目调研](../implementation/legacy-agent-handoff.md)，现场证据见[真实工具联调](../implementation/mvp-tool-workflow-live-2026-11-29.md)。
 
@@ -33,6 +43,8 @@
 ## Harness 验收
 
 五角色逐一握手；同节点重试不双写；取消在限定时间生效；角色错误和 token 用量可追踪。
+
+PR07 还须证明未知运行时不回退；Gateway 重连后远端运行不重复；session 文件越权、跨角色工具和缺失费用均阻断；Pi 不复用 OpenClaw 连接。离线 fake server 只证明契约，不证明外部系统已验收。
 
 PR06 先在直接 Messages 适配器内实现可选工具、多轮回执和有界循环，作为 PR07 OpenClaw/ACP 适配器的本地安全基线。该回归只证明内核工具围栏，不计入 Gateway 握手验收。
 

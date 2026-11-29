@@ -1,21 +1,26 @@
 # 12-acp-adapters · ACP 特种角色插槽
 
-状态：未开始。
+状态：PR07 施工中；ACP 协议和 Codex 适配器须分别完成本地契约测试与真实隔离验收。
 
 ## Spec
 
 - **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L3，里程碑 M2，目标源码 `runtime/acp-adapters.ts`。
-- **责任与外部契约**：按角色声明挂 Codex/Claude/Hermes 等运行时；只向节点授予声明目录和工具。
+- **责任与外部契约**：`runtime: acp:codex` 仅调用固定版本的 Codex ACP stdio 代理；`acp:claude`、`acp:hermes` 在各自适配器验收前明确拒绝。不能将直接 Messages 工具循环视为 ACP。
 - **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
+- **精确版本**：2026-11-29 核对 npm 发布包：`@agentclientprotocol/sdk@2.12.0` 的稳定 ACP v1，`@agentclientprotocol/codex-acp@2.12.1`（内含其匹配的 Codex 依赖）。启动固定安装的 `codex-acp`，不在运行时下载未锁定包；不得将本机更旧的 `CODEX_PATH` 强行覆盖它。协议依据见 [ACP TypeScript SDK](https://github.com/agentclientprotocol/typescript-sdk)、[Codex ACP](https://github.com/agentclientprotocol/codex-acp) 和 [ACP 安全模型](https://agentclientprotocol.com/protocol/v1/security)。
+- **会话与空间**：每次节点尝试在私有 staging 目录新建会话；只放当前节点声明的输入、当前角色 Skill 和必要任务说明，只收集声明的输出，写回前经 `RoleToolWorkspace` 校验。`session/new` 使用绝对 staging `cwd`、空 MCP server 列表、无附加目录。子进程采用显式环境变量 allowlist，只传运行代理所需的最小模型认证，移除飞书凭据及其他模型、服务凭据。客户端不广告文件系统、终端、子代理能力，所有 `session/request_permission` 默认返回 cancelled。Codex 进程仍可能直接访问宿主文件或终端，所以 staging 与 ACP 的权限回执不能代替 OS 级沙箱；部署启用前要在目标主机实测跨角色、跨项目和宿主敏感目录均不可读写。
+- **取消与故障**：`/stop` 先发 `session/cancel`，短限时等待 `session/prompt` 的 `stopReason: cancelled`，超时杀代理进程树。断连后结果不明时不自动重发 prompt、不发布产物；项目保持可诊断的失败状态。所有远端更新要验证 `sessionId`，重复工具事件去重。
+- **账单**：ACP v1 `usage_update.used` 是当前上下文占用，不是可计费 Token；可选的 `cost.amount/currency` 是会话累计费用。只有同一会话的连续 USD 累计值可计算增量；缺失费用、其他币种或累计值倒退均不可记零，必须保守阻断发布并保留待核算状态。预算中断也须保留已发生费用。版本契约见 [ACP prompt 回合](https://agentclientprotocol.com/protocol/v1/prompt-turn)。
 
 ## Plan / Tasks
 
-1. 固定输入输出类型、失败语义和持久化字段，并补对应测试夹具。
-2. 核实 OpenClaw ACP 实际配置；输出使用量/中断/审计统一格式。
-3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
+1. 增加按角色运行时分发的路由；未知 ACP ID 必须失败，不回退到直接模型。固定 ACP SDK/代理版本与执行会话、成本事件契约。
+2. 实现私有 staging、受限启动、ACP initialize/new/prompt/update/cancel；权限默认拒绝，输出哈希进入通用人工关口证据。
+3. 用假 ACP 代理回归读改测、越权请求、重复事件、缺失费用、预算越线、进程崩溃和急停；在具备真实 Codex 登录的隔离环境做同样的外部验收。
+4. 记录目标主机的隔离机制、命令、版本与结果；通过后运行完整 `npm test`。未通过的真实链路继续标记未验收。
 
 ## Harness 验收
 
-重型节点在 Heavy 车道启动；越权工具拒绝；断连后节点可恢复或明确失败；不泄漏跨角色会话。
+重型节点在 Heavy 车道启动；`cwd`、输入、输出、Skill 和进程环境只属于该节点；跨角色及宿主敏感目录读写被 OS 沙箱拒绝；越权 ACP 权限拒绝；取消后不再写产物；断连结果不明时明确失败且不重复提交；费用可追溯、未知费用不放行。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
