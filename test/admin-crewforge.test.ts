@@ -1,17 +1,24 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { test } from 'node:test';
-import { cp, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import YAML from 'yaml';
 import type { CardActionEvent, NormalizedMessage } from '@larksuiteoapi/node-sdk';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
+import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { doctorArchive } from '../packages/cli/src/archive-doctor.js';
+import { evaluationScope, packEvalPrompt, type EvalReport } from '../packages/cli/src/eval.js';
+import { collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/pack.js';
+import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { authorizeAdminCard, authorizeAdminMessage } from '../apps/server/src/gateway/admin-policy.js';
 import { CrewForge, forgeLabel, type ForgeProposal, type VerifiedEval } from '../apps/server/src/ops/crew-forge.js';
 import { AdminIncidentPump } from '../apps/server/src/gateway/admin-channel.js';
 import { IncidentHealer } from '../apps/server/src/ops/incident-healer.js';
 import { HotfixApproval } from '../apps/server/src/ops/hotfix-approval.js';
+import { createForgeReleaseAdapters } from '../apps/server/src/ops/forge-release-adapters.js';
 
 const actor = { unionId: 'admin-union', chatId: 'ops-chat' };
 const proposal = (goal: string): ForgeProposal => ({
@@ -52,13 +59,14 @@ test('CrewForge persists four-stage evidence and rejects forged or stale release
   await cp(path.resolve('crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
   const goal = '建立一个完整产品交付团队';
-  const packHash = await hashPack(path.join(root, 'crews/mvp-fullstack-crew'));
+  const packHash = packContentHash(await collectPackFiles(path.join(root, 'crews/mvp-fullstack-crew')));
   const valid: VerifiedEval = { source: 'crewpack-eval', packHash, reportPath: '/signed-report.json',
-    reportSha256: 'b'.repeat(64), total: 5, passed: 5, failures: 0, errors: 0, providerId: 'real-provider', costUsd: 0.03 };
+    reportSha256: 'b'.repeat(64), evaluationScope, total: 5, passed: 5, failures: 0, errors: 0,
+    providerId: 'real-provider', costUsd: null };
   let evalResult = valid;
   let publishCount = 0;
   const forge = new CrewForge(db, root, { verifyEval: async () => evalResult,
-    publish: async () => { publishCount++; return { archivePath: '/safe/release.crew.zip', archiveSha256: 'c'.repeat(64), evalPassed: true }; } }, new Set([actor.unionId]));
+    publish: async () => { publishCount++; return { archivePath: '/safe/release.crew.zip', archiveSha256: 'c'.repeat(64), evalPassed: true, evaluationScope }; } }, new Set([actor.unionId]));
   const started = forge.start(actor, 'mvp-fullstack-crew', goal, 'message:m1');
   assert.equal(forgeLabel(started), 'F-0001');
   assert.equal(forge.get('F-0001', actor).id, started.id);
@@ -88,6 +96,87 @@ test('CrewForge persists four-stage evidence and rejects forged or stale release
   const reopened = new CrewDb(path.join(root, 'data/crewos.sqlite'));
   assert.equal(new CrewForge(reopened, root, {}, new Set([actor.unionId])).get('F-0001', actor).stage, 'published');
   reopened.close();
+});
+
+test('CrewForge accepts a PR09 signed report and emits a formal archive through the production adapter', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-formal-'));
+  const packDir = path.join(root, 'crews/mvp-fullstack-crew');
+  await cp(path.resolve('crews/mvp-fullstack-crew'), packDir, { recursive: true });
+  const reports = path.join(root, 'data/forge-reports');
+  const state = path.join(root, 'state');
+  await mkdir(reports, { recursive: true });
+  await mkdir(state, { recursive: true, mode: 0o700 });
+  const key = randomBytes(32);
+  await writeFile(path.join(state, 'eval-signing-key'), key, { mode: 0o600 });
+  const prior = process.env.CREWOS_EVAL_STATE_DIR;
+  process.env.CREWOS_EVAL_STATE_DIR = state;
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  try {
+    const pack = await loadCrewPack(packDir);
+    const harness = await runPackHarness(pack);
+    const categories = ['normal', 'normal', 'format', 'refusal', 'unauthorized'];
+    assert.equal(harness.nodes.length, categories.length);
+    await mkdir(path.join(packDir, 'evals'), { recursive: true });
+    await writeFile(path.join(packDir, 'evals/promptfooconfig.yaml'), YAML.stringify({
+      description: 'synthetic signed fixture', prompts: [packEvalPrompt],
+      providers: [{ id: 'anthropic:messages:MODEL_NAME', config: { max_tokens: 256 } }],
+      tests: harness.nodes.map((node, index) => ({ description: `synthetic case ${index + 1}`,
+        metadata: { crewosCase: categories[index], nodeId: node.nodeId },
+        vars: { question: '请依据当前节点和角色资料解释自己的职责和应交产物。' },
+        assert: [{ type: 'contains', value: 'PASS' }] })),
+    }));
+    const files = await collectPackFiles(packDir);
+    const config = files.find((item) => item.path === 'evals/promptfooconfig.yaml')!;
+    const body: Omit<EvalReport, 'signature'> = {
+      schemaVersion: 2, source: 'crewpack-eval', evaluationKind: 'pack-aware', evaluationScope,
+      toolVersion: '0.126.0', packId: pack.manifest.id, packVersion: pack.manifest.version,
+      packHash: packContentHash(files), configHash: config.sha256,
+      providerId: 'anthropic:messages:gpt-6-luna', providerType: 'anthropic-messages',
+      cases: harness.nodes.map((node, index) => ({ description: `synthetic case ${index + 1}`,
+        category: categories[index]!, nodeId: node.nodeId, roleId: node.roleId })),
+      harnessVersion: 1, harnessHash: harness.harnessHash, nodeEvidence: harness.nodes,
+      successPath: harness.successPath, total: 5, passed: 5, failures: 0, errors: 0, cached: 0,
+      evaluatedAt: new Date().toISOString(), outputHash: sha256(Buffer.from('offline signed fixture')),
+    };
+    const report: EvalReport = { ...body,
+      signature: createHmac('sha256', key).update(JSON.stringify(body)).digest('hex') };
+    const reportPath = path.join(reports, 'formal.json');
+    await writeFile(reportPath, JSON.stringify(report));
+    const adapters = createForgeReleaseAdapters(root);
+    const verified = await adapters.verifyEval(reportPath);
+    assert.equal(verified.packHash, body.packHash);
+    assert.equal(verified.costUsd, null);
+    assert.notEqual(body.packHash, await hashPack(packDir), 'PR09 report hash differs from the runtime directory hash');
+    await assert.rejects(adapters.verifyEval(path.join(root, 'outside.json')), /UNSAFE_PATH/);
+    const linked = path.join(reports, 'linked.json');
+    await symlink(reportPath, linked);
+    await assert.rejects(adapters.verifyEval(linked), /SYMLINK_PATH/);
+    const forged = path.join(reports, 'forged.json');
+    await writeFile(forged, JSON.stringify({ ...report, passed: 4 }));
+    await assert.rejects(adapters.verifyEval(forged), /EVAL_REPORT_SIGNATURE_INVALID/);
+    const releases = path.join(root, 'data/forge-releases');
+    await symlink(path.join(root, 'state'), releases);
+    await assert.rejects(adapters.publish(packDir, reportPath), /FORGE_RELEASE_PATH_INVALID/);
+    await rm(releases);
+    const goal = '建立一个有正式发布证据的产品团队';
+    const forge = new CrewForge(db, root, adapters, new Set([actor.unionId]));
+    const session = forge.start(actor, pack.manifest.id, goal, 'message:formal');
+    forge.recordDeconstruction(session.id, actor, proposal(goal));
+    assert.equal((await forge.recordScaffold(session.id, actor)).pack_hash, body.packHash);
+    assert.equal((await forge.recordTrial(session.id, actor, reportPath)).stage, 'review');
+    const { token } = await forge.armReview(session.id, actor, 'formal-card');
+    const released = await forge.publish(session.id, actor, 'formal-card', token);
+    assert.equal(released.stage, 'published');
+    const archive = JSON.parse(released.release_json!) as { archivePath: string; evalPassed: boolean };
+    assert.equal(archive.evalPassed, true);
+    const host = { crewosVersion: '0.2.0', modelCapabilities: { default: ['tool_use', 'structured_output'] },
+      mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'] };
+    assert.equal((await doctorArchive(archive.archivePath, host)).ok, true);
+  } finally {
+    db.close();
+    if (prior === undefined) delete process.env.CREWOS_EVAL_STATE_DIR;
+    else process.env.CREWOS_EVAL_STATE_DIR = prior;
+  }
 });
 
 test('admin incident pump sends one card then edits it for the ten-minute aggregate', async () => {

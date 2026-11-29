@@ -20,7 +20,7 @@ PR04 接线：工作流失败事件进入 `IncidentHealer.report`，按原指纹
 
 PR10 热修契约：告警指纹只在同一十分钟窗口内聚合；补丁提案与受阻项目、原 Pack 哈希、预期新哈希、完整 diff、回滚目标和新增回归题绑定。只读诊断不能直接发布。管理员卡片只能由白名单 `union_id` 一次性批准；回调要同时核对 `chat_id`、消息 ID、随机 token、原版本与提案状态。执行层先对每个目标路径调用 `OntologyFence`，在隔离草稿跑完整评测；评测失败、任一路径越界或原版本变动时保留旧 Pack 和项目状态。现有单目录 Pack 存储不能安全保留旧项目锁定版本，所以本 PR 不允许直接覆盖并续跑；版本化不可变发布与项目显式重绑定完成前，审批仅能记录“待部署”而不能标为已治愈。
 
-PR10 候选实作：`HotfixApproval.propose` 核对故障窗口、路径围栏、变更前后哈希与受阻项目，`approve` 核对管理员、卡片 ID、随机 token 和原 Pack 哈希，只写 `approved_pending_release`。`AdminIncidentPump` 从共享 SQLite 读取告警，首次发送 A-04 卡，后续更新同一消息；A-04 按钮和真实飞书回调尚未接线。`test/admin-crewforge.test.ts` 覆盖越界路径、身份/卡片/令牌重放和旧项目不变；全量 `npm test` 81 项通过，仅为离线证据。
+PR10 候选实作：`HotfixApproval.propose` 核对故障窗口、路径围栏、变更前后哈希与受阻项目，`approve` 核对管理员、卡片 ID、随机 token 和原 Pack 哈希，只写 `approved_pending_release`。`AdminIncidentPump` 从共享 SQLite 读取告警，首次发送 A-04 卡，后续更新同一消息；A-04 按钮和真实飞书回调尚未接线。`test/admin-crewforge.test.ts` 覆盖越界路径、身份/卡片/令牌重放和旧项目不变；当前全量 `npm test` 149/149，仅为离线证据。
 
 ## Harness 验收
 

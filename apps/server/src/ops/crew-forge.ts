@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
-import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { doctorCheckExecution, validatePackAssets } from '../../../../packages/cli/src/doctor.js';
+import { evaluationScope } from '../../../../packages/cli/src/eval.js';
+import { collectPackFiles, packContentHash } from '../../../../packages/cli/src/pack.js';
 import type { CrewDb } from '../store/db.js';
 
 export type ForgeStage = 'deconstruct' | 'scaffold' | 'trial' | 'review' | 'publishing' | 'published' | 'publish_failed';
@@ -16,9 +17,11 @@ export interface ForgeProposal {
 }
 export interface VerifiedEval {
   source: 'crewpack-eval'; packHash: string; reportPath: string; reportSha256: string;
-  total: number; passed: number; failures: number; errors: number; providerId: string; costUsd: number;
+  evaluationScope: typeof evaluationScope; total: number; passed: number; failures: number; errors: number;
+  providerId: string; costUsd: number | null;
 }
-export interface ForgeRelease { archivePath: string; archiveSha256: string; evalPassed: true }
+export interface ForgeRelease { archivePath: string; archiveSha256: string; evalPassed: true;
+  evaluationScope: typeof evaluationScope }
 export interface ForgeAdapters {
   // The evaluator must verify the signed PR09 report, not accept values from chat.
   verifyEval?(reportPath: string): Promise<VerifiedEval>;
@@ -33,6 +36,9 @@ export interface ForgeSession {
 const packIdPattern = /^[a-z][a-z0-9-]*$/;
 const shaPattern = /^[0-9a-f]{64}$/;
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
+async function releaseContentHash(packDir: string): Promise<string> {
+  return packContentHash(await collectPackFiles(packDir));
+}
 export function forgeLabel(session: Pick<ForgeSession, 'display_no'>): string { return `F-${String(session.display_no).padStart(4, '0')}`; }
 function equalHash(left: string, right: string): boolean {
   if (!shaPattern.test(left) || !shaPattern.test(right)) return false;
@@ -126,7 +132,7 @@ export class CrewForge {
     if (pack.manifest.id !== row.pack_id || pack.dir !== path.resolve(packDir)) throw new Error('FORGE_PACK_MISMATCH');
     const [assets, execution] = await Promise.all([validatePackAssets(pack), Promise.resolve(doctorCheckExecution(pack))]);
     if (!assets.ok || !execution.ok) throw new Error(`FORGE_STATIC_GATE_FAILED: ${[...assets.issues, ...execution.issues].join('; ')}`);
-    const packHash = await hashPack(packDir);
+    const packHash = await releaseContentHash(packDir);
     const updated = this.db.raw.prepare("UPDATE crewforge_sessions SET stage='trial',pack_hash=?,updated_at=? WHERE id=? AND stage='scaffold'")
       .run(packHash, this.now().toISOString(), id);
     if (!updated.changes) throw new Error('FORGE_STAGE_CONFLICT');
@@ -138,10 +144,12 @@ export class CrewForge {
     if (row.stage !== 'trial' || !row.pack_hash) throw new Error('FORGE_STAGE_CONFLICT');
     if (!this.adapters.verifyEval) throw new Error('FORGE_EVAL_ADAPTER_UNAVAILABLE');
     const result = await this.adapters.verifyEval(reportPath);
-    if (result.source !== 'crewpack-eval' || !shaPattern.test(result.reportSha256) ||
+    if (result.source !== 'crewpack-eval' || result.evaluationScope !== evaluationScope ||
+      !shaPattern.test(result.reportSha256) ||
       result.total < 5 || result.passed !== result.total || result.failures !== 0 || result.errors !== 0 ||
-      !result.providerId || !Number.isFinite(result.costUsd) || result.costUsd < 0 ||
-      !equalHash(result.packHash, row.pack_hash) || !equalHash(await hashPack(path.join(this.repoRoot, 'crews', row.pack_id)), row.pack_hash)) {
+      !result.providerId || (result.costUsd !== null && (!Number.isFinite(result.costUsd) || result.costUsd < 0)) ||
+      !equalHash(result.packHash, row.pack_hash) ||
+      !equalHash(await releaseContentHash(path.join(this.repoRoot, 'crews', row.pack_id)), row.pack_hash)) {
       throw new Error('FORGE_EVAL_GATE_FAILED');
     }
     const updated = this.db.raw.prepare("UPDATE crewforge_sessions SET stage='review',eval_json=?,updated_at=? WHERE id=? AND stage='trial' AND pack_hash=?")
@@ -153,7 +161,7 @@ export class CrewForge {
   async armReview(id: string, actor: ForgeActor, cardId: string): Promise<{ token: string; session: ForgeSession }> {
     const row = this.get(id, actor);
     if (row.stage !== 'review' || !row.eval_json || !row.pack_hash || !cardId) throw new Error('FORGE_STAGE_CONFLICT');
-    if (!equalHash(await hashPack(path.join(this.repoRoot, 'crews', row.pack_id)), row.pack_hash)) throw new Error('FORGE_PACK_CHANGED');
+    if (!equalHash(await releaseContentHash(path.join(this.repoRoot, 'crews', row.pack_id)), row.pack_hash)) throw new Error('FORGE_PACK_CHANGED');
     const token = randomBytes(24).toString('base64url');
     const updated = this.db.raw.prepare("UPDATE crewforge_sessions SET approval_token_sha=?,approval_card_id=?,updated_at=? WHERE id=? AND stage='review'")
       .run(hash(token), cardId, this.now().toISOString(), id);
@@ -168,15 +176,17 @@ export class CrewForge {
     if (!this.adapters.verifyEval || !this.adapters.publish) throw new Error('FORGE_RELEASE_ADAPTER_UNAVAILABLE');
     const packDir = path.join(this.repoRoot, 'crews', row.pack_id);
     const prior = JSON.parse(row.eval_json) as VerifiedEval;
-    if (!equalHash(await hashPack(packDir), row.pack_hash)) throw new Error('FORGE_PACK_CHANGED');
+    if (!equalHash(await releaseContentHash(packDir), row.pack_hash)) throw new Error('FORGE_PACK_CHANGED');
     const fresh = await this.adapters.verifyEval(prior.reportPath);
-    if (!equalHash(fresh.reportSha256, prior.reportSha256) || !equalHash(fresh.packHash, row.pack_hash)) throw new Error('FORGE_EVAL_CHANGED');
+    if (!equalHash(fresh.reportSha256, prior.reportSha256) || !equalHash(fresh.packHash, row.pack_hash)
+      || fresh.evaluationScope !== evaluationScope) throw new Error('FORGE_EVAL_CHANGED');
     const reserved = this.db.raw.prepare("UPDATE crewforge_sessions SET stage='publishing',approval_token_sha=NULL,updated_at=? WHERE id=? AND stage='review' AND approval_token_sha=?")
       .run(this.now().toISOString(), id, row.approval_token_sha);
     if (!reserved.changes) throw new Error('FORGE_APPROVAL_REPLAYED');
     try {
       const release = await this.adapters.publish(packDir, prior.reportPath);
-      if (!release.evalPassed || !shaPattern.test(release.archiveSha256) || !release.archivePath) throw new Error('FORGE_RELEASE_INVALID');
+      if (!release.evalPassed || release.evaluationScope !== evaluationScope ||
+        !shaPattern.test(release.archiveSha256) || !release.archivePath) throw new Error('FORGE_RELEASE_INVALID');
       this.db.transaction(() => {
         this.db.raw.prepare("UPDATE crewforge_sessions SET stage='published',release_json=?,updated_at=? WHERE id=? AND stage='publishing'")
           .run(JSON.stringify(release), this.now().toISOString(), id);

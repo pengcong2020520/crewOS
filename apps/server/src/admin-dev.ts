@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { CrewDb } from './store/db.js';
 import { CrewForge } from './ops/crew-forge.js';
+import { createForgeReleaseAdapters } from './ops/forge-release-adapters.js';
 import { connectAdminChannel } from './gateway/admin-channel.js';
 
 async function main(): Promise<void> {
@@ -12,7 +13,7 @@ async function main(): Promise<void> {
   if (!appId || !appSecret || !notifyChatId || !unionIds.size) throw new Error('ADMIN_CHANNEL_CONFIG_INVALID');
   if (appId === process.env.FEISHU_APP_ID) throw new Error('ADMIN_APP_MUST_BE_INDEPENDENT');
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
-  const forge = new CrewForge(db, process.cwd(), {}, unionIds);
+  const forge = new CrewForge(db, process.cwd(), createForgeReleaseAdapters(process.cwd()), unionIds);
   const channel = await connectAdminChannel({ appId, appSecret,
     domain: process.env.FEISHU_DOMAIN === 'lark' ? 'lark' : 'feishu', db, forge,
     policy: { unionIds, opsChatIds }, notifyChatId });
