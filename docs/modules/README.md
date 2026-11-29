@@ -22,5 +22,5 @@
 | [16-board-and-surgery · 公共事实黑板与局部修订](16-board-and-surgery.md) | L4 | M2 | 未开始。 |
 | [17-incident-healer · 线上故障聚合与热修](17-incident-healer.md) | L2 | M2 | 部分：故障指纹、十分钟滑窗聚合、去敏黑匣子与通知幂等键已实现并测试；只读诊断、补丁审批、续跑和真实 Bot 通知未做。 |
 | [18-agent-wiki · 角色专属知识库](18-agent-wiki.md) | L4 | M3 | 部分：五角色分别加载声明的 Skill 与私有 Wiki；编译、检索和引用证据未做。 |
-| [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 施工中；本机只读看板和 SSE 已实现，生产授权/预览未完成。 |
+| [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 施工中；本机只读看板、SSE 与新增正式产物快照/逐行 Diff 已实现；来源引用、生产授权/预览未完成。 |
 | [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：本机 init/doctor、团队包自声明模型用例及离线本体/工作流图评测、正式 pack/install 已验；跨机器信任、CrewForge、卸载和完整团队运行评测未做。 |

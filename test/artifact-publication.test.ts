@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cp, mkdir, mkdtemp, readFile, readdir, writeFile, access } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, writeFile, access, rm, symlink } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { WorkflowRunner, type DeliveryDocSink, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
 import { Publication, publicationCommitKey } from '../apps/server/src/engine/artifact-publication.js';
+import { readArtifactRevision } from '../apps/server/src/engine/artifact-revisions.js';
+import { startConsoleServer } from '../apps/server/src/web/console-server.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
@@ -76,6 +79,8 @@ test('failed document delivery keeps the local commit and retries without rerunn
     assert.equal(await readFile(ctx.newFile, 'utf8'), '# 第二份新文件');
     assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 1);
     assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='pending'").get()!.n, 1);
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM artifact_revisions').get()!.n, 2);
+    assert.equal((await readArtifactRevision(ctx.db, ctx.root, ctx.project.id, 'scope_brief', 1))?.content, '# 新版本');
     assert.equal((await runner.resume(ctx.project.id)).status, 'waiting_gate');
     assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='delivered'").get()!.n, 1);
     assert.equal(calls, 2);
@@ -357,5 +362,65 @@ test('startup recovery rolls back uncommitted publication and preserves committe
     assert.equal(await readFile(ctx.oldFile, 'utf8'), '# 新版本');
     assert.equal(await readFile(ctx.newFile, 'utf8'), '# 第二份新文件');
     assert.deepEqual(await readdir(path.join(ctx.root, 'workspace', ctx.project.id, '.publication')), []);
+  } finally { ctx.db.close(); }
+});
+
+test('formal revisions survive a second publication, ignore identical replay and reject tampered snapshots', async () => {
+  const ctx = await setup();
+  let scope = '# 第一版';
+  const executor: RoleExecutor = { execute: async () => ({ costUsd: .01,
+    artifacts: { scope_brief: scope, second_brief: '# 一直不变' } }) };
+  const runner = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, executor);
+  const route = (version: number) => `/api/projects/${ctx.project.id}/artifacts/scope_brief/revisions/${version}`;
+  try {
+    assert.equal((await runner.resume(ctx.project.id)).status, 'waiting_gate');
+    const first = await readArtifactRevision(ctx.db, ctx.root, ctx.project.id, 'scope_brief', 1);
+    assert.equal(first?.content, '# 第一版');
+    runner.submitGate(ctx.project.id, 'owner', 'reject');
+    scope = '# 第二版';
+    assert.equal((await runner.resume(ctx.project.id)).status, 'waiting_gate');
+    const second = await readArtifactRevision(ctx.db, ctx.root, ctx.project.id, 'scope_brief', 2);
+    assert.equal(second?.content, '# 第二版');
+    assert.equal((await readArtifactRevision(ctx.db, ctx.root, ctx.project.id, 'scope_brief', 1))?.content, '# 第一版');
+    runner.submitGate(ctx.project.id, 'owner', 'reject');
+    assert.equal((await runner.resume(ctx.project.id)).status, 'waiting_gate');
+    const counts = ctx.db.raw.prepare('SELECT artifact_id,count(*) AS n FROM artifact_revisions GROUP BY artifact_id ORDER BY artifact_id')
+      .all() as Array<{ artifact_id: string; n: number }>;
+    assert.deepEqual(counts.map((row) => ({ artifact_id: row.artifact_id, n: row.n })),
+      [{ artifact_id: 'scope_brief', n: 2 }, { artifact_id: 'second_brief', n: 1 }]);
+    const server = await startConsoleServer({ db: ctx.db, repoRoot: ctx.root, allowedChatIds: new Set(['chat']), port: 0 });
+    try {
+      const response = await fetch(`${server.address}${route(2)}`);
+      assert.equal(response.status, 200);
+      assert.equal((await response.json() as { content: string }).content, '# 第二版');
+      assert.equal((await fetch(`${server.address}${route(3)}`)).status, 404);
+      const secret = '# undeclared private content';
+      const secretHash = createHash('sha256').update(secret).digest('hex');
+      const secretPath = `.revisions/secret/${secretHash}.txt`;
+      await mkdir(path.dirname(path.join(ctx.root, 'workspace', ctx.project.id, secretPath)), { recursive: true });
+      await writeFile(path.join(ctx.root, 'workspace', ctx.project.id, secretPath), secret);
+      ctx.db.raw.prepare(`INSERT INTO artifact_revisions
+        (project_id,artifact_id,version,rel_path,content_sha256,snapshot_path,upstream_hashes,created_by_agent,trigger_reason,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(ctx.project.id, 'secret', 1, 'private/secret.txt', secretHash,
+        secretPath, '{}', 'coordinator', 'test', new Date().toISOString());
+      assert.equal((await fetch(`${server.address}/api/projects/${ctx.project.id}/artifacts/secret/revisions/1`)).status, 404);
+      ctx.db.raw.prepare(`UPDATE artifact_revisions SET rel_path='private/secret.txt'
+        WHERE project_id=? AND artifact_id='scope_brief' AND version=2`).run(ctx.project.id);
+      assert.equal((await fetch(`${server.address}${route(2)}`)).status, 409);
+      ctx.db.raw.prepare(`UPDATE artifact_revisions SET rel_path='brief/scope-brief.md'
+        WHERE project_id=? AND artifact_id='scope_brief' AND version=2`).run(ctx.project.id);
+      const row = ctx.db.raw.prepare(`SELECT snapshot_path FROM artifact_revisions
+        WHERE project_id=? AND artifact_id='scope_brief' AND version=2`).get(ctx.project.id) as { snapshot_path: string };
+      const snapshot = path.join(ctx.root, 'workspace', ctx.project.id, row.snapshot_path);
+      await rm(snapshot);
+      await symlink(ctx.oldFile, snapshot);
+      assert.equal((await fetch(`${server.address}${route(2)}`)).status, 409);
+      await rm(snapshot);
+      await writeFile(snapshot, '# 损坏');
+      assert.equal((await fetch(`${server.address}${route(2)}`)).status, 409);
+    } finally { await server.close(); }
+    const denied = await startConsoleServer({ db: ctx.db, repoRoot: ctx.root, allowedChatIds: new Set(), port: 0 });
+    try { assert.equal((await fetch(`${denied.address}${route(1)}`)).status, 404); }
+    finally { await denied.close(); }
   } finally { ctx.db.close(); }
 });

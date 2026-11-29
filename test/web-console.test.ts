@@ -167,3 +167,18 @@ test('lane occupancy is live and independent of persisted project event seq', as
     assert.match(final, /"standard":\{"active":0/);
   } finally { controller.abort(); await consoleServer.close(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+test('verified revision comparison marks changed lines and bounds large files', async () => {
+  const url = pathToFileURL(path.resolve('apps/server/src/web/public/revision-diff.js')).href;
+  const module = await import(url) as { diffLines: (before: string, after: string) =>
+    { kind: string; lines: Array<{ type: string; text: string }> } };
+  const result = module.diffLines('标题\n旧内容\n结尾', '标题\n新内容\n结尾');
+  assert.equal(result.kind, 'ok');
+  assert.deepEqual(result.lines, [
+    { type: 'equal', text: '标题' }, { type: 'removed', text: '旧内容' },
+    { type: 'added', text: '新内容' }, { type: 'equal', text: '结尾' },
+  ]);
+  assert.equal(module.diffLines('x\n'.repeat(801), 'y').kind, 'too_large');
+  assert.equal(module.diffLines('', 'x\n'.repeat(801)).kind, 'too_large', 'first-version view is bounded too');
+  assert.deepEqual(module.diffLines('', '第一行').lines, [{ type: 'added', text: '第一行' }]);
+});

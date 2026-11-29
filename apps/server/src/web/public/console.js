@@ -1,6 +1,8 @@
 import { createRefreshCoordinator } from './refresh-coordinator.js';
+import { diffLines } from './revision-diff.js';
 
-const state = { snapshot: null, chatId: null, projectId: null, detail: null, source: null, latestLanes: null };
+const state = { snapshot: null, chatId: null, projectId: null, detail: null, source: null,
+  latestLanes: null, revisionRequest: 0, detailRequest: 0 };
 const $ = (id) => document.getElementById(id);
 
 function element(tag, className, text) {
@@ -25,6 +27,39 @@ function statusClass(status) {
     : status === 'waiting_gate' || status === 'budget_paused' ? 'waiting' : 'running';
 }
 function shortId(project) { return project.code; }
+
+async function showRevision(item) {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  const request = ++state.revisionRequest;
+  const panel = $('artifact-diff');
+  panel.replaceChildren(element('span', 'muted', '正在读取已验证的版本快照…'));
+  const base = `/api/projects/${projectId}/artifacts/${encodeURIComponent(item.artifact_id)}/revisions/`;
+  try {
+    const currentResponse = await fetch(`${base}${item.version}`);
+    const priorResponse = item.version > 1 ? await fetch(`${base}${item.version - 1}`) : null;
+    if (!currentResponse.ok || (priorResponse && !priorResponse.ok)) throw new Error('REVISION_UNAVAILABLE');
+    const current = await currentResponse.json();
+    const prior = priorResponse ? await priorResponse.json() : null;
+    if (state.projectId !== projectId || state.revisionRequest !== request) return;
+    const comparison = diffLines(prior?.content ?? '', current.content);
+    panel.replaceChildren(element('strong', '', `${item.artifact_id} · ${prior ? `v${item.version - 1} → ` : ''}v${item.version}`));
+    if (comparison.kind === 'too_large') {
+      panel.append(element('p', 'muted', '版本较长，逐行差异超出展示上限；快照已保留在项目私有工作区。'));
+      return;
+    }
+    const lines = element('pre', 'diff-lines');
+    for (const line of comparison.lines) {
+      const prefix = line.type === 'added' ? '+' : line.type === 'removed' ? '−' : ' ';
+      lines.append(element('span', `diff-line ${line.type}`, `${prefix} ${line.text}\n`));
+    }
+    panel.append(lines);
+  } catch {
+    if (state.projectId === projectId && state.revisionRequest === request) {
+      panel.replaceChildren(element('p', 'muted', '版本快照不可读取或校验未通过。'));
+    }
+  }
+}
 
 function renderChannels() {
   const select = $('channel-select');
@@ -90,11 +125,26 @@ function renderBoard() {
       button.append(element('span', 'id', `${shortId(project)} · ${statusLabel(project.status)}`),
         element('strong', '', project.title), element('span', 'node', `当前步骤：${project.nodeId}`),
         element('span', 'money', `${money(project.spentUsd)} / ${money(project.budgetUsd)}`));
-      button.addEventListener('click', () => { state.projectId = project.id; renderBoard(); void loadDetail(); });
+      button.addEventListener('click', () => {
+        state.projectId = project.id;
+        clearDetail();
+        renderBoard();
+        void loadDetail();
+      });
       column.append(button);
     }
     board.append(column);
   });
+}
+
+function clearDetail() {
+  state.detail = null;
+  state.detailRequest++;
+  state.revisionRequest++;
+  $('project-title').textContent = state.projectId ? '正在读取项目…' : '选择一个项目';
+  $('project-meta').textContent = state.projectId ? '正在读取已授权的项目详情。' : '从看板选择项目，查看锁定的步骤、产物与账单。';
+  $('project-state').textContent = '';
+  for (const id of ['workflow', 'budget', 'traces', 'artifacts', 'artifact-diff', 'roles']) $(id).replaceChildren();
 }
 
 function renderDetail() {
@@ -144,11 +194,17 @@ function renderDetail() {
   const artifacts = $('artifacts');
   artifacts.className = '';
   artifacts.replaceChildren();
+  state.revisionRequest++;
+  $('artifact-diff').replaceChildren();
   if (!detail.artifacts.length && !detail.documents.length) artifacts.append(element('div', 'empty-state', '当前没有可查看的产物修订。'));
   for (const item of detail.artifacts) {
     const row = element('div', 'artifact-row');
     row.append(element('strong', '', `${item.artifact_id} · v${item.version}`),
       element('small', '', `${item.rel_path} · sha256:${item.content_sha256.slice(0, 12)}`));
+    const compare = element('button', 'revision-compare', item.version > 1 ? '与上版对比' : '查看内容');
+    compare.type = 'button';
+    compare.addEventListener('click', () => { void showRevision(item); });
+    row.append(compare);
     artifacts.append(row);
   }
   for (const item of detail.documents) {
@@ -174,15 +230,20 @@ function renderDetail() {
 
 async function loadDetail() {
   if (!state.projectId) return;
+  const projectId = state.projectId;
+  const request = ++state.detailRequest;
   try {
-    const response = await fetch(`/api/projects/${state.projectId}`);
+    const response = await fetch(`/api/projects/${projectId}`);
     if (!response.ok) throw new Error('PROJECT_UNAVAILABLE');
     const detail = await response.json();
-    if (detail.project.id !== state.projectId) return;
+    if (detail.project.id !== projectId || state.projectId !== projectId || state.detailRequest !== request) return;
     state.detail = detail;
     renderDetail();
   } catch {
-    $('project-meta').textContent = '项目详情暂时不可用，请稍后重试。';
+    if (state.projectId === projectId && state.detailRequest === request) {
+      clearDetail();
+      $('project-meta').textContent = '项目详情暂时不可用，请稍后重试。';
+    }
   }
 }
 
@@ -197,7 +258,7 @@ async function applySnapshot(snapshot) {
   state.snapshot = snapshot;
   if (state.projectId && !state.snapshot.projects.some((item) => item.id === state.projectId)) {
     state.projectId = null;
-    state.detail = null;
+    clearDetail();
   }
   renderChannels();
   renderBoard();
@@ -227,11 +288,8 @@ function showError() { $('connection-dot').classList.remove('online'); $('connec
 $('channel-select').addEventListener('change', (event) => {
   state.chatId = event.target.value;
   state.projectId = null;
-  state.detail = null;
+  clearDetail();
   renderChannels();
   renderBoard();
-  $('project-title').textContent = '选择一个项目';
-  $('project-meta').textContent = '从看板选择项目，查看锁定的步骤、产物与账单。';
-  for (const id of ['workflow', 'budget', 'traces', 'artifacts', 'roles']) $(id).replaceChildren();
 });
 void refresh.request().then(() => connect(state.snapshot.seq)).catch(showError);
