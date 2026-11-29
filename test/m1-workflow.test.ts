@@ -170,7 +170,10 @@ test('failed validator keeps the incurred cost but never publishes an invalid ar
 
 test('clarification count validator rejects an absent questions artifact instead of silently passing', async () => {
   const { root, db, pack, projectId } = await setup();
+  pack.manifest.artifacts.push({ id: 'clarify_questions', path: 'brief/questions.json' });
+  pack.workflow.nodes[0]!.outputs!.push('clarify_questions');
   pack.workflow.nodes[0]!.validators = ['max_three_clarify_questions'];
+  pack.workflow.nodes[0]!.validatorConfig = { max_three_clarify_questions: { artifactId: 'clarify_questions' } };
   const runner = new WorkflowRunner(db, root, pack, new LocalHarnessExecutor());
   await assert.rejects(runner.resume(projectId), /CLARIFY_QUESTIONS_MISSING/);
   assert.equal(db.getProject(projectId)?.status, 'failed');

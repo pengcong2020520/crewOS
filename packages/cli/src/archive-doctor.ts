@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { strFromU8, unzipSync } from 'fflate';
 import YAML from 'yaml';
+import { validateCrewDefinition, type CrewManifest, type WorkflowDefinition } from '../../protocol/src/crew.js';
 import { doctorCheckEnv, type DoctorResult, type HostEnvironment } from './doctor.js';
 
 const maxArchiveBytes = 10_000_000;
@@ -75,9 +76,16 @@ export async function doctorArchive(filePath: string, host?: HostEnvironment): P
   const lockBytes = files['crewpack.lock.json'];
   if (!lockBytes || !files['crew.yaml'] || !files['workflow.yaml']) throw new Error('ARCHIVE_REQUIRED_FILES_MISSING');
   const lock = JSON.parse(decoder.decode(lockBytes)) as LockFile;
-  const manifest = YAML.parse(decoder.decode(files['crew.yaml'])) as { id?: string; version?: string; environmentContract?: Record<string, unknown>; roles?: Array<{ id: string; skills?: string[] }> };
+  const manifest = YAML.parse(decoder.decode(files['crew.yaml'])) as CrewManifest;
+  const workflow = YAML.parse(decoder.decode(files['workflow.yaml'])) as WorkflowDefinition;
+  try { validateCrewDefinition(manifest, workflow); }
+  catch (error) { issues.push(error instanceof Error ? error.message : String(error)); }
+  if (manifest?.executionMode === 'reference-only') issues.push('reference-only 标杆包不可正式安装');
+  for (const role of manifest?.roles ?? []) {
+    if (!['harness', 'messages-tool-use'].includes(role.runtime)) issues.push(`${role.id} 运行时 ${role.runtime} 尚未接入当前 CrewOS`);
+  }
   if (lock.schemaVersion !== 1 || !Array.isArray(lock.files)) issues.push('lock 文件版本或清单无效');
-  if (lock.packId !== manifest.id || lock.version !== manifest.version) issues.push('团队标识/版本与 lock 不一致');
+  if (lock.packId !== manifest?.id || lock.version !== manifest?.version) issues.push('团队标识/版本与 lock 不一致');
   const expected = new Map((lock.files ?? []).map((entry) => [entry.path, entry]));
   if (expected.size !== (lock.files ?? []).length) issues.push('lock 文件包含重复路径');
   for (const name of names.filter((value) => value !== 'crewpack.lock.json')) {
@@ -87,7 +95,7 @@ export async function doctorArchive(filePath: string, host?: HostEnvironment): P
     if (body.length !== entry.size || createHash('sha256').update(body).digest('hex') !== entry.sha256) issues.push(`${name} 哈希或大小不匹配`);
   }
   for (const name of expected.keys()) if (!files[name]) issues.push(`${name} 在压缩包中缺失`);
-  for (const role of manifest.roles ?? []) {
+  for (const role of manifest?.roles ?? []) {
     for (const name of ['IDENTITY.md', 'SOUL.md', 'AGENTS.md', 'wiki/WIKI.md', 'wiki/index.md']) {
       if (!files[`roles/${role.id}/${name}`]) issues.push(`${role.id}/${name} 缺失`);
     }
@@ -104,9 +112,9 @@ export async function doctorArchive(filePath: string, host?: HostEnvironment): P
       }
     }
   }
-  const environment = host ? doctorCheckEnv(manifest.environmentContract ?? {}, host) : undefined;
+  const environment = host ? doctorCheckEnv(manifest?.environmentContract ?? {}, host) : undefined;
   if (environment && !environment.ok) issues.push(...environment.issues);
   if (!host) issues.push('未提供宿主环境能力，无法判定可安装');
   if (!lock.evalPassed) issues.push('团队包未通过真实评测门禁（草稿包）');
-  return { ok: issues.length === 0, issues, packId: manifest.id, version: manifest.version, evalPassed: lock.evalPassed === true, environment };
+  return { ok: issues.length === 0, issues, packId: manifest?.id, version: manifest?.version, evalPassed: lock.evalPassed === true, environment };
 }

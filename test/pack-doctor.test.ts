@@ -1,14 +1,43 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, cp, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, cp, readFile, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
-import { doctorCheckEnv, validatePackAssets } from '../packages/cli/src/doctor.js';
+import YAML from 'yaml';
+import { doctorCheckEnv, doctorCheckExecution, validatePackAssets } from '../packages/cli/src/doctor.js';
 
 test('the source sample passes anti-hollow asset checks', async () => {
   const pack = await loadCrewPack(path.join(process.cwd(), 'crews/fullstack-product-crew'));
   assert.deepEqual(await validatePackAssets(pack), { ok: true, issues: [] });
+  assert.equal(doctorCheckExecution(pack).ok, false);
+  assert.match(doctorCheckExecution(pack).issues.join(' '), /reference-only/);
+  const mvp = await loadCrewPack(path.join(process.cwd(), 'crews/mvp-fullstack-crew'));
+  assert.deepEqual(doctorCheckExecution(mvp), { ok: true, issues: [] });
+});
+
+test('pack parser rejects missing validator outputs and invalid release evidence before execution', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-contract-'));
+  const dir = path.join(root, 'mvp-fullstack-crew');
+  await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), dir, { recursive: true });
+  const file = path.join(dir, 'workflow.yaml');
+  const source = await readFile(file, 'utf8');
+  const workflow = YAML.parse(source) as { nodes: Array<Record<string, unknown>> };
+  const clarify = workflow.nodes.find((node) => node.id === 'clarify_scope')!;
+  clarify.outputs = ['scope_brief'];
+  await writeFile(file, YAML.stringify(workflow));
+  await assert.rejects(loadCrewPack(dir), /max_three_clarify_questions requires a declared output artifactId/);
+
+  const invalidRelease = YAML.parse(source) as { nodes: Array<Record<string, unknown>> };
+  const gate = invalidRelease.nodes.find((node) => node.id === 'gate_release_accept')!;
+  gate.releaseEvidence = { ...(gate.releaseEvidence as object), auditArtifactId: 'scope_brief' };
+  await writeFile(file, YAML.stringify(invalidRelease));
+  await assert.rejects(loadCrewPack(dir), /release audit artifact invalid/);
+
+  const unknownValidator = YAML.parse(source) as { nodes: Array<Record<string, unknown>> };
+  unknownValidator.nodes.find((node) => node.id === 'clarify_scope')!.validators = ['unknown_validator'];
+  await writeFile(file, YAML.stringify(unknownValidator));
+  await assert.rejects(loadCrewPack(dir), /unknown validator/);
 });
 
 test('doctor reports missing abstract capabilities without spending model tokens', async () => {

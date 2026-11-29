@@ -11,6 +11,15 @@ export interface HostEnvironment {
 }
 export interface DoctorResult { ok: boolean; issues: string[] }
 
+export function doctorCheckExecution(pack: CrewPack): DoctorResult {
+  const issues: string[] = [];
+  if (pack.manifest.executionMode === 'reference-only') issues.push('reference-only 标杆包不可作为运行时或正式安装包');
+  for (const role of pack.manifest.roles) {
+    if (!['harness', 'messages-tool-use'].includes(role.runtime)) issues.push(`${role.id} 运行时 ${role.runtime} 尚未接入当前 CrewOS`);
+  }
+  return { ok: issues.length === 0, issues };
+}
+
 export function doctorCheckEnv(contract: Record<string, unknown>, host: HostEnvironment): DoctorResult {
   const issues: string[] = [];
   const compat = String(contract.crewosCompat ?? '');

@@ -1,0 +1,29 @@
+name: CD candidate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Build and verify release candidate
+        run: |
+          tar -czf crewos-candidate.tar.gz dist apps packages scripts test crews docs AGENTS.md tsconfig.json package.json package-lock.json README.md .env.local.example
+          sha256sum crewos-candidate.tar.gz > crewos-candidate.sha256
+          sha256sum -c crewos-candidate.sha256
+          tar -tzf crewos-candidate.tar.gz | grep -Fx 'crews/mvp-fullstack-crew/workflow.yaml'
+          tar -tzf crewos-candidate.tar.gz | grep -Fx 'apps/server/src/engine/workflow.ts'
+          if tar -tzf crewos-candidate.tar.gz | grep -E '(^|/)(\.env\.local|workspace|data|.*\.sqlite)(/|$)'; then exit 1; fi

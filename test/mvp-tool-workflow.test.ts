@@ -86,6 +86,25 @@ test('model requests select the declared role override without changing the othe
   } finally { db.close(); }
 });
 
+test('model request uses versioned node instructions without the previous registration demo prompt', async () => {
+  const fake = fakeModel();
+  const requests: string[] = [];
+  const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+    requests.push(body.messages[0]!.content);
+    return fake.fetchImpl(url, init);
+  }) as typeof fetch;
+  const { db, project, pack, runner } = await setup(fetchImpl);
+  try {
+    assert.equal((await runner.resume(project.id)).status, 'waiting_gate');
+    assert.ok(requests.some((body) => body.includes(pack.workflow.nodes[0]!.instructions!)));
+    const sent = requests.join('\n');
+    assert.ok(!sent.includes('上一轮失败是首页返回 503'));
+    assert.ok(!sent.includes('<script>alert(1)</script>'));
+    assert.ok(!sent.includes('额外字段 `amount: -1`'));
+  } finally { db.close(); }
+});
+
 test('text-only model response is a billed failure, never a completed artifact', async () => {
   const fake = (async () => new Response(JSON.stringify({ stop_reason: 'end_turn', content: [{ type: 'text', text: '我已完成' }], usage: { input_tokens: 10, output_tokens: 4, cost: .01 } }), { status: 200 })) as typeof fetch;
   const { root, db, project, runner } = await setup(fake);

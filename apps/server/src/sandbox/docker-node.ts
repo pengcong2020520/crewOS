@@ -13,14 +13,17 @@ export interface SandboxResult {
   image: string;
   timedOut: boolean;
 }
-export interface NodeSandbox { runTests(sourceDir: string): Promise<SandboxResult> }
+export interface NodeSandbox { runTests(sourceDir: string, command?: readonly string[]): Promise<SandboxResult> }
 
 export class DockerNodeSandbox implements NodeSandbox {
   constructor(readonly image = DEFAULT_NODE_IMAGE, readonly dockerBin = process.env.CREWOS_DOCKER_BIN ?? 'docker') {
     if (!/^node@sha256:[a-f0-9]{64}$/.test(image)) throw new Error('SANDBOX_IMAGE_NOT_PINNED');
   }
 
-  async runTests(sourceDir: string): Promise<SandboxResult> {
+  async runTests(sourceDir: string, command?: readonly string[]): Promise<SandboxResult> {
+    if (!command || command.length < 3 || command[0] !== 'node' || command[1] !== '--test'
+      || command.slice(2).some((arg) => !/^[a-zA-Z0-9_./-]+$/.test(arg) || arg.startsWith('-') || arg.startsWith('/') || arg.split('/').includes('..')))
+      throw new Error('SANDBOX_TEST_COMMAND_INVALID');
     const source = await realpath(sourceDir);
     const name = `crewos-test-${randomUUID()}`;
     const started = performance.now();
@@ -32,7 +35,7 @@ export class DockerNodeSandbox implements NodeSandbox {
       '--tmpfs=/tmp:rw,nosuid,nodev,size=64m',
       '--env=HOME=/tmp', '--env=CREWOS_TEST_TMP=/tmp',
       '--volume', `${source}:/work:ro`, '--workdir=/work',
-      this.image, 'node', '--test', 'tests/server.test.mjs',
+      this.image, ...command,
     ];
     try {
       const { stdout, stderr } = await runFile(this.dockerBin, args, { timeout: 20_000, maxBuffer: 1_000_000 });
@@ -44,7 +47,7 @@ export class DockerNodeSandbox implements NodeSandbox {
         try { await runFile(this.dockerBin, ['rm', '-f', name], { timeout: 10_000 }); } catch { /* already removed */ }
         const diagnosticArgs = [...args];
         diagnosticArgs[4] = `${name}-diag`;
-        diagnosticArgs.splice(-1, 0, '--test-force-exit');
+        diagnosticArgs.splice(diagnosticArgs.indexOf(this.image) + 2, 0, '--test-force-exit');
         try {
           const details = await runFile(this.dockerBin, diagnosticArgs, { timeout: 15_000, maxBuffer: 1_000_000 });
           diagnostic = `${details.stdout}\n${details.stderr}`;

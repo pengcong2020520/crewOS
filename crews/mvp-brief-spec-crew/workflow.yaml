@@ -9,6 +9,10 @@ nodes:
     skills: [scope-clarify-and-dispatch]
     outputs: [scope_brief, clarify_questions]
     validators: [non_empty_outputs, max_three_clarify_questions]
+    validatorConfig:
+      max_three_clarify_questions: {artifactId: clarify_questions}
+    instructions: >-
+      输出具体范围、边界和最多三道有选项的澄清题；不把讨论当作已批准的需求。
     next: gate_kickoff
   - id: gate_kickoff
     type: human_gate
@@ -22,6 +26,8 @@ nodes:
     dependsOnArtifacts: [scope_brief, clarify_questions]
     outputs: [system_spec]
     validators: [non_empty_outputs, contains_zod_or_json_schema, contains_mermaid_block]
+    instructions: >-
+      系统契约须包含可执行的对象约束、闭合 Mermaid 图和可验收用例；遵守负责人确认的选项。
     next: done
   - id: done
     type: done

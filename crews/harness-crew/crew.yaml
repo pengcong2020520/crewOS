@@ -1,7 +1,7 @@
 schemaVersion: 1
 id: harness-crew
 name: CrewOS 本地离线验收战队
-version: 0.1.0
+version: 0.1.1
 description: 仅供确定性 harness 演练，不代表模型或飞书已接入
 environmentContract: {}
 budget:
