@@ -14,6 +14,8 @@
 2. 隔离执行 markitdown/PyMuPDF；校验 MIME、大小、超时和缓存失效。
 3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
 
+PR11 的飞书资源下载、解析器版本化缓存、逐项目来源账本、视觉权限和取消语义按[多模态施工计划](../implementation/multimodal-intake-plan.md)实施。`media_parse_cache` 现有全局 SHA 主键仅是初始占位，不能据此宣称跨版本缓存安全或来源可追溯。
+
 ## Harness 验收
 
 相同文件第二次不重跑解析；恶意超大文件被拒；无 vision 权限角色拿不到原图；来源账本可追溯。
