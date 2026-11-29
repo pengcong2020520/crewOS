@@ -12,6 +12,7 @@ import { FeishuGateCards, loadRoleVisual } from './feishu-gate-cards.js';
 import { parseRoleChat, resolveRole, type RoleDiscussion } from '../agents/role-discussion.js';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import { ingestBusinessMessage, type InboundGroupMessage, type IngressConfig } from './feishu-ingress.js';
+import { publicFailureSummary } from './public-error.js';
 
 export function fromLarkMessage(message: NormalizedMessage, domain: 'feishu' | 'lark'): InboundGroupMessage | undefined {
   const raw = message.raw;
@@ -82,9 +83,7 @@ export async function runtimeForInbound(options: BusinessChannelOptions, inbound
 }
 
 export function projectFailureSummary(error: string | null): string {
-  if (!error) return '未知原因';
-  const compact = error.replace(/^Error:\s*/, '').replace(/\s+/g, ' ').trim();
-  return compact.length > 240 ? `${compact.slice(0, 240)}…` : compact;
+  return publicFailureSummary(error);
 }
 
 export async function workflowProgressText(projectLabel: string, kind: string,
@@ -260,7 +259,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         catch (reportError) { console.error('CrewOS incident report failed:', reportError); }
       }
       const text = project?.status === 'failed' ? await projectStatusText(projectId)
-        : `${project ? options.db.projectLabel(project) : '当前项目'}：工作流未能继续：${error instanceof Error ? error.message : String(error)}`;
+        : `${project ? options.db.projectLabel(project) : '当前项目'}：工作流未能继续：${publicFailureSummary(error)}。请稍后重试或联系管理员。`;
       try { await channel.send(chatId, { text }, reply); }
       catch (sendError) { console.error('CrewOS failure reply failed:', sendError); }
     }).finally(() => { if (active.get(projectId) === task) active.delete(projectId); });

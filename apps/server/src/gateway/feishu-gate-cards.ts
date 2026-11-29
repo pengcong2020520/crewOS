@@ -42,6 +42,9 @@ export function renderGateCard(input: { project: ProjectRow; summary: string; vi
   const { project, summary, visual, questions, token } = input;
   const summaryBody = summary.startsWith(input.projectLabel)
     ? summary.slice(input.projectLabel.length).replace(/^[:：]\s*/, '') : summary;
+  const bodyWithoutFallback = summaryBody.split(/\n(?:澄清题：|确认：|等待负责人验收：)/)[0]!.trim();
+  const excerpt = bodyWithoutFallback.length > 260
+    ? `${bodyWithoutFallback.slice(0, 259).trimEnd()}…` : bodyWithoutFallback;
   if (questions.length > 3 || questions.some((q) => !q.options.some((option) => option.key === q.default_option))) {
     throw new Error('GATE_CARD_QUESTIONS_INVALID');
   }
@@ -65,7 +68,7 @@ export function renderGateCard(input: { project: ProjectRow; summary: string; vi
     header: { title: { tag: 'plain_text', content: `${rolePrefix(visual)} · 待确认` }, template: visual.color,
       ...(input.avatarImageKey ? { icon: { tag: 'custom_icon', img_key: input.avatarImageKey } } : {}) },
     body: { elements: [
-      { tag: 'markdown', content: `${safeMarkdown(input.projectLabel)}\n\n${safeMarkdown(summaryBody.slice(0, 1200))}` },
+      { tag: 'markdown', content: `${safeMarkdown(input.projectLabel)}\n\n${safeMarkdown(excerpt)}` },
       approval,
       button('打回修改', 'reject'),
     ] },

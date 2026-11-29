@@ -1,6 +1,7 @@
 import type { CrewDb, ProjectRow } from '../store/db.js';
 import type { Lanes } from '../engine/lanes.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
+import { publicFailureSummary } from './public-error.js';
 
 export interface SlashInput { text: string; chatId: string; rootId?: string; actorId: string; currentProject?: ProjectRow; roles?: string[];
   releaseGateIds?: ReadonlySet<string>;
@@ -64,7 +65,7 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
         ...(cmd === 'approve' ? { resumeProjectId: updated.id } : {}) };
     } catch (error) {
       const code = error instanceof Error ? error.message : String(error);
-      return { handled: true, text: code === 'GATE_FORBIDDEN' ? '只有项目负责人可以确认关口。' : code === 'GATE_NOT_WAITING' ? '项目当前不在待确认关口。' : code.startsWith('GATE_ANSWERS_REQUIRED:') ? `请明确选择每道澄清题，例如 /approve ${code.split(':')[1]}。` : code === 'GATE_ANSWER_FORMAT' ? '答案格式应为 /approve 问题ID=选项键。' : `关口操作失败：${code}` };
+      return { handled: true, text: code === 'GATE_FORBIDDEN' ? '只有项目负责人可以确认关口。' : code === 'GATE_NOT_WAITING' ? '项目当前不在待确认关口。' : code.startsWith('GATE_ANSWERS_REQUIRED:') ? `请明确选择每道澄清题，例如 /approve ${code.split(':')[1]}。` : code === 'GATE_ANSWER_FORMAT' ? '答案格式应为 /approve 问题ID=选项键。' : `关口操作失败：${publicFailureSummary(code)}。请联系管理员排查。` };
     }
   }
   if (cmd === 'retry') {
@@ -75,7 +76,7 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
       const updated = input.runner.retryFailed(target.id, input.actorId);
       return { handled: true, text: `${db.projectLabel(updated)}：从失败节点 ${updated.current_node_id} 重试，费用记录保留。`, resumeProjectId: updated.id };
     } catch (error) {
-      return { handled: true, text: `重试未执行：${error instanceof Error ? error.message : String(error)}` };
+      return { handled: true, text: `重试未执行：${publicFailureSummary(error)}。请联系管理员排查。` };
     }
   }
   if (cmd === 'role') {

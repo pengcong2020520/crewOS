@@ -85,6 +85,13 @@ test('Card JSON 2.0 uses pinned role identity, one form submission and recommend
     assert.ok(form);
     assert.equal((form.elements.find((item) => item.tag === 'select_static') as { initial_index: number }).initial_index, 1);
     assert.equal((form.elements.find((item) => item.tag === 'button') as { form_action_type: string }).form_action_type, 'submit');
+    const compact = renderGateCard({ project, projectLabel: db.projectLabel(project),
+      summary: `${db.projectLabel(project)}：范围书待确认。\n${'具体范围。'.repeat(100)}\n澄清题：Q1?\n确认：/approve ${db.projectCode(project.id)} Q1=A`,
+      visual, token: 'token', questions: [{ id: 'Q1', question: '选择口径',
+        options: [{ key: 'A', label: '推荐' }, { key: 'B', label: '另一种' }], default_option: 'A' }] }) as
+      { body: { elements: Array<{ content?: string }> } };
+    assert.ok(compact.body.elements[0]!.content!.length < 320);
+    assert.doesNotMatch(compact.body.elements[0]!.content!, /\/approve|澄清题：/);
     assert.throws(() => renderGateCard({ project, projectLabel: db.projectLabel(project), summary: '', visual, token: 'x', questions: Array(4).fill({ id: 'x', question: 'x', options: [{ key: 'A', label: 'A' }], default_option: 'A' }) }), /GATE_CARD_QUESTIONS_INVALID/);
   } finally { db.close(); }
 });

@@ -19,12 +19,12 @@ function reply(calls: ToolCall[], cost = .001): Response {
     usage: { input_tokens: 10, output_tokens: 20, cost } }), { status: 200 });
 }
 
-async function fixture(fetchImpl: typeof fetch, options: { withTest?: boolean; sandbox?: NodeSandbox } = {}) {
+async function fixture(fetchImpl: typeof fetch, options: { withTest?: boolean; sandbox?: NodeSandbox; nodeId?: string } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-agent-loop-'));
   await mkdir(path.join(root, 'crews'));
   await cp(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'), path.join(root, 'crews/mvp-brief-spec-crew'), { recursive: true });
   const pack = await loadCrewPack(path.join(root, 'crews/mvp-brief-spec-crew'));
-  const node = pack.workflow.nodes.find((item) => item.id === 'clarify_scope')!;
+  const node = pack.workflow.nodes.find((item) => item.id === (options.nodeId ?? 'clarify_scope'))!;
   if (options.withTest) {
     node.validators = [...(node.validators ?? []), 'sandbox_unit_tests_exit_zero'];
     node.validatorConfig = { ...node.validatorConfig, sandbox_unit_tests_exit_zero: {
@@ -37,6 +37,12 @@ async function fixture(fetchImpl: typeof fetch, options: { withTest?: boolean; s
     packVersion: pack.manifest.version, packHash: await hashPack(pack.dir), entryNodeId: node.id,
     budgetLimitUsd: 2, stepLimitUsd: .5 });
   const workspace = await prepareRoleWorkspace(root, pack.manifest.id, project.id, node.role!);
+  for (const id of node.dependsOnArtifacts ?? []) {
+    const artifact = pack.manifest.artifacts.find((item) => item.id === id)!;
+    const file = path.join(workspace.artifactsDir, artifact.path);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, id === 'clarify_questions' ? '[]' : '负责人已确认的范围说明');
+  }
   const executor = new ModelToolExecutor(db, { baseUrl: 'https://model.test', apiKey: 'test-only', model: 'test-model',
     fetchImpl, sandbox: options.sandbox });
   const controller = new AbortController();
@@ -122,6 +128,34 @@ test('fresh role workspace reads the pinned role Wiki without copying it into sc
     const pinnedWiki = await readFile(path.join(state.pack.dir, 'roles/coordinator/wiki/WIKI.md'), 'utf8');
     assert.equal(read.content, pinnedWiki);
     await assert.rejects(access(path.join(state.workspace.scratchDir, 'wiki/WIKI.md')));
+  } finally { state.db.close(); }
+});
+
+test('draft schema failure feeds back to the model for an in-loop edit before publication', async () => {
+  const draft = '# 架构契约\n```ts\ninterface Input { title: string }\n```\n```mermaid\nflowchart TD\nA --> B\n```';
+  const steps = [
+    [use('a', 'load_skill', { skill: 'executable-prd-and-contract' }),
+      use('b', 'write_file', { scope: 'output', artifact_id: 'system_spec', content: draft })],
+    [],
+    [use('c', 'edit_file', { scope: 'output', artifact_id: 'system_spec', before: 'interface Input',
+      after: 'const InputSchema = z.object({ title: z.string() });\ninterface Input' })],
+    [],
+  ];
+  const requests: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+  let index = 0;
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return reply(steps[index++]!);
+  }) as typeof fetch;
+  const state = await fixture(fetchImpl, { nodeId: 'design_contract' });
+  try {
+    const result = await state.execute();
+    assert.match(result.artifacts.system_spec!, /z\.object/);
+    assert.match(result.artifacts.system_spec!, /```mermaid/);
+    assert.equal(requests.length, 4);
+    assert.match(String(requests[2]!.messages.at(-1)!.content), /SCHEMA_REQUIRED: system_spec/);
+    assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_draft_rejected'").get(state.project.id)!.n, 1);
+    await assert.rejects(access(path.join(state.workspace.artifactsDir, 'specs/system-contract.md')));
   } finally { state.db.close(); }
 });
 
