@@ -33,6 +33,7 @@ test('role tool files stay in this role scratch or declared input/output stages'
     assert.equal(written.bytes, Buffer.byteLength('v1 contract'));
     await tools.editOutput('system_spec', 'v1', 'v2');
     assert.equal(tools.submittedOutputs().system_spec, 'v2 contract');
+    assert.equal(await tools.readOutput('system_spec'), 'v2 contract');
     assert.equal(await readFile(path.join(tools.stageDir, 'specs/system-contract.md'), 'utf8'), 'v2 contract');
     await assert.rejects(readFile(path.join(artifactsDir, 'specs/system-contract.md'), 'utf8'), /ENOENT/);
     await assert.rejects(tools.writeOutput('scope_brief', 'forbidden'), /TOOL_OUTPUT_NOT_DECLARED/);

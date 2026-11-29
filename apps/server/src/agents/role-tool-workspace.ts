@@ -61,6 +61,12 @@ export class RoleToolWorkspace {
     return content;
   }
 
+  async readOutput(id: string): Promise<string> {
+    const content = await readFile(await this.outputPath(id), 'utf8');
+    if (Buffer.byteLength(content, 'utf8') > maxFileBytes) throw new Error('TOOL_READ_TOO_LARGE');
+    return content;
+  }
+
   async writeScratch(rel: string, value: unknown): Promise<{ sha256: string; bytes: number }> {
     const content = checkedText(value);
     const file = await this.scratchPath(rel);
