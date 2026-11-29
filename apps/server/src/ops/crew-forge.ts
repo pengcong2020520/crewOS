@@ -79,7 +79,7 @@ function changeDiff(relativePath: string, before: string, after: string): string
   const removed = oldLines.slice(prefix, oldLines.length - suffix).map((line) => `-${line}`);
   const added = newLines.slice(prefix, newLines.length - suffix).map((line) => `+${line}`);
   return [`--- a/${relativePath}`, `+++ b/${relativePath}`, `@@ -${prefix + 1} +${prefix + 1} @@`, ...removed, ...added]
-    .join('\n').slice(0, 12_000);
+    .join('\n');
 }
 async function assertPackRoot(packDir: string): Promise<void> {
   const absolute = path.resolve(packDir);
@@ -662,9 +662,17 @@ export class CrewForge {
     });
   }
 
-  async recordTrial(id: string, actor: ForgeActor, reportPath: string): Promise<ForgeSession> {
+  async recordTrialReportName(id: string, actor: ForgeActor, reportName: string,
+    idempotencyKey: string): Promise<ForgeSession> {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}\.json$/.test(reportName) || reportName.includes('..') ||
+      !idempotencyKey) throw new Error('FORGE_REPORT_NAME_INVALID');
+    return this.recordTrial(id, actor, path.join(this.repoRoot, 'data', 'forge-reports', reportName), idempotencyKey);
+  }
+
+  async recordTrial(id: string, actor: ForgeActor, reportPath: string,
+    idempotencyKey?: string): Promise<ForgeSession> {
     const row = this.get(id, actor);
-    if (row.stage !== 'trial' || !row.pack_hash) throw new Error('FORGE_STAGE_CONFLICT');
+    if (!row.pack_hash) throw new Error('FORGE_STAGE_CONFLICT');
     if (!this.adapters.verifyEval) throw new Error('FORGE_EVAL_ADAPTER_UNAVAILABLE');
     const result = await this.adapters.verifyEval(reportPath);
     if (result.source !== 'crewpack-eval' || result.evaluationScope !== evaluationScope ||
@@ -675,10 +683,63 @@ export class CrewForge {
       !equalHash(await releaseContentHash(path.join(this.repoRoot, 'crews', row.pack_id)), row.pack_hash)) {
       throw new Error('FORGE_EVAL_GATE_FAILED');
     }
-    const updated = this.db.raw.prepare("UPDATE crewforge_sessions SET stage='review',eval_json=?,updated_at=? WHERE id=? AND stage='trial' AND pack_hash=?")
-      .run(JSON.stringify(result), this.now().toISOString(), id, row.pack_hash);
-    if (!updated.changes) throw new Error('FORGE_STAGE_CONFLICT');
-    return this.get(id, actor);
+    return this.db.transaction(() => {
+      if (idempotencyKey) {
+        const prior = this.db.raw.prepare('SELECT actor_union_id,chat_id,action_kind,result_json FROM admin_action_receipts WHERE idempotency_key=?')
+          .get(idempotencyKey) as { actor_union_id: string; chat_id: string; action_kind: string; result_json: string } | undefined;
+        if (prior) {
+          const receipt = JSON.parse(prior.result_json) as { sessionId: string; reportSha256: string; packHash: string };
+          if (prior.actor_union_id !== actor.unionId || prior.chat_id !== actor.chatId ||
+            prior.action_kind !== 'forge_trial_report' || receipt.sessionId !== row.id ||
+            !equalHash(receipt.reportSha256, result.reportSha256) || !equalHash(receipt.packHash, result.packHash)) {
+            throw new Error('FORGE_REPLAY_CONFLICT');
+          }
+          return this.get(row.id, actor);
+        }
+      }
+      const updated = this.db.raw.prepare("UPDATE crewforge_sessions SET stage='review',eval_json=?,updated_at=? WHERE id=? AND stage='trial' AND pack_hash=?")
+        .run(JSON.stringify(result), this.now().toISOString(), row.id, row.pack_hash);
+      if (!updated.changes) throw new Error('FORGE_STAGE_CONFLICT');
+      if (idempotencyKey) this.db.raw.prepare(`INSERT INTO admin_action_receipts
+        (idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at) VALUES(?,?,?,?,?,?)`)
+        .run(idempotencyKey, actor.unionId, actor.chatId, 'forge_trial_report',
+          JSON.stringify({ sessionId: row.id, reportSha256: result.reportSha256, packHash: result.packHash }),
+          this.now().toISOString());
+      return this.get(row.id, actor);
+    });
+  }
+
+  returnToScaffold(id: string, actor: ForgeActor, reason: string,
+    idempotencyKey: string): ForgeSession {
+    const row = this.get(id, actor);
+    const note = reason.trim();
+    if (!idempotencyKey || note.length < 8 || note.length > 1000 || /[\x00-\x08\x0b\x0e-\x1f]/.test(note)) {
+      throw new Error('FORGE_REWORK_INVALID');
+    }
+    return this.db.transaction(() => {
+      const prior = this.db.raw.prepare('SELECT actor_union_id,chat_id,action_kind,result_json FROM admin_action_receipts WHERE idempotency_key=?')
+        .get(idempotencyKey) as { actor_union_id: string; chat_id: string; action_kind: string; result_json: string } | undefined;
+      if (prior) {
+        const receipt = JSON.parse(prior.result_json) as { sessionId: string; reasonSha256: string };
+        if (prior.actor_union_id !== actor.unionId || prior.chat_id !== actor.chatId ||
+          prior.action_kind !== 'forge_rework' || receipt.sessionId !== row.id ||
+          receipt.reasonSha256 !== hash(note)) throw new Error('FORGE_REPLAY_CONFLICT');
+        return this.get(row.id, actor);
+      }
+      if (row.stage !== 'trial' && row.stage !== 'review') throw new Error('FORGE_STAGE_CONFLICT');
+      const priorEval = row.eval_json ? JSON.parse(row.eval_json) as VerifiedEval : null;
+      const updated = this.db.raw.prepare(`UPDATE crewforge_sessions SET stage='scaffold',pack_hash=NULL,eval_json=NULL,
+        approval_token_sha=NULL,approval_card_id=NULL,updated_at=? WHERE id=? AND stage=?`)
+        .run(this.now().toISOString(), row.id, row.stage);
+      if (!updated.changes) throw new Error('FORGE_STAGE_CONFLICT');
+      this.db.raw.prepare(`INSERT INTO admin_action_receipts
+        (idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at) VALUES(?,?,?,?,?,?)`)
+        .run(idempotencyKey, actor.unionId, actor.chatId, 'forge_rework',
+          JSON.stringify({ sessionId: row.id, reasonSha256: hash(note), reason: note,
+            fromStage: row.stage, priorPackHash: row.pack_hash, priorReportSha256: priorEval?.reportSha256 ?? null }),
+          this.now().toISOString());
+      return this.get(row.id, actor);
+    });
   }
 
   async armReview(id: string, actor: ForgeActor, cardId: string): Promise<{ token: string; session: ForgeSession }> {

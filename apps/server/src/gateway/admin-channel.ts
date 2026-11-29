@@ -4,6 +4,7 @@ import { createLarkChannel, Domain, type CardActionEvent, type LarkChannel, type
 import type { CrewDb } from '../store/db.js';
 import { authorizeAdminCard, authorizeAdminMessage, type AdminPolicy } from './admin-policy.js';
 import { CrewForge, forgeLabel, type ForgeActor, type ForgeGoalProposal, type ForgeReviewEvidence, type ForgeSession } from '../ops/crew-forge.js';
+import { HotfixApproval, type HotfixProposal, type HotfixReview } from '../ops/hotfix-approval.js';
 
 const proposalTemplate: ForgeGoalProposal = {
   roles: [
@@ -32,7 +33,7 @@ interface AlertRow { fingerprint: string; severity: string; pack_id: string | nu
   heal_status: string; proposed_patch_json: string | null }
 export interface AdminChannelOptions {
   appId: string; appSecret: string; domain: 'feishu' | 'lark'; db: CrewDb; forge: CrewForge;
-  policy: AdminPolicy; notifyChatId: string; channelFactory?: typeof createLarkChannel;
+  policy: AdminPolicy; notifyChatId: string; hotfix?: HotfixApproval; channelFactory?: typeof createLarkChannel;
 }
 export interface AdminChannelConnection { stopAccepting(): void; closeTransport(): Promise<void> }
 
@@ -64,9 +65,9 @@ export function renderForgeStartCard(label: string, packId: string, goal: string
 export function renderForgeStageCard(session: ForgeSession): object {
   const stage = {
     deconstruct: ['第 1 步：拆解', `用 /forge template ${forgeLabel(session)} 获取示例，编辑后以 /forge propose ${forgeLabel(session)} <JSON> 提交角色、Skill、Workflow、Wiki 与环境契约。`],
-    scaffold: ['第 2 步：搭建', `用 /forge init ${forgeLabel(session)} 创建或确认草稿；/forge files、/forge show 查看文件与旧哈希；/forge put ${forgeLabel(session)} <路径> <旧SHA|new> 后换行输入完整内容，或用 /forge delete 删除；/forge ready 运行静态门禁。`],
-    trial: ['第 3 步：试跑', '运行真实模型的包感知评测，至少五题全绿并绑定当前包哈希。'],
-    review: ['第 4 步：定型', '核对资产差异、环境契约、评测和费用证据后再确认发布。'],
+    scaffold: ['第 2 步：搭建', `用 /forge init ${forgeLabel(session)} 创建草稿；/forge files、/forge show 查看文件；/forge put、/forge delete 逐项审计修改；/forge ready 运行静态门禁。`],
+    trial: ['第 3 步：试跑', `维护者在隔离环境运行真实模型评测，再用 /forge trial ${forgeLabel(session)} <报告文件名.json> 导入签名报告；失败后可 /forge rework ${forgeLabel(session)} <原因>。`],
+    review: ['第 4 步：定型', `用 /forge changes、/forge diff 核对全部资产差异、环境契约与评测，再用 /forge review ${forgeLabel(session)} 创建审批卡。`],
     publishing: ['发布中', '正在按会话固定路径核验并签发正式包。'],
     published: ['已定型', '正式包已写入，发布审计已提交。'],
     publish_failed: ['发布失败', '检查失败证据并恢复，不能重复签发不同内容。'],
@@ -77,15 +78,16 @@ export function renderForgeStageCard(session: ForgeSession): object {
       { tag: 'markdown', content: `${forgeLabel(session)}｜${session.pack_id}` },
       { tag: 'markdown', content: stage[1] },
       { tag: 'markdown', content: session.stage === 'deconstruct' || session.stage === 'scaffold'
-        ? '当前使用管理员消息命令；真实模型试跑与审批发布仍需后续接线。'
-        : session.stage === 'trial' ? '管理员入口尚无评测触发命令；需先取得签名的真实模型报告。'
-          : session.stage === 'review' ? '线上审批回调尚未启用；请先核对本地评测与资产证据。'
+        ? '本体修改限于当前草稿，并逐项记录预像与审计。'
+        : session.stage === 'trial' ? '群消息不接收分数或密钥；只有本机签名报告能解锁审批。'
+          : session.stage === 'review' ? '批准按钮仅在签名报告、当前包哈希与审批卡绑定后出现。'
             : '详情以本机会话审计为准。' },
     ] },
   };
 }
 
-export function renderForgeReviewCard(evidence: ForgeReviewEvidence): object {
+export function renderForgeReviewCard(evidence: ForgeReviewEvidence,
+  approval?: { sessionId: string; token: string }): object {
   const safe = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;').replaceAll('`', '\\`');
   const cost = evidence.evaluation.costUsd === null ? '未由评测报告提供' : `$${evidence.evaluation.costUsd.toFixed(4)}`;
@@ -98,7 +100,44 @@ export function renderForgeReviewCard(evidence: ForgeReviewEvidence): object {
       { tag: 'markdown', content: `评测：${evidence.evaluation.passed}/${evidence.evaluation.total}，provider：${safe(evidence.evaluation.providerId)}，费用：${cost}\n报告哈希：${evidence.evaluation.reportSha256}` },
       { tag: 'markdown', content: `环境契约：${safe(JSON.stringify(evidence.environmentContract).slice(0, 3000))}` },
       { tag: 'markdown', content: `初始文件 ${evidence.initialFiles.length} 项；后续修改 ${evidence.changes.length} 次。\n${edits.join('\n\n').slice(0, 9000) || '此会话无逐文件修改记录。'}` },
-      { tag: 'markdown', content: '当前为离线核对材料；在线审批按钮尚未启用。' },
+      ...(approval ? [
+        { tag: 'markdown', content: `确认前可用 /forge changes ${evidence.label} 与 /forge diff ${evidence.label} <序号> 核对全部差异。确认后重新核验签名报告与包哈希，再生成正式团队包；已有项目不会自动切换。` },
+        { tag: 'button', name: 'forge_publish', text: { tag: 'plain_text', content: '批准生成正式包' },
+          type: 'primary', behaviors: [{ type: 'callback', value: { action: 'forge_publish',
+            sessionId: approval.sessionId, token: approval.token } }] },
+      ] : [{ tag: 'markdown', content: `使用 /forge changes ${evidence.label} 与 /forge diff ${evidence.label} <序号> 分页核对全部差异，再用 /forge review ${evidence.label} 生成一次性审批卡。` }]),
+    ] },
+  };
+}
+
+export function renderHotfixReviewCard(review: HotfixReview,
+  approval?: { token: string }): object {
+  const p = review.proposal;
+  const safe = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;').replaceAll('`', '\\`');
+  return { schema: '2.0', config: { update_multi: true },
+    header: { title: { tag: 'plain_text', content: '🛠️ CrewOS · 热修提案审批' }, template: 'orange' },
+    body: { elements: [
+      { tag: 'markdown', content: `故障：${safe(p.fingerprint)}｜团队：${safe(p.packId)}\n原包：${p.packHash.slice(0, 16)}…\n影响失败项目：${p.blockedProjectIds.length} 个` },
+      { tag: 'markdown', content: `诊断摘要：${safe(p.diagnosis.slice(0, 1500))}\n新增回归题：${safe(p.regressionCaseDescription.slice(0, 500))}` },
+      { tag: 'markdown', content: p.changes.map((change) =>
+        `${safe(change.relativePath)}：${change.beforeSha256.slice(0, 12)} → ${change.afterSha256.slice(0, 12)}\n${safe(change.replacement.slice(0, 600))}`)
+        .join('\n\n').slice(0, 8500) },
+      { tag: 'markdown', content: '批准只进入待评测与待发布状态；当前版本不会应用补丁、切换团队包或续跑项目。' },
+      ...(approval ? [{ tag: 'button', name: 'hotfix_approve_pending',
+        text: { tag: 'plain_text', content: '批准进入评测发布队列' }, type: 'primary',
+        behaviors: [{ type: 'callback', value: { action: 'hotfix_approve_pending',
+          fingerprint: p.fingerprint, windowStartAt: p.windowStartAt, token: approval.token } }] }] : []),
+    ] },
+  };
+}
+
+function renderHotfixPendingCard(proposal: HotfixProposal): object {
+  return { schema: '2.0', config: { update_multi: true },
+    header: { title: { tag: 'plain_text', content: '🛠️ CrewOS · 热修待评测发布' }, template: 'blue' },
+    body: { elements: [
+      { tag: 'markdown', content: `故障 ${proposal.fingerprint}｜团队 ${proposal.packId}` },
+      { tag: 'markdown', content: '审批已记录；补丁尚未应用，旧团队包和失败项目保持原状态。' },
     ] },
   };
 }
@@ -362,7 +401,69 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
         await sendInSession(updated, { card: renderForgeStageCard(updated) });
         return;
       }
-      await channel.send(identity.chatId, { text: '管家命令：\n/forge new <pack-id> <目标>\n/forge status|template|init|files|ready <会话号>\n/forge propose <会话号> 后换行输入 JSON\n/forge show <会话号> <路径>\n/forge put <会话号> <路径> <旧SHA|new> 后换行输入完整文件\n/forge delete <会话号> <路径> <旧SHA>\n真实模型评测与审批发布尚未接线。' },
+      const trial = text.match(/^\/forge\s+trial\s+(F-\d{4,}|[a-f0-9-]{36})\s+([a-zA-Z0-9._-]+\.json)$/i);
+      if (trial) {
+        const session = activeSession = options.forge.get(trial[1]!, actor);
+        const updated = await options.forge.recordTrialReportName(session.id, actor, trial[2]!,
+          `${options.appId}:message:${identity.messageId}`);
+        await sendInSession(updated, { card: renderForgeReviewCard(await options.forge.reviewEvidence(updated.id, actor)) });
+        return;
+      }
+      const changes = text.match(/^\/forge\s+changes\s+(F-\d{4,}|[a-f0-9-]{36})(?:\s+(\d{1,3}))?$/i);
+      if (changes) {
+        const session = activeSession = options.forge.get(changes[1]!, actor);
+        const evidence = await options.forge.reviewEvidence(session.id, actor);
+        const page = Number(changes[2] ?? '1');
+        const pages = Math.max(1, Math.ceil(evidence.changes.length / 10));
+        if (page < 1 || page > pages) throw new Error('FORGE_CHANGE_PAGE_INVALID');
+        const items = evidence.changes.slice((page - 1) * 10, page * 10);
+        await sendInSession(session, { text: `变更 ${page}/${pages}（共 ${evidence.changes.length} 项，包哈希 ${evidence.packHash}）：\n${items.map((item, offset) =>
+          `${(page - 1) * 10 + offset + 1}. ${item.relativePath}  ${item.beforeSha256 ?? 'new'} → ${item.afterSha256 ?? 'deleted'}`)
+          .join('\n') || '此会话没有逐文件改动。'}\n用 /forge diff ${forgeLabel(session)} <序号> [页码] 读取完整差异。` });
+        return;
+      }
+      const diff = text.match(/^\/forge\s+diff\s+(F-\d{4,}|[a-f0-9-]{36})\s+(\d{1,4})(?:\s+(\d{1,3}))?$/i);
+      if (diff) {
+        const session = activeSession = options.forge.get(diff[1]!, actor);
+        const evidence = await options.forge.reviewEvidence(session.id, actor);
+        const index = Number(diff[2]);
+        const item = evidence.changes[index - 1];
+        if (!item) throw new Error('FORGE_CHANGE_INDEX_INVALID');
+        const page = Number(diff[3] ?? '1');
+        const pages = Math.max(1, Math.ceil(item.diff.length / 2500));
+        if (page < 1 || page > pages) throw new Error('FORGE_DIFF_PAGE_INVALID');
+        await sendInSession(session, { text: `差异 ${index}/${evidence.changes.length} · ${item.relativePath} · ${page}/${pages}\n包哈希：${item.previousPackHash} → ${item.nextPackHash}\n${item.diff.slice((page - 1) * 2500, page * 2500)}` });
+        return;
+      }
+      const rework = text.match(/^\/forge\s+rework\s+(F-\d{4,}|[a-f0-9-]{36})\s+([\s\S]+)$/i);
+      if (rework) {
+        const session = activeSession = options.forge.get(rework[1]!, actor);
+        const updated = options.forge.returnToScaffold(session.id, actor, rework[2]!,
+          `${options.appId}:message:${identity.messageId}`);
+        await sendInSession(updated, { card: renderForgeStageCard(updated) });
+        return;
+      }
+      const review = text.match(/^\/forge\s+review\s+(F-\d{4,}|[a-f0-9-]{36})$/i);
+      if (review) {
+        const session = activeSession = options.forge.get(review[1]!, actor);
+        const evidence = await options.forge.reviewEvidence(session.id, actor);
+        const sent = await sendInSession(session, { card: renderForgeReviewCard(evidence) });
+        const armed = await options.forge.armReview(session.id, actor, sent.messageId);
+        await channel.updateCard(sent.messageId, renderForgeReviewCard(evidence,
+          { sessionId: session.id, token: armed.token }));
+        return;
+      }
+      const incidentReview = text.match(/^\/incident\s+review\s+([a-f0-9]{16})$/i);
+      if (incidentReview) {
+        if (!options.hotfix || identity.chatId !== options.notifyChatId) throw new Error('HOTFIX_APPROVAL_NOT_READY');
+        const proposal = await options.hotfix.review(incidentReview[1]!, actor);
+        const sent = await channel.send(identity.chatId, { card: renderHotfixReviewCard(proposal) },
+          { replyTo: proposal.notifyCardId ?? identity.messageId, replyInThread: message.chatType === 'group' });
+        const token = options.hotfix.arm(proposal.proposal.fingerprint, proposal.proposal.windowStartAt, actor, sent.messageId);
+        await channel.updateCard(sent.messageId, renderHotfixReviewCard(proposal, { token }));
+        return;
+      }
+      await channel.send(identity.chatId, { text: '管家命令：\n/forge new <pack-id> <目标>\n/forge status|template|init|files|ready|review <会话号>\n/forge propose <会话号> 后换行输入 JSON\n/forge show <会话号> <路径>\n/forge put <会话号> <路径> <旧SHA|new> 后换行输入完整文件\n/forge delete <会话号> <路径> <旧SHA>\n/forge trial <会话号> <已签名报告文件名.json>\n/forge changes <会话号> [页码]\n/forge diff <会话号> <变更序号> [页码]\n/forge rework <会话号> <返工原因>\n/incident review <故障指纹>\n正式评测由维护者在隔离环境运行。' },
         { replyTo: identity.messageId, replyInThread: message.chatType === 'group' });
     } catch (error) {
       const code = error instanceof Error && /^[A-Z][A-Z0-9_]+/.test(error.message) ? error.message.match(/^[A-Z][A-Z0-9_]+/)![0] : 'ADMIN_ACTION_FAILED';
@@ -374,9 +475,48 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
     }
   });
   channel.on('cardAction', async (event: CardActionEvent) => {
+    if (stopping) return;
     // Callback union_id is not present in the SDK's normalized operator; never authorize by open_id.
-    if (stopping || !authorizeAdminCard(event, options.policy, event.chatId)) return;
-    // A-01/A-04 mutating callbacks remain disabled until signed eval and immutable pack publication are wired.
+    const identity = authorizeAdminCard(event, options.policy, event.chatId);
+    if (!identity) return;
+    const value = event.action.value as { action?: unknown; sessionId?: unknown; token?: unknown;
+      fingerprint?: unknown; windowStartAt?: unknown } | undefined;
+    if (!value || typeof value.token !== 'string') return;
+    const actor: ForgeActor = { unionId: identity.unionId, chatId: identity.chatId };
+    let committed: 'forge' | 'hotfix' | null = null;
+    try {
+      if (value.action === 'forge_publish' && typeof value.sessionId === 'string') {
+        const session = options.forge.get(value.sessionId, actor);
+        const published = await options.forge.publish(session.id, actor, event.messageId, value.token);
+        committed = 'forge';
+        await channel.updateCard(event.messageId, renderForgeStageCard(published));
+        await channel.send(identity.chatId, { text: `${forgeLabel(published)} 已生成正式包；已有项目仍锁定原团队包。` },
+          { replyTo: published.origin_root_id ?? event.messageId, replyInThread: options.policy.opsChatIds.has(identity.chatId) });
+      } else if (value.action === 'hotfix_approve_pending' && options.hotfix && identity.chatId === options.notifyChatId &&
+        typeof value.fingerprint === 'string' && typeof value.windowStartAt === 'string') {
+        const proposal = await options.hotfix.approve(value.fingerprint, value.windowStartAt,
+          actor, event.messageId, value.token);
+        committed = 'hotfix';
+        await channel.updateCard(event.messageId, renderHotfixPendingCard(proposal));
+        await channel.send(identity.chatId, { text: '热修审批已记录；补丁等待独立评测和不可变版本发布，受阻项目尚未续跑。' },
+          { replyTo: event.messageId, replyInThread: true });
+      }
+    } catch (error) {
+      if (!options.policy.opsChatIds.has(identity.chatId)) return;
+      const code = error instanceof Error && /^[A-Z][A-Z0-9_]+/.test(error.message)
+        ? error.message.match(/^[A-Z][A-Z0-9_]+/)![0] : 'ADMIN_ACTION_FAILED';
+      let state = committed === 'forge' ? '正式包已发布，但飞书回执更新失败'
+        : committed === 'hotfix' ? '热修审批已记录，但飞书回执更新失败' : `审批未完成：${code}`;
+      if (!committed && value.action === 'forge_publish' && typeof value.sessionId === 'string') {
+        try {
+          const stage = options.forge.get(value.sessionId, actor).stage;
+          if (stage === 'publishing') state = '审批已受理，正式包发布待恢复';
+          else if (stage === 'published') state = '正式包已发布，审批卡不可重复使用';
+        } catch { /* Keep the authorization error opaque. */ }
+      }
+      await channel.send(identity.chatId, { text: `${state}。` },
+        { replyTo: event.messageId, replyInThread: true });
+    }
   });
   await channel.connect();
   try { await pump.tick(); }

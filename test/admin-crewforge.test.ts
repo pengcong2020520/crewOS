@@ -271,8 +271,90 @@ test('admin ready command advances an audited and doctor-clean draft to trial wi
       assert.equal(sent.at(-1)?.replyTo, 'ready-root');
       assert.match(JSON.stringify(sent.at(-1)?.card), /第 3 步：试跑/);
       assert.equal((db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='forge_release'").get() as { n: number }).n, 0);
+      await onMessage({ messageId: 'rework-message', chatId: 'ops-chat', chatType: 'group', senderId: 'admin-open',
+        content: '/forge rework F-0001 补充失败输入的回归用例', rawContentType: 'text', resources: [], mentions: [], mentionAll: false,
+        mentionedBot: true, createTime: Date.now(), raw: { sender: { sender_id: { union_id: 'admin-union' } } },
+      } as NormalizedMessage);
+      assert.equal(forge.get(session.id, actor).stage, 'scaffold');
+      assert.equal(sent.at(-1)?.replyTo, 'ready-root');
+      assert.equal((db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='forge_rework'").get() as { n: number }).n, 1);
     } finally { connection.stopAccepting(); await connection.closeTransport(); }
   } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('admin trial report and review card bind one owner, chat, card and token before publication', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-online-review-'));
+  await cp(path.resolve('crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const reportPath = path.join(root, 'data/forge-reports/formal.json');
+  const packHash = packContentHash(await collectPackFiles(path.join(root, 'crews/mvp-fullstack-crew')));
+  const report: VerifiedEval = { source: 'crewpack-eval', packHash, reportPath,
+    reportSha256: 'a'.repeat(64), evaluationScope, total: 5, passed: 5, failures: 0,
+    errors: 0, providerId: 'synthetic-provider', costUsd: null };
+  let publishes = 0;
+  const forge = new CrewForge(db, root, { verifyEval: async (file) => {
+    assert.equal(file, reportPath); return report;
+  }, publish: async () => { publishes++; return { archivePath: path.join(root, 'data/forge-releases/formal.crew.zip'),
+    archiveSha256: 'b'.repeat(64), evalPassed: true, evaluationScope }; } }, new Set([actor.unionId]), undefined, true);
+  let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
+  let onCardAction: ((event: CardActionEvent) => Promise<void>) | undefined;
+  const sent: Array<{ replyTo?: string; text?: string; card?: object }> = [];
+  const updated: Array<{ messageId: string; card: object }> = [];
+  const channel = { on: (name: string, handler: (event: unknown) => Promise<void>) => {
+    if (name === 'message') onMessage = handler as (message: NormalizedMessage) => Promise<void>;
+    if (name === 'cardAction') onCardAction = handler as (event: CardActionEvent) => Promise<void>;
+    return () => {};
+  }, connect: async () => {}, disconnect: async () => {},
+  send: async (_chat: string, input: { text?: string; card?: object }, options: { replyTo?: string }) => {
+    sent.push({ ...options, ...input }); return { messageId: `bot-${sent.length}` };
+  }, updateCard: async (messageId: string, card: object) => { updated.push({ messageId, card }); },
+  } as unknown as LarkChannel;
+  const connection = await connectAdminChannel({ appId: 'admin-app', appSecret: 'secret', domain: 'feishu',
+    db, forge, policy: { unionIds: new Set(['admin-union']), opsChatIds: new Set(['ops-chat']) },
+    notifyChatId: 'ops-chat', channelFactory: (() => channel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+  try {
+    const goal = '用签名报告定型产品团队';
+    const session = forge.start(actor, 'mvp-fullstack-crew', goal, 'review-start', 'review-root');
+    forge.recordDeconstruction(session.id, actor, proposal(goal));
+    assert.equal((await forge.recordScaffold(session.id, actor)).stage, 'trial');
+    const deliver = async (messageId: string, content: string) => {
+      assert.ok(onMessage);
+      await onMessage({ messageId, chatId: 'ops-chat', chatType: 'group', senderId: 'admin-open', content,
+        rawContentType: 'text', resources: [], mentions: [], mentionAll: false, mentionedBot: true,
+        createTime: Date.now(), raw: { sender: { sender_id: { union_id: 'admin-union' } } },
+      } as NormalizedMessage);
+    };
+    await deliver('trial-message', '/forge trial F-0001 formal.json');
+    assert.equal(forge.get(session.id, actor).stage, 'review');
+    assert.equal(sent.at(-1)?.replyTo, 'review-root');
+    assert.match(JSON.stringify(sent.at(-1)?.card), /报告哈希/);
+    await deliver('trial-message', '/forge trial F-0001 formal.json');
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='forge_trial_report'").get() as { n: number }).n, 1);
+    await deliver('review-message', '/forge review F-0001');
+    const approvalUpdate = updated.at(-1)!;
+    assert.equal(approvalUpdate.messageId, `bot-${sent.length}`);
+    const button = (approvalUpdate.card as { body: { elements: Array<{ tag: string; behaviors?: Array<{ value: object }> }> } }).body.elements
+      .find((element) => element.tag === 'button');
+    assert.ok(button);
+    const value = button.behaviors![0]!.value;
+    const click = async (messageId: string, unionId: string, chatId = 'ops-chat') => {
+      assert.ok(onCardAction);
+      await onCardAction({ messageId, chatId, operator: { openId: 'admin-open' },
+        action: { tag: 'button', value }, raw: { operator: { union_id: unionId } },
+      } as CardActionEvent);
+    };
+    await click(approvalUpdate.messageId, 'other-union');
+    await click(approvalUpdate.messageId, actor.unionId, 'business-chat');
+    await click('forged-card', actor.unionId);
+    assert.equal(forge.get(session.id, actor).stage, 'review');
+    assert.equal(publishes, 0);
+    await click(approvalUpdate.messageId, actor.unionId);
+    assert.equal(forge.get(session.id, actor).stage, 'published');
+    assert.equal(publishes, 1);
+    assert.equal(sent.at(-1)?.replyTo, 'review-root');
+    await click(approvalUpdate.messageId, actor.unionId);
+    assert.equal(publishes, 1);
+  } finally { connection.stopAccepting(); await connection.closeTransport(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 test('CrewForge refuses a valid edit to B after an unaudited change to A', async () => {
@@ -481,10 +563,55 @@ test('offline guided CrewForge builds a new fenced pack, records each diff, and 
       reportSha256: 'd'.repeat(64), evaluationScope, total: 5, passed: 5,
       failures: 0, errors: 0, providerId: 'synthetic-provider', costUsd: null };
     assert.equal((await forge.recordTrial(session.id, actor, evalReport.reportPath)).stage, 'review');
+    const staleApproval = await forge.armReview(session.id, actor, 'stale-review-card');
+    const reopenedForRework = forge.returnToScaffold(session.id, actor, '补充失败输入的回归约束', 'rework-message');
+    assert.equal(reopenedForRework.stage, 'scaffold');
+    assert.equal(reopenedForRework.eval_json, null);
+    assert.equal(reopenedForRework.approval_token_sha, null);
+    assert.equal(forge.returnToScaffold(session.id, actor, '补充失败输入的回归约束', 'rework-message').stage, 'scaffold');
+    await assert.rejects(forge.publish(session.id, actor, 'stale-review-card', staleApproval.token), /FORGE_APPROVAL_INVALID/);
+    const wikiPath = 'roles/coordinator/wiki/WIKI.md';
+    await write(wikiPath, `${await readFile(path.join(packDir, wikiPath), 'utf8')}\n新增回归输入边界。\n${'用例细节'.repeat(4000)}\n差异末尾验收标记。\n`, 'rework-wiki');
+    assert.equal((await forge.recordScaffold(session.id, actor)).stage, 'trial');
+    await assert.rejects(forge.recordTrial(session.id, actor, evalReport.reportPath), /FORGE_EVAL_GATE_FAILED/);
+    evalReport = { ...evalReport, packHash: packContentHash(await collectPackFiles(packDir)), reportSha256: 'e'.repeat(64) };
+    assert.equal((await forge.recordTrial(session.id, actor, evalReport.reportPath)).stage, 'review');
     const evidence = await forge.reviewEvidence(session.id, actor);
     assert.equal(evidence.packId, 'guided-team');
     assert.ok(evidence.initialFiles.includes('crew.yaml'));
     assert.ok(evidence.changes.some((change) => change.relativePath === 'workflow.yaml' && change.diff.includes('+++ b/workflow.yaml')));
+    assert.match(evidence.changes.at(-1)!.diff, /差异末尾验收标记/);
+    assert.ok(evidence.changes.at(-1)!.diff.length > 12_000);
+    let reviewMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
+    const reviewReplies: string[] = [];
+    const reviewChannel = { on: (name: string, handler: (message: NormalizedMessage) => Promise<void>) => {
+      if (name === 'message') reviewMessage = handler;
+      return () => {};
+    }, connect: async () => {}, disconnect: async () => {},
+    send: async (_chat: string, input: { text?: string }) => {
+      if (input.text) reviewReplies.push(input.text);
+      return { messageId: `diff-${reviewReplies.length}` };
+    } } as unknown as LarkChannel;
+    const reviewConnection = await connectAdminChannel({ appId: 'admin-app', appSecret: 'secret', domain: 'feishu',
+      db, forge, policy: { unionIds: new Set([actor.unionId]), opsChatIds: new Set([actor.chatId]) },
+      notifyChatId: actor.chatId,
+      channelFactory: (() => reviewChannel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+    try {
+      assert.ok(reviewMessage);
+      const request = async (content: string) => reviewMessage!({ messageId: `diff-request-${reviewReplies.length}`,
+        chatId: actor.chatId, chatType: 'group', senderId: 'admin-open', content, rawContentType: 'text',
+        resources: [], mentions: [], mentionAll: false, mentionedBot: true, createTime: Date.now(),
+        raw: { sender: { sender_id: { union_id: actor.unionId } } },
+      } as NormalizedMessage);
+      await request(`/forge changes F-0001 ${Math.ceil(evidence.changes.length / 10)}`);
+      assert.match(reviewReplies.at(-1)!, /roles\/coordinator\/wiki\/WIKI.md/);
+      const changeNumber = evidence.changes.length;
+      await request(`/forge diff F-0001 ${changeNumber} 1`);
+      assert.match(reviewReplies.at(-1)!, / · 1\/\d+\n包哈希：/);
+      const pages = Math.ceil(evidence.changes.at(-1)!.diff.length / 2500);
+      await request(`/forge diff F-0001 ${changeNumber} ${pages}`);
+      assert.match(reviewReplies.at(-1)!, /差异末尾验收标记/);
+    } finally { reviewConnection.stopAccepting(); await reviewConnection.closeTransport(); }
     const card = JSON.stringify(renderForgeReviewCard(evidence));
     assert.match(card, /第 4 步：定型核对/);
     assert.match(card, /未由评测报告提供/);
@@ -675,7 +802,10 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     const session = forge.start(actor, pack.manifest.id, goal, 'message:formal');
     forge.recordDeconstruction(session.id, actor, proposal(goal));
     assert.equal((await forge.recordScaffold(session.id, actor)).pack_hash, body.packHash);
-    assert.equal((await forge.recordTrial(session.id, actor, reportPath)).stage, 'review');
+    await assert.rejects(forge.recordTrialReportName(session.id, actor, '../outside.json', 'report-bad'), /FORGE_REPORT_NAME_INVALID/);
+    assert.equal((await forge.recordTrialReportName(session.id, actor, 'formal.json', 'report-message')).stage, 'review');
+    assert.equal((await forge.recordTrialReportName(session.id, actor, 'formal.json', 'report-message')).stage, 'review');
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='forge_trial_report'").get() as { n: number }).n, 1);
     const { token } = await forge.armReview(session.id, actor, 'formal-card');
     db.raw.exec("CREATE TRIGGER forced_forge_audit BEFORE INSERT ON ontology_tuning_commits BEGIN SELECT RAISE(ABORT,'FORGE_AUDIT_FAIL'); END;");
     await assert.rejects(forge.publish(session.id, actor, 'formal-card', token), /FORGE_AUDIT_FAIL/);
@@ -824,20 +954,57 @@ test('hotfix approval checks fenced preimages, actor, card, token, and keeps pin
   await assert.rejects(hotfix.propose({ ...proposal, changes: [proposal.changes[0]!,
     { ...proposal.changes[0]!, relativePath: 'apps/server/src/feishu-dev.ts' }] }), /ONTOLOGY_FENCE_DENIED/);
   await hotfix.propose(proposal);
-  const token = hotfix.arm(report.fingerprint, row.window_start_at, actor, 'admin-card-1');
-  await assert.rejects(hotfix.approve(report.fingerprint, row.window_start_at, { unionId: 'other', chatId: actor.chatId }, 'admin-card-1', token),
+  assert.equal((await hotfix.review(report.fingerprint, actor)).proposal.regressionCaseDescription,
+    proposal.regressionCaseDescription);
+  db.raw.prepare('UPDATE incident_alerts SET notify_card_id=? WHERE fingerprint=?').run('existing-notice-card', report.fingerprint);
+  let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
+  let onCardAction: ((event: CardActionEvent) => Promise<void>) | undefined;
+  const sent: Array<{ messageId: string; card?: object }> = [];
+  const updated: Array<{ messageId: string; card: object }> = [];
+  const channel = { on: (name: string, handler: (event: unknown) => Promise<void>) => {
+    if (name === 'message') onMessage = handler as (message: NormalizedMessage) => Promise<void>;
+    if (name === 'cardAction') onCardAction = handler as (event: CardActionEvent) => Promise<void>;
+    return () => {};
+  }, connect: async () => {}, disconnect: async () => {},
+  send: async (_chat: string, input: { card?: object }) => {
+    const messageId = `admin-card-${sent.length + 1}`;
+    sent.push({ messageId, ...input }); return { messageId };
+  }, updateCard: async (messageId: string, card: object) => { updated.push({ messageId, card }); },
+  } as unknown as LarkChannel;
+  const connection = await connectAdminChannel({ appId: 'admin-app', appSecret: 'secret', domain: 'feishu',
+    db, forge: new CrewForge(db, root, {}, new Set([actor.unionId])), hotfix,
+    policy: { unionIds: new Set(['admin-union']), opsChatIds: new Set(['ops-chat']) }, notifyChatId: 'ops-chat',
+    channelFactory: (() => channel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+  assert.ok(onMessage);
+  await onMessage({ messageId: 'review-command', chatId: 'ops-chat', chatType: 'group', senderId: 'admin-open',
+    content: `/incident review ${report.fingerprint}`, rawContentType: 'text', resources: [], mentions: [],
+    mentionAll: false, mentionedBot: true, createTime: Date.now(),
+    raw: { sender: { sender_id: { union_id: 'admin-union' } } },
+  } as NormalizedMessage);
+  const cardId = sent[0]!.messageId;
+  const approvalCard = updated.find((item) => item.messageId === cardId)!.card as {
+    body: { elements: Array<{ tag: string; behaviors?: Array<{ value: { token: string } }> }> } };
+  const token = approvalCard.body.elements.find((item) => item.tag === 'button')!.behaviors![0]!.value.token;
+  await assert.rejects(hotfix.approve(report.fingerprint, row.window_start_at, { unionId: 'other', chatId: actor.chatId }, cardId, token),
     /HOTFIX_FORBIDDEN/);
   await assert.rejects(hotfix.approve(report.fingerprint, row.window_start_at, actor, 'different-card', token),
     /HOTFIX_APPROVAL_INVALID/);
-  await assert.rejects(hotfix.approve(report.fingerprint, row.window_start_at, actor, 'admin-card-1', 'wrong'),
+  await assert.rejects(hotfix.approve(report.fingerprint, row.window_start_at, actor, cardId, 'wrong'),
     /HOTFIX_APPROVAL_INVALID/);
-  await hotfix.approve(report.fingerprint, row.window_start_at, actor, 'admin-card-1', token);
-  await assert.rejects(hotfix.approve(report.fingerprint, row.window_start_at, actor, 'admin-card-1', token),
+  assert.ok(onCardAction);
+  await onCardAction({ messageId: cardId, chatId: 'ops-chat', operator: { openId: 'admin-open' },
+    action: { tag: 'button', value: { action: 'hotfix_approve_pending', fingerprint: report.fingerprint,
+      windowStartAt: row.window_start_at, token } }, raw: { operator: { union_id: actor.unionId } },
+  } as CardActionEvent);
+  await assert.rejects(hotfix.approve(report.fingerprint, row.window_start_at, actor, cardId, token),
     /HOTFIX_APPROVAL_INVALID/);
+  assert.match(JSON.stringify(updated.at(-1)?.card), /热修待评测发布/);
   assert.equal(await readFile(file, 'utf8'), before);
   assert.equal(db.getProject(project.id)?.pack_hash, packHash);
   assert.equal(db.getProject(project.id)?.status, 'failed');
   assert.equal((db.raw.prepare('SELECT heal_status FROM incident_alerts WHERE fingerprint=?').get(report.fingerprint) as { heal_status: string }).heal_status,
     'approved_pending_release');
+  connection.stopAccepting();
+  await connection.closeTransport();
   db.close();
 });

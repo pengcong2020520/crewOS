@@ -3,6 +3,7 @@ import { CrewDb } from './store/db.js';
 import { CrewForge } from './ops/crew-forge.js';
 import { createForgeReleaseAdapters } from './ops/forge-release-adapters.js';
 import { connectAdminChannel } from './gateway/admin-channel.js';
+import { HotfixApproval } from './ops/hotfix-approval.js';
 
 async function main(): Promise<void> {
   const appId = process.env.FEISHU_ADMIN_APP_ID;
@@ -14,13 +15,14 @@ async function main(): Promise<void> {
   if (appId === process.env.FEISHU_APP_ID) throw new Error('ADMIN_APP_MUST_BE_INDEPENDENT');
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
   const forge = new CrewForge(db, process.cwd(), createForgeReleaseAdapters(process.cwd()), unionIds);
+  const hotfix = new HotfixApproval(db, process.cwd(), unionIds);
   const mutations = await forge.recoverMutationIntents();
   if (mutations.failed) console.error(`CrewOS admin draft recovery pending: ${mutations.failed} mutation(s).`);
   const recovery = await forge.recoverPublishing();
   if (recovery.failed) console.error(`CrewOS admin release recovery pending: ${recovery.failed} session(s).`);
   const channel = await connectAdminChannel({ appId, appSecret,
     domain: process.env.FEISHU_DOMAIN === 'lark' ? 'lark' : 'feishu', db, forge,
-    policy: { unionIds, opsChatIds }, notifyChatId });
+    policy: { unionIds, opsChatIds }, notifyChatId, hotfix });
   console.log('CrewOS admin channel connected.');
   let closing = false;
   const close = async () => {

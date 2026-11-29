@@ -15,6 +15,7 @@ export interface HotfixProposal {
   regressionCaseDescription: string; diagnosis: string; rollbackPackHash: string;
 }
 export interface HotfixActor { unionId: string; chatId: string }
+export interface HotfixReview { proposal: HotfixProposal; notifyCardId: string | null }
 const hex64 = /^[0-9a-f]{64}$/;
 const digest = (input: string): string => createHash('sha256').update(input).digest('hex');
 function same(left: string, right: string): boolean {
@@ -34,6 +35,29 @@ export class HotfixApproval {
       .get(fingerprint, windowStartAt) as unknown as Alert | undefined;
     if (!row) throw new Error('HOTFIX_ALERT_NOT_FOUND');
     return row;
+  }
+
+  async review(fingerprint: string, actor: HotfixActor): Promise<HotfixReview> {
+    if (!this.allowedAdminUnionIds.has(actor.unionId)) throw new Error('HOTFIX_FORBIDDEN');
+    const alert = this.db.raw.prepare('SELECT * FROM incident_alerts WHERE fingerprint=?')
+      .get(fingerprint) as (Alert & { notify_card_id: string | null }) | undefined;
+    if (!alert || alert.heal_status !== 'patch_ready' || !alert.proposed_patch_json) {
+      throw new Error('HOTFIX_APPROVAL_NOT_READY');
+    }
+    const proposal = JSON.parse(alert.proposed_patch_json) as HotfixProposal;
+    await assertOntologyOnlyMutation(this.repoRoot, proposal.packId, 'crew.yaml');
+    if (proposal.fingerprint !== fingerprint || proposal.windowStartAt !== alert.window_start_at ||
+      proposal.packId !== alert.pack_id ||
+      !same(await hashPack(path.join(this.repoRoot, 'crews', proposal.packId)), proposal.packHash)) {
+      throw new Error('HOTFIX_PACK_CHANGED');
+    }
+    for (const projectId of proposal.blockedProjectIds) {
+      const project = this.db.getProject(projectId);
+      if (!project || project.status !== 'failed' || !same(project.pack_hash, proposal.packHash)) {
+        throw new Error('HOTFIX_PROJECTS_CHANGED');
+      }
+    }
+    return { proposal, notifyCardId: alert.notify_card_id };
   }
 
   async propose(input: HotfixProposal): Promise<void> {
@@ -104,6 +128,7 @@ export class HotfixApproval {
       approval.actor_union_id !== actor.unionId || approval.chat_id !== actor.chatId || approval.card_id !== cardId ||
       !same(digest(token), approval.token_sha256)) throw new Error('HOTFIX_APPROVAL_INVALID');
     const proposal = JSON.parse(alert.proposed_patch_json) as HotfixProposal;
+    await assertOntologyOnlyMutation(this.repoRoot, proposal.packId, 'crew.yaml');
     if (!same(await hashPack(path.join(this.repoRoot, 'crews', proposal.packId)), proposal.packHash)) throw new Error('HOTFIX_PACK_CHANGED');
     for (const projectId of proposal.blockedProjectIds) {
       const project = this.db.getProject(projectId);
