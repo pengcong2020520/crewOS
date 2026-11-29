@@ -12,10 +12,15 @@ import { assertSafePath, prepareRoleWorkspace, roleAllowsArtifact } from '../pac
 import { handleSlash } from '../apps/server/src/gateway/slash.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
 
-async function setup(): Promise<{ root: string; db: CrewDb; pack: Awaited<ReturnType<typeof loadCrewPack>>; projectId: string }> {
+async function setup(options: { syncDoc?: boolean } = {}): Promise<{ root: string; db: CrewDb; pack: Awaited<ReturnType<typeof loadCrewPack>>; projectId: string }> {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-test-'));
   await mkdir(path.join(root, 'crews'), { recursive: true });
   await cp(path.join(process.cwd(), 'crews/harness-crew'), path.join(root, 'crews/harness-crew'), { recursive: true });
+  if (options.syncDoc) {
+    const manifestPath = path.join(root, 'crews/harness-crew/crew.yaml');
+    const manifest = await readFile(manifestPath, 'utf8');
+    await writeFile(manifestPath, manifest.replace('    syncFeishuDoc: false', '    syncFeishuDoc: true'));
+  }
   const pack = await loadCrewPack(path.join(root, 'crews/harness-crew'));
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
   const project = db.createProject({
@@ -184,6 +189,36 @@ test('failed validator keeps the incurred cost but never publishes an invalid ar
   assert.equal(db.getProject(projectId)?.spent_usd, .12);
   await assert.rejects(access(path.join(root, `workspace/${projectId}/artifacts/brief/scope-brief.md`)));
   db.close();
+});
+
+test('direct executor cannot publish a false document-delivery claim or touch the remote sink', async () => {
+  const { root, db, pack, projectId } = await setup({ syncDoc: true });
+  let remoteCalls = 0;
+  const docSink = { sync: async () => { remoteCalls++; return { docId: 'test-doc', url: 'https://feishu.test/docx/test-doc', revision: 1 }; } };
+  const executor: RoleExecutor = { execute: async () => ({ costUsd: .01,
+    artifacts: { scope_brief: '# 范围说明\n本次未访问或修改任何外部文档系统。' } }) };
+  try {
+    await assert.rejects(new WorkflowRunner(db, root, pack, executor, new Lanes(), undefined, docSink).resume(projectId),
+      /DOC_DELIVERY_STATUS_CLAIM: scope_brief/);
+    assert.equal(db.getProject(projectId)?.status, 'failed');
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 0);
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM doc_delivery_outbox').get()!.n, 0);
+    assert.equal(remoteCalls, 0);
+    await assert.rejects(access(path.join(root, `workspace/${projectId}/artifacts/brief/scope-brief.md`)));
+  } finally { db.close(); }
+});
+
+test('document guard permits a business scope exclusion and leaves delivery to the sink', async () => {
+  const { root, db, pack, projectId } = await setup({ syncDoc: true });
+  let remoteCalls = 0;
+  const docSink = { sync: async () => { remoteCalls++; return { docId: 'test-doc', url: 'https://feishu.test/docx/test-doc', revision: 1 }; } };
+  const executor: RoleExecutor = { execute: async () => ({ costUsd: .01,
+    artifacts: { scope_brief: '# 范围说明\n首期不接入第三方平台。' } }) };
+  try {
+    assert.equal((await new WorkflowRunner(db, root, pack, executor, new Lanes(), undefined, docSink).resume(projectId)).status, 'waiting_gate');
+    assert.equal(remoteCalls, 1);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='delivered'").get()!.n, 1);
+  } finally { db.close(); }
 });
 
 test('clarification count validator rejects an absent questions artifact instead of silently passing', async () => {

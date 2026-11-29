@@ -9,6 +9,7 @@ import { CrewDb } from '../apps/server/src/store/db.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { loadCrewPack, validateCrewDefinition } from '../packages/protocol/src/crew.js';
+import { docDeliveryClaimFailure } from '../packages/protocol/src/content-validator.js';
 
 type ToolCall = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> };
 const use = (id: string, name: string, input: Record<string, unknown>): ToolCall => ({ type: 'tool_use', id, name, input });
@@ -19,10 +20,15 @@ function reply(calls: ToolCall[], cost = .001): Response {
     usage: { input_tokens: 10, output_tokens: 20, cost } }), { status: 200 });
 }
 
-async function fixture(fetchImpl: typeof fetch, options: { withTest?: boolean; sandbox?: NodeSandbox; nodeId?: string } = {}) {
+async function fixture(fetchImpl: typeof fetch, options: { withTest?: boolean; sandbox?: NodeSandbox; nodeId?: string; syncDoc?: boolean } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-agent-loop-'));
   await mkdir(path.join(root, 'crews'));
   await cp(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'), path.join(root, 'crews/mvp-brief-spec-crew'), { recursive: true });
+  if (options.syncDoc) {
+    const manifestPath = path.join(root, 'crews/mvp-brief-spec-crew/crew.yaml');
+    const manifest = await readFile(manifestPath, 'utf8');
+    await writeFile(manifestPath, manifest.replace('    syncFeishuDoc: false', '    syncFeishuDoc: true'));
+  }
   const pack = await loadCrewPack(path.join(root, 'crews/mvp-brief-spec-crew'));
   const node = pack.workflow.nodes.find((item) => item.id === (options.nodeId ?? 'clarify_scope'))!;
   if (options.withTest) {
@@ -49,6 +55,47 @@ async function fixture(fetchImpl: typeof fetch, options: { withTest?: boolean; s
   const execute = () => executor.execute({ project, node, workspace, pack, idempotencyKey: 'test', signal: controller.signal });
   return { root, db, pack, node, project, workspace, controller, execute };
 }
+
+test('synced Markdown draft repairs a delivery-status claim without rejecting business scope', async () => {
+  const falseClaim = '本次未访问或修改任何外部文档系统。';
+  const steps = [
+    [use('a', 'load_skill', { skill: 'scope-clarify-and-dispatch' }),
+      use('b', 'write_file', { scope: 'output', artifact_id: 'scope_brief', content: `# 范围说明\n${falseClaim}\n首期不接入第三方平台。` }),
+      use('c', 'submit_questions', { questions: [] })],
+    [],
+    [use('d', 'edit_file', { scope: 'output', artifact_id: 'scope_brief', before: falseClaim, after: '本说明仅界定业务范围。' })],
+    [],
+  ];
+  const requests: Array<{ system: string; messages: Array<{ content: unknown }> }> = [];
+  let index = 0;
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return reply(steps[index++]!);
+  }) as typeof fetch;
+  const state = await fixture(fetchImpl, { syncDoc: true });
+  try {
+    const result = await state.execute();
+    assert.doesNotMatch(result.artifacts.scope_brief!, /本次未访问/);
+    assert.match(result.artifacts.scope_brief!, /首期不接入第三方平台/);
+    assert.match(requests[0]!.system, /文档投递在本节点发布后由系统处理/);
+    assert.match(String(requests[0]!.messages[0]!.content), /发布后由系统投递飞书文档/);
+    assert.match(String(requests[2]!.messages.at(-1)!.content), /DOC_DELIVERY_STATUS_CLAIM/);
+    const rejected = state.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_draft_rejected'")
+      .get(state.project.id) as { payload_json: string };
+    assert.equal(JSON.parse(rejected.payload_json).code, 'DOC_DELIVERY_STATUS_CLAIM: scope_brief');
+    assert.doesNotMatch(rejected.payload_json, /本次未访问/);
+  } finally { state.db.close(); }
+});
+
+test('document claim guard distinguishes delivery assertions from external-system requirements', () => {
+  assert.equal(docDeliveryClaimFailure('scope_brief', '本说明不代表已在外部文档系统完成原位修改。'),
+    'DOC_DELIVERY_STATUS_CLAIM: scope_brief');
+  assert.equal(docDeliveryClaimFailure('scope_brief', '飞书文档已同步。'), 'DOC_DELIVERY_STATUS_CLAIM: scope_brief');
+  assert.equal(docDeliveryClaimFailure('scope_brief', '云文档尚未完成同步。'), 'DOC_DELIVERY_STATUS_CLAIM: scope_brief');
+  assert.equal(docDeliveryClaimFailure('scope_brief', '首期不接入第三方平台；后续版本需要支持导入外部文档。'), undefined);
+  assert.equal(docDeliveryClaimFailure('scope_brief', '本次已确定需要修改飞书文档的业务范围。'), undefined);
+  assert.equal(docDeliveryClaimFailure('scope_brief', '```md\n飞书文档已同步。\n```\n业务边界不变。'), undefined);
+});
 
 test('multi-tool turn reads a draft, repairs a failing test by edit, and completes only after retest', async () => {
   const steps = [
