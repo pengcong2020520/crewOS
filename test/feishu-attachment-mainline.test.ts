@@ -355,6 +355,47 @@ test('saved role answer retries an ambiguous Feishu reply without a second model
   } finally { h.db.close(); }
 });
 
+test('remote role call with no committed usage never auto-reissues after restart', async () => {
+  let remoteCalls = 0;
+  const h = await fixture(async () => pdf, undefined, 'crews/mvp-brief-spec-crew');
+  const project = h.db.createProject({ title: '未知远端结果', demand: '未知远端结果', chatId: 'oc_group', rootId: 'om_root',
+    ownerId: 'on_owner', packId: h.pack.manifest.id, packVersion: h.pack.manifest.version,
+    packHash: h.packHash, entryNodeId: h.pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+  h.db.setProjectState(project.id, 'done', 'done');
+  const discussion = new RoleDiscussion(h.db, { baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'test',
+    model: 'gpt-6-luna', repoRoot: h.root, execute: async () => {
+      remoteCalls++;
+      assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='role_chat_attempt_started'").get(project.id)!.n, 1);
+      throw new Error('SIMULATED_PROCESS_LOST_AFTER_REMOTE_ACCEPT');
+    } });
+  const input = { project, pack: h.pack, roleId: 'coordinator', question: '根据附件回答',
+    messageId: 'om_unknown_role', actorUnionId: 'on_owner', replayExistingQuestion: true };
+  try {
+    await assert.rejects(() => discussion.ask(input), /CHAT_REMOTE_OUTCOME_UNKNOWN/);
+    assert.equal(remoteCalls, 1);
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='role_chat_usage'").get(project.id)!.n, 0);
+    await assert.rejects(() => discussion.ask(input), /CHAT_REMOTE_OUTCOME_UNKNOWN/);
+    assert.equal(remoteCalls, 1);
+    const intake = new IntakeParser(h.db, { snapshotRoot: path.join(h.root, 'data/intake'), parse: async () => ({
+      kind: 'pdf', mimeType: 'application/pdf', markdown: 'PARSED_pdf',
+      blocks: [{ kind: 'page', locator: { page: 1 }, text: 'PARSED_pdf' }], warnings: [],
+    }) });
+    await intake.ingest({ projectId: project.id, messageId: input.messageId,
+      resourceKey: 'role_pdf', fileName: 'role.pdf', resourceType: 'file', bytes: pdf });
+    h.db.emitEvent(project.id, 'role_attachment_intent', { messageId: input.messageId, roleId: input.roleId,
+      question: input.question, actorUnionId: input.actorUnionId, replyTo: 'om_root', replyInThread: true },
+    `role-attachment-intent:${project.id}:${input.messageId}`);
+    const restarted = await h.connect(discussion);
+    try {
+      await restarted.drain();
+      assert.equal(remoteCalls, 1);
+      assert.ok(h.sent.some((item) => item.text.includes('模型调用结果不确定') && item.reply &&
+        (item.reply as { replyTo?: string }).replyTo === 'om_root'));
+      assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='role_attachment_delivered'").get(project.id)!.n, 1);
+    } finally { await restarted.disconnect(); }
+  } finally { h.db.close(); }
+});
+
 test('two attachment questions in one project answer in order without a chat collision', async () => {
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
@@ -388,6 +429,41 @@ test('two attachment questions in one project answer in order without a chat col
     assert.match(answers[0]!.text, /ORDERED_ANSWER_1/);
     assert.match(answers[1]!.text, /ORDERED_ANSWER_2/);
     assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='role_attachment_delivered'").get(project.id)!.n, 2);
+    assert.ok(!h.sent.some((item) => item.text.includes('已有一条角色讨论')));
+  } finally { release(); await connection.disconnect(); h.db.close(); }
+});
+
+test('attachment question waits for an earlier plain role discussion instead of closing early', async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let entered!: () => void;
+  const firstModelStarted = new Promise<void>((resolve) => { entered = resolve; });
+  let modelCalls = 0;
+  const h = await fixture(async () => pdf, undefined, 'crews/mvp-brief-spec-crew');
+  const project = h.db.createProject({ title: '等待讨论', demand: '等待讨论', chatId: 'oc_group', rootId: 'om_root',
+    ownerId: 'on_owner', packId: h.pack.manifest.id, packVersion: h.pack.manifest.version,
+    packHash: h.packHash, entryNodeId: h.pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+  h.db.setProjectState(project.id, 'done', 'done');
+  const discussion = new RoleDiscussion(h.db, { baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'test',
+    model: 'gpt-6-luna', repoRoot: h.root, execute: async () => {
+      modelCalls++;
+      if (modelCalls === 1) { entered(); await held; }
+      return { text: `MIXED_ANSWER_${modelCalls}`, inputTokens: 100, outputTokens: 20,
+        cacheReadTokens: 0, model: 'gpt-6-luna', estimatedCostUsd: .0001 };
+    } });
+  const connection = await h.connect(discussion);
+  try {
+    const plain = h.receive(message('om_plain_role', '#协调官 先回答这个问题', [],
+      { rootId: 'om_root', mentionedBot: false }));
+    await firstModelStarted;
+    await h.receive(message('om_attachment_after_plain', '#协调官 再回答附件 <file key="later"/>',
+      [{ type: 'file', fileKey: 'later', fileName: 'later.pdf' }], { rootId: 'om_root', mentionedBot: false }));
+    release();
+    await plain;
+    await connection.drain();
+    assert.equal(modelCalls, 2);
+    assert.equal(h.sent.filter((item) => item.text.includes('MIXED_ANSWER_')).length, 2);
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='role_attachment_delivered'").get(project.id)!.n, 1);
     assert.ok(!h.sent.some((item) => item.text.includes('已有一条角色讨论')));
   } finally { release(); await connection.disconnect(); h.db.close(); }
 });

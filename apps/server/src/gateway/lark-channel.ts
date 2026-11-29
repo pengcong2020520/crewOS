@@ -428,14 +428,25 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         const runtime = options.runtimes ? await options.runtimes.forProject(projectId)
           : { pack: options.ingress.pack, packHash: options.ingress.packHash, runner: options.runner };
         try {
-          text = await options.roleDiscussion.ask({ project, pack: runtime.pack, roleId: intent.roleId,
-            question: intent.question, messageId, actorUnionId: intent.actorUnionId, replayExistingQuestion: true });
+          while (true) {
+            await options.roleDiscussion.waitForIdle(projectId);
+            if (stopping || options.db.getProject(projectId)?.status === 'stopped') return;
+            try {
+              text = await options.roleDiscussion.ask({ project, pack: runtime.pack, roleId: intent.roleId,
+                question: intent.question, messageId, actorUnionId: intent.actorUnionId, replayExistingQuestion: true });
+              break;
+            } catch (error) {
+              if (error instanceof Error && error.message === 'CHAT_ALREADY_RUNNING') continue;
+              throw error;
+            }
+          }
         } catch (error) {
           const code = error instanceof Error ? error.message : String(error);
           text = code === 'CHAT_BUDGET_LIMIT' ? '讨论预算不足；用 /budget 查看已登记费用。'
             : code === 'CHAT_INTERRUPTED_AFTER_USAGE'
               ? '本次讨论已计费但回复未能保存；请重新提问，系统不会自动重复计费。'
-              : code === 'CHAT_ALREADY_RUNNING' ? '本项目已有一条角色讨论在处理中，请稍后重新提问。'
+              : code === 'CHAT_REMOTE_OUTCOME_UNKNOWN'
+                ? '本次模型调用结果不确定，系统不会自动重试以免重复计费；请重新提问。'
                 : '角色讨论未完成；请稍后重试或查看服务状态。';
         }
       }

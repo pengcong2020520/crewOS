@@ -56,6 +56,9 @@ export class RoleDiscussion {
 
   isActive(projectId: string): boolean { return this.active.has(projectId); }
   abort(projectId: string): void { this.active.get(projectId)?.controller.abort(); }
+  async waitForIdle(projectId: string): Promise<void> {
+    while (this.active.has(projectId)) await this.active.get(projectId)!.done;
+  }
   async abortAndDrain(projectId: string): Promise<void> {
     const active = this.active.get(projectId);
     if (active) { active.controller.abort(); await active.done; }
@@ -131,6 +134,8 @@ export class RoleDiscussion {
       }
       if (this.db.raw.prepare(`SELECT 1 FROM project_events WHERE project_id=? AND dedup_key=? AND kind='role_chat_usage'`)
         .get(project.id, `role-chat-usage:${messageId}`)) throw new Error('CHAT_INTERRUPTED_AFTER_USAGE');
+      if (this.db.raw.prepare(`SELECT 1 FROM project_events WHERE project_id=? AND dedup_key=? AND kind='role_chat_attempt_started'`)
+        .get(project.id, `role-chat-attempt:${messageId}`)) throw new Error('CHAT_REMOTE_OUTCOME_UNKNOWN');
     }
     const controller = new AbortController();
     let finish!: () => void;
@@ -162,9 +167,19 @@ export class RoleDiscussion {
         else joined.push({ ...turn });
         return joined;
       }, []);
-      const result = await execute(profile, turns, {
-        baseUrl: this.options.baseUrl, apiKey: this.options.apiKey, model: this.options.model, signal: controller.signal,
-      });
+      // Once this marker commits, a crash cannot prove whether the provider
+      // accepted the request. Recovery must never issue another model call.
+      if (!this.db.emitEvent(project.id, 'role_chat_attempt_started', { messageId, roleId, model: this.options.model },
+        `role-chat-attempt:${messageId}`)) throw new Error('CHAT_REMOTE_OUTCOME_UNKNOWN');
+      let result: ChatResult;
+      try {
+        result = await execute(profile, turns, {
+          baseUrl: this.options.baseUrl, apiKey: this.options.apiKey, model: this.options.model, signal: controller.signal,
+        });
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+        throw new Error('CHAT_REMOTE_OUTCOME_UNKNOWN', { cause: error });
+      }
       if (result.estimatedCostUsd === undefined || !Number.isFinite(result.estimatedCostUsd) || result.estimatedCostUsd < 0) {
         throw new Error('CHAT_COST_UNAVAILABLE');
       }
