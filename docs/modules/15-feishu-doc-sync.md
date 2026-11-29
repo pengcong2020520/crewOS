@@ -39,7 +39,8 @@
 - 同一章节的正文变化、Mermaid 代码未变时，第二次 Image 创建应使用新 token；飞书幂等响应不会指向上一版 Image 块，第一、三节块 ID 保留。
 - 在创建文档、章节写入和图片处理期间触发停止时，不发起下一次远端调用；仍保留可以恢复的本地 binding/pending，重试不重复可见块。
 - SQLite 发布事务失败时不调用本适配器；文档写入成功而 outbox 确认失败后，重启重试同一内容并确认，无重复远端写入。
+- 短暂重叠的新旧工作流进程必须按项目租约串行访问本适配器；上一版 outbox 未确认时不得产生并投递下一版，否则不同进程各自的内存锁不能保护 `section_map_json`。
 
 **完成判定**：离线测试和真实飞书回归分别留证；本页状态及[模块索引](README.md)按实际结果更新。
 
-工作流侧投递 outbox 的[离线记录](../archive/acceptance/2026-11-30-feishu-doc-delivery-outbox-offline.md)只证明持久重投和伪造适配器行为；真实 Docx 重放待测试租户验收。
+工作流侧投递 outbox 的[离线记录](../archive/acceptance/2026-11-30-feishu-doc-delivery-outbox-offline.md)只证明持久重投和伪造适配器行为；[测试租户记录](../archive/acceptance/2026-11-30-feishu-doc-delivery-outbox-live.md)记录同一文档的真实更新及本地 ACK 故障。租约修复后的真实重叠进程回归仍待执行。

@@ -189,6 +189,14 @@ CREATE TABLE IF NOT EXISTS doc_delivery_outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_doc_delivery_pending ON doc_delivery_outbox(project_id,status,created_at);
 
+-- Serializes a project's model execution, local publication, and Docx outbox
+-- replay across briefly overlapping service processes. A crashed owner expires.
+CREATE TABLE IF NOT EXISTS project_execution_leases (
+  project_id          TEXT PRIMARY KEY REFERENCES projects(id),
+  owner_token         TEXT NOT NULL,
+  expires_at_ms       INTEGER NOT NULL
+);
+
 -- 9. 多模态 SHA256 解析缓存与外部事实溯源账本
 CREATE TABLE IF NOT EXISTS media_parse_cache (
   file_sha256         TEXT PRIMARY KEY,

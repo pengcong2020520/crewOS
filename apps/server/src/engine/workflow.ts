@@ -11,6 +11,7 @@ import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { Lanes } from './lanes.js';
 import { Publication, publicationCommitKey, recoverProjectPublications } from './artifact-publication.js';
 import { deliverPendingDocs, enqueueDocDeliveries } from './doc-delivery-outbox.js';
+import { ProjectExecutionLease } from './project-execution-lease.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
@@ -51,7 +52,8 @@ export class WorkflowRunner {
     if (running) return running;
     const controller = new AbortController();
     this.controllers.set(projectId, controller);
-    const task = this.runProject(projectId, controller.signal).finally(() => {
+    const task = new ProjectExecutionLease(this.db, projectId).run(controller,
+      () => this.runProject(projectId, controller.signal)).finally(() => {
       this.inFlight.delete(projectId);
       this.controllers.delete(projectId);
     });
@@ -63,7 +65,10 @@ export class WorkflowRunner {
 
   async recoverPendingPublications(): Promise<void> {
     const projects = this.db.raw.prepare('SELECT id FROM projects').all() as Array<{ id: string }>;
-    for (const project of projects) await this.recoverProjectPublication(project.id);
+    for (const project of projects) {
+      await new ProjectExecutionLease(this.db, project.id).run(new AbortController(),
+        () => this.recoverProjectPublication(project.id));
+    }
   }
 
   private async recoverProjectPublication(projectId: string): Promise<void> {

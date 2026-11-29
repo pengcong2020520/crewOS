@@ -208,6 +208,98 @@ test('remote success and failed outbox acknowledgement replay after restart with
   } finally { db.close(); }
 });
 
+test('two database connections serialize a project across model execution and failed Docx acknowledgement', async () => {
+  const ctx = await setup();
+  ctx.pack.manifest.artifacts[0]!.syncFeishuDoc = true;
+  const secondDb = new CrewDb(path.join(ctx.root, 'data/crewos.sqlite'));
+  let releaseModel!: () => void;
+  const modelHeld = new Promise<void>((resolve) => { releaseModel = resolve; });
+  let modelStarted!: () => void;
+  const enteredModel = new Promise<void>((resolve) => { modelStarted = resolve; });
+  let executions = 0;
+  const executor: RoleExecutor = { execute: async (input) => {
+    executions++;
+    modelStarted();
+    await modelHeld;
+    return ctx.executor.execute(input);
+  } };
+  const delivered = new Set<string>();
+  let calls = 0;
+  let visibleWrites = 0;
+  const sink: DeliveryDocSink = { sync: async (_project, id, _markdown, contentHash) => {
+    calls++;
+    const key = `${id}:${contentHash}`;
+    if (!delivered.has(key)) { delivered.add(key); visibleWrites++; }
+    return { docId: 'doc', url: 'https://feishu.cn/docx/doc', revision: visibleWrites };
+  } };
+  const first = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, executor, undefined, undefined, sink);
+  const second = new WorkflowRunner(secondDb, ctx.root, ctx.pack, executor, undefined, undefined, sink);
+  ctx.db.raw.exec(`CREATE TRIGGER reject_concurrent_ack BEFORE UPDATE OF status ON doc_delivery_outbox
+    WHEN NEW.status='delivered' BEGIN SELECT RAISE(ABORT, 'forced_ack_failure'); END`);
+  try {
+    const firstRun = first.resume(ctx.project.id);
+    await enteredModel;
+    const secondRun = second.resume(ctx.project.id);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(executions, 1);
+    assert.equal(calls, 0);
+    releaseModel();
+    await assert.rejects(firstRun, /forced_ack_failure/);
+    await assert.rejects(secondRun, /forced_ack_failure/);
+    assert.equal(executions, 1);
+    assert.equal(calls, 2);
+    assert.equal(visibleWrites, 1);
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM doc_delivery_outbox').get()!.n, 1);
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 1);
+    ctx.db.raw.exec('DROP TRIGGER reject_concurrent_ack');
+    assert.equal((await first.resume(ctx.project.id)).status, 'waiting_gate');
+    assert.equal(calls, 3);
+    assert.equal(visibleWrites, 1);
+    assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='delivered'").get()!.n, 1);
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM project_execution_leases').get()!.n, 0);
+  } finally { releaseModel(); secondDb.close(); ctx.db.close(); }
+});
+
+test('expired project execution lease is reclaimed after a crashed owner', async () => {
+  const ctx = await setup();
+  ctx.db.raw.prepare('INSERT INTO project_execution_leases (project_id,owner_token,expires_at_ms) VALUES (?,?,?)')
+    .run(ctx.project.id, 'crashed-owner', Date.now() - 1);
+  try {
+    assert.equal((await new WorkflowRunner(ctx.db, ctx.root, ctx.pack, ctx.executor).resume(ctx.project.id)).status, 'waiting_gate');
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM project_execution_leases').get()!.n, 0);
+  } finally { ctx.db.close(); }
+});
+
+test('a cancelled waiter never runs a model or takes another runner\'s live lease', async () => {
+  const ctx = await setup();
+  const secondDb = new CrewDb(path.join(ctx.root, 'data/crewos.sqlite'));
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let executions = 0;
+  const executor: RoleExecutor = { execute: async (input) => {
+    executions++;
+    entered();
+    await held;
+    return ctx.executor.execute(input);
+  } };
+  const first = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, executor);
+  const second = new WorkflowRunner(secondDb, ctx.root, ctx.pack, executor);
+  try {
+    const firstRun = first.resume(ctx.project.id);
+    await started;
+    const waiting = second.resume(ctx.project.id);
+    second.abort(ctx.project.id);
+    await assert.rejects(waiting);
+    assert.equal(executions, 1);
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM project_execution_leases').get()!.n, 1);
+    release();
+    assert.equal((await firstRun).status, 'waiting_gate');
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM project_execution_leases').get()!.n, 0);
+  } finally { release(); secondDb.close(); ctx.db.close(); }
+});
+
 test('two document deliveries acknowledge independently and resume only the failed item', async () => {
   const ctx = await setup();
   for (const artifact of ctx.pack.manifest.artifacts) artifact.syncFeishuDoc = true;
