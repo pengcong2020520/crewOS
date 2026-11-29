@@ -1,6 +1,6 @@
 # 10-feishu-channel · 飞书双 Bot 入站
 
-状态：部分：官方 SDK 长连接、五角色交付与两道关口已有历史实测；同群双项目、话题补充、预算和服务重启路由已真实复测。PR08 Card 2.0 真实点击、非默认选项、角色轻讨论、可读短编号和主屏预算/问答已在测试群验收；管理员 Bot、跨账号角色头像未做。
+状态：部分：官方 SDK 长连接、五角色交付与两道关口已有历史实测；同群双项目、话题补充、预算和服务重启路由已真实复测。PR08 Card 2.0 真实点击、非默认选项、角色轻讨论、可读短编号和主屏预算/问答，以及 PR19 卡片和 `/reject` 打回自动修订已在测试群验收；管理员 Bot、跨账号角色头像未做。
 
 ## Spec
 
@@ -55,6 +55,7 @@ PR04 群配置：白名单群在 `channels` 落库，保留现有 `default_pack_
 - 默认开发命令运行五角色真实模型工具工作流；PR08 卡片审批与显式角色讨论已在两角色 brief pack 的测试群实测，管理员 Bot 仍待实现。
 - 2026-11-29 真实群联调发现：用户在已绑定话题的补充消息没有结构化 @Bot；根消息仍要求 @，已知项目的话题补充改为不要求重复 @，并对其他群消息维持拒绝。
 - [首轮真实联调](../implementation/feishu-live-acceptance-2026-11-29.md)证明同群两根消息、Bot 同话题回执及无 @ 的项目话题补充；[历史讨论会话续测](../implementation/feishu-role-chat-live-2026-11-29.md)证明群内对话与手动角色讨论；[五角色工具工作流联调](../implementation/full-mvp-live-acceptance-2026-11-29.md)证明真实交付链。[本次话题路由复测](../implementation/feishu-thread-routing-pr2-acceptance.md)证明同群 A/B 双项目的真实首回、补充及预算回帖归属。[PR08 现场记录](../implementation/feishu-card-role-chat-acceptance-2026-11-30.md)证明真实 Card 2.0 点击与原位关闭。当前正式工作流不接受手动 `/role`。
+- [PR19 打回续跑现场记录](../archive/acceptance/2026-11-30-feishu-gate-reject-resume-live.md)证明同一合成项目中卡片打回与话题内 `/reject` 均无需重启即可生成呈现修订要求的下一张同话题关口卡；本轮未复测五角色完整交付。
 - [PR #6 急停回执证据](../implementation/feishu-stop-pr3-acceptance.md)记录 2026-11-29 22:55 真实飞书 UI 的取消误报、修复后的同话题单一停机回执复测及数据库费用/事件证据。
 
 ## Harness 验收
@@ -70,7 +71,7 @@ PR04 群配置：白名单群在 `channels` 落库，保留现有 `default_pack_
 
 急停回归另断言：模型请求取消后，话题中只有 `/stop` 的一条停机确认，没有 `MODEL_ABORTED` 失败回执或重复停机回执；真实失败仍发送一次可操作错误摘要。
 
-关口返工回归：卡片打回及 `/reject` 各自产生一次同项目续跑，`clarify_scope` 等声明返工节点自动重执行，并在原根话题呈现新关口；重复卡片回调和重复 `/reject` 不再调度。模拟远端回执失败仍能续跑；排队期间 `/stop` 后不调用 Runner，也不发送迟到的进度或关口消息。此项离线通道回归需再经真实飞书 UI 验收后才能记为现场通过。
+关口返工回归：卡片打回及 `/reject` 各自产生一次同项目续跑，`clarify_scope` 等声明返工节点自动重执行，并在原根话题呈现新关口；同消息 ID 重投不再调度。模拟远端回执失败仍能续跑；排队期间 `/stop` 后不调用 Runner，也不发送迟到的进度或关口消息。两条正常打回路径已由[飞书现场记录](../archive/acceptance/2026-11-30-feishu-gate-reject-resume-live.md)验收；故障与竞态分支仍只有离线回归。
 
 PR04 harness：`test/dynamic-feishu-pack-routing.test.ts` 以假 SDK 通道验证两个群不同默认包、改默认后的新根项目、旧项目按锁定 Runner 续跑、停收与失败回执；即使默认包缺失，无关主屏普通消息和未知话题仍零装包、零回执；主动 `/stop` 只产生停止回执，不产生 P1 告警。[单消费者与真实切包记录](../implementation/service-guard-pack-routing-acceptance.md)证明同一测试群主屏无 @ `/new` 按临时默认包立项，范围书、预算和候选进程重启后的旧项目预算均有飞书回执。全量 `npm test` 77 项通过；第二个真实群及 PR04 版本 LaunchAgent 部署仍待验收。
 

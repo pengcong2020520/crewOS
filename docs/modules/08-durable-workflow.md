@@ -1,6 +1,6 @@
 # 08-durable-workflow · 持久化工作流
 
-状态：部分：五角色真实飞书链、SQLite 书签、失败重试与两道负责人关口已通过；飞书文档投递 outbox 进入离线验收，pi-durable、多实例及其他外部副作用 outbox 未做。
+状态：部分：五角色真实飞书链、SQLite 书签、失败重试与两道负责人关口已通过；PR19 范围关口打回后的同话题自动续跑已实测。飞书文档投递 outbox 已通过离线和单项目租户测试，重叠进程修复仍待现场复测；pi-durable、完整多实例及其他外部副作用 outbox 未做。
 
 ## Spec
 
@@ -67,5 +67,7 @@ PR04 另验：两个群选择不同默认包；改默认后旧项目续跑仍命
 [飞书文档 outbox 离线记录](../archive/acceptance/2026-11-30-feishu-doc-delivery-outbox-offline.md)覆盖发布事务失败、ACK 失败重启、自动退避、两文档局部重投与停止。
 
 [PR18 飞书测试租户记录](../archive/acceptance/2026-11-30-feishu-doc-delivery-outbox-live.md)覆盖同一文档四次投递和真实 ACK 故障注入；重叠进程缺口由本轮租约修复并以两个 SQLite 连接回归，修复后的真实租户重测仍待执行。
+
+[PR19 飞书关口打回记录](../archive/acceptance/2026-11-30-feishu-gate-reject-resume-live.md)覆盖合成范围需求在同一话题内通过卡片与 `/reject` 连续两次返工，未重启即生成新卡；未覆盖五角色完整交付或异常分支现场注入。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
