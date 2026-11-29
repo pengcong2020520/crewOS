@@ -30,13 +30,13 @@ export function resolveRole(pack: CrewPack, requested: string): string | undefin
   return pack.manifest.roles.find((role) => role.id === requested || role.id.startsWith(requested))?.id;
 }
 
-function priorTurns(db: CrewDb, project: ProjectRow, roleId: string): ChatTurn[] {
+function priorTurns(db: CrewDb, project: ProjectRow, roleId: string, excludeMessageId?: string): ChatTurn[] {
   const rows = db.raw.prepare(`SELECT kind,payload_json FROM project_events WHERE project_id=?
     AND kind IN ('role_chat_question','role_chat_reply') ORDER BY seq DESC LIMIT 24`).all(project.id) as Array<{ kind: string; payload_json: string }>;
   const turns: ChatTurn[] = [];
   for (const row of rows.reverse()) {
-    const payload = JSON.parse(row.payload_json) as { roleId?: string; text?: string };
-    if (payload.roleId !== roleId || !payload.text) continue;
+    const payload = JSON.parse(row.payload_json) as { roleId?: string; text?: string; messageId?: string };
+    if (payload.roleId !== roleId || !payload.text || payload.messageId === excludeMessageId) continue;
     const role = row.kind === 'role_chat_reply' ? 'assistant' : 'user';
     const previous = turns.at(-1);
     if (previous?.role === role) previous.content += `\n${payload.text.slice(0, 2000)}`;
@@ -108,10 +108,30 @@ export class RoleDiscussion {
   }
 
   async ask(input: { project: ProjectRow; pack: CrewPack; roleId: string; question: string; messageId: string;
-    actorUnionId: string }): Promise<string> {
+    actorUnionId: string; replayExistingQuestion?: boolean }): Promise<string> {
     const { project, pack, roleId, question, messageId, actorUnionId } = input;
     if (this.active.has(project.id)) throw new Error('CHAT_ALREADY_RUNNING');
     if (!question.trim() || question.length > 2000) throw new Error('CHAT_QUESTION_INVALID');
+    const existingQuestion = this.db.raw.prepare(`SELECT payload_json FROM project_events
+      WHERE project_id=? AND dedup_key=? AND kind='role_chat_question'`).get(project.id, `role-chat:${messageId}`) as
+      { payload_json: string } | undefined;
+    if (existingQuestion) {
+      if (!input.replayExistingQuestion) throw new Error('CHAT_DUPLICATE_MESSAGE');
+      const prior = JSON.parse(existingQuestion.payload_json) as { roleId?: string; text?: string; actorUnionId?: string };
+      if (prior.roleId !== roleId || prior.text !== question || prior.actorUnionId !== actorUnionId) {
+        throw new Error('CHAT_REPLAY_MISMATCH');
+      }
+      const reply = this.db.raw.prepare(`SELECT payload_json FROM project_events
+        WHERE project_id=? AND dedup_key=? AND kind='role_chat_reply'`).get(project.id, `role-chat-reply:${messageId}`) as
+        { payload_json: string } | undefined;
+      if (reply) {
+        const saved = JSON.parse(reply.payload_json) as { roleId?: string; text?: string };
+        if (saved.roleId !== roleId || typeof saved.text !== 'string') throw new Error('CHAT_REPLAY_MISMATCH');
+        return `${rolePrefix(await loadRoleVisual(pack, roleId))} · 讨论\n${saved.text}`;
+      }
+      if (this.db.raw.prepare(`SELECT 1 FROM project_events WHERE project_id=? AND dedup_key=? AND kind='role_chat_usage'`)
+        .get(project.id, `role-chat-usage:${messageId}`)) throw new Error('CHAT_INTERRUPTED_AFTER_USAGE');
+    }
     const controller = new AbortController();
     let finish!: () => void;
     const done = new Promise<void>((resolve) => { finish = resolve; });
@@ -129,8 +149,8 @@ export class RoleDiscussion {
       if (maximum.costUsd > fresh.step_limit_usd || fresh.spent_usd + maximum.costUsd > fresh.budget_limit_usd) {
         throw new Error('CHAT_BUDGET_LIMIT');
       }
-      const [history, context] = [priorTurns(this.db, fresh, roleId), await this.projectContext(fresh, pack, roleId)];
-      if (!this.db.emitEvent(project.id, 'role_chat_question', { messageId, roleId, text: question, actorUnionId },
+      const [history, context] = [priorTurns(this.db, fresh, roleId, messageId), await this.projectContext(fresh, pack, roleId)];
+      if (!existingQuestion && !this.db.emitEvent(project.id, 'role_chat_question', { messageId, roleId, text: question, actorUnionId },
         `role-chat:${messageId}`)) throw new Error('CHAT_DUPLICATE_MESSAGE');
       const [profile, visual] = await Promise.all([loadRoleProfile(pack, roleId), loadRoleVisual(pack, roleId)]);
       controller.signal.throwIfAborted();

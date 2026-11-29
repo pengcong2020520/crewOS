@@ -164,7 +164,8 @@ export class IntakeParser {
       if (!raw) throw new IntakeError('INTAKE_RESOURCE_MISSING');
       checkAbort(input.signal);
       const validated = validateAttachment({ fileName: input.fileName, declaredMimeType: input.declaredMimeType,
-        bytes: raw, allowNamelessImage: input.resourceType === 'image' && input.fileName === 'image' });
+        bytes: raw, allowNamelessImage: input.resourceType === 'image' && input.fileName === 'image',
+        allowNamelessFile: input.resourceType === 'file' && input.fileName === 'unnamed' });
       mimeType = validated.mimeType;
       fileSha256 = sha256(raw);
       snapshotPath = await this.snapshot(input.projectId, fileSha256, validated.kind, raw);

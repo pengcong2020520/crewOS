@@ -257,6 +257,141 @@ for (const mode of ['topic #role', 'root /ask'] as const) {
   });
 }
 
+test('role question and source survive shutdown just after ACK and resume one answer', async () => {
+  let downloads = 0;
+  let modelCalls = 0;
+  let first!: { stopAccepting(): void; disconnect(): Promise<void> };
+  const h = await fixture(async () => { downloads++; return pdf; }, (text) => {
+    if (text.includes('附件处理中，完成后回答')) first.stopAccepting();
+  }, 'crews/mvp-brief-spec-crew');
+  const project = h.db.createProject({ title: '恢复角色问题', demand: '恢复角色问题', chatId: 'oc_group', rootId: 'om_root',
+    ownerId: 'on_owner', packId: h.pack.manifest.id, packVersion: h.pack.manifest.version,
+    packHash: h.packHash, entryNodeId: h.pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+  h.db.setProjectState(project.id, 'done', 'done');
+  const discussion = new RoleDiscussion(h.db, { baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'test',
+    model: 'gpt-6-luna', repoRoot: h.root, execute: async (_profile, turns) => {
+      modelCalls++;
+      assert.match(turns.map((turn) => turn.content).join('\n'), /\[ref:src_.*PARSED_pdf/s);
+      return { text: 'RECOVERED_ANSWER', inputTokens: 100, outputTokens: 20,
+        cacheReadTokens: 0, model: 'gpt-6-luna', estimatedCostUsd: .0001 };
+    } });
+  const input = message('om_role_recover', '/ask P-0001 协调官 请读附件 <file key="role_pdf"/>',
+    [{ type: 'file', fileKey: 'role_pdf', fileName: 'role.pdf' }], { mentionedBot: false });
+  first = await h.connect(discussion);
+  try {
+    await h.receive(input);
+    await first.disconnect();
+    assert.equal(downloads, 0);
+    assert.equal(modelCalls, 0);
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM source_ledger WHERE project_id=? AND status='pending'").get(project.id)!.n, 1);
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='role_attachment_intent'").get(project.id)!.n, 1);
+    // Simulate the additional crash window after the question was journaled but before the model returned.
+    h.db.emitEvent(project.id, 'role_chat_question', { messageId: input.messageId, roleId: 'coordinator',
+      text: '请读附件', actorUnionId: 'on_owner' }, `role-chat:${input.messageId}`);
+    const restarted = await h.connect(discussion);
+    try {
+      await restarted.drain();
+      assert.equal(downloads, 1);
+      assert.equal(modelCalls, 1);
+      const answer = h.sent.find((item) => item.text.includes('RECOVERED_ANSWER'))!;
+      assert.deepEqual(answer.reply, { replyTo: input.messageId, replyInThread: false });
+      assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='role_attachment_delivered'").get(project.id)!.n, 1);
+      await h.receive(input);
+      await restarted.drain();
+      assert.equal(modelCalls, 1);
+      assert.equal(h.sent.filter((item) => item.text.includes('RECOVERED_ANSWER')).length, 1);
+    } finally { await restarted.disconnect(); }
+  } finally { h.db.close(); }
+});
+
+test('saved role answer retries an ambiguous Feishu reply without a second model charge', async () => {
+  let modelCalls = 0;
+  const sends: Array<{ uuid: string; text: string; root: string; inThread: boolean | undefined }> = [];
+  const accepted = new Map<string, string>();
+  const h = await fixture(async () => pdf, undefined, 'crews/mvp-brief-spec-crew', async (payload) => {
+    const uuid = payload.data.uuid!;
+    const text = (JSON.parse(payload.data.content) as { text: string }).text;
+    sends.push({ uuid, text, root: payload.path.message_id, inThread: payload.data.reply_in_thread });
+    accepted.set(uuid, accepted.get(uuid) ?? `om_saved_${accepted.size + 1}`);
+    if (text.includes('SAVED_ANSWER') && sends.filter((item) => item.text.includes('SAVED_ANSWER')).length === 1) {
+      throw new Error('SIMULATED_REPLY_TIMEOUT_AFTER_ACCEPT');
+    }
+    return { code: 0, data: { message_id: accepted.get(uuid) } };
+  });
+  const project = h.db.createProject({ title: '回帖重试', demand: '回帖重试', chatId: 'oc_group', rootId: 'om_root',
+    ownerId: 'on_owner', packId: h.pack.manifest.id, packVersion: h.pack.manifest.version,
+    packHash: h.packHash, entryNodeId: h.pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+  h.db.setProjectState(project.id, 'done', 'done');
+  const discussion = new RoleDiscussion(h.db, { baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'test',
+    model: 'gpt-6-luna', repoRoot: h.root, execute: async () => {
+      modelCalls++;
+      return { text: 'SAVED_ANSWER', inputTokens: 100, outputTokens: 20,
+        cacheReadTokens: 0, model: 'gpt-6-luna', estimatedCostUsd: .0001 };
+    } });
+  const input = message('om_role_saved', '#协调官 请读附件 <file key="role_pdf"/>',
+    [{ type: 'file', fileKey: 'role_pdf', fileName: 'role.pdf' }],
+    { rootId: 'om_root', mentionedBot: false });
+  const first = await h.connect(discussion);
+  try {
+    await h.receive(input);
+    await first.drain();
+    assert.equal(modelCalls, 1);
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='role_attachment_result'").get(project.id)!.n, 1);
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='role_attachment_delivered'").get(project.id)!.n, 0);
+    await first.disconnect();
+    const restarted = await h.connect(discussion);
+    try {
+      await restarted.drain();
+      const answers = sends.filter((item) => item.text.includes('SAVED_ANSWER'));
+      assert.equal(answers.length, 2);
+      assert.deepEqual(answers[1], answers[0]);
+      assert.equal(answers[0]!.root, 'om_root');
+      assert.equal(answers[0]!.inThread, true);
+      assert.equal(accepted.size, 2); // one attachment summary and one role answer
+      assert.equal(modelCalls, 1);
+      assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='role_chat_usage'").get(project.id)!.n, 1);
+      assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='role_attachment_delivered'").get(project.id)!.n, 1);
+    } finally { await restarted.disconnect(); }
+  } finally { h.db.close(); }
+});
+
+test('two attachment questions in one project answer in order without a chat collision', async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let entered!: () => void;
+  const firstModelStarted = new Promise<void>((resolve) => { entered = resolve; });
+  let modelCalls = 0;
+  const h = await fixture(async () => pdf, undefined, 'crews/mvp-brief-spec-crew');
+  const project = h.db.createProject({ title: '两条附件提问', demand: '两条附件提问', chatId: 'oc_group', rootId: 'om_root',
+    ownerId: 'on_owner', packId: h.pack.manifest.id, packVersion: h.pack.manifest.version,
+    packHash: h.packHash, entryNodeId: h.pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+  h.db.setProjectState(project.id, 'done', 'done');
+  const discussion = new RoleDiscussion(h.db, { baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'test',
+    model: 'gpt-6-luna', repoRoot: h.root, execute: async () => {
+      modelCalls++;
+      if (modelCalls === 1) { entered(); await held; }
+      return { text: `ORDERED_ANSWER_${modelCalls}`, inputTokens: 100, outputTokens: 20,
+        cacheReadTokens: 0, model: 'gpt-6-luna', estimatedCostUsd: .0001 };
+    } });
+  const connection = await h.connect(discussion);
+  try {
+    await h.receive(message('om_first_role', '#协调官 第一份 <file key="one"/>',
+      [{ type: 'file', fileKey: 'one', fileName: 'one.pdf' }], { rootId: 'om_root', mentionedBot: false }));
+    await firstModelStarted;
+    await h.receive(message('om_second_role', '#协调官 第二份 <file key="two"/>',
+      [{ type: 'file', fileKey: 'two', fileName: 'two.pdf' }], { rootId: 'om_root', mentionedBot: false }));
+    release();
+    await connection.drain();
+    assert.equal(modelCalls, 2);
+    const answers = h.sent.filter((item) => item.text.includes('ORDERED_ANSWER_'));
+    assert.equal(answers.length, 2);
+    assert.match(answers[0]!.text, /ORDERED_ANSWER_1/);
+    assert.match(answers[1]!.text, /ORDERED_ANSWER_2/);
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='role_attachment_delivered'").get(project.id)!.n, 2);
+    assert.ok(!h.sent.some((item) => item.text.includes('已有一条角色讨论')));
+  } finally { release(); await connection.disconnect(); h.db.close(); }
+});
+
 test('failed same-message attachment does not let a role answer without its source', async () => {
   const h = await fixture(async () => { throw new IntakeError('INTAKE_RESOURCE_MISSING'); });
   const project = h.db.createProject({ title: '失败附件提问', demand: '失败附件提问', chatId: 'oc_group', rootId: 'om_root',
@@ -402,6 +537,40 @@ test('Office resources reach the parser with their detected types', async () => 
       types.push(row.detected_mime.includes('spreadsheet') ? 'xlsx' : 'docx');
     }
     assert.deepEqual(types, ['xlsx', 'docx']);
+  } finally { await connection.disconnect(); h.db.close(); }
+});
+
+test('SDK-shaped post media without file_name accepts only verified document bytes', async () => {
+  const bytes: Record<string, Buffer> = {
+    pdf, word: office('word/document.xml'), sheet: office('xl/workbook.xml'), unknown: Buffer.from('not-a-document'),
+  };
+  const h = await fixture(async (_id, resource) => bytes[resource.fileKey]!);
+  const connection = await h.connect();
+  try {
+    const resources: ResourceDescriptor[] = Object.keys(bytes).map((fileKey) => ({ type: 'file', fileKey }));
+    const post = message('om_post_media',
+      `请整理材料 ${resources.map((resource) => `<file key="${resource.fileKey}"/>`).join(' ')}`, resources,
+      { rawContentType: 'post' });
+    assert.equal(messageTextWithoutResources(post), '请整理材料');
+    await h.receive(post);
+    await connection.drain();
+    const project = h.db.getProjectByThread('oc_group', 'om_post_media')!;
+    assert.equal(project.demand_raw, '请整理材料');
+    const ledger = h.db.raw.prepare(`SELECT resource_key,original_name,detected_mime,status,error_code
+      FROM source_ledger WHERE project_id=? ORDER BY resource_index`).all(project.id) as Array<{
+      resource_key: string; original_name: string; detected_mime: string | null; status: string; error_code: string | null;
+    }>;
+    assert.deepEqual(ledger.map((row) => [row.resource_key, row.original_name, row.status]), [
+      ['pdf', 'unnamed', 'ready'], ['word', 'unnamed', 'ready'],
+      ['sheet', 'unnamed', 'ready'], ['unknown', 'unnamed', 'failed'],
+    ]);
+    assert.deepEqual(ledger.slice(0, 3).map((row) => row.detected_mime), [
+      'application/pdf',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ]);
+    assert.equal(ledger[3]!.error_code, 'INTAKE_UNSUPPORTED_TYPE');
+    assert.equal(h.parseCalls, 3);
   } finally { await connection.disconnect(); h.db.close(); }
 });
 

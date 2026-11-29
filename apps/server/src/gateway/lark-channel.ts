@@ -45,7 +45,7 @@ function safeAttachmentName(resource: ResourceDescriptor): string {
 
 function attachmentFileName(resource: ResourceDescriptor): string {
   return resource.fileName ? path.posix.basename(resource.fileName.replaceAll('\\', '/'))
-    : resource.type === 'image' ? 'image' : 'unnamed.bin';
+    : resource.type === 'image' ? 'image' : 'unnamed';
 }
 
 function intakeResultLine(resource: ResourceDescriptor, result: IntakeResult): string {
@@ -60,9 +60,22 @@ function intakeReportKey(projectId: string, messageId: string): string {
   return `attachment-report:${projectId}:${messageId}`;
 }
 
-function intakeReportUuid(projectId: string, messageId: string): string {
-  const hash = createHash('sha256').update(intakeReportKey(projectId, messageId)).digest('hex');
+function durableReplyUuid(kind: string, projectId: string, messageId: string): string {
+  const hash = createHash('sha256').update(`${kind}:${projectId}:${messageId}`).digest('hex');
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
+
+interface RoleAttachmentIntent {
+  messageId: string;
+  roleId: string;
+  question: string;
+  actorUnionId: string;
+  replyTo: string;
+  replyInThread: boolean;
+}
+
+function roleAttachmentKey(kind: 'intent' | 'result' | 'delivered', projectId: string, messageId: string): string {
+  return `role-attachment-${kind}:${projectId}:${messageId}`;
 }
 
 export function fromLarkMessage(message: NormalizedMessage, domain: 'feishu' | 'lark'): InboundGroupMessage | undefined {
@@ -178,8 +191,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   const intakeTasks = new Map<string, Promise<void>>();
   const intakeTails = new Map<string, Promise<void>>();
   const intakeControllers = new Map<string, Set<AbortController>>();
-  const roleAttachmentClaims = new Set<string>();
   const roleAttachmentTasks = new Map<string, Promise<void>>();
+  const roleAttachmentTails = new Map<string, Promise<void>>();
   const deliveryRetries = new DocDeliveryRetryTimers(options.deliveryRetryDelaysMs?.initial,
     options.deliveryRetryDelaysMs?.max);
   const gateCards = options.gateCardsEnabled ? new FeishuGateCards(options.db, options.appId, options.runner.repoRoot) : undefined;
@@ -283,8 +296,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   const hasIntakeReport = (projectId: string, messageId: string): boolean => Boolean(options.db.raw.prepare(`SELECT 1
     FROM project_events WHERE project_id=? AND kind='attachment_reported'
       AND json_extract(payload_json,'$.messageId')=? LIMIT 1`).get(projectId, messageId));
-  const sendIntakeReport = async (projectId: string, chatId: string, text: string, messageId: string): Promise<void> => {
-    const reply = projectReplyOptions(options.db, chatId, projectId);
+  const sendDurableReply = async (chatId: string, text: string, reply: SendOptions, uuid: string): Promise<void> => {
     if (!channel.rawClient) {
       await channel.send(chatId, { text }, reply);
       return;
@@ -292,8 +304,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     // The reply API accepts a UUID. Ambiguous retries use the same value.
     const response = await channel.rawClient.im.message.reply({
       path: { message_id: reply.replyTo! },
-      data: { content: JSON.stringify({ text }), msg_type: 'text', reply_in_thread: true,
-        uuid: intakeReportUuid(projectId, messageId) },
+      data: { content: JSON.stringify({ text }), msg_type: 'text', reply_in_thread: reply.replyInThread === true,
+        uuid },
     });
     if ((response.code && response.code !== 0) || !response.data?.message_id) {
       throw new IntakeError('INTAKE_REPORT_SEND_UNCONFIRMED');
@@ -333,8 +345,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     if (!project) return;
     const lines = outcomes.slice(0, MAX_MESSAGE_ATTACHMENTS).map(({ resource, result }) => intakeResultLine(resource, result));
     if (outcomes.length > MAX_MESSAGE_ATTACHMENTS) lines.push(`另有 ${outcomes.length - MAX_MESSAGE_ATTACHMENTS} 项超出单条消息上限，未下载。`);
-    await sendIntakeReport(projectId, chatId,
-      `${options.db.projectLabel(project)}：附件处理结果\n${lines.join('\n')}`, messageId);
+    await sendDurableReply(chatId, `${options.db.projectLabel(project)}：附件处理结果\n${lines.join('\n')}`,
+      projectReplyOptions(options.db, chatId, projectId), durableReplyUuid('attachment-report', projectId, messageId));
     options.db.emitEvent(projectId, 'attachment_reported', { messageId, statuses: outcomes.map(({ result }) =>
       ({ sourceId: result.sourceId, status: result.status, code: result.errorCode })) }, intakeReportKey(projectId, messageId));
   };
@@ -364,6 +376,95 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       });
     intakeTasks.set(key, task);
     intakeTails.set(projectId, task);
+    options.lifecycle?.track(task);
+    return task;
+  };
+  const messageResources = (projectId: string, messageId: string): ResourceDescriptor[] => {
+    const rows = options.db.raw.prepare(`SELECT resource_key,resource_type,original_name FROM source_ledger
+      WHERE project_id=? AND message_id=? ORDER BY coalesce(resource_index,1000000),fetched_at,source_id`)
+      .all(projectId, messageId) as Array<{ resource_key: string | null;
+        resource_type: string | null; original_name: string | null }>;
+    return rows.filter((item) => Boolean(item.resource_key)).map((item): ResourceDescriptor => ({
+      type: item.resource_type === 'image' || (!item.resource_type && item.original_name === 'image') ? 'image' : 'file',
+      fileKey: item.resource_key!, ...(item.original_name ? { fileName: item.original_name } : {}),
+    }));
+  };
+  const hasRoleAttachmentDelivery = (projectId: string, messageId: string): boolean => Boolean(options.db.raw.prepare(`SELECT 1
+    FROM project_events WHERE project_id=? AND dedup_key=? AND kind='role_attachment_delivered'`)
+    .get(projectId, roleAttachmentKey('delivered', projectId, messageId)));
+  const processRoleAttachmentIntent = async (projectId: string, messageId: string): Promise<void> => {
+    if (!options.roleDiscussion || stopping || hasRoleAttachmentDelivery(projectId, messageId)) return;
+    const project = options.db.getProject(projectId);
+    if (!project || project.status === 'stopped' || !options.ingress.allowedGroupChats.has(project.feishu_chat_id)) return;
+    const intentRow = options.db.raw.prepare(`SELECT payload_json FROM project_events
+      WHERE project_id=? AND dedup_key=? AND kind='role_attachment_intent'`)
+      .get(projectId, roleAttachmentKey('intent', projectId, messageId)) as { payload_json: string } | undefined;
+    if (!intentRow) return;
+    const intent = JSON.parse(intentRow.payload_json) as RoleAttachmentIntent;
+    if (intent.messageId !== messageId || !intent.roleId || !intent.question || !intent.actorUnionId
+      || intent.replyTo !== (intent.replyInThread ? project.feishu_root_id : messageId)) {
+      throw new Error('ROLE_ATTACHMENT_INTENT_INVALID');
+    }
+    const resources = messageResources(projectId, messageId);
+    if (!resources.length) throw new Error('ROLE_ATTACHMENT_SOURCES_MISSING');
+    await queueIntake(projectId, project.feishu_chat_id, messageId, resources);
+    if (stopping || options.db.getProject(projectId)?.status === 'stopped') return;
+    const resultKey = roleAttachmentKey('result', projectId, messageId);
+    let resultRow = options.db.raw.prepare(`SELECT payload_json FROM project_events
+      WHERE project_id=? AND dedup_key=? AND kind='role_attachment_result'`)
+      .get(projectId, resultKey) as { payload_json: string } | undefined;
+    if (!resultRow) {
+      const statuses = options.db.raw.prepare(`SELECT status FROM source_ledger WHERE project_id=? AND message_id=?`)
+        .all(projectId, messageId) as Array<{ status: string }>;
+      if (statuses.length !== resources.length || statuses.some((row) => row.status === 'pending')) {
+        throw new Error('ROLE_ATTACHMENT_INTAKE_PENDING');
+      }
+      let text: string;
+      if (statuses.some((row) => row.status !== 'ready')) {
+        text = `${options.db.projectLabel(project)}：本条附件尚未全部解析，角色没有依据附件作答；请查看处理结果并重新提问。`;
+      } else {
+        await active.get(projectId);
+        if (stopping || options.db.getProject(projectId)?.status === 'stopped') return;
+        const runtime = options.runtimes ? await options.runtimes.forProject(projectId)
+          : { pack: options.ingress.pack, packHash: options.ingress.packHash, runner: options.runner };
+        try {
+          text = await options.roleDiscussion.ask({ project, pack: runtime.pack, roleId: intent.roleId,
+            question: intent.question, messageId, actorUnionId: intent.actorUnionId, replayExistingQuestion: true });
+        } catch (error) {
+          const code = error instanceof Error ? error.message : String(error);
+          text = code === 'CHAT_BUDGET_LIMIT' ? '讨论预算不足；用 /budget 查看已登记费用。'
+            : code === 'CHAT_INTERRUPTED_AFTER_USAGE'
+              ? '本次讨论已计费但回复未能保存；请重新提问，系统不会自动重复计费。'
+              : code === 'CHAT_ALREADY_RUNNING' ? '本项目已有一条角色讨论在处理中，请稍后重新提问。'
+                : '角色讨论未完成；请稍后重试或查看服务状态。';
+        }
+      }
+      options.db.emitEvent(projectId, 'role_attachment_result', { messageId, text }, resultKey);
+      resultRow = options.db.raw.prepare(`SELECT payload_json FROM project_events
+        WHERE project_id=? AND dedup_key=? AND kind='role_attachment_result'`)
+        .get(projectId, resultKey) as { payload_json: string } | undefined;
+    }
+    const saved = resultRow ? JSON.parse(resultRow.payload_json) as { text?: string } : undefined;
+    if (!saved?.text || stopping || options.db.getProject(projectId)?.status === 'stopped') return;
+    await sendDurableReply(project.feishu_chat_id, saved.text,
+      { replyTo: intent.replyTo, replyInThread: intent.replyInThread },
+      durableReplyUuid('role-attachment-result', projectId, messageId));
+    options.db.emitEvent(projectId, 'role_attachment_delivered', { messageId },
+      roleAttachmentKey('delivered', projectId, messageId));
+  };
+  const queueRoleAttachmentIntent = (projectId: string, messageId: string): Promise<void> => {
+    const key = `${projectId}:${messageId}`;
+    const existing = roleAttachmentTasks.get(key);
+    if (existing) return existing;
+    const prior = roleAttachmentTails.get(projectId) ?? Promise.resolve();
+    const task = prior.catch(() => {}).then(() => processRoleAttachmentIntent(projectId, messageId))
+      .catch(() => { console.error('CrewOS role attachment recovery failed: ROLE_ATTACHMENT_PENDING'); })
+      .finally(() => {
+        if (roleAttachmentTasks.get(key) === task) roleAttachmentTasks.delete(key);
+        if (roleAttachmentTails.get(projectId) === task) roleAttachmentTails.delete(projectId);
+      });
+    roleAttachmentTasks.set(key, task);
+    roleAttachmentTails.set(projectId, task);
     options.lifecycle?.track(task);
     return task;
   };
@@ -536,35 +637,26 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         await channel.send(inbound.chatId, { text: '附件解析暂不可用，请稍后重试；本次没有依据附件作答。' }, discussionReply);
         return;
       }
-      const firstIntent = resources.length ? options.db.transaction(() =>
-        reserveMessageIntake(project.id, inbound.messageId, resources)) : false;
-      const roleAttachmentKey = `${project.id}:${inbound.messageId}`;
       if (resources.length) {
-        if (roleAttachmentClaims.has(roleAttachmentKey) || options.db.raw.prepare(`SELECT 1 FROM project_events
-          WHERE project_id=? AND dedup_key=?`).get(project.id, `role-chat:${inbound.messageId}`)) return;
-        roleAttachmentClaims.add(roleAttachmentKey);
-      }
-      try {
-        if (resources.length && firstIntent) await channel.send(inbound.chatId,
-          { text: `${options.db.projectLabel(project)}：附件处理中，完成后回答你的问题。` }, discussionReply);
-      } catch (error) {
-        roleAttachmentClaims.delete(roleAttachmentKey);
-        throw error;
+        const firstIntent = options.db.transaction(() => {
+          const sourceIntent = reserveMessageIntake(project.id, inbound.messageId, resources);
+          const roleIntent = options.db.emitEvent(project.id, 'role_attachment_intent', {
+            messageId: inbound.messageId, roleId, question: request.question, actorUnionId: inbound.senderUnionId,
+            replyTo: discussionReply.replyTo!, replyInThread: discussionReply.replyInThread === true,
+          } satisfies RoleAttachmentIntent, roleAttachmentKey('intent', project.id, inbound.messageId));
+          return sourceIntent || roleIntent;
+        });
+        if (hasRoleAttachmentDelivery(project.id, inbound.messageId)) return;
+        if (firstIntent) {
+          try {
+            await channel.send(inbound.chatId,
+              { text: `${options.db.projectLabel(project)}：附件处理中，完成后回答你的问题。` }, discussionReply);
+          } catch { console.error('CrewOS role attachment acknowledgement failed: FEISHU_SEND_FAILED'); }
+        }
+        queueRoleAttachmentIntent(project.id, inbound.messageId);
+        return;
       }
       const work = (async () => {
-        if (resources.length) {
-          await queueIntake(project.id, inbound.chatId, inbound.messageId, resources);
-          if (stopping || options.db.getProject(project.id)?.status === 'stopped') return;
-          const rows = options.db.raw.prepare(`SELECT status FROM source_ledger
-            WHERE project_id=? AND message_id=?`).all(project.id, inbound.messageId) as Array<{ status: string }>;
-          if (rows.length !== resources.length || rows.some((row) => row.status !== 'ready')) {
-            await channel.send(inbound.chatId,
-              { text: `${options.db.projectLabel(project)}：本条附件尚未全部解析，角色没有依据附件作答；请查看上方处理结果并重新提问。` },
-              discussionReply);
-            return;
-          }
-          await active.get(project.id);
-        }
         if (stopping) return;
         const answer = await options.roleDiscussion!.ask({ project, pack: runtime.pack, roleId, question: request.question,
           messageId: inbound.messageId, actorUnionId: inbound.senderUnionId });
@@ -578,13 +670,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
             : code === 'CHAT_ALREADY_RUNNING' ? '本项目已有一条角色讨论在处理中，请稍后再问。'
               : '角色讨论未完成；请稍后重试或查看服务状态。';
           await channel.send(inbound.chatId, { text: replyText }, discussionReply);
-        }).finally(() => {
-          if (resources.length) {
-            roleAttachmentClaims.delete(roleAttachmentKey);
-            roleAttachmentTasks.delete(roleAttachmentKey);
-          }
         });
-      if (resources.length) roleAttachmentTasks.set(roleAttachmentKey, work);
       options.lifecycle?.track(work);
       return;
     }
@@ -747,14 +833,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       }>;
       if (!rows.length) break;
       for (const row of rows) {
-        const attachments = options.db.raw.prepare(`SELECT resource_key,resource_type,original_name FROM source_ledger
-          WHERE project_id=? AND message_id=? ORDER BY coalesce(resource_index,1000000),fetched_at,source_id`)
-          .all(row.project_id, row.message_id) as Array<{ resource_key: string | null;
-            resource_type: string | null; original_name: string | null }>;
-        const resources = attachments.filter((item) => Boolean(item.resource_key)).map((item): ResourceDescriptor => ({
-          type: item.resource_type === 'image' || (!item.resource_type && item.original_name === 'image') ? 'image' : 'file',
-          fileKey: item.resource_key!, ...(item.original_name ? { fileName: item.original_name } : {}),
-        }));
+        const resources = messageResources(row.project_id, row.message_id);
         if (resources.length) queueIntake(row.project_id, row.feishu_chat_id, row.message_id, resources);
       }
       cursor = rows.at(-1)!.group_key;
@@ -765,6 +844,31 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     await Promise.allSettled([...intakeTails.values()]);
   })().catch(() => { console.error('CrewOS attachment recovery failed: INTAKE_RECOVERY_FAILED'); }) : undefined;
   if (intakeRecovery) options.lifecycle?.track(intakeRecovery);
+  const roleRecovery = options.roleDiscussion ? (async () => {
+    if (intakeRecovery) await intakeRecovery;
+    const chats = [...options.ingress.allowedGroupChats];
+    if (!chats.length || stopping) return;
+    const placeholders = chats.map(() => '?').join(',');
+    let cursor = 0;
+    while (!stopping) {
+      const rows = options.db.raw.prepare(`SELECT e.seq,e.project_id,
+        json_extract(e.payload_json,'$.messageId') AS message_id
+        FROM project_events e JOIN projects p ON p.id=e.project_id
+        WHERE e.kind='role_attachment_intent' AND e.seq>? AND p.status!='stopped'
+          AND p.feishu_chat_id IN (${placeholders})
+          AND NOT EXISTS (SELECT 1 FROM project_events d WHERE d.project_id=e.project_id
+            AND d.dedup_key=('role-attachment-delivered:' || e.project_id || ':' || json_extract(e.payload_json,'$.messageId')))
+        ORDER BY e.seq LIMIT 100`).all(cursor, ...chats) as Array<{
+        seq: number; project_id: string; message_id: string | null;
+      }>;
+      if (!rows.length) break;
+      for (const row of rows) if (row.message_id) queueRoleAttachmentIntent(row.project_id, row.message_id);
+      cursor = rows.at(-1)!.seq;
+      if (rows.length < 100) break;
+    }
+    await Promise.allSettled([...roleAttachmentTasks.values()]);
+  })().catch(() => { console.error('CrewOS role attachment recovery failed: ROLE_RECOVERY_FAILED'); }) : undefined;
+  if (roleRecovery) options.lifecycle?.track(roleRecovery);
   for (const chatId of options.ingress.allowedGroupChats) {
     for (const project of options.db.listActiveProjects(chatId)) {
       if (project.status === 'queued' && (options.runtimes ||
@@ -780,6 +884,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   const stopAccepting = () => { stopping = true; deliveryRetries.stop(); };
   const drain = async () => {
     if (intakeRecovery) await intakeRecovery;
+    if (roleRecovery) await roleRecovery;
     while (active.size || intakeTasks.size || roleAttachmentTasks.size) {
       await Promise.allSettled([...active.values(), ...intakeTasks.values(), ...roleAttachmentTasks.values()]);
     }
