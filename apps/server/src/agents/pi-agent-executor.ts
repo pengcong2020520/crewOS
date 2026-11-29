@@ -216,7 +216,13 @@ export class PiAgentExecutor implements RoleExecutor {
             if (runSignal.aborted) throw error;
             throw new Error('PI_TEST_SANDBOX_UNAVAILABLE');
           }
-          testPassed = tested.exitCode === 0 && !tested.timedOut;
+          if (tested.timedOut) throw new Error('PI_TEST_TIMEOUT');
+          // Docker reserves 125-127 for CLI/command failures. Signal exits are
+          // also not trustworthy test assertions, so never forward their output.
+          if (!Number.isSafeInteger(tested.exitCode) || tested.exitCode < 0 || tested.exitCode > 124) {
+            throw new Error('PI_TEST_SANDBOX_UNAVAILABLE');
+          }
+          testPassed = tested.exitCode === 0;
           if (!testPassed) throw new Error(`TOOL_TEST_FAILED: ${safeTestDiagnostic(tested.output, this.options.apiKey)}`);
           return `exitCode=${tested.exitCode}; outputHash=${digest(tested.output)}`;
         }) } satisfies ToolDefinition] : []),
