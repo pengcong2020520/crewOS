@@ -60,6 +60,11 @@ function imageUploadError(error: unknown): Error {
   }
   return new Error('FEISHU_DOC_IMAGE_UPLOAD_UNKNOWN');
 }
+function imageRevisionConflict(operation: 'CREATE' | 'PATCH', base: unknown, response: unknown, remote: unknown): Error {
+  const label = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? String(value) : 'UNAVAILABLE';
+  return new Error(`FEISHU_DOC_REVISION_CONFLICT_IMAGE_${operation}_BASE_${label(base)}_RESPONSE_${label(response)}_REMOTE_${label(remote)}`);
+}
 function hash(value: string): string { return createHash('sha256').update(value).digest('hex'); }
 function stableToken(...parts: string[]): string {
   const bytes = createHash('sha256').update(parts.join(':')).digest().subarray(0, 16);
@@ -353,7 +358,7 @@ export class FeishuDocSink implements DeliveryDocSink {
     }), signal);
     const next = await this.revision(docId, signal);
     if (next !== baseRevision + 1 || (response.data?.document_revision_id !== undefined && response.data.document_revision_id !== next)) {
-      throw new Error('FEISHU_DOC_REVISION_CONFLICT');
+      throw imageRevisionConflict('CREATE', baseRevision, response.data?.document_revision_id, next);
     }
     return next;
   }
@@ -365,7 +370,7 @@ export class FeishuDocSink implements DeliveryDocSink {
     }), signal);
     const next = await this.revision(docId, signal);
     if (next !== baseRevision + 1 || (response.data?.document_revision_id !== undefined && response.data.document_revision_id !== next)) {
-      throw new Error('FEISHU_DOC_REVISION_CONFLICT');
+      throw imageRevisionConflict('PATCH', baseRevision, response.data?.document_revision_id, next);
     }
     return next;
   }

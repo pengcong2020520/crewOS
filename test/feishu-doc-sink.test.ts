@@ -442,6 +442,43 @@ test('Mermaid image creation and patch recover after a lost response', async () 
   db.close();
 });
 
+test('image revision drift reports only numeric versions and keeps the pending operation fail closed', async () => {
+  const { db, fake, project, state } = await setup();
+  const sink = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, { render: async () => tinyPng });
+  const sync = () => sink.sync(project, 'delivery_handbook', withMermaid, sha(withMermaid));
+  fake.afterImageCreate = () => { fake.revision++; };
+  try {
+    await assert.rejects(sync(), (error: unknown) => {
+      assert.equal((error as Error).message, 'FEISHU_DOC_REVISION_CONFLICT_IMAGE_CREATE_BASE_2_RESPONSE_4_REMOTE_4');
+      return true;
+    });
+    assert.equal((state().map.pending as { kind: string }).kind, 'image_create');
+    assert.equal(fake.imageCreates, 1);
+    await assert.rejects(sync(), /FEISHU_DOC_REVISION_CONFLICT/);
+    assert.equal(fake.imageCreates, 1);
+  } finally { db.close(); }
+});
+
+test('image revision diagnostic distinguishes response revision from a later read', async () => {
+  const { db, fake, project, state } = await setup();
+  const sink = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, { render: async () => tinyPng });
+  const endpoint = fake.client.docx.v1.documentBlockChildren;
+  const create = endpoint.create.bind(endpoint);
+  endpoint.create = async (...args: Parameters<typeof create>) => {
+    const response = await create(...args);
+    fake.revision++;
+    return response;
+  };
+  try {
+    await assert.rejects(sink.sync(project, 'delivery_handbook', withMermaid, sha(withMermaid)), (error: unknown) => {
+      assert.equal((error as Error).message, 'FEISHU_DOC_REVISION_CONFLICT_IMAGE_CREATE_BASE_2_RESPONSE_3_REMOTE_4');
+      return true;
+    });
+    assert.equal((state().map.pending as { kind: string }).kind, 'image_create');
+    assert.equal(fake.imageCreates, 1);
+  } finally { endpoint.create = create; db.close(); }
+});
+
 test('Mermaid upload lost response may reupload media but never duplicates visible image blocks', async () => {
   const { db, fake, project, state } = await setup();
   const sink = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, { render: async () => tinyPng });
