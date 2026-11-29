@@ -30,7 +30,7 @@ PR10 先提供持久状态机、受权入口和发布适配器。会话记录的
 
 Harness：非管理员、业务群、缺 `union_id`、重放/跨会话消息均被拒绝；试跑不满五题、未全绿、哈希变更和未确认不得定型；服务重启可恢复同一造队会话。第二应用入口证据见[隔离群联调](../archive/acceptance/2026-11-30-admin-bot-live.md)；模型试跑和审批卡仍留外部验收。
 
-PR10 候选 harness：`test/admin-crewforge.test.ts` 覆盖白名单与业务群隔离、`F-0001` 短码、幂等立项、跨会话拒绝、五题门禁、旧评测哈希失效、卡片 ID/token 一次性发布授权。合成签名夹具验证 PR09 签名、内容哈希和正式包输出，并拒绝篡改报告、越界路径与本体变更；当时全量 `npm test` 149/149。PR15 本切片加入第 2 步消息命令、重放、预像与越界拒绝、静态门禁成功/失败测试，全量 `npm test` 201/201。合成签名只验证本地发布机制，不能证明真实模型评测或飞书审批卡已可用。
+PR10 候选 harness：`test/admin-crewforge.test.ts` 覆盖白名单与业务群隔离、`F-0001` 短码、幂等立项、跨会话拒绝、五题门禁、旧评测哈希失效、卡片 ID/token 一次性发布授权。合成签名夹具验证 PR09 签名、内容哈希和正式包输出，并拒绝篡改报告、越界路径与本体变更；当时全量 `npm test` 149/149。PR15 本切片加入第 2 步消息命令、重放、预像与越界拒绝、静态门禁成功/失败测试，全量 `npm test` 203/203。合成签名只验证本地发布机制，不能证明真实模型评测或飞书审批卡已可用。
 
 本轮离线步骤和断点恢复见[验收记录](../archive/acceptance/2026-11-30-admin-forge-offline.md)。
 管家群第 2 步本地 harness 见[验收记录](../archive/acceptance/2026-11-30-admin-forge-online-stage2.md)。
@@ -39,7 +39,7 @@ PR10 候选 harness：`test/admin-crewforge.test.ts` 覆盖白名单与业务群
 
 管理员在已绑定的运维群或私聊以 `/forge propose <会话号> <JSON>` 提交拆解提案。JSON 只包含 `roles`、`workflow`、`environmentContract`；服务端从会话目标生成 `source.kind=goal`、版本和内容哈希，不接受消息伪造来源。提案须通过上述角色与工作流校验，且重复飞书消息按应用 ID 与消息 ID 幂等；同一会话的不同提案不能覆盖已经确认的拆解。GitHub 来源仍等待可信只读抓取与版本核验。
 
-`/forge init <会话号>` 以该提案创建本地 starter 草稿，沿用持久意图、文件哈希和 `forge_init` 审计；草稿仍为 `reference-only`。`/forge files <会话号> [页码]` 每页列出 15 个受审计文件及完整 SHA-256；`/forge show <会话号> <相对路径>` 读取不超过 12 KB 的单个文本文件供编辑。`/forge put <会话号> <相对路径> <旧 SHA-256|new>` 后换行写入完整文本；`/forge delete <会话号> <相对路径> <旧 SHA-256>` 删除过时资产。服务端计算新哈希，复用 `applyAssetChange` 的路径白名单、预像、意图与逐文件审计，不能靠聊天消息写内核或包外文件。`/forge ready <会话号>` 只调用 `recordScaffold`：先核对完整审计哈希链、拆解提案与包拓扑，再运行资产与执行静态 doctor；任一门禁失败仍在搭建阶段。
+`/forge init <会话号>` 以该提案创建本地 starter 草稿，沿用持久意图、文件哈希和 `forge_init` 审计；草稿仍为 `reference-only`。`/forge files <会话号> [页码]` 每页列出 15 个受审计文件及完整 SHA-256；`/forge show <会话号> <相对路径>` 读取不超过 12 KB 的单个文本文件供编辑。`/forge put <会话号> <相对路径> <旧 SHA-256|new>` 后换行写入完整文本；`/forge delete <会话号> <相对路径> <旧 SHA-256>` 删除过时资产。服务端计算新哈希，先核对整包预像与审计链头，再复用 `applyAssetChange` 的路径白名单、持久意图与逐文件审计。`files/show/ready` 读取前拒绝 `crews` 祖先或包根符号链接。`/forge ready <会话号>` 只调用 `recordScaffold`：核对完整审计哈希链、角色 ID/Skill、协调员与审计职责对应的工作流节点、人工关口和环境契约，再运行资产与执行静态 doctor；任一门禁失败仍在搭建阶段。来源提案的职责文字与 Wiki 主题是人工审阅依据，不能由静态门禁证明语义质量；宿主环境能力由真实评测阶段的 `doctorCheckEnv` 校验。
 
 所有命令复核原始 `union_id`、群与会话归属，状态和操作回执优先回立项根话题；旧会话没有根消息时回当前命令。`propose/init/put/ready` 不触发模型评测或正式发布；第 3 步需要真实评测报告，第 4 步仍需受约束的审批卡回调和外部实测。本节是实现契约，不能代替飞书真实验收。
 

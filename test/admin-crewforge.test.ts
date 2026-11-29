@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -275,6 +275,66 @@ test('admin ready command advances an audited and doctor-clean draft to trial wi
   } finally { db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+test('CrewForge refuses a valid edit to B after an unaudited change to A', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-chain-head-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const forge = new CrewForge(db, root, {}, new Set([actor.unionId]));
+  try {
+    const goal = '检验整包预像';
+    const session = forge.start(actor, 'chain-head-team', goal, 'chain-head-start');
+    forge.recordDeconstruction(session.id, actor, proposal(goal));
+    await forge.initScaffold(session.id, actor);
+    const packDir = path.join(root, 'crews/chain-head-team');
+    const a = path.join(packDir, 'roles/coordinator/wiki/WIKI.md');
+    const b = path.join(packDir, 'roles/coordinator/IDENTITY.md');
+    const aBefore = await readFile(a, 'utf8');
+    const bBefore = await readFile(b, 'utf8');
+    const bAfter = `${bBefore}\n新身份。\n`;
+    await writeFile(a, `${aBefore}\n未审计外部改动`);
+    await assert.rejects(forge.applyAssetChange(session.id, actor,
+      { relativePath: 'roles/coordinator/IDENTITY.md', beforeSha256: hashText(bBefore),
+        afterSha256: hashText(bAfter), content: bAfter }, 'chain-head-b'), /FORGE_AUDIT_CHAIN_MISMATCH/);
+    assert.equal(await readFile(b, 'utf8'), bBefore);
+    assert.equal((db.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get() as { n: number }).n, 0);
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM ontology_tuning_commits WHERE pack_id='chain-head-team'").get() as { n: number }).n, 1);
+    await writeFile(a, aBefore);
+    const receipt = await forge.applyAssetChange(session.id, actor,
+      { relativePath: 'roles/coordinator/IDENTITY.md', beforeSha256: hashText(bBefore),
+        afterSha256: hashText(bAfter), content: bAfter }, 'chain-head-b');
+    assert.equal(receipt.afterSha256, hashText(bAfter));
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('CrewForge read and ready routes reject a symlinked pack root or crews ancestor', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-root-fence-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const forge = new CrewForge(db, root, {}, new Set([actor.unionId]));
+  try {
+    const goal = '检验包根路径';
+    const session = forge.start(actor, 'root-fence-team', goal, 'root-fence-start');
+    forge.recordDeconstruction(session.id, actor, proposal(goal));
+    await forge.initScaffold(session.id, actor);
+    const packDir = path.join(root, 'crews/root-fence-team');
+    const outside = path.join(root, 'same-hash-outside');
+    await rename(packDir, outside);
+    await symlink(outside, packDir, 'dir');
+    await assert.rejects(forge.listScaffoldAssets(session.id, actor), /ONTOLOGY_FENCE_SYMLINK_ROOT/);
+    await assert.rejects(forge.readScaffoldAsset(session.id, actor, 'crew.yaml'), /ONTOLOGY_FENCE_SYMLINK_ROOT/);
+    await assert.rejects(forge.initScaffold(session.id, actor), /ONTOLOGY_FENCE_SYMLINK_ROOT/);
+    await assert.rejects(forge.recordScaffold(session.id, actor), /ONTOLOGY_FENCE_SYMLINK_ROOT/);
+    await rm(packDir);
+    await rename(outside, packDir);
+    const crews = path.join(root, 'crews');
+    const realCrews = path.join(root, 'same-hash-crews');
+    await rename(crews, realCrews);
+    await symlink(realCrews, crews, 'dir');
+    await assert.rejects(forge.listScaffoldAssets(session.id, actor), /ONTOLOGY_FENCE_SYMLINK_ROOT/);
+    await assert.rejects(forge.initScaffold(session.id, actor), /ONTOLOGY_FENCE_SYMLINK_ROOT/);
+    await assert.rejects(forge.recordScaffold(session.id, actor), /ONTOLOGY_FENCE_SYMLINK_ROOT/);
+    assert.equal(forge.get(session.id, actor).stage, 'scaffold');
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test('CrewForge persists four-stage evidence and rejects forged or stale release approval', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-'));
   await cp(path.resolve('crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
@@ -409,6 +469,12 @@ test('offline guided CrewForge builds a new fenced pack, records each diff, and 
     await write('crew.yaml', YAML.stringify(wrongManifest), 'wrong-contract');
     await assert.rejects(forge.recordScaffold(session.id, actor), /FORGE_PROPOSAL_PACK_MISMATCH/);
     await write('crew.yaml', manifestText, 'restore-contract');
+    const workflowText = await readFile(path.join(packDir, 'workflow.yaml'), 'utf8');
+    const wrongWorkflow = YAML.parse(workflowText) as { coordinator: string };
+    wrongWorkflow.coordinator = 'qa-security-auditor';
+    await write('workflow.yaml', YAML.stringify(wrongWorkflow), 'wrong-coordinator-duty');
+    await assert.rejects(forge.recordScaffold(session.id, actor), /FORGE_PROPOSAL_PACK_MISMATCH/);
+    await write('workflow.yaml', workflowText, 'restore-coordinator-duty');
     assert.equal((await forge.recordScaffold(session.id, actor)).stage, 'trial');
     const packHash = packContentHash(await collectPackFiles(packDir));
     evalReport = { source: 'crewpack-eval', packHash, reportPath: '/synthetic-report.json',
@@ -502,6 +568,12 @@ test('CrewForge recovers a process exit after asset rename and rejects gaps in t
     await assert.rejects(resumed.recordScaffold(session.id, actor), /FORGE_MUTATION_PENDING/);
     await assert.rejects(resumed.applyAssetChange(session.id, actor,
       { ...change, content: `${after}other`, afterSha256: hashText(`${after}other`) }, 'other-key'), /FORGE_MUTATION_PENDING/);
+    reopened.raw.exec('SAVEPOINT forged_pending_preimage');
+    reopened.raw.prepare("UPDATE ontology_tuning_commits SET next_pack_hash=? WHERE pack_id='crash-team' AND prev_pack_hash=''")
+      .run('a'.repeat(64));
+    assert.deepEqual(await resumed.recoverMutationIntents(), { recovered: 0, failed: 1 });
+    assert.equal((reopened.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get() as { n: number }).n, 1);
+    reopened.raw.exec('ROLLBACK TO forged_pending_preimage; RELEASE forged_pending_preimage');
     assert.deepEqual(await resumed.recoverMutationIntents(), { recovered: 1, failed: 0 });
     assert.equal((reopened.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get() as { n: number }).n, 0);
     assert.equal((reopened.raw.prepare('SELECT count(*) AS n FROM ontology_tuning_commits').get() as { n: number }).n, 2);
