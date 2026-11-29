@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile } from 'node:fs/promises';
+import { link, lstat, mkdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import { evaluationScope, verifyEvalReport, type EvalReport } from '../../../../packages/cli/src/eval.js';
@@ -31,7 +31,8 @@ export function createForgeReleaseAdapters(repoRoot: string): Required<ForgeAdap
       costUsd: null }; // PR09's signed report has no usage or cost field.
   };
 
-  const publish: Required<ForgeAdapters>['publish'] = async (packDir, reportPath) => {
+  const publish: Required<ForgeAdapters>['publish'] = async (packDir, reportPath, sessionId) => {
+    if (!/^[a-f0-9-]{36}$/.test(sessionId)) throw new Error('FORGE_SESSION_ID_INVALID');
     const pack = await loadCrewPack(path.resolve(packDir));
     const canonical = path.join(root, 'crews', pack.manifest.id);
     if (pack.dir !== canonical) throw new Error('FORGE_PACK_PATH_INVALID');
@@ -39,12 +40,29 @@ export function createForgeReleaseAdapters(repoRoot: string): Required<ForgeAdap
     const verified = await verifyEval(reportPath);
     await mkdir(releasesRoot, { recursive: true, mode: 0o700 });
     if ((await lstat(releasesRoot)).isSymbolicLink()) throw new Error('FORGE_RELEASE_PATH_INVALID');
-    const output = path.join(releasesRoot,
-      `${pack.manifest.id}-${pack.manifest.version}-${verified.reportSha256.slice(0, 16)}-${randomUUID()}.crew.zip`);
+    const output = path.join(releasesRoot, `${sessionId}.crew.zip`);
+    const temporary = path.join(releasesRoot, `.pending-${randomUUID()}.crew.zip`);
     await assertSafePath(root, path.relative(root, output));
-    const result = await packRelease(pack.dir, verified.reportPath, output);
-    return { archivePath: result.outputPath, archiveSha256: result.archiveSha256,
-      evalPassed: true, evaluationScope: result.evaluationScope };
+    await assertSafePath(root, path.relative(root, temporary));
+    try {
+      const result = await packRelease(pack.dir, verified.reportPath, temporary);
+      if ((await lstat(temporary)).size > 10_000_000) throw new Error('FORGE_RELEASE_SIZE_LIMIT');
+      let linked = false;
+      try { await link(temporary, output); linked = true; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+      try {
+        const safeOutput = await assertSafePath(root, path.relative(root, output));
+        const info = await lstat(safeOutput);
+        if (!info.isFile() || info.size > 10_000_000 || sha256(await readFile(safeOutput)) !== result.archiveSha256) {
+          throw new Error('FORGE_RELEASE_CONFLICT');
+        }
+      } catch (error) {
+        if (linked) await rm(output, { force: true });
+        throw error;
+      }
+      return { archivePath: output, archiveSha256: result.archiveSha256,
+        evalPassed: true, evaluationScope: result.evaluationScope };
+    } finally { await rm(temporary, { force: true }); }
   };
   return { verifyEval, publish };
 }

@@ -25,7 +25,7 @@ export interface ForgeRelease { archivePath: string; archiveSha256: string; eval
 export interface ForgeAdapters {
   // The evaluator must verify the signed PR09 report, not accept values from chat.
   verifyEval?(reportPath: string): Promise<VerifiedEval>;
-  publish?(packDir: string, reportPath: string): Promise<ForgeRelease>;
+  publish?(packDir: string, reportPath: string, sessionId: string): Promise<ForgeRelease>;
 }
 export interface ForgeSession {
   id: string; display_no: number; actor_union_id: string; chat_id: string; pack_id: string; goal: string; stage: ForgeStage;
@@ -183,23 +183,44 @@ export class CrewForge {
     const reserved = this.db.raw.prepare("UPDATE crewforge_sessions SET stage='publishing',approval_token_sha=NULL,updated_at=? WHERE id=? AND stage='review' AND approval_token_sha=?")
       .run(this.now().toISOString(), id, row.approval_token_sha);
     if (!reserved.changes) throw new Error('FORGE_APPROVAL_REPLAYED');
-    try {
-      const release = await this.adapters.publish(packDir, prior.reportPath);
-      if (!release.evalPassed || release.evaluationScope !== evaluationScope ||
-        !shaPattern.test(release.archiveSha256) || !release.archivePath) throw new Error('FORGE_RELEASE_INVALID');
-      this.db.transaction(() => {
-        this.db.raw.prepare("UPDATE crewforge_sessions SET stage='published',release_json=?,updated_at=? WHERE id=? AND stage='publishing'")
-          .run(JSON.stringify(release), this.now().toISOString(), id);
-        this.db.raw.prepare(`INSERT INTO ontology_tuning_commits
-          (commit_id,pack_id,source_channel,operator_id,touched_files_json,prev_pack_hash,next_pack_hash,smoke_eval_passed,created_at)
-          VALUES(?,?,?,?,?,?,?,?,?)`).run(randomUUID(), row.pack_id, 'admin_bot_online', actor.unionId,
-            '[]', '', row.pack_hash, 1, this.now().toISOString());
-      });
-    } catch (error) {
-      this.db.raw.prepare("UPDATE crewforge_sessions SET stage='publish_failed',updated_at=? WHERE id=? AND stage='publishing'")
-        .run(this.now().toISOString(), id);
-      throw error;
+    return this.finalizePublication(this.get(id, actor));
+  }
+
+  private async finalizePublication(row: ForgeSession): Promise<ForgeSession> {
+    if (row.stage !== 'publishing' || !row.pack_hash || !row.eval_json ||
+      !this.adapters.verifyEval || !this.adapters.publish) throw new Error('FORGE_PUBLICATION_NOT_READY');
+    const packDir = path.join(this.repoRoot, 'crews', row.pack_id);
+    const prior = JSON.parse(row.eval_json) as VerifiedEval;
+    if (!equalHash(await releaseContentHash(packDir), row.pack_hash)) throw new Error('FORGE_PACK_CHANGED');
+    const fresh = await this.adapters.verifyEval(prior.reportPath);
+    if (!equalHash(fresh.reportSha256, prior.reportSha256) || !equalHash(fresh.packHash, row.pack_hash)
+      || fresh.evaluationScope !== evaluationScope) throw new Error('FORGE_EVAL_CHANGED');
+    const release = await this.adapters.publish(packDir, prior.reportPath, row.id);
+    if (!release.evalPassed || release.evaluationScope !== evaluationScope ||
+      !shaPattern.test(release.archiveSha256) || !release.archivePath) throw new Error('FORGE_RELEASE_INVALID');
+    this.db.transaction(() => {
+      const changed = this.db.raw.prepare("UPDATE crewforge_sessions SET stage='published',release_json=?,updated_at=? WHERE id=? AND stage='publishing'")
+        .run(JSON.stringify(release), this.now().toISOString(), row.id);
+      if (!changed.changes) throw new Error('FORGE_PUBLICATION_REPLAYED');
+      this.db.raw.prepare(`INSERT INTO ontology_tuning_commits
+        (commit_id,pack_id,source_channel,operator_id,touched_files_json,prev_pack_hash,next_pack_hash,smoke_eval_passed,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?)`).run(randomUUID(), row.pack_id, 'admin_bot_online', row.actor_union_id,
+          '[]', '', row.pack_hash, 1, this.now().toISOString());
+    });
+    const published = this.db.raw.prepare('SELECT * FROM crewforge_sessions WHERE id=?').get(row.id) as unknown as ForgeSession | undefined;
+    if (!published || published.stage !== 'published') throw new Error('FORGE_PUBLICATION_NOT_COMMITTED');
+    return published;
+  }
+
+  async recoverPublishing(): Promise<{ recovered: number; failed: number }> {
+    const rows = this.db.raw.prepare("SELECT * FROM crewforge_sessions WHERE stage='publishing' ORDER BY updated_at LIMIT 100")
+      .all() as unknown as ForgeSession[];
+    let recovered = 0;
+    let failed = 0;
+    for (const row of rows) {
+      try { await this.finalizePublication(row); recovered++; }
+      catch { failed++; }
     }
-    return this.get(id, actor);
+    return { recovered, failed };
   }
 }

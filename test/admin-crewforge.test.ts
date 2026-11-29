@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { test } from 'node:test';
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
@@ -156,7 +156,7 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     await assert.rejects(adapters.verifyEval(forged), /EVAL_REPORT_SIGNATURE_INVALID/);
     const releases = path.join(root, 'data/forge-releases');
     await symlink(path.join(root, 'state'), releases);
-    await assert.rejects(adapters.publish(packDir, reportPath), /FORGE_RELEASE_PATH_INVALID/);
+    await assert.rejects(adapters.publish(packDir, reportPath, '00000000-0000-4000-8000-000000000001'), /FORGE_RELEASE_PATH_INVALID/);
     await rm(releases);
     const goal = '建立一个有正式发布证据的产品团队';
     const forge = new CrewForge(db, root, adapters, new Set([actor.unionId]));
@@ -165,7 +165,13 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     assert.equal((await forge.recordScaffold(session.id, actor)).pack_hash, body.packHash);
     assert.equal((await forge.recordTrial(session.id, actor, reportPath)).stage, 'review');
     const { token } = await forge.armReview(session.id, actor, 'formal-card');
-    const released = await forge.publish(session.id, actor, 'formal-card', token);
+    db.raw.exec("CREATE TRIGGER forced_forge_audit BEFORE INSERT ON ontology_tuning_commits BEGIN SELECT RAISE(ABORT,'FORGE_AUDIT_FAIL'); END;");
+    await assert.rejects(forge.publish(session.id, actor, 'formal-card', token), /FORGE_AUDIT_FAIL/);
+    assert.equal(forge.get(session.id, actor).stage, 'publishing');
+    assert.deepEqual(await readdir(releases), [`${session.id}.crew.zip`]);
+    db.raw.exec('DROP TRIGGER forced_forge_audit');
+    assert.deepEqual(await forge.recoverPublishing(), { recovered: 1, failed: 0 });
+    const released = forge.get(session.id, actor);
     assert.equal(released.stage, 'published');
     const archive = JSON.parse(released.release_json!) as { archivePath: string; evalPassed: boolean };
     assert.equal(archive.evalPassed, true);
