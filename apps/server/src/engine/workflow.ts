@@ -13,6 +13,8 @@ import { Publication, publicationCommitKey, recoverProjectPublications } from '.
 import { deliverPendingDocs, enqueueDocDeliveries } from './doc-delivery-outbox.js';
 import { ProjectExecutionLease } from './project-execution-lease.js';
 import { inspectBudgetRestartDraft } from '../agents/budget-restart-draft.js';
+import { commitArtifactRevisions, discardOrphanRevisionSnapshots, discardUncommittedSnapshots, prepareArtifactRevisions,
+  type PreparedArtifactRevision } from './artifact-revisions.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
@@ -76,6 +78,12 @@ export class WorkflowRunner {
   private async recoverProjectPublication(projectId: string): Promise<void> {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(projectId)) throw new Error('PROJECT_ID_UNSAFE');
     await recoverProjectPublications(this.db, path.join(this.repoRoot, 'workspace', projectId, 'artifacts'), projectId);
+    const project = this.db.getProject(projectId);
+    if (project?.pack_id === this.pack.manifest.id && project.pack_version === this.pack.manifest.version
+      && project.pack_hash === await hashPack(this.pack.dir).catch(() => undefined)) {
+      await discardOrphanRevisionSnapshots(this.db, this.repoRoot, projectId,
+        new Set(this.pack.manifest.artifacts.map((artifact) => artifact.id)));
+    }
   }
 
   private assertRunning(projectId: string, signal: AbortSignal): void {
@@ -118,13 +126,16 @@ export class WorkflowRunner {
     const workspace = await prepareRoleWorkspace(this.repoRoot, project.pack_id, project.id, role.id, this.pack.dir);
     signal.throwIfAborted();
     const upstreamHasher = createHash('sha256');
+    const upstreamHashes: Record<string, string> = {};
     for (const id of node.dependsOnArtifacts ?? []) {
       const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
       if (!roleAllowsArtifact(role.readDirs, artifact.path)) throw new Error(`ROLE_READ_DENIED: ${role.id}:${artifact.path}`);
       try {
         const file = await assertSafePath(workspace.artifactsDir, artifact.path);
         await access(file);
-        upstreamHasher.update(id).update(await readFile(file));
+        const bytes = await readFile(file);
+        upstreamHasher.update(id).update(bytes);
+        upstreamHashes[id] = createHash('sha256').update(bytes).digest('hex');
       }
       catch { throw new Error(`UPSTREAM_ARTIFACT_MISSING: ${id}`); }
     }
@@ -213,6 +224,7 @@ export class WorkflowRunner {
     });
     if (paused) return;
     let publication: Publication | undefined;
+    let revisions: PreparedArtifactRevision[] = [];
     try {
       this.assertRunning(project.id, signal);
       const stageDir = await this.stageArtifacts(node, workspace, result.artifacts);
@@ -226,6 +238,9 @@ export class WorkflowRunner {
       await publication.publish(signal, (file) => {
         this.db.emitEvent(project.id, 'artifact_publish_pending', { nodeId: node.id, publicationId: publication!.id, path: file.relativePath });
       });
+      this.assertRunning(project.id, signal);
+      revisions = await prepareArtifactRevisions({ projectId: project.id, node, pack: this.pack,
+        workspace, artifacts: result.artifacts, upstreamHashes });
       this.assertRunning(project.id, signal);
       const committed = this.db.transaction(() => {
         if (signal.aborted || this.db.getProject(project.id)?.status === 'stopped') return false;
@@ -241,7 +256,7 @@ export class WorkflowRunner {
             if (prior.n >= (node.maxAutoRetries ?? 0)) {
               this.db.setProjectState(project.id, node.id, 'failed', 'AUDIT_RETRY_EXHAUSTED');
               this.db.emitEvent(project.id, 'audit_retry_exhausted', { nodeId: node.id });
-              this.markPublicationCommitted(project, node, publication!, result.artifacts);
+              this.markPublicationCommitted(project, node, publication!, result.artifacts, revisions);
               return true;
             }
             next = node.onFailRetry;
@@ -255,7 +270,7 @@ export class WorkflowRunner {
           result.costUsd, Math.round(performance.now() - started), result);
         this.db.setProjectState(project.id, next, 'queued');
         this.db.emitEvent(project.id, 'step_completed', { nodeId: node.id, next });
-        this.markPublicationCommitted(project, node, publication!, result.artifacts);
+        this.markPublicationCommitted(project, node, publication!, result.artifacts, revisions);
         return true;
       });
       if (!committed) throw new Error('PROJECT_STOPPED');
@@ -267,6 +282,10 @@ export class WorkflowRunner {
           this.db.emitEvent(project.id, 'artifact_rollback_failed', { nodeId: node.id, message: String(rollbackError) });
           failure = new AggregateError([error, rollbackError], 'PUBLICATION_ROLLBACK_FAILED');
         }
+      }
+      if (revisions.length) {
+        try { await discardUncommittedSnapshots(this.db, this.repoRoot, project.id, revisions); }
+        catch { this.db.emitEvent(project.id, 'artifact_revision_cleanup_pending', { nodeId: node.id }); }
       }
       this.db.transaction(() => {
         if (signal.aborted || this.db.getProject(project.id)?.status === 'stopped') {
@@ -314,7 +333,8 @@ export class WorkflowRunner {
   }
 
   private markPublicationCommitted(project: ProjectRow, node: WorkflowNode, publication: Publication,
-    artifacts: Record<string, string>): void {
+    artifacts: Record<string, string>, revisions: PreparedArtifactRevision[]): void {
+    commitArtifactRevisions(this.db, project.id, revisions);
     enqueueDocDeliveries(this.db, project, node, this.pack, artifacts, publication.id);
     const key = publicationCommitKey(project.id, publication.id);
     this.db.raw.prepare(`INSERT INTO idempotent_hooks(idempotency_key,project_id,hook_name,result_json,executed_at)
