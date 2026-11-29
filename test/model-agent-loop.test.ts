@@ -88,13 +88,25 @@ test('synced Markdown draft repairs a delivery-status claim without rejecting bu
 });
 
 test('document claim guard distinguishes delivery assertions from external-system requirements', () => {
-  assert.equal(docDeliveryClaimFailure('scope_brief', '本说明不代表已在外部文档系统完成原位修改。'),
-    'DOC_DELIVERY_STATUS_CLAIM: scope_brief');
-  assert.equal(docDeliveryClaimFailure('scope_brief', '飞书文档已同步。'), 'DOC_DELIVERY_STATUS_CLAIM: scope_brief');
-  assert.equal(docDeliveryClaimFailure('scope_brief', '云文档尚未完成同步。'), 'DOC_DELIVERY_STATUS_CLAIM: scope_brief');
-  assert.equal(docDeliveryClaimFailure('scope_brief', '首期不接入第三方平台；后续版本需要支持导入外部文档。'), undefined);
-  assert.equal(docDeliveryClaimFailure('scope_brief', '本次已确定需要修改飞书文档的业务范围。'), undefined);
-  assert.equal(docDeliveryClaimFailure('scope_brief', '```md\n飞书文档已同步。\n```\n业务边界不变。'), undefined);
+  const cases = [
+    { name: 'W06 first false claim', content: '本次未访问或修改任何外部文档系统。', rejected: true },
+    { name: 'W06 second false claim', content: '本说明不代表已在外部文档系统完成原位修改。', rejected: true },
+    { name: 'document as object', content: '已修改飞书文档。', rejected: true },
+    { name: 'document as prepositional object', content: '已向飞书云文档写入最新范围。', rejected: true },
+    { name: 'document as subject', content: '飞书文档已同步。', rejected: true },
+    { name: 'delivery result', content: '飞书云文档同步成功。', rejected: true },
+    { name: 'generic document pending', content: '文档尚未同步。', rejected: true },
+    { name: 'completed sync', content: '云文档尚未完成同步。', rejected: true },
+    { name: 'unrelated modified workflow', content: '本次已修改报名流程，飞书文档列出范围与验收点。', rejected: false },
+    { name: 'unrelated modified interface', content: '本次已完成接口修改，飞书文档作为交付件。', rejected: false },
+    { name: 'business scope boundary', content: '首期不接入第三方平台；后续版本需要支持导入外部文档。', rejected: false },
+    { name: 'future business requirement', content: '本次已确定需要修改飞书文档的业务范围。', rejected: false },
+    { name: 'quoted code example', content: '```md\n飞书文档已同步。\n```\n业务边界不变。', rejected: false },
+  ];
+  for (const item of cases) {
+    assert.equal(docDeliveryClaimFailure('scope_brief', item.content),
+      item.rejected ? 'DOC_DELIVERY_STATUS_CLAIM: scope_brief' : undefined, item.name);
+  }
 });
 
 test('multi-tool turn reads a draft, repairs a failing test by edit, and completes only after retest', async () => {
