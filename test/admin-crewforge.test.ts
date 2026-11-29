@@ -14,12 +14,12 @@ import { PackRuntimeRegistry } from '../apps/server/src/engine/pack-runtime-regi
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { doctorArchive } from '../packages/cli/src/archive-doctor.js';
-import { evaluationScope, packEvalPrompt, validateEvalConfig, type EvalReport } from '../packages/cli/src/eval.js';
-import { doctorCheckExecution, validatePackAssets } from '../packages/cli/src/doctor.js';
+import { bindPackCases, evaluationScope, packEvalPrompt, validateEvalConfig, type EvalReport } from '../packages/cli/src/eval.js';
+import { doctorCheckEnv, doctorCheckExecution, validatePackAssets } from '../packages/cli/src/doctor.js';
 import { collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/pack.js';
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { authorizeAdminCard, authorizeAdminMessage } from '../apps/server/src/gateway/admin-policy.js';
-import { CrewForge, forgeLabel, type ForgeProposal, type VerifiedEval } from '../apps/server/src/ops/crew-forge.js';
+import { CrewForge, forgeLabel, type ForgeGoalProposal, type ForgeProposal, type VerifiedEval } from '../apps/server/src/ops/crew-forge.js';
 import { AdminIncidentPump, connectAdminChannel, renderForgeReviewCard, renderForgeStageCard } from '../apps/server/src/gateway/admin-channel.js';
 import { IncidentHealer } from '../apps/server/src/ops/incident-healer.js';
 import { HotfixApproval } from '../apps/server/src/ops/hotfix-approval.js';
@@ -289,13 +289,9 @@ test('one proposal generates three complete roles, workflow, wiki and candidate 
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
   const forge = new CrewForge(db, root, {}, new Set([actor.unionId]));
   const goal = '为测试活动整理范围、执行方案与独立验收';
-  const draft: ForgeProposal = { ...proposal(goal),
-    workflow: { nodes: ['scope', 'gate_scope', 'build', 'audit', 'done'], humanGates: ['gate_scope'] },
-    environmentContract: { crewosCompat: '>=0.2.0-0',
-      requiredModelCapabilities: { default: ['tool_use'] }, requiredMcpTools: [] } };
   try {
     const session = forge.start(actor, 'generated-smoke-team', goal, 'generated-start', 'generated-root');
-    forge.recordDeconstruction(session.id, actor, draft);
+    let template: ForgeGoalProposal | undefined;
     let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
     const replies: Array<{ replyTo?: string; text?: string }> = [];
     const channel = { on: (name: string, handler: (message: NormalizedMessage) => Promise<void>) => {
@@ -314,6 +310,13 @@ test('one proposal generates three complete roles, workflow, wiki and candidate 
         mentionAll: false, mentionedBot: true, createTime: Date.now(),
         raw: { sender: { sender_id: { union_id: actor.unionId } } },
       } as NormalizedMessage);
+      await send('template-command', '/forge template F-0001');
+      const templateReply = replies.at(-1)?.text ?? '';
+      template = JSON.parse(templateReply.slice(templateReply.indexOf('{'))) as ForgeGoalProposal;
+      assert.equal(template.roles.length, 3);
+      assert.deepEqual(template.workflow.nodes, ['clarify_scope', 'gate_scope', 'build', 'audit', 'done']);
+      await send('propose-command', `/forge propose F-0001\n${JSON.stringify(template)}`);
+      assert.equal(forge.get(session.id, actor).stage, 'scaffold');
       await send('generate-command', '/forge generate F-0001');
       assert.equal(replies.at(-1)?.replyTo, 'generated-root');
       assert.match(replies.at(-1)?.text ?? '', /多角色草稿文件/);
@@ -323,18 +326,23 @@ test('one proposal generates three complete roles, workflow, wiki and candidate 
       assert.match(replies.at(-1)?.text ?? '', /样例 B/);
     } finally { connection.stopAccepting(); await connection.closeTransport(); }
     assert.equal((await forge.generateScaffold(session.id, actor)).id, session.id);
+    assert.equal(forge.start(actor, 'generated-smoke-team', goal, 'generated-start', 'generated-root').id, session.id);
     await assert.rejects(forge.initScaffold(session.id, actor), /FORGE_DRAFT_VARIANT_CONFLICT/);
     const packDir = path.join(root, 'crews/generated-smoke-team');
     const pack = await loadCrewPack(packDir);
     assert.equal(pack.manifest.roles.length, 3);
-    assert.deepEqual(pack.workflow.nodes.map((node) => node.id), draft.workflow.nodes);
+    assert.deepEqual(pack.workflow.nodes.map((node) => node.id), template!.workflow.nodes);
     assert.equal(pack.workflow.nodes.find((node) => node.type === 'review')?.role, 'auditor');
     assert.equal((await validatePackAssets(pack)).ok, true);
     assert.equal(doctorCheckExecution(pack).ok, true);
-    assert.equal((await runPackHarness(pack)).nodes.length, 3);
+    const host = JSON.parse(await readFile(path.resolve('docs/reference/host-environment.example.json'), 'utf8'));
+    assert.equal(doctorCheckEnv(pack.manifest.environmentContract, host).ok, true);
+    const harness = await runPackHarness(pack);
+    assert.equal(harness.nodes.length, 3);
     const evalDraft = YAML.parse(await readFile(path.join(packDir, 'evals/promptfooconfig.yaml'), 'utf8'));
-    assert.equal(validateEvalConfig(evalDraft, { MODEL_BASE_URL: 'https://opencode.ai/inference/zen/go',
-      MODEL_API_KEY: 'synthetic-test-only', MODEL_NAME: 'gpt-6-luna' }).cases.length, 6);
+    const evalConfig = validateEvalConfig(evalDraft, { MODEL_BASE_URL: 'https://opencode.ai/inference/zen/go',
+      MODEL_API_KEY: 'synthetic-test-only', MODEL_NAME: 'gpt-6-luna' });
+    assert.equal(bindPackCases(evalConfig, harness).cases.length, 6);
     const files = await forge.listScaffoldAssets(session.id, actor);
     assert.ok(files.length >= 22);
     assert.ok(files.some((file) => file.relativePath === 'roles/builder/wiki/topic-01.md'));
@@ -349,6 +357,22 @@ test('one proposal generates three complete roles, workflow, wiki and candidate 
     assert.match(samples[1].demand, /缺失条件/);
     assert.equal((await forge.recordScaffold(session.id, actor)).stage, 'trial');
     await assert.rejects(registry.forChat('generated-business-chat'), /PACK_FORGE_DRAFT_UNRELEASED/);
+    const syntheticReport: VerifiedEval = { source: 'crewpack-eval',
+      packHash: forge.get(session.id, actor).pack_hash!, reportPath: '/synthetic-generated-report.json',
+      reportSha256: 'a'.repeat(64), evaluationScope, total: 6, passed: 6,
+      failures: 0, errors: 0, providerId: 'synthetic-provider', costUsd: null };
+    const publisher = new CrewForge(db, root, { verifyEval: async () => syntheticReport,
+      publish: async () => ({ archivePath: path.join(root, 'data/synthetic-generated.crew.zip'),
+        archiveSha256: 'b'.repeat(64), evalPassed: true, evaluationScope }) }, new Set([actor.unionId]));
+    await publisher.recordTrial(session.id, actor, syntheticReport.reportPath);
+    const { token } = await publisher.armReview(session.id, actor, 'generated-approval-card');
+    assert.equal((await publisher.publish(session.id, actor, 'generated-approval-card', token)).stage, 'published');
+    assert.throws(() => publisher.start(actor, 'generated-smoke-team', '重用现有包 ID', 'duplicate-after-publish'),
+      /FORGE_PACK_IN_USE/);
+    await mkdir(path.join(root, 'crews/preexisting-pack'), { recursive: true });
+    assert.throws(() => publisher.start(actor, 'preexisting-pack', '接管现有目录', 'preexisting-pack-start'),
+      /CREWPACK_ALREADY_EXISTS/);
+    assert.equal((await registry.forChat('generated-business-chat')).pack.manifest.id, 'generated-smoke-team');
   } finally { db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -371,6 +395,21 @@ test('generated scaffold rejects incomplete topology and recovers only its reser
     forge.recordDeconstruction(unsafe.id, actor, { ...complete,
       source: { ...complete.source, contentSha256: hashText(unsafeGoal) } });
     await assert.rejects(forge.generateScaffold(unsafe.id, actor), /FORGE_GENERATOR_SOURCE_UNSAFE/);
+    const envGoal = '把 env.API_KEY 当成配置文本的合成需求';
+    const envSession = forge.start(actor, 'generated-env-team', envGoal, 'generated-env');
+    forge.recordDeconstruction(envSession.id, actor, { ...complete,
+      source: { ...complete.source, contentSha256: hashText(envGoal) } });
+    await assert.rejects(forge.generateScaffold(envSession.id, actor), /EVAL_ENV_TEMPLATE_FORBIDDEN/);
+    assert.equal((db.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get() as { n: number }).n, 0);
+    const markerGoal = '整理待补充材料并处理 TODO: 口径未定的情况';
+    const marker = forge.start(actor, 'generated-marker-team', markerGoal, 'generated-marker');
+    forge.recordDeconstruction(marker.id, actor, { ...complete,
+      source: { ...complete.source, contentSha256: hashText(markerGoal) },
+      roles: [{ ...complete.roles[0]!, purpose: 'TODO: 先统筹待补充资料' }, ...complete.roles.slice(1)] });
+    await forge.generateScaffold(marker.id, actor);
+    const markerSkill = await readFile(path.join(root, 'crews/generated-marker-team/roles/coordinator/skills/scope/SKILL.md'), 'utf8');
+    assert.doesNotMatch(markerSkill, /\bTODO\s*[:：]|待补充/);
+    assert.equal((await forge.recordScaffold(marker.id, actor)).stage, 'trial');
     assert.equal((db.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get() as { n: number }).n, 0);
     const session = forge.start(actor, 'generated-recover-team', goal, 'generated-recover');
     forge.recordDeconstruction(session.id, actor, complete);

@@ -112,7 +112,8 @@ export class PackRuntimeRegistry<T> {
 
   private async installCanonical(packId: string): Promise<PackRuntime<T>> {
     if (!packIdPattern.test(packId)) throw new Error('PACK_ID_INVALID');
-    if (this.db.raw.prepare("SELECT 1 FROM crewforge_sessions WHERE pack_id=? AND stage!='published' LIMIT 1")
+    if (this.db.raw.prepare(`SELECT 1 FROM crewforge_sessions WHERE pack_id=?
+      AND stage IN ('scaffold','trial','review','publishing') LIMIT 1`)
       .get(packId)) throw new Error('PACK_FORGE_DRAFT_UNRELEASED');
     const sourceDir = await assertSafePath(this.repoRoot, path.join('crews', packId));
     if ((await lstat(sourceDir)).isSymbolicLink()) throw new Error('PACK_SYMLINK_FORBIDDEN');

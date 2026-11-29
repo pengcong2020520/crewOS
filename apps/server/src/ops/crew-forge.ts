@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { lstat, mkdir, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -202,8 +203,12 @@ export class CrewForge {
           (originRootId !== undefined && previous.origin_root_id !== originRootId)) throw new Error('FORGE_REPLAY_CONFLICT');
         return previous;
       }
-      if (this.db.raw.prepare("SELECT 1 FROM crewforge_sessions WHERE pack_id=? AND stage!='published'")
+      if (this.db.raw.prepare('SELECT 1 FROM crewforge_sessions WHERE pack_id=?')
         .get(packId)) throw new Error('FORGE_PACK_IN_USE');
+      if (!this.allowPreexistingPackFixture) {
+        try { lstatSync(path.join(this.repoRoot, 'crews', packId)); throw new Error('CREWPACK_ALREADY_EXISTS'); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      }
       const nextNo = (this.db.raw.prepare('SELECT coalesce(max(display_no),0)+1 AS n FROM crewforge_sessions').get() as { n: number }).n;
       this.db.raw.prepare(`INSERT INTO crewforge_sessions(id,display_no,actor_union_id,chat_id,origin_root_id,pack_id,goal,stage,created_at,updated_at)
         VALUES(?,?,?,?,?,?,?,'deconstruct',?,?)`).run(id, nextNo, actor.unionId, actor.chatId,

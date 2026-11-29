@@ -12,8 +12,8 @@ const proposalTemplate: ForgeGoalProposal = {
     { id: 'builder', purpose: '完成核心产物', duty: 'produce', skills: ['build'], wikiTopics: ['实现约定'] },
     { id: 'auditor', purpose: '独立检查交付质量', duty: 'audit', skills: ['review'], wikiTopics: ['验收标准'] },
   ],
-  workflow: { nodes: ['clarify_scope', 'build', 'approval', 'done'], humanGates: ['approval'] },
-  environmentContract: { crewosCompat: '>=0.2.0', requiredModelCapabilities: { default: ['tool_use'] },
+  workflow: { nodes: ['clarify_scope', 'gate_scope', 'build', 'audit', 'done'], humanGates: ['gate_scope'] },
+  environmentContract: { crewosCompat: '>=0.2.0-0', requiredModelCapabilities: { default: ['tool_use'] },
     requiredMcpTools: [], sandboxProfile: 'py-node-calc' },
 };
 
