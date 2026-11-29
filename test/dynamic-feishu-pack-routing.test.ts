@@ -78,6 +78,11 @@ test('transport selects each group default for new roots and pinned runner for p
       mentionedBusinessBot: false, text: `/budget ${old.id}`,
     });
     assert.equal(prior.pack.manifest.id, briefId);
+    const raisePrior = await runtimeForInbound(options, {
+      domain: 'feishu', chatId: 'chat-a', chatType: 'group', messageId: 'budget-raise', senderUnionId: 'owner',
+      mentionedBusinessBot: false, text: `/budget raise ${db.projectCode(old.id)} step=0.80 total=3.00 restart`,
+    });
+    assert.equal(raisePrior.pack.manifest.id, briefId);
     await connection.drain();
     assert.ok(resumed.some((run) => run.id === old.id && run.packId === briefId));
     assert.ok(resumed.some((run) => run.id === other.id && run.packId === fullId));

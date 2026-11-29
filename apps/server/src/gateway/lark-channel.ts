@@ -78,7 +78,8 @@ export async function runtimeForInbound(options: BusinessChannelOptions, inbound
   if (!options.runtimes) return { pack: options.ingress.pack, packHash: options.ingress.packHash, runner: options.runner };
   const root = inbound.rootId || inbound.replyToMessageId;
   const threadProject = root ? options.db.getProjectByThread(inbound.chatId, root) : undefined;
-  const explicitId = inbound.text.trim().match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
+  const explicitId = inbound.text.trim().match(/^\/budget\s+raise\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1]
+    ?? inbound.text.trim().match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
   const explicitProject = explicitId ? options.db.resolveProjectRef(explicitId) : undefined;
   const project = threadProject ?? (explicitProject?.feishu_chat_id === inbound.chatId ? explicitProject : undefined);
   return project ? options.runtimes.forProject(project.id) : options.runtimes.forChat(inbound.chatId);

@@ -7,17 +7,19 @@ import { assertSafePath, prepareRoleWorkspace, roleAllowsArtifact, type RoleWork
 import { nodeById, type CrewPack, type WorkflowNode } from '../../../../packages/protocol/src/crew.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
 import { contentValidationFailure } from '../../../../packages/protocol/src/content-validator.js';
-import { hashPack } from '../../../../packages/protocol/src/hash.js';
+import { hashPack, hashPackSync } from '../../../../packages/protocol/src/hash.js';
 import { Lanes } from './lanes.js';
 import { Publication, publicationCommitKey, recoverProjectPublications } from './artifact-publication.js';
 import { deliverPendingDocs, enqueueDocDeliveries } from './doc-delivery-outbox.js';
 import { ProjectExecutionLease } from './project-execution-lease.js';
+import { inspectBudgetRestartDraft } from '../agents/budget-restart-draft.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
   inputTokens?: number; outputTokens?: number; cacheReadTokens?: number }
 export interface RoleExecutor {
   execute(input: { project: ProjectRow; node: WorkflowNode; workspace: RoleWorkspace; pack: CrewPack; idempotencyKey: string; signal: AbortSignal }): Promise<ExecutionResult>;
+  readonly budgetRestartMode?: 'new-attempt-with-draft';
 }
 export interface DeliveryDocSink {
   sync(project: ProjectRow, artifactId: string, markdown: string, contentHash: string, signal?: AbortSignal): Promise<{ docId: string; url: string; revision: number }>;
@@ -497,6 +499,78 @@ export class WorkflowRunner {
       this.db.setProjectState(projectId, next, 'queued');
       this.db.emitEvent(projectId, 'project_retry_requested', { nodeId: next, actorId });
       return this.db.getProject(projectId)!;
+    });
+  }
+
+  restartBudgetPaused(projectId: string, actorId: string, stepCents: number, totalCents: number,
+    messageId: string): { project: ProjectRow; priorAttemptCostUsd: number; duplicate: boolean } {
+    const project = this.db.getProject(projectId);
+    if (!project) throw new Error('PROJECT_NOT_FOUND');
+    if (project.owner_union_id !== actorId) throw new Error('BUDGET_RESTART_FORBIDDEN');
+    if (project.pack_id !== this.pack.manifest.id || project.pack_version !== this.pack.manifest.version) {
+      throw new Error('BUDGET_RESTART_PACK_MISMATCH');
+    }
+    if (!messageId || messageId.length > 200 || /[\r\n\0]/.test(messageId)) throw new Error('BUDGET_RESTART_MESSAGE_ID_REQUIRED');
+    const dedupKey = `budget-restart:${messageId}`;
+    const priorCommand = this.db.raw.prepare('SELECT project_id,payload_json FROM project_events WHERE dedup_key=?')
+      .get(dedupKey) as { project_id: string; payload_json: string } | undefined;
+    if (priorCommand) {
+      if (priorCommand.project_id !== projectId) throw new Error('BUDGET_RESTART_MESSAGE_CONFLICT');
+      const payload = JSON.parse(priorCommand.payload_json) as { priorAttemptCostUsd: number };
+      return { project, priorAttemptCostUsd: payload.priorAttemptCostUsd, duplicate: true };
+    }
+    const pinnedPackMatches = (row: ProjectRow): boolean => {
+      if (row.pack_id !== this.pack.manifest.id || row.pack_version !== this.pack.manifest.version) return false;
+      try { return row.pack_hash === hashPackSync(this.pack.dir); }
+      catch { return false; }
+    };
+    if (!pinnedPackMatches(project)) throw new Error('BUDGET_RESTART_PACK_MISMATCH');
+    if (project.status !== 'budget_paused') throw new Error('BUDGET_RESTART_NOT_PAUSED');
+    const activeLease = () => Boolean(this.db.raw.prepare(`SELECT 1 FROM project_execution_leases
+      WHERE project_id=? AND expires_at_ms>?`).get(projectId, Date.now()));
+    if (this.inFlight.has(projectId) || activeLease()) throw new Error('BUDGET_RESTART_IN_FLIGHT');
+    if (this.pack.manifest.executionMode === 'reference-only' || this.executor.budgetRestartMode !== 'new-attempt-with-draft') {
+      throw new Error('BUDGET_RESTART_RUNTIME_UNSUPPORTED');
+    }
+    if (!Number.isSafeInteger(stepCents) || !Number.isSafeInteger(totalCents) || stepCents < 1 || totalCents < 1
+      || stepCents > 200 || totalCents > 1000 || stepCents <= Math.round(project.step_limit_usd * 100)
+      || totalCents < Math.round(project.budget_limit_usd * 100)
+      || project.spent_usd + stepCents / 100 >= totalCents / 100) throw new Error('BUDGET_RESTART_LIMIT_INVALID');
+    const node = nodeById(this.pack, project.current_node_id);
+    const role = this.pack.manifest.roles.find((item) => item.id === node.role);
+    if ((node.type !== 'task' && node.type !== 'review') || role?.runtime !== 'messages-tool-use') {
+      throw new Error('BUDGET_RESTART_RUNTIME_UNSUPPORTED');
+    }
+    const paused = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
+      AND kind='agent_execution_budget_paused' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1`)
+      .get(projectId, node.id) as { payload_json: string } | undefined;
+    const priorAttemptCostUsd = paused ? Number((JSON.parse(paused.payload_json) as { costUsd?: number }).costUsd) : NaN;
+    if (!Number.isFinite(priorAttemptCostUsd) || priorAttemptCostUsd < 0) throw new Error('BUDGET_RESTART_COST_UNKNOWN');
+    const draft = inspectBudgetRestartDraft(this.repoRoot, project.id, node, this.pack);
+    return this.db.transaction(() => {
+      const already = this.db.raw.prepare('SELECT project_id,payload_json FROM project_events WHERE dedup_key=?')
+        .get(dedupKey) as { project_id: string; payload_json: string } | undefined;
+      if (already) {
+        if (already.project_id !== projectId) throw new Error('BUDGET_RESTART_MESSAGE_CONFLICT');
+        const payload = JSON.parse(already.payload_json) as { priorAttemptCostUsd: number };
+        return { project: this.db.getProject(projectId)!, priorAttemptCostUsd: payload.priorAttemptCostUsd, duplicate: true };
+      }
+      const fresh = this.db.getProject(projectId);
+      if (!fresh || fresh.status !== 'budget_paused' || fresh.owner_union_id !== actorId
+        || this.inFlight.has(projectId) || activeLease()) {
+        throw new Error('BUDGET_RESTART_STATE_CHANGED');
+      }
+      if (!pinnedPackMatches(fresh)) throw new Error('BUDGET_RESTART_PACK_MISMATCH');
+      this.db.raw.prepare('UPDATE projects SET budget_limit_usd=?,step_limit_usd=? WHERE id=?')
+        .run(totalCents / 100, stepCents / 100, projectId);
+      this.db.setProjectState(projectId, node.id, 'queued');
+      const audited = this.db.emitEvent(projectId, 'budget_attempt_restarted', {
+        nodeId: node.id, actorId, messageId, oldStepUsd: fresh.step_limit_usd,
+        newStepUsd: stepCents / 100, oldTotalUsd: fresh.budget_limit_usd, newTotalUsd: totalCents / 100,
+        spentUsd: fresh.spent_usd, priorAttemptCostUsd, draftBytes: draft.bytes, draftSha256: draft.sha256,
+      }, dedupKey);
+      if (!audited) throw new Error('BUDGET_RESTART_MESSAGE_CONFLICT');
+      return { project: this.db.getProject(projectId)!, priorAttemptCostUsd, duplicate: false };
     });
   }
 }
