@@ -21,10 +21,18 @@ Docker 控制器只接受服务端固定的 Node 镜像与参数。它把受限�
 
 ## 尚未通过的发布门禁
 
-本机没有**独立 OS 账户下的专用 rootless daemon**，因此没有在目标拓扑上完成 Compose 正向启动、代理 API 越权请求负向测试、主业务密钥目录不可达验证、真实项目完整启动与超时清理、跨租约并发、浏览器 W-07/iframe/CSP 视觉检查、故障重启和数据库备份恢复。`launch` 目前是显式 CLI 操作，尚未由飞书最终批准回执或指挥台自动触发。此 PR 保持 Draft；上述缺口完成前不得把预览或“生产安全编排”标为真实验收通过。
+本机没有**独立生产 OS 账户下的专用 rootless daemon**；真实项目完整启动与超时清理、跨租约并发、浏览器 W-07/iframe/CSP 视觉检查、故障重启和数据库备份恢复尚未通过。`launch` 目前是显式 CLI 操作，尚未由飞书最终批准回执或指挥台自动触发。此 PR 保持 Draft；上述缺口完成前不得把预览或“生产安全编排”标为真实验收通过。
 
 ## PR16 本机 rootless 前置修复
 
-本机 Lima `template:docker` 可提供 Linux 客机内的 rootless daemon，但 macOS 转发 socket 的宿主路径不是 daemon 可挂载的客机路径。预览入口现只允许在 Linux 客机或 Linux daemon 主机执行，确保 CLI `--host` 与 socket proxy 的 bind source 使用同一客机 socket；macOS 在任何 Docker 调用前拒绝。回归用真实临时 Unix socket 与假 Docker CLI 验证拒绝顺序和路径一致性。`npm test` 为 190/190 通过；用示例变量执行的 `docker compose -f deploy/preview.compose.yaml config -q` 通过。Lima 示例显式覆盖默认 HOME 挂载，只传干净代码和空的 `data/workspace`；本次没有创建 VM 或启动预览服务，因此上述发布门禁仍未通过。
+本机 Lima `template:docker` 可提供 Linux 客机内的 rootless daemon，但 macOS 转发 socket 的宿主路径不是 daemon 可挂载的客机路径。预览入口现只允许在 Linux 客机或 Linux daemon 主机执行，确保 CLI `--host` 与 socket proxy 的 bind source 使用同一客机 socket；macOS 在任何 Docker 调用前拒绝。回归用真实临时 Unix socket 与假 Docker CLI 验证拒绝顺序和路径一致性。前置修复提交时 `npm test` 为 190/190 通过；用示例变量执行的 `docker compose -f deploy/preview.compose.yaml config -q` 通过。Lima 示例显式覆盖默认 HOME 挂载，只传干净代码和空的 `data/workspace`；后续真实烟测记录如下。
+
+### 隔离 Lima rootless Compose 烟测
+
+在单独的 `crewos-preview-smoke` Lima 客机中，从 PR16 已提交代码的 `git archive` 建立只读源码挂载，只附加全新空 `data/workspace`；`findmnt` 仅显示这三处与本任务相关的挂载，未挂主机 HOME、主项目 `.env.local` 或生产 SQLite。客机 Docker `SecurityOptions` 含 `name=rootless`，daemon 标签含 `crewos.preview.dedicated=true`，Socket 路径为客机内 `/run/user/501/docker.sock`。客机无预装 Node；从项目锁定 digest 的 Node 镜像提取 `v24.22.3` 二进制运行原 `scripts/preview-compose.mjs`，镜像构建仍由原 Dockerfile 完成。
+
+原入口脚本的 `config` 与 `up` 均成功，两个 Compose 服务启动；客机和 Mac 宿主的 `http://127.0.0.1:4871/healthz` 均返回 200，网关健康状态为 `healthy`。网关为 UID/GID `501:1000`、只读根文件系统，只挂空的运行目录；socket proxy 无宿主发布端口、Socket 只读挂载。网关经代理读取 `/info` 得到上述 rootless 状态与专用标签；读取 `/containers/json` 仅得到该 daemon 中的 2 个 Compose 容器；`GET /secrets` 与 `GET /build` 均返回 403。网关内不存在主项目凭据路径。对未知租约 Host 的宿主请求返回 404，响应含 CSP sandbox 与 `nosniff`。测试结束已执行 Compose `down`，并停止、删除临时 VM 与目录。
+
+这证明隔离 VM 的入口脚本、镜像构建、Compose、健康探针及部分代理禁用端点可运行；不证明独立生产账户、其他代理 API 无越权、真实项目租约、浏览器视觉行为、跨 VM SQLite WAL 或备份恢复。以上门禁仍保持未通过。
 
 部署说明见[独立预览部署](../reference/preview.md)，设计约束见[PR13 计划](preview-compose-plan.md)。

@@ -16,6 +16,6 @@
 
 ## 依赖与验收状态
 
-依赖 PR12 的指挥台 iframe 与 PR08 的卡片发布关口。此计划先于实现记录，不能作为功能通过证据。当前本机只有 Colima 共享 daemon，专用 rootless daemon 尚未配置；生产隔离要在该环境补测。
+依赖 PR12 的指挥台 iframe 与 PR08 的卡片发布关口。此计划先于实现记录，不能作为功能通过证据。本机已在隔离 Lima VM 内完成专用 rootless daemon 的 Compose 烟测；生产独立 OS 账户、原生文件系统和真实项目发布仍需另行验收，详见[验收记录](preview-compose-acceptance.md)。
 
 参考：[Docker rootless 模式](https://docs.docker.com/engine/security/rootless/)；[Tecnativa socket proxy README](https://github.com/Tecnativa/docker-socket-proxy)；[容器读取暴露问题](https://github.com/Tecnativa/docker-socket-proxy/issues/182)。

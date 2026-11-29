@@ -76,4 +76,4 @@ npm run preview:compose -- launch <project-uuid>
 
 ## 当前验收边界
 
-本地 Colima 是共享 daemon，已确认部署脚本会拒绝它；因此尚未完成专用 rootless daemon 上的 Compose 正向联调、socket proxy 越权负向测试、真实浏览器 CSP/iframe 走查与备份恢复。详细证据与剩余门禁见[PR13 验收记录](../implementation/preview-compose-acceptance.md)。
+本地 Colima 是共享 daemon，部署脚本会拒绝它。隔离 Lima 客机的 rootless Compose 启动、健康检查及代理部分禁用端点已实测；独立生产账户、真实项目租约、浏览器 CSP/iframe 走查与备份恢复仍待验收。详细证据与剩余门禁见[PR13 验收记录](../implementation/preview-compose-acceptance.md)。
