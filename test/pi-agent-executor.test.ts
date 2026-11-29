@@ -72,6 +72,30 @@ class FakePiSession {
     }
     if (this.scenario === 'uncertain_provider') throw new Error('PROVIDER_OUTCOME_UNCERTAIN');
     if (this.scenario === 'round_limit') { for (let n = 0; n < 25; n++) this.charge(.000001); return; }
+    if (this.scenario === 'audit_block') {
+      await this.call('load_skill', 'audit-block-skill', { skill: 'adversarial-verify-and-audit' });
+      await this.call('write_file', 'audit-block-report', { scope: 'output', artifact_id: 'audit_report',
+        content: 'VERDICT: BLOCK\nAUDIT_FIXTURE: change status to 201.\n已读取 app/server.mjs、app/public/index.html、tests/server.test.mjs。' });
+      this.charge();
+      return;
+    }
+    if (this.scenario === 'builder_audit_repair') {
+      assert.match(prompt, /VERDICT: BLOCK[\s\S]*AUDIT_FIXTURE: change status to 201/);
+      assert.match(prompt, /先用 read_file\(scope=output\)/);
+      await this.call('load_skill', 'audit-rework-skill', { skill: 'tdd-slice-implementation' });
+      const prior = await this.call('read_file', 'audit-rework-read', { scope: 'output', artifact_id: 'app_server' });
+      assert.match(JSON.stringify(prior), /return 200/);
+      await this.call('edit_file', 'audit-rework-edit', { scope: 'output', artifact_id: 'app_server',
+        before: 'return 200', after: 'return 201' });
+      const html = await this.call('read_file', 'audit-rework-html', { scope: 'output', artifact_id: 'app_html' });
+      const tests = await this.call('read_file', 'audit-rework-tests', { scope: 'output', artifact_id: 'app_tests' });
+      const body = (value: unknown) => (value as { content: Array<{ text: string }> }).content[0]!.text;
+      await this.call('write_file', 'audit-rework-html-keep', { scope: 'output', artifact_id: 'app_html', content: body(html) });
+      await this.call('write_file', 'audit-rework-tests-keep', { scope: 'output', artifact_id: 'app_tests', content: body(tests) });
+      await this.call('test', 'audit-rework-test', {});
+      this.charge();
+      return;
+    }
     this.charge();
     if (this.scenario.startsWith('builder_')) {
       await this.call('load_skill', 'builder-skill', { skill: 'tdd-slice-implementation' });
@@ -215,14 +239,16 @@ async function setup(scenario: string | string[] = 'success', nodeId = 'clarify_
 
 async function setupFullstack(scenario: 'builder_fix' | 'builder_asset_repair' | 'builder_no_retest' | 'builder_many_retests'
   | 'builder_repair_exhaustion' | 'builder_infra'
-  | 'builder_invalid_exit' | 'builder_docker_cli_exit' | 'builder_timeout' | 'audit_receipt') {
+  | 'builder_invalid_exit' | 'builder_docker_cli_exit' | 'builder_timeout' | 'audit_receipt'
+  | 'audit_block_then_builder_repair') {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-fullstack-test-'));
   const packDir = path.join(root, 'crews/mvp-fullstack-crew');
   await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), packDir, { recursive: true });
   const manifestFile = path.join(packDir, 'crew.yaml');
   await writeFile(manifestFile, (await readFile(manifestFile, 'utf8')).replaceAll('runtime: messages-tool-use', 'runtime: pi'));
   const pack = await loadCrewPack(packDir);
-  const nodeId = scenario === 'audit_receipt' ? 'independent_audit' : 'implement_app';
+  const nodeId = scenario === 'audit_receipt' || scenario === 'audit_block_then_builder_repair'
+    ? 'independent_audit' : 'implement_app';
   const node = pack.workflow.nodes.find((item) => item.id === nodeId)!;
   if (nodeId === 'implement_app') node.next = 'done';
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
@@ -266,7 +292,8 @@ async function setupFullstack(scenario: 'builder_fix' | 'builder_asset_repair' |
         output: failureOutput, durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64),
         timedOut: scenario === 'builder_timeout' };
     }
-    const failingTests = scenario === 'builder_many_retests' ? 5
+    const failingTests = scenario === 'audit_block_then_builder_repair' ? 0
+      : scenario === 'builder_many_retests' ? 5
       : scenario === 'builder_repair_exhaustion' ? 9 : 1;
     return { exitCode: sandboxCalls <= failingTests ? 1 : 0,
       output: sandboxCalls <= failingTests ? failureOutput : passOutput,
@@ -276,7 +303,9 @@ async function setupFullstack(scenario: 'builder_fix' | 'builder_asset_repair' |
   const executor = new PiAgentExecutor(db, { providerId: 'opencode-go', modelId: 'gpt-6-luna',
     apiKey: 'fixture-api-key-for-pi', sandbox,
     createSession: async ({ tools }) => {
-      const session = new FakePiSession(tools, scenario);
+      const phase = scenario === 'audit_block_then_builder_repair'
+        ? sessions.length === 0 ? 'audit_block' : 'builder_audit_repair' : scenario;
+      const session = new FakePiSession(tools, phase);
       sessions.push(session);
       return session as unknown as AgentSession;
     } });
@@ -284,6 +313,21 @@ async function setupFullstack(scenario: 'builder_fix' | 'builder_asset_repair' |
     sandboxCalls: () => sandboxCalls,
     execute: () => executor.execute({ project, node, workspace, pack,
       idempotencyKey: `${project.id}:${node.id}`, signal: new AbortController().signal }) };
+}
+
+async function seedBlockedReport(state: Awaited<ReturnType<typeof setupFullstack>>, content: string): Promise<string> {
+  const relative = 'audit/audit-verdict.md';
+  const file = path.join(state.workspace.artifactsDir, relative);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, content);
+  state.db.raw.prepare(`INSERT INTO artifact_revisions
+    (project_id,artifact_id,version,rel_path,content_sha256,snapshot_path,upstream_hashes,created_by_agent,trigger_reason,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(state.project.id, 'audit_report', 1, relative,
+      createHash('sha256').update(content).digest('hex'), 'fixture', '{}',
+      'qa-security-auditor', 'fixture', new Date().toISOString());
+  state.db.emitEvent(state.project.id, 'audit_blocked', {
+    nodeId: 'independent_audit', retryNode: 'implement_app', attempt: 1 });
+  return file;
 }
 
 test('pinned Pi SDK creates a private session without host tools, skills or context files', async () => {
@@ -624,6 +668,49 @@ test('Pi audit prompt receives only a hash-checked sandbox summary and approved 
     await assert.rejects(state.execute(), /PI_AUDIT_EVIDENCE_MISMATCH/);
     assert.equal(state.sessions.length, 1);
   } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('a published BLOCK report reaches the matching Pi builder for a targeted edit and retest', async () => {
+  const state = await setupFullstack('audit_block_then_builder_repair');
+  try {
+    const builder = state.pack.workflow.nodes.find((item) => item.id === 'implement_app')!;
+    builder.next = 'done'; // End this harness after the audited rework checkpoint.
+    const stage = path.join(state.root, 'workspace', state.project.id,
+      'roles/fullstack-builder/scratch/.agent-tools/implement_app');
+    for (const id of builder.outputs ?? []) {
+      const relative = state.pack.manifest.artifacts.find((item) => item.id === id)!.path;
+      const target = path.join(stage, relative);
+      await mkdir(path.dirname(target), { recursive: true });
+      await cp(path.join(state.workspace.artifactsDir, relative), target);
+    }
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
+      state.executor.options.sandbox);
+    assert.equal((await runner.resume(state.project.id)).status, 'done');
+    assert.equal(state.sessions.length, 2);
+    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='audit_blocked'")
+      .get(state.project.id) as { n: number }).n, 1);
+    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM step_checkpoints WHERE project_id=? AND node_id='implement_app'")
+      .get(state.project.id) as { n: number }).n, 1);
+    assert.match(state.sessions[1]!.lastPrompt, /AUDIT_FIXTURE: change status to 201/);
+    assert.deepEqual(state.sessions[1]!.called.filter((name) => ['read_file', 'edit_file', 'test'].includes(name)),
+      ['read_file', 'edit_file', 'read_file', 'read_file', 'test']);
+    assert.match(await readFile(path.join(state.workspace.artifactsDir, 'app/server.mjs'), 'utf8'), /return 201/);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi rejects a changed or oversized BLOCK report before creating a model session', async () => {
+  for (const mode of ['tampered', 'oversized']) {
+    const state = await setupFullstack('builder_fix');
+    try {
+      const report = `VERDICT: BLOCK\nAUDIT_FIXTURE: ${mode}`;
+      const file = await seedBlockedReport(state, mode === 'oversized'
+        ? `${report}${'x'.repeat(17_000)}` : report);
+      if (mode === 'tampered') await writeFile(file, `${report}\nchanged`);
+      await assert.rejects(state.execute(), mode === 'tampered'
+        ? /PI_AUDIT_FEEDBACK_TAMPERED/ : /PI_AUDIT_FEEDBACK_TOO_LARGE/);
+      assert.equal(state.sessions.length, 0);
+    } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+  }
 });
 
 test('Pi stops after five blocked reads and keeps incurred cost without publishing', async () => {
