@@ -1,6 +1,6 @@
 # 15-feishu-doc-sync · 唯一文档乐观锁同步
 
-状态：[初次同步](../archive/acceptance/2026-11-29-feishu-doc-initial-sync.md)与[新文档章节局部修订](../archive/acceptance/2026-11-29-feishu-doc-section-preflight.md)已在飞书测试租户验收；旧文档保守迁移仅离线测试。[本地 PNG 渲染](../archive/acceptance/2026-11-29-mermaid-local-render.md)已验；飞书图片素材权限已开通，但第二次局部修订后的图片块创建触发 revision 冲突，图像显示、原生画板与批注锚点仍待真实验收。
+状态：[初次同步](../archive/acceptance/2026-11-29-feishu-doc-initial-sync.md)、[新文档章节局部修订](../archive/acceptance/2026-11-29-feishu-doc-section-preflight.md)与[Mermaid PNG 图片显示及冲突](../archive/acceptance/2026-11-30-feishu-doc-mermaid-image.md)已在飞书测试租户验收；旧文档保守迁移仅离线测试。原生画板、批注锚点和生产隔离渲染环境仍待真实验收。
 
 ## Spec
 
@@ -12,6 +12,7 @@
 - **停止边界**：工作流传入的 `AbortSignal` 贯穿章节读写、素材上传和 Mermaid 子进程。停止后不再发起下一次 SDK 调用；已发出的远端写入可能完成，保留本地 binding/pending，由下次按 revision 与块状态恢复。取消异常不得被包装为普通飞书 API 错误。
 - **旧版绑定**：旧记录若尚未写入正文，可升级为 v2 后继续初次同步；旧记录若只有整篇 `CrewOS-Sync` 标记、无章节块 ID，则必须由[专用迁移命令](../implementation/feishu-doc-legacy-migration.md)提供原次同步的旧 Markdown。迁移前确认本地旧稿 hash、远端 marker、revision、转换后一级块的类型与文本逐块一致，再把旧块 ID 按标题锚点归入 `section_map_json`；任何一项不一致就停止，要求人工选择处理范围。迁移只更新本地映射，不写远端正文。无法取得旧稿时，相同内容可重试，不同内容不能自动改稿。
 - **图表**：官方[文档块概述](https://open.feishu.cn/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/docs)列出创建嵌套块和删除子块接口，并明确 Diagram 块不支持作为新子块插入。[飞书更新日志](https://open.feishu.cn/changelog)说明可创建空白 Board 块，但空白 Board 不等于 Mermaid DSL 已渲染。[Markdown 转块接口](https://open.feishu.cn/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/document-docx/docx-v1/document/convert)说明了图片路径：配置 `CREWOS_MERMAID_CLI_PATH` 指向精确版本 `@mermaid-js/mermaid-cli@12.2.0`，限制外部 URL/指令并以 2 倍比例渲染 PNG；在相应章节末创建 Image 块，以[上传素材接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/drive-v1/media/upload_all)指定 `parent_type=docx_image`、`parent_node=Image BlockID`，再以[更新块接口](https://open.feishu.cn/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/document-docx/docx-v1/document-block/patch)的 `replace_image` 绑定图片 token。每次文档编辑前记录 pending/revision；上传后丢响应可能产生不可见孤儿素材，但不能重复创建可见图片块。未配置渲染器时保留 Mermaid 代码块作为可读降级，不标记为可视验收。图片是栅格图，不是可编辑画板；生产隔离运行环境仍待验证。
+- **锚点可读性**：目前 `CrewOS-Section` 标记在飞书正文中可见且较长。直接隐藏或改短会改变响应丢失时的验真条件，必须设计与旧标记兼容的版本化识别、迁移及冲突测试后再调整；本次保持已验行为。
 - **素材与版本诊断**：上传接口须有 [`docs:document.media:upload`](https://open.larkoffice.com/document/ukTMukTMukTM/uYTM5UjL2ETO14iNxkTN/scope-list) 或官方列出的等效权限。锁定的 SDK 把成功响应解包为 `{file_token}`；HTTP 错误会抛异常。异常对外仅报告数字 HTTP/业务码或受限传输错误码，不输出原始 AxiosError、请求头、响应正文和凭据。上传失败保留 `image_upload` pending，真实环境修正权限或参数后可恢复同一 Image 块。Image 块创建后的版本断言失败时，仅输出操作名与请求前、响应、读回的安全整数 revision；保留 `image_create` pending，不因版本差异自动重试写入或放宽冲突锁，待确认真实飞书修订行为。
 - **API 版本与配置**：固定 `@larksuiteoapi/node-sdk@1.77.0`。使用 SDK 的 `document.convert`、`documentBlockDescendant.create`、`documentBlockChildren.get`、`documentBlockChildren.batchDelete`；读块与编辑调用分别按官方接口的 5 次/秒、3 次/秒上限预留节流间隔，限频错误仍会保留 pending 供重试。接口要求及频控参考[飞书 Docx API 总览](https://open.feishu.cn/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/docs)和该版本 SDK 类型定义；环境变量见[配置参考](../reference/feishu-doc-sync-config.md)。
 
