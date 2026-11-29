@@ -8,6 +8,7 @@ import { nodeById, type CrewPack, type WorkflowNode } from '../../../../packages
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { Lanes } from './lanes.js';
+import { Publication, publicationCommitKey, recoverProjectPublications } from './artifact-publication.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
@@ -16,7 +17,7 @@ export interface RoleExecutor {
   execute(input: { project: ProjectRow; node: WorkflowNode; workspace: RoleWorkspace; pack: CrewPack; idempotencyKey: string; signal: AbortSignal }): Promise<ExecutionResult>;
 }
 export interface DeliveryDocSink {
-  sync(project: ProjectRow, artifactId: string, markdown: string, contentHash: string): Promise<{ docId: string; url: string; revision: number }>;
+  sync(project: ProjectRow, artifactId: string, markdown: string, contentHash: string, signal?: AbortSignal): Promise<{ docId: string; url: string; revision: number }>;
 }
 
 function sandboxFailureSummary(output: string, timedOut: boolean): string {
@@ -58,8 +59,25 @@ export class WorkflowRunner {
 
   abort(projectId: string): void { this.controllers.get(projectId)?.abort(new Error('PROJECT_STOPPED')); }
 
+  async recoverPendingPublications(): Promise<void> {
+    const projects = this.db.raw.prepare('SELECT id FROM projects').all() as Array<{ id: string }>;
+    for (const project of projects) await this.recoverProjectPublication(project.id);
+  }
+
+  private async recoverProjectPublication(projectId: string): Promise<void> {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(projectId)) throw new Error('PROJECT_ID_UNSAFE');
+    await recoverProjectPublications(this.db, path.join(this.repoRoot, 'workspace', projectId, 'artifacts'), projectId);
+  }
+
+  private assertRunning(projectId: string, signal: AbortSignal): void {
+    signal.throwIfAborted();
+    if (this.db.getProject(projectId)?.status === 'stopped') throw new Error('PROJECT_STOPPED');
+  }
+
   private async runProject(projectId: string, signal: AbortSignal): Promise<ProjectRow> {
     if (this.pack.manifest.executionMode === 'reference-only') throw new Error('REFERENCE_PACK_NOT_EXECUTABLE');
+    if (!this.db.getProject(projectId)) throw new Error('PROJECT_NOT_FOUND');
+    await this.recoverProjectPublication(projectId);
     const pinnedHash = await hashPack(this.pack.dir);
     for (let iteration = 0; iteration < this.pack.workflow.maxSteps; iteration++) {
       const project = this.db.getProject(projectId);
@@ -174,62 +192,84 @@ export class WorkflowRunner {
       return false;
     });
     if (paused) return;
+    let publication: Publication | undefined;
     try {
-      signal.throwIfAborted();
+      this.assertRunning(project.id, signal);
       const stageDir = await this.stageArtifacts(node, workspace, result.artifacts);
-      signal.throwIfAborted();
+      this.assertRunning(project.id, signal);
       await this.validate(project, node, stageDir, signal);
-      signal.throwIfAborted();
-      await this.publishArtifacts(node, role.writeDirs, workspace, stageDir, signal);
+      this.assertRunning(project.id, signal);
+      publication = await this.preparePublication(project, node, role.writeDirs, workspace, stageDir);
+      await publication.publish(signal, (file) => {
+        this.db.emitEvent(project.id, 'artifact_publish_pending', { nodeId: node.id, publicationId: publication!.id, path: file.relativePath });
+      });
+      this.assertRunning(project.id, signal);
       for (const id of node.outputs ?? []) {
-        signal.throwIfAborted();
+        this.assertRunning(project.id, signal);
         const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
         if (!declaration.syncFeishuDoc) continue;
         if (!this.docSink) throw new Error('FEISHU_DOC_SINK_NOT_CONFIGURED');
         const markdown = result.artifacts[id];
         if (typeof markdown !== 'string') throw new Error(`DOC_ARTIFACT_MISSING: ${id}`);
         const hash = createHash('sha256').update(markdown).digest('hex');
-        const synced = await this.docSink.sync(project, id, markdown, hash);
+        const synced = await this.docSink.sync(project, id, markdown, hash, signal);
+        this.assertRunning(project.id, signal);
         this.db.emitEvent(project.id, 'feishu_doc_synced', { nodeId: node.id, artifactId: id, ...synced, contentHash: hash });
       }
+      this.assertRunning(project.id, signal);
+      const committed = this.db.transaction(() => {
+        if (signal.aborted || this.db.getProject(project.id)?.status === 'stopped') return false;
+        let next = node.next ?? node.onPass;
+        let auditBlocked = false;
+        const verdictId = node.validatorConfig?.audit_verdict_pass?.artifactId;
+        if (node.type === 'review' && verdictId) {
+          const report = result.artifacts[verdictId] ?? '';
+          if (report.startsWith('VERDICT: BLOCK')) {
+            auditBlocked = true;
+            const prior = this.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='audit_blocked' AND seq>coalesce((SELECT max(seq) FROM project_events WHERE project_id=? AND kind='audit_manual_repair'),0)")
+              .get(project.id, project.id) as { n: number };
+            if (prior.n >= (node.maxAutoRetries ?? 0)) {
+              this.db.setProjectState(project.id, node.id, 'failed', 'AUDIT_RETRY_EXHAUSTED');
+              this.db.emitEvent(project.id, 'audit_retry_exhausted', { nodeId: node.id });
+              this.markPublicationCommitted(project.id, node.id, publication!);
+              return true;
+            }
+            next = node.onFailRetry;
+            if (next) this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, next);
+            this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, node.id);
+            this.db.emitEvent(project.id, 'audit_blocked', { nodeId: node.id, retryNode: next, attempt: prior.n + 1 });
+          }
+        }
+        if (!next) throw new Error(`NO_NEXT_NODE: ${node.id}`);
+        if (!auditBlocked) this.db.saveCheckpoint(project.id, node.id, lineage, role.id, role.runtime,
+          result.costUsd, Math.round(performance.now() - started), result);
+        this.db.setProjectState(project.id, next, 'queued');
+        this.db.emitEvent(project.id, 'step_completed', { nodeId: node.id, next });
+        this.markPublicationCommitted(project.id, node.id, publication!);
+        return true;
+      });
+      if (!committed) throw new Error('PROJECT_STOPPED');
     } catch (error) {
+      let failure: unknown = error;
+      if (publication) {
+        try { await publication.rollback(); }
+        catch (rollbackError) {
+          this.db.emitEvent(project.id, 'artifact_rollback_failed', { nodeId: node.id, message: String(rollbackError) });
+          failure = new AggregateError([error, rollbackError], 'PUBLICATION_ROLLBACK_FAILED');
+        }
+      }
       this.db.transaction(() => {
         if (signal.aborted || this.db.getProject(project.id)?.status === 'stopped') {
           this.db.emitEvent(project.id, 'step_cancelled', { nodeId: node.id, incurredCostUsd: result.costUsd });
           return;
         }
-        this.db.setProjectState(project.id, node.id, 'failed', String(error));
-        this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(error) });
+        this.db.setProjectState(project.id, node.id, 'failed', String(failure));
+        this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(failure) });
       });
-      throw error;
+      throw failure;
     }
-    this.db.transaction(() => {
-      if (signal.aborted || this.db.getProject(project.id)?.status === 'stopped') return;
-      let next = node.next ?? node.onPass;
-      let auditBlocked = false;
-      const verdictId = node.validatorConfig?.audit_verdict_pass?.artifactId;
-      if (node.type === 'review' && verdictId) {
-        const report = result.artifacts[verdictId] ?? '';
-        if (report.startsWith('VERDICT: BLOCK')) {
-          auditBlocked = true;
-          const prior = this.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='audit_blocked' AND seq>coalesce((SELECT max(seq) FROM project_events WHERE project_id=? AND kind='audit_manual_repair'),0)")
-            .get(project.id, project.id) as { n: number };
-          if (prior.n >= (node.maxAutoRetries ?? 0)) {
-            this.db.setProjectState(project.id, node.id, 'failed', 'AUDIT_RETRY_EXHAUSTED');
-            this.db.emitEvent(project.id, 'audit_retry_exhausted', { nodeId: node.id });
-            return;
-          }
-          next = node.onFailRetry;
-          if (next) this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, next);
-          this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, node.id);
-          this.db.emitEvent(project.id, 'audit_blocked', { nodeId: node.id, retryNode: next, attempt: prior.n + 1 });
-        }
-      }
-      if (!next) throw new Error(`NO_NEXT_NODE: ${node.id}`);
-      if (!auditBlocked) this.db.saveCheckpoint(project.id, node.id, lineage, role.id, role.runtime,
-        result.costUsd, Math.round(performance.now() - started), result);
-      this.db.setProjectState(project.id, next, 'queued');
-      this.db.emitEvent(project.id, 'step_completed', { nodeId: node.id, next });
+    await publication.cleanup().catch((error) => {
+      this.db.emitEvent(project.id, 'artifact_publish_cleanup_pending', { nodeId: node.id, message: String(error) });
     });
   }
 
@@ -248,7 +288,8 @@ export class WorkflowRunner {
     return stageDir;
   }
 
-  private async publishArtifacts(node: WorkflowNode, writeDirs: string[], workspace: RoleWorkspace, stageDir: string, signal: AbortSignal): Promise<void> {
+  private async preparePublication(project: ProjectRow, node: WorkflowNode, writeDirs: string[], workspace: RoleWorkspace,
+    stageDir: string): Promise<Publication> {
     const files = [];
     for (const id of node.outputs ?? []) {
       const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
@@ -256,14 +297,16 @@ export class WorkflowRunner {
       if (!roleAllowsArtifact(writeDirs, rel)) throw new Error(`ROLE_WRITE_DENIED: ${node.role}:${rel}`);
       const source = await assertSafePath(stageDir, rel);
       const target = await assertSafePath(workspace.artifactsDir, rel);
-      files.push({ source, target });
+      files.push({ relativePath: rel, source, target });
     }
-    for (const { source, target } of files) {
-      signal.throwIfAborted();
-      await mkdir(path.dirname(target), { recursive: true });
-      signal.throwIfAborted();
-      await rename(source, target);
-    }
+    return Publication.prepare(workspace.artifactsDir, project.id, node.id, files);
+  }
+
+  private markPublicationCommitted(projectId: string, nodeId: string, publication: Publication): void {
+    const key = publicationCommitKey(projectId, publication.id);
+    this.db.raw.prepare(`INSERT INTO idempotent_hooks(idempotency_key,project_id,hook_name,result_json,executed_at)
+      VALUES (?,?,?,?,?)`).run(key, projectId, 'artifact_publish_committed', JSON.stringify({ nodeId }), new Date().toISOString());
+    this.db.emitEvent(projectId, 'artifact_publish_committed', { nodeId, publicationId: publication.id }, key);
   }
 
   private async validate(project: ProjectRow, node: WorkflowNode, stageDir: string, signal: AbortSignal): Promise<void> {

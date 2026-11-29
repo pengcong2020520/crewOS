@@ -56,3 +56,27 @@ test('real Docx adapter reuses one document, verifies its write and rejects remo
   assert.deepEqual([creates, shares, inserts], [1, 1, 1]);
   db.close();
 });
+
+test('Docx adapter does not start a second SDK call after stop during document creation', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'crewos-doc-stop-'));
+  const db = new CrewDb(path.join(dir, 'crewos.sqlite'));
+  const project = db.createProject({ title: '取消文档', demand: '交付文档', chatId: 'test-chat', rootId: 'root', ownerId: 'owner',
+    packId: 'pack', packVersion: '1.0.0', packHash: 'hash', entryNodeId: 'compose_delivery_doc', budgetLimitUsd: 1, stepLimitUsd: 1 });
+  const controller = new AbortController();
+  let shares = 0;
+  const client = { docx: { v1: { document: {
+    create: async () => {
+      controller.abort(new Error('PROJECT_STOPPED'));
+      return { code: 0, data: { document: { document_id: 'created-before-stop', revision_id: 1 } } };
+    },
+  } } }, drive: { v1: { permissionMember: {
+    batchCreate: async () => { shares++; return { code: 0 }; },
+  } } } } as unknown as Client;
+  const sink = new FeishuDocSink(db, 'app', 'secret', 'feishu', client);
+  try {
+    await assert.rejects(sink.sync(project, 'delivery_handbook', '# 说明', 'hash', controller.signal), /PROJECT_STOPPED/);
+    assert.equal(shares, 0);
+    const binding = db.raw.prepare('SELECT feishu_doc_id FROM feishu_doc_bindings WHERE project_id=?').get(project.id) as { feishu_doc_id: string };
+    assert.equal(binding.feishu_doc_id, 'created-before-stop');
+  } finally { db.close(); }
+});
