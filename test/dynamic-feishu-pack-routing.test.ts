@@ -163,3 +163,50 @@ test('workflow failure reaches the incident healer without suppressing the group
     assert.ok(replies.some((text) => text.includes('MODEL_UNAVAILABLE')));
   } finally { await connection.disconnect(); db.close(); }
 });
+
+test('owner stop emits one stop notice without an incident or cancelled-workflow reply', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-stop-route-'));
+  const db = new CrewDb(path.join(root, 'crewos.sqlite'));
+  const pack = await loadCrewPack(path.resolve('crews/harness-crew'));
+  const packHash = await hashPack(pack.dir);
+  const replies: string[] = [];
+  let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
+  const fakeChannel = {
+    on: (_name: string, handler: typeof onMessage) => { onMessage = handler; return () => {}; },
+    connect: async () => {}, disconnect: async () => {},
+    send: async (_chat: string, input: { text: string }) => { replies.push(input.text); return { messageId: `bot-${replies.length}` }; },
+  } as unknown as LarkChannel;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  const runner = { repoRoot: root, resume: async () => {
+    started();
+    await held;
+    throw new Error('MODEL_ABORTED');
+  } } as unknown as WorkflowRunner;
+  let incidents = 0;
+  const connection = await connectBusinessChannel({ appId: 'app', appSecret: 'secret', domain: 'feishu', db, lanes: new Lanes(), runner,
+    ingress: { allowedGroupChats: new Set(['chat']), pack, packHash },
+    channelFactory: (() => fakeChannel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel,
+    onWorkflowFailure: async () => { incidents++; },
+  });
+  const message = (id: string, content: string, rootId?: string): NormalizedMessage => ({
+    messageId: id, chatId: 'chat', chatType: 'group', senderId: 'open-owner', content, rawContentType: 'text',
+    resources: [], mentions: [], mentionAll: false, mentionedBot: true, rootId, createTime: Date.now(),
+    raw: { sender: { sender_id: { union_id: 'owner' } } },
+  });
+  try {
+    assert.ok(onMessage);
+    await onMessage(message('root', 'Demand'));
+    await entered;
+    const project = db.getProjectByThread('chat', 'root')!;
+    await onMessage(message('stop', `/stop ${project.id}`, 'root'));
+    assert.equal(db.getProject(project.id)?.status, 'stopped');
+    release();
+    await connection.drain();
+    assert.equal(replies.length, 2);
+    assert.match(replies[1]!, /已停止/);
+    assert.equal(incidents, 0);
+  } finally { release(); await connection.disconnect(); db.close(); }
+});

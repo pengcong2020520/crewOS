@@ -192,6 +192,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       timer.unref();
       try {
         const finished = await (options.runtimes ? (await options.runtimes.forProject(projectId)).runner : options.runner).resume(projectId);
+        if (finished?.status === 'stopped') return;
         if (finished?.status === 'failed' && options.onWorkflowFailure) {
           try { await options.onWorkflowFailure(finished, new Error(finished.error_message ?? 'WORKFLOW_FAILED')); }
           catch (reportError) { console.error('CrewOS incident report failed:', reportError); }
