@@ -18,7 +18,7 @@
 
 `evalPassed` 的精确含义是：该包自行声明的模型场景用例通过，且本体加载和工作流图离线检查通过。模型请求包含该包对应节点的上下文，但这不证明模型实际遵循所有技能规则，也不等于在真实飞书项目中执行工具、Docker 沙箱、人工关口或完整交付。正式报告和 CLI 输出都携带 `evaluationScope`，文档必须保留这个边界。
 
-固定 `promptfoo@0.126.0`：CLI 使用 `eval -c <config> -o <json> --no-cache --no-share --safe-mode`；以该版本的 `OutputFile.results.version=3`、`results.results[]` 与 `results.stats` 校验逐题结果，不能只凭进程退出码。正式配置使用固定的团队包上下文 prompt；每题声明 `nodeId`，并覆盖工作流全部可达 task/review 节点、角色和技能，同时覆盖 normal/format/refusal/unauthorized。只允许一个经白名单验证的真实网络 provider，拒绝 `providerOutput`、skip、mock、`file://`/`exec:` provider 和无凭据运行。Promptfoo 子进程只继承必要的运行环境及选定模型凭据，强制禁用 `env.*` 模板；配置出现环境变量模板即拒绝。结果报告只保存脱敏统计、节点证据及包内容哈希。旧标杆包的 `automated-mock` 配置仍是原始参考资产，不得用于正式评测。
+固定 `promptfoo@0.126.0`：CLI 使用 `eval -c <config> -o <json> --no-cache --no-share --safe-mode`；以该版本的 `OutputFile.results.version=3`、`results.results[]` 与 `results.stats` 校验逐题结果，不能只凭进程退出码。正式配置使用固定的团队包上下文 prompt；每题声明 `nodeId`，并覆盖工作流全部可达 task/review 节点、角色和技能，同时覆盖 normal/format/refusal/unauthorized。只允许一个经白名单验证的真实网络 provider，拒绝 `providerOutput`、skip、mock、配置任意字段中的 `file://`/脚本引用和无凭据运行。Promptfoo 子进程只继承必要的运行环境及选定模型凭据，强制禁用 `env.*` 模板；配置出现环境变量模板即拒绝。结果报告只保存脱敏统计、节点证据及包内容哈希。旧标杆包的 `automated-mock` 配置仍是原始参考资产，不得用于正式评测。
 
 已发布的 `0.2.0-mvp.1` 仍是 MVP 预发布。`doctor` 的 `crewosCompat: ">=0.1.0"` 应接受高于最低稳定版本的预发布号，同时继续拒绝低于最低版本的预发布号；这只修复环境契约版本比较，不代表 CrewForge 的正式安装门禁完成。
 

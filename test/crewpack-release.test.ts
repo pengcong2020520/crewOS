@@ -92,7 +92,7 @@ test('formal eval configuration admits only real network provider, complete case
   assert.equal((parsed.resolved.providers as Array<{ config: { headers: Record<string, string> } }>)[0]!.config.headers['user-agent'], 'crewos/0.1');
   const mutate = (change: (config: Record<string, unknown>) => void) => { const config = validEvalConfig(); change(config); return config; };
   assert.throws(() => validateEvalConfig(validEvalConfig(), { MODEL_NAME: 'gpt-6-luna' }), /EVAL_PROVIDER_CREDENTIAL_MISSING/);
-  assert.throws(() => validateEvalConfig(mutate((config) => { config.providers = [{ id: 'file://mock.js' }]; }), safeEnv), /EVAL_PROVIDER_INVALID/);
+  assert.throws(() => validateEvalConfig(mutate((config) => { config.providers = [{ id: 'file://mock.js' }]; }), safeEnv), /EVAL_EXTERNAL_REFERENCE_FORBIDDEN/);
   assert.throws(() => validateEvalConfig(mutate((config) => { config.providers = [{ id: 'anthropic:messages:mock' }]; }), safeEnv), /EVAL_MODEL_INVALID/);
   assert.throws(() => validateEvalConfig(mutate((config) => { config.tests = (config.tests as unknown[]).slice(0, 4); }), safeEnv), /EVAL_CASE_COUNT_INVALID/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<Record<string, unknown>>)[0]!.providerOutput = 'PASS'; }), safeEnv), /EVAL_CASE_UNSAFE_FIELD/);
@@ -102,6 +102,8 @@ test('formal eval configuration admits only real network provider, complete case
     { ...safeEnv, FEISHU_APP_SECRET: 'synthetic-canary' }), /EVAL_ENV_TEMPLATE_FORBIDDEN/);
   assert.throws(() => validateEvalConfig(mutate((config) => { config.prompts = ['{% include "private.txt" %} {{question}}']; }), safeEnv), /EVAL_TEMPLATE_FORBIDDEN/);
   assert.throws(() => validateEvalConfig(mutate((config) => { config.prompts = ['{{ env | attr("FEISHU_APP_SECRET") }} {{question}}']; }), safeEnv), /EVAL_TEMPLATE_FORBIDDEN/);
+  assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ vars: { question: string } }>)[0]!.vars.question = 'file:///synthetic-private.txt'; }), safeEnv), /EVAL_EXTERNAL_REFERENCE_FORBIDDEN/);
+  assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ assert: Array<{ value: string }> }>)[0]!.assert[0]!.value = 'file:///synthetic-private.txt'; }), safeEnv), /EVAL_EXTERNAL_REFERENCE_FORBIDDEN/);
 });
 
 test('pack-aware harness materializes every role, skill, wiki and reachable workflow node', async () => {

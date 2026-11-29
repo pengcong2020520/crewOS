@@ -32,7 +32,7 @@ npm run crewpack -- install ./my-team.crew.zip --host ./host-environment.json --
 
 `eval` 先离线加载每个角色身份、立场、工作约定、声明技能与 Wiki，遍历工作流可达节点和成功路径；再把每题绑定到对应节点的上下文，使用固定的 `promptfoo@0.126.0` 请求白名单内的真实网络 provider。任一节点缺题、题目失败、跳过或超时都不生成报告。签名报告记录节点上下文摘要、工作流路径、包与配置哈希、逐题类别和结果。`pack` 重新计算这些证据，只接受 24 小时内本机 `eval` 签发的全绿报告；`doctor` 和 `install` 校验压缩包、签名、文件哈希、资产与宿主能力。已存在的 `crews/<packId>` 不会被覆盖。签名密钥保存在本机 `~/.crewos/eval-signing-key`（文件权限 600）；在另一台机器安装时须重新评测和打包。
 
-团队的 Promptfoo 配置必须在 `evals/promptfooconfig.yaml`。正式评测只接受 `init` 生成的固定 prompt、单个 `anthropic:messages:<model>` 或 `openai:chat:<model>` provider、五到五十道具名题，以及 `contains`、`not-contains`、`equals`、`regex`、`is-json` 断言。每题的 `vars.question` 至少 20 字符，`metadata.nodeId` 指向当前工作流节点；系统注入 `packContext`，不能由题目覆盖。配置与角色资料中的 Nunjucks 模板语法被拒绝；Promptfoo 子进程仅获得必要运行环境和选定模型凭据，并禁用环境变量模板。`file://`、脚本 provider、`providerOutput`、跳题和手工 `evalPassed` 不进入正式门禁。旧 `fullstack-product-crew` 的 `automated-mock` 文件是原始参考材料，不能直接评测发布。
+团队的 Promptfoo 配置必须在 `evals/promptfooconfig.yaml`。正式评测只接受 `init` 生成的固定 prompt、单个 `anthropic:messages:<model>` 或 `openai:chat:<model>` provider、五到五十道具名题，以及 `contains`、`not-contains`、`equals`、`regex`、`is-json` 断言。每题的 `vars.question` 至少 20 字符，`metadata.nodeId` 指向当前工作流节点；系统注入 `packContext`，不能由题目覆盖。配置与角色资料中的 Nunjucks 模板语法被拒绝；Promptfoo 子进程仅获得必要运行环境和选定模型凭据，并禁用环境变量模板。配置任意字段中的 `file://` 或脚本引用（包括 `vars` 和断言）、`providerOutput`、跳题和手工 `evalPassed` 不进入正式门禁。旧 `fullstack-product-crew` 的 `automated-mock` 文件是原始参考材料，不能直接评测发布。
 
 可用 `npm run pack:draft -- crews/my-team ./my-team-draft.crew.zip` 备份草稿；它始终标为 `evalPassed:false`，不可安装。正式报告和 CLI 返回的 `evaluationScope` 为 `pack-declared-model-cases-and-offline-ontology-workflow-graph`。`evalPassed:true` 仅表示团队包**自行声明的模型场景题**通过，且本体加载和工作流图离线检查通过；不证明模型实际遵循所有技能规则，也不代表在飞书、Docker、ACP 或完整工作流中端到端验收。这些外部能力仍需独立 harness。
 

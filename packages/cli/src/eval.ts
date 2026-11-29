@@ -50,6 +50,11 @@ function hasTemplateSyntax(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(hasTemplateSyntax);
   return Boolean(value && typeof value === 'object' && Object.values(value).some(hasTemplateSyntax));
 }
+function hasExternalReference(value: unknown): boolean {
+  if (typeof value === 'string') return /file:\/\/|\b(?:exec|javascript|python|fn|eval):/i.test(value);
+  if (Array.isArray(value)) return value.some(hasExternalReference);
+  return Boolean(value && typeof value === 'object' && Object.values(value).some(hasExternalReference));
+}
 function publicBaseUrl(value: unknown, providerType: EvalConfig['providerType']): string {
   if (typeof value !== 'string') throw new Error('EVAL_PROVIDER_URL_INVALID');
   let url: URL;
@@ -71,6 +76,7 @@ function modelId(id: string, env: NodeJS.ProcessEnv): string {
 export function validateEvalConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env): EvalConfig {
   const config = object(raw, 'EVAL_CONFIG_INVALID');
   if (hasEnvReference(config)) throw new Error('EVAL_ENV_TEMPLATE_FORBIDDEN');
+  if (hasExternalReference(config)) throw new Error('EVAL_EXTERNAL_REFERENCE_FORBIDDEN');
   const promptWithoutAllowedVars = typeof config.prompts === 'object' && Array.isArray(config.prompts) && typeof config.prompts[0] === 'string'
     ? config.prompts[0].replace(/\{\{\s*(?:question|packContext)\s*\}\}/g, '') : '';
   if (hasTemplateSyntax(promptWithoutAllowedVars) || hasTemplateSyntax({ ...config, prompts: [] })) throw new Error('EVAL_TEMPLATE_FORBIDDEN');
