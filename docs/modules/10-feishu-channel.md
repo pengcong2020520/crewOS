@@ -39,7 +39,7 @@
 - 默认开发命令运行五角色真实模型工具工作流；旧版角色**讨论会话**的结果只作为历史记录。管理员 Bot 与卡片审批仍未实现。
 - 2026-11-29 真实群联调发现：用户在已绑定话题的补充消息没有结构化 @Bot；根消息仍要求 @，已知项目的话题补充改为不要求重复 @，并对其他群消息维持拒绝。
 - [首轮真实联调](../implementation/feishu-live-acceptance-2026-11-29.md)证明同群两根消息、Bot 同话题回执及无 @ 的项目话题补充；[历史讨论会话续测](../implementation/feishu-role-chat-live-2026-11-29.md)证明群内对话与手动角色讨论；[五角色工具工作流联调](../implementation/full-mvp-live-acceptance-2026-11-29.md)证明真实交付链。[本次话题路由复测](../implementation/feishu-thread-routing-pr2-acceptance.md)证明同群 A/B 双项目的真实首回、补充及预算回帖归属。当前正式工作流不接受手动 `/role`；卡片仍缺真实验收。
-- [PR #6 急停回执证据](../implementation/feishu-stop-pr3-acceptance.md)记录 2026-11-29 22:55 在真实飞书 UI 中观察到的取消误报、修复范围及自动化回归；修复后的真实飞书重测仍待执行。
+- [PR #6 急停回执证据](../implementation/feishu-stop-pr3-acceptance.md)记录 2026-11-29 22:55 真实飞书 UI 的取消误报、修复后的同话题单一停机回执复测及数据库费用/事件证据。
 
 ## Harness 验收
 
