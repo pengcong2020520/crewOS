@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, statSync, writeFileSync, unlinkSync } from 'node
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkResidentMermaidConfig, readResidentMermaidConfig } from './mermaid-runtime.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const label = 'cn.crewos.feishu-business';
@@ -28,6 +29,10 @@ function install() {
   if (process.platform !== 'darwin') throw new Error('CrewOS LaunchAgent requires macOS');
   if (!existsSync(envFile) || !existsSync(entry)) throw new Error('Build and .env.local are required before service install');
   if (statSync(envFile).mode & 0o077) throw new Error('.env.local must be private (chmod 600 .env.local)');
+  // Validate the new service before stopping the existing long connection.
+  const mermaid = checkResidentMermaidConfig(readResidentMermaidConfig(envFile));
+  const dockerBin = execFileSync('which', ['docker'], { encoding: 'utf8' }).trim();
+  if (!path.isAbsolute(dockerBin) || !existsSync(dockerBin)) throw new Error('Docker CLI must be installed before CrewOS service install');
   mkdirSync(agentDir, { recursive: true });
   mkdirSync(dataDir, { recursive: true });
   if (installed() && loaded()) {
@@ -37,8 +42,6 @@ function install() {
     if (loaded()) throw new Error('Existing CrewOS service did not stop before reinstall');
   }
   const args = [process.execPath, `--env-file=${envFile}`, entry];
-  const dockerBin = execFileSync('which', ['docker'], { encoding: 'utf8' }).trim();
-  if (!path.isAbsolute(dockerBin) || !existsSync(dockerBin)) throw new Error('Docker CLI must be installed before CrewOS service install');
   const body = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -54,7 +57,7 @@ function install() {
 </dict></plist>`;
   writeFileSync(plist, body, { mode: 0o600 });
   launchctl('bootstrap', `gui/${process.getuid()}`, plist);
-  console.log(`CrewOS service started: ${target}`);
+  console.log(`CrewOS service started: ${target}; Mermaid mode: ${mermaid.mode}`);
 }
 function start() {
   if (!installed()) throw new Error('Install CrewOS LaunchAgent first');

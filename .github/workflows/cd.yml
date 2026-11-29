@@ -27,7 +27,7 @@ jobs:
       - run: npm test
       - name: Package tested service and versioned team packs
         run: |
-          tar -czf "crewos-${GITHUB_REF_NAME}.tar.gz" dist apps packages scripts test crews docs AGENTS.md tsconfig.json package.json package-lock.json README.md .env.local.example
+          tar --exclude='scripts/mermaid-runtime/node_modules' -czf "crewos-${GITHUB_REF_NAME}.tar.gz" dist apps packages scripts test crews docs AGENTS.md tsconfig.json package.json package-lock.json README.md .env.local.example
           sha256sum "crewos-${GITHUB_REF_NAME}.tar.gz" > "crewos-${GITHUB_REF_NAME}.sha256"
       - name: Publish scope-limited prerelease
         env:
