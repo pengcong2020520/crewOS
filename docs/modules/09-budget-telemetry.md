@@ -22,6 +22,8 @@
 
 PR06 多轮执行每次 Messages 回执即累加费用；超过节点收紧上限、单步上限或项目剩余额度时立即停止下一次工具执行，账单在失败路径入库，状态为预算暂停且正式产物仍为空。
 
+熔断的执行事件为 `agent_execution_budget_paused`，取消为 `agent_execution_cancelled`，其他错误才是 `agent_execution_failed`；三类均保留已知 token 与费用供 `/budget` 查询。预算暂停不属于失败重试，负责人 `/retry` 必须拒绝，后续预算调整与继续执行应走独立受权入口。
+
 ## Harness 验收
 
 注入费用 0.8 阈值仅警一次；超过单步或累计上限暂停；重启后账单一致；无 usage 不能按 0 计费。

@@ -149,8 +149,29 @@ test('undeclared output is denied and a priced over-budget step publishes nothin
   const second = await setup(costly.fetchImpl);
   assert.equal((await second.runner.resume(second.project.id)).status, 'budget_paused');
   assert.ok(Math.abs(second.db.getProject(second.project.id)!.spent_usd - .6) < 1e-9);
+  assert.equal(second.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_budget_paused'").get(second.project.id)!.n, 1);
+  assert.equal(second.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_failed'").get(second.project.id)!.n, 0);
+  assert.equal(second.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?').get(second.project.id)!.n, 0);
+  assert.throws(() => second.runner.retryFailed(second.project.id, 'owner'), /RETRY_NOT_FAILED/);
   await assert.rejects(access(path.join(second.root, 'workspace', second.project.id, 'artifacts/brief/scope-brief.md')));
   second.db.close();
+});
+
+test('project total cap pauses the loop before tool execution and cannot enter failure retry', async () => {
+  const model = fakeModel(.01);
+  const { root, db, project, runner } = await setup(model.fetchImpl);
+  db.raw.prepare('UPDATE projects SET budget_limit_usd=? WHERE id=?').run(.015, project.id);
+  try {
+    assert.equal((await runner.resume(project.id)).status, 'budget_paused');
+    assert.equal(db.getProject(project.id)!.spent_usd, .02);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_budget_paused'").get(project.id)!.n, 1);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_failed'").get(project.id)!.n, 0);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_call'").get(project.id)!.n, 1);
+    assert.deepEqual(db.modelUsage(project.id), { inputTokens: 20, outputTokens: 40, replies: 1 });
+    assert.throws(() => runner.retryFailed(project.id, 'owner'), /RETRY_NOT_FAILED/);
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?').get(project.id)!.n, 0);
+    await assert.rejects(access(path.join(root, 'workspace', project.id, 'artifacts/brief/scope-brief.md')));
+  } finally { db.close(); }
 });
 
 test('one invalid artifact tool call is corrected in the same billed role execution', async () => {
@@ -211,6 +232,8 @@ test('/stop aborts an in-flight model request and cannot be overwritten by failu
       { text: '/stop', chatId: 'chat-mvp', rootId: 'root-mvp', actorId: 'owner', runner }).text!, /已停止/);
     await assert.rejects(running, /MODEL_ABORTED/);
     assert.equal(db.getProject(project.id)?.status, 'stopped');
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_failed'").get(project.id)!.n, 0);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_cancelled'").get(project.id)!.n, 1);
     assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?').get(project.id)!.n, 0);
     assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='step_cancelled'").get(project.id)!.n, 1);
     assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_cancelled'").get(project.id)!.n, 1);
