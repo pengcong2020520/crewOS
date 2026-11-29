@@ -15,7 +15,7 @@ import { DailyMaintenanceScheduler, ServiceWorkGate } from './ops/service-work-g
 async function main(): Promise<void> {
   const appId = process.env.FEISHU_APP_ID;
   const appSecret = process.env.FEISHU_APP_SECRET;
-  const chatIds = [...new Set((process.env.FEISHU_TEST_CHAT_IDS ?? process.env.FEISHU_TEST_CHAT_ID ?? '').split(',').map((id) => id.trim()).filter(Boolean))];
+  const chatIds = [...new Set((process.env.FEISHU_TEST_CHAT_IDS?.trim() || process.env.FEISHU_TEST_CHAT_ID || '').split(',').map((id) => id.trim()).filter(Boolean))];
   const domain = process.env.FEISHU_DOMAIN === 'lark' ? 'lark' : 'feishu';
   if (!appId || !appSecret || !chatIds.length) throw new Error('FEISHU_APP_ID, FEISHU_APP_SECRET and FEISHU_TEST_CHAT_ID(S) are required');
   const baseUrl = process.env.MODEL_BASE_URL;
