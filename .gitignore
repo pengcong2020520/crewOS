@@ -3,6 +3,8 @@ dist/
 data/
 workspace/
 .env
+.env.*
+!.env.local.example
 *.crew.zip
 .DS_Store
 coverage/

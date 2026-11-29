@@ -8,12 +8,12 @@
 | [02-graceful-lifecycle · 优雅启停](02-graceful-lifecycle.md) | L5 | M1 | 部分：停收、在途任务排空、25 秒超时、租约释放与刷盘顺序已实现并有单元测试；尚未接真实服务、容器和信号验收。 |
 | [03-ontology-fence · 只改团队本体围栏](03-ontology-fence.md) | L5 | M1 | 部分：已实现本体文件路径白名单与符号链接、越界拦截，并有单元验收；补丁事务、审计和回滚未做。 |
 | [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | 未开始；LocalHarnessExecutor 仅离线替身。 |
-| [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、符号链接祖先检查、目录准备和声明输出已测；OS 级隔离未做。 |
+| [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、符号链接祖先检查、目录准备和声明产物读写校验已测；OS 级隔离未做。 |
 | [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 未开始。 |
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，压力及取消未测。 |
 | [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：本地 SQLite 书签与关口已测；pi-durable、多实例和外部 outbox 未做。 |
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：本地费用与耗时入库、熔断已测；真实用量未接。 |
-| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：本地斜杠与话题键已测；真实飞书/Lark 未接。 |
+| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：官方 SDK 长连接适配器、白名单群、union_id、话题键与斜杠已编译及模拟测试；真实飞书/Lark、管理员 Bot 和卡片回调未验收。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 未开始。 |
 | [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 未开始。 |
 | [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 未开始。 |

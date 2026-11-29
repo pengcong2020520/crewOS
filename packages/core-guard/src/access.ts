@@ -33,6 +33,12 @@ export async function assertSafePath(root: string, rel: string): Promise<string>
 }
 
 export interface RoleWorkspace { templateDir: string; homeDir: string; scratchDir: string; artifactsDir: string }
+export function roleAllowsArtifact(dirs: string[], relativePath: string): boolean {
+  return dirs.some((dir) => {
+    const normalized = dir.replaceAll('\\', '/').replace(/^artifacts\//, '').replace(/\/$/, '');
+    return relativePath === normalized || relativePath.startsWith(normalized + '/');
+  });
+}
 async function assertNoSymlinkAncestors(root: string, relative: string): Promise<void> {
   let cursor = root;
   for (const part of relative.split(path.sep)) {

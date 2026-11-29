@@ -8,7 +8,7 @@ import { WorkflowRunner, type RoleExecutor } from '../apps/server/src/engine/wor
 import { LocalHarnessExecutor } from '../apps/server/src/harness-executor.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
-import { assertSafePath, prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
+import { assertSafePath, prepareRoleWorkspace, roleAllowsArtifact } from '../packages/core-guard/src/access.js';
 import { handleSlash } from '../apps/server/src/gateway/slash.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
 
@@ -168,6 +168,16 @@ test('failed validator keeps the incurred cost but never publishes an invalid ar
   db.close();
 });
 
+test('clarification count validator rejects an absent questions artifact instead of silently passing', async () => {
+  const { root, db, pack, projectId } = await setup();
+  pack.workflow.nodes[0]!.validators = ['max_three_clarify_questions'];
+  const runner = new WorkflowRunner(db, root, pack, new LocalHarnessExecutor());
+  await assert.rejects(runner.resume(projectId), /CLARIFY_QUESTIONS_MISSING/);
+  assert.equal(db.getProject(projectId)?.status, 'failed');
+  assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 0);
+  db.close();
+});
+
 test('application path guard denies traversal and symlink, and roles get separate scratch', async () => {
   const { root, db, projectId } = await setup();
   const coordinator = await prepareRoleWorkspace(root, 'harness-crew', projectId, 'coordinator');
@@ -176,6 +186,13 @@ test('application path guard denies traversal and symlink, and roles get separat
   await symlink(tmpdir(), path.join(coordinator.artifactsDir, 'escape'));
   await assert.rejects(assertSafePath(coordinator.artifactsDir, 'escape/leak.txt'), /SYMLINK_PATH/);
   db.close();
+});
+
+test('artifact read and write grants accept only declared relative directories', () => {
+  assert.equal(roleAllowsArtifact(['artifacts/brief', 'context'], 'brief/scope-brief.md'), true);
+  assert.equal(roleAllowsArtifact(['brief'], 'brief/scope-brief.md'), true);
+  assert.equal(roleAllowsArtifact(['brief'], 'briefing/leak.md'), false);
+  assert.equal(roleAllowsArtifact(['audit'], 'app/index.ts'), false);
 });
 
 test('slash commands read local state with no executor and enforce owner on stop', async () => {

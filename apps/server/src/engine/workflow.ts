@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile, mkdir, rm, rename, access } from 'node:fs/promises';
 import path from 'node:path';
 import { CrewDb, type ProjectRow } from '../store/db.js';
-import { assertSafePath, prepareRoleWorkspace, type RoleWorkspace } from '../../../../packages/core-guard/src/access.js';
+import { assertSafePath, prepareRoleWorkspace, roleAllowsArtifact, type RoleWorkspace } from '../../../../packages/core-guard/src/access.js';
 import { nodeById, type CrewPack, type WorkflowNode } from '../../../../packages/protocol/src/crew.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { Lanes } from './lanes.js';
@@ -52,6 +52,7 @@ export class WorkflowRunner {
     const workspace = await prepareRoleWorkspace(this.repoRoot, project.pack_id, project.id, role.id);
     for (const id of node.dependsOnArtifacts ?? []) {
       const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
+      if (!roleAllowsArtifact(role.readDirs, artifact.path)) throw new Error(`ROLE_READ_DENIED: ${role.id}:${artifact.path}`);
       try { await access(await assertSafePath(workspace.artifactsDir, artifact.path)); }
       catch { throw new Error(`UPSTREAM_ARTIFACT_MISSING: ${id}`); }
     }
@@ -132,11 +133,7 @@ export class WorkflowRunner {
     for (const id of node.outputs ?? []) {
       const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
       const rel = declaration.path.replaceAll('\\', '/');
-      const allowed = writeDirs.some((dir) => {
-        const normalized = dir.replace(/^artifacts\//, '').replace(/\/$/, '');
-        return rel === normalized || rel.startsWith(normalized + '/');
-      });
-      if (!allowed) throw new Error(`ROLE_WRITE_DENIED: ${node.role}:${rel}`);
+      if (!roleAllowsArtifact(writeDirs, rel)) throw new Error(`ROLE_WRITE_DENIED: ${node.role}:${rel}`);
       const source = await assertSafePath(stageDir, rel);
       const target = await assertSafePath(workspace.artifactsDir, rel);
       await mkdir(path.dirname(target), { recursive: true });
@@ -154,12 +151,14 @@ export class WorkflowRunner {
         }
       } else if (name === 'max_three_clarify_questions') {
         const file = path.join(stageDir, 'brief/questions.json');
-        try {
-          const questions = JSON.parse(await readFile(file, 'utf8')) as unknown;
-          if (!Array.isArray(questions) || questions.length > 3) throw new Error('TOO_MANY_CLARIFY_QUESTIONS');
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        let contents: string;
+        try { contents = await readFile(file, 'utf8'); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('CLARIFY_QUESTIONS_MISSING');
+          throw error;
         }
+        const questions = JSON.parse(contents) as unknown;
+        if (!Array.isArray(questions) || questions.length > 3) throw new Error('TOO_MANY_CLARIFY_QUESTIONS');
       } else if (name === 'contains_mermaid_block') {
         for (const id of node.outputs ?? []) {
           const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
