@@ -3,9 +3,17 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { CrewDb } from '../apps/server/src/store/db.js';
-import { startConsoleServer } from '../apps/server/src/web/console-server.js';
+import { consoleEnabled, startConsoleServer } from '../apps/server/src/web/console-server.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
+
+test('unauthenticated local console requires explicit opt-in', () => {
+  assert.equal(consoleEnabled(undefined), false);
+  assert.equal(consoleEnabled('0'), false);
+  assert.equal(consoleEnabled('true'), false);
+  assert.equal(consoleEnabled('1'), true);
+});
 
 test('console isolates allowlisted chats and serves a read-only real database snapshot', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'crewos-console-'));
@@ -29,7 +37,12 @@ test('console isolates allowlisted chats and serves a read-only real database sn
     assert.equal((await fetch(`${consoleServer.address}/api/projects/${b.id}`)).status, 404);
     assert.equal((await fetch(`${consoleServer.address}/api/snapshot`, { method: 'POST' })).status, 405);
     assert.equal((await fetch(`${consoleServer.address}/api/snapshot`, { headers: { Origin: 'https://other.example' } })).status, 403);
-    assert.match(await (await fetch(consoleServer.address)).text(), /CrewOS · 全景指挥台/);
+    const page = await (await fetch(consoleServer.address)).text();
+    assert.match(page, /CrewOS · 全景指挥台/);
+    assert.match(page, /type="module" src="\/console\.js"/);
+    const coordinatorAsset = await fetch(`${consoleServer.address}/refresh-coordinator.js`);
+    assert.equal(coordinatorAsset.status, 200);
+    assert.match(await coordinatorAsset.text(), /createRefreshCoordinator/);
   } finally { await consoleServer.close(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -73,14 +86,47 @@ test('SSE replays from seq and pushes new project events without an idle databas
     controller.abort();
 
     const replayController = new AbortController();
-    const replay = await fetch(`${consoleServer.address}/api/stream`, { signal: replayController.signal, headers: { 'Last-Event-ID': '2' } });
+    const replay = await fetch(`${consoleServer.address}/api/stream?sinceSeq=0`, { signal: replayController.signal,
+      headers: { 'Last-Event-ID': '2' } });
     const replayReader = replay.body!.getReader();
     const replayChunk = await replayReader.read();
     const text = new TextDecoder().decode(replayChunk.value);
     assert.match(text, /"kind":"step_completed"/);
     assert.doesNotMatch(text, /"kind":"project_created"/);
     replayController.abort();
+
+    const badHeader = await fetch(`${consoleServer.address}/api/stream?sinceSeq=2`, { headers: { 'Last-Event-ID': 'bad' } });
+    assert.equal(badHeader.status, 400);
   } finally { controller.abort(); await consoleServer.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('browser snapshot refreshes are coalesced and never render an older seq', async () => {
+  const url = pathToFileURL(path.resolve('apps/server/src/web/public/refresh-coordinator.js')).href;
+  const module = await import(url) as { createRefreshCoordinator: (
+    load: () => Promise<{ seq: number }>, apply: (snapshot: { seq: number }) => Promise<void>,
+  ) => { request: (seq?: number) => Promise<void>; shownSeq: () => number } };
+  let releaseFirst!: (value: { seq: number }) => void;
+  let calls = 0;
+  const seen: number[] = [];
+  const snapshots = [{ seq: 5 }, { seq: 3 }];
+  const coordinator = module.createRefreshCoordinator(() => {
+    calls++;
+    if (calls === 1) return new Promise<{ seq: number }>((resolve) => { releaseFirst = resolve; });
+    return Promise.resolve(snapshots.shift()!);
+  }, async (snapshot) => { seen.push(snapshot.seq); });
+  const first = coordinator.request();
+  const second = coordinator.request(5);
+  assert.equal(calls, 1, 'a burst must share the in-flight fetch');
+  releaseFirst({ seq: 4 });
+  await Promise.all([first, second]);
+  assert.equal(calls, 2, 'one follow-up fetch catches the new event');
+  assert.deepEqual(seen, [4, 5]);
+  await coordinator.request(6);
+  assert.equal(calls, 3);
+  assert.deepEqual(seen, [4, 5], 'a stale response cannot overwrite the newer board');
+  assert.equal(coordinator.shownSeq(), 5);
+  await coordinator.request(4);
+  assert.equal(calls, 3, 'replayed older event needs no full refresh');
 });
 
 test('lane occupancy is live and independent of persisted project event seq', async () => {

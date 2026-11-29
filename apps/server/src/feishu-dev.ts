@@ -12,7 +12,7 @@ import { GracefulLifecycle } from './ops/graceful-lifecycle.js';
 import { IncidentHealer } from './ops/incident-healer.js';
 import { DailyMaintenanceScheduler, ServiceWorkGate } from './ops/service-work-gate.js';
 import { RoleDiscussion } from './agents/role-discussion.js';
-import { startConsoleServer, type ConsoleHandle } from './web/console-server.js';
+import { consoleEnabled, startConsoleServer, type ConsoleHandle } from './web/console-server.js';
 
 async function main(): Promise<void> {
   const appId = process.env.FEISHU_APP_ID;
@@ -91,7 +91,7 @@ async function main(): Promise<void> {
         nodeId: project.current_node_id, errorCode: code, errorDetail: detail });
     },
   });
-  if (process.env.CREWOS_CONSOLE_ENABLED !== '0') {
+  if (consoleEnabled(process.env.CREWOS_CONSOLE_ENABLED)) {
     try {
       consoleHandle = await startConsoleServer({ db, repoRoot, lanes, allowedChatIds: new Set(chatIds) });
       console.log(`CrewOS console listening at ${consoleHandle.address}`);

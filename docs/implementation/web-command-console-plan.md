@@ -4,7 +4,7 @@
 
 同一 SQLite 的 `project_events.seq` 是唯一实时游标。先以只读 API 提供群、项目、DAG、步骤、产物、角色与预算摘要，再通过 SSE `/api/stream?sinceSeq=` 推增量。客户端断线使用 `Last-Event-ID` 补齐，服务端以 seq 去重并在历史已归档时发 `reset` 快照指令；连接前后事件竞态必须通过“先订阅再补齐”或等价原子协议消除。空闲无业务轮询，仅心跳与连接保活。
 
-默认只监听 `127.0.0.1:4870`。生产开启外网时必须先完成飞书 OAuth SSO、管理员/项目授权、HttpOnly/SameSite Cookie、CSRF 与审计。所有写 API 在鉴权未接通时关闭；不能因前端隐藏按钮而开放预算修改或发版。任何 artifact 路径以项目及声明 ID 查库后读取，拒绝 URL 路径拼接与 symlink。浏览器内容使用严格 CSP，文档与预览从独立源打开。
+目前缺少用户身份验证，本机指挥台默认关闭；只有显式设 `CREWOS_CONSOLE_ENABLED=1` 时才监听 `127.0.0.1:4870`。Host/Origin 限制不能代替同机用户鉴权。生产开启外网时必须先完成飞书 OAuth SSO、管理员/项目授权、HttpOnly/SameSite Cookie、CSRF 与审计。所有写 API 在鉴权未接通时关闭；不能因前端隐藏按钮而开放预算修改或发版。任何 artifact 路径以项目及声明 ID 查库后读取，拒绝 URL 路径拼接与 symlink。浏览器内容使用严格 CSP，文档与预览从独立源打开。
 
 ## W-01～W-12 的可验收切片
 

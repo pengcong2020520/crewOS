@@ -1,4 +1,6 @@
-const state = { snapshot: null, chatId: null, projectId: null, detail: null, source: null };
+import { createRefreshCoordinator } from './refresh-coordinator.js';
+
+const state = { snapshot: null, chatId: null, projectId: null, detail: null, source: null, latestLanes: null };
 const $ = (id) => document.getElementById(id);
 
 function element(tag, className, text) {
@@ -184,10 +186,15 @@ async function loadDetail() {
   }
 }
 
-async function refresh() {
+async function loadSnapshot() {
   const response = await fetch('/api/snapshot');
   if (!response.ok) throw new Error('SNAPSHOT_UNAVAILABLE');
-  state.snapshot = await response.json();
+  return response.json();
+}
+
+async function applySnapshot(snapshot) {
+  if (state.latestLanes) snapshot.lanes = state.latestLanes;
+  state.snapshot = snapshot;
   if (state.projectId && !state.snapshot.projects.some((item) => item.id === state.projectId)) {
     state.projectId = null;
     state.detail = null;
@@ -198,17 +205,20 @@ async function refresh() {
   if (state.projectId) await loadDetail();
 }
 
+const refresh = createRefreshCoordinator(loadSnapshot, applySnapshot);
+
 function connect(seq) {
   state.source?.close();
   const source = new EventSource(`/api/stream?sinceSeq=${seq}`);
   state.source = source;
   source.addEventListener('open', () => { $('connection-dot').classList.add('online'); $('connection-text').textContent = '实时连接'; });
   source.addEventListener('error', () => { $('connection-dot').classList.remove('online'); $('connection-text').textContent = '正在重连'; });
-  source.addEventListener('project_event', () => { void refresh().catch(showError); });
-  source.addEventListener('reset', () => { void refresh().catch(showError); });
+  source.addEventListener('project_event', (event) => { void refresh.request(Number(event.lastEventId)).catch(showError); });
+  source.addEventListener('reset', (event) => { void refresh.request(Number(event.lastEventId)).catch(showError); });
   source.addEventListener('lane_snapshot', (event) => {
     if (!state.snapshot) return;
-    state.snapshot.lanes = JSON.parse(event.data);
+    state.latestLanes = JSON.parse(event.data);
+    state.snapshot.lanes = state.latestLanes;
     renderLanes(state.snapshot.projects.filter((item) => item.chatId === state.chatId));
   });
 }
@@ -224,4 +234,4 @@ $('channel-select').addEventListener('change', (event) => {
   $('project-meta').textContent = '从看板选择项目，查看锁定的步骤、产物与账单。';
   for (const id of ['workflow', 'budget', 'traces', 'artifacts', 'roles']) $(id).replaceChildren();
 });
-void refresh().then(() => connect(state.snapshot.seq)).catch(showError);
+void refresh.request().then(() => connect(state.snapshot.seq)).catch(showError);

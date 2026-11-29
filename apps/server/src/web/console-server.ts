@@ -27,6 +27,9 @@ interface ProjectView {
   updatedAt: string;
 }
 
+// Until a real user identity is bound to requests, loopback alone is not authorization.
+export function consoleEnabled(value: string | undefined): boolean { return value === '1'; }
+
 export interface ConsoleOptions {
   db: CrewDb;
   repoRoot: string;
@@ -128,7 +131,8 @@ function validOrigin(req: IncomingMessage, port: number): boolean {
 }
 
 function cursorFrom(req: IncomingMessage, url: URL): number | undefined {
-  const raw = url.searchParams.get('sinceSeq') ?? req.headers['last-event-id'];
+  // EventSource retains the initial URL when reconnecting but updates this header.
+  const raw = req.headers['last-event-id'] ?? url.searchParams.get('sinceSeq');
   if (raw === null || raw === undefined) return undefined;
   if (typeof raw !== 'string' || !/^(0|[1-9]\d{0,15})$/.test(raw)) return NaN;
   return Number(raw);
@@ -198,7 +202,8 @@ async function route(options: ConsoleOptions, port: number, req: IncomingMessage
     respond(res, detail ? 200 : 404, detail ?? { error: 'PROJECT_NOT_FOUND' });
     return;
   }
-  const asset = url.pathname === '/' ? 'index.html' : url.pathname === '/console.css' ? 'console.css' : url.pathname === '/console.js' ? 'console.js' : undefined;
+  const asset = url.pathname === '/' ? 'index.html' : url.pathname === '/console.css' ? 'console.css'
+    : url.pathname === '/console.js' ? 'console.js' : url.pathname === '/refresh-coordinator.js' ? 'refresh-coordinator.js' : undefined;
   if (asset) {
     const contents = await readFile(new URL(`./public/${asset}`, import.meta.url));
     const contentType = asset.endsWith('.html') ? 'text/html' : asset.endsWith('.css') ? 'text/css' : 'text/javascript';
