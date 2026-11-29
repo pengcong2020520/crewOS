@@ -19,12 +19,12 @@ function reply(calls: ToolCall[], cost = .001): Response {
     usage: { input_tokens: 10, output_tokens: 20, cost } }), { status: 200 });
 }
 
-async function fixture(fetchImpl: typeof fetch, options: { withTest?: boolean; sandbox?: NodeSandbox } = {}) {
+async function fixture(fetchImpl: typeof fetch, options: { withTest?: boolean; sandbox?: NodeSandbox; nodeId?: string } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-agent-loop-'));
   await mkdir(path.join(root, 'crews'));
   await cp(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'), path.join(root, 'crews/mvp-brief-spec-crew'), { recursive: true });
   const pack = await loadCrewPack(path.join(root, 'crews/mvp-brief-spec-crew'));
-  const node = pack.workflow.nodes.find((item) => item.id === 'clarify_scope')!;
+  const node = pack.workflow.nodes.find((item) => item.id === (options.nodeId ?? 'clarify_scope'))!;
   if (options.withTest) {
     node.validators = [...(node.validators ?? []), 'sandbox_unit_tests_exit_zero'];
     node.validatorConfig = { ...node.validatorConfig, sandbox_unit_tests_exit_zero: {
@@ -37,6 +37,12 @@ async function fixture(fetchImpl: typeof fetch, options: { withTest?: boolean; s
     packVersion: pack.manifest.version, packHash: await hashPack(pack.dir), entryNodeId: node.id,
     budgetLimitUsd: 2, stepLimitUsd: .5 });
   const workspace = await prepareRoleWorkspace(root, pack.manifest.id, project.id, node.role!);
+  for (const id of node.dependsOnArtifacts ?? []) {
+    const artifact = pack.manifest.artifacts.find((item) => item.id === id)!;
+    const file = path.join(workspace.artifactsDir, artifact.path);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, id === 'clarify_questions' ? '[]' : '负责人已确认的范围说明');
+  }
   const executor = new ModelToolExecutor(db, { baseUrl: 'https://model.test', apiKey: 'test-only', model: 'test-model',
     fetchImpl, sandbox: options.sandbox });
   const controller = new AbortController();
@@ -79,7 +85,7 @@ test('multi-tool turn reads a draft, repairs a failing test by edit, and complet
     assert.deepEqual(commands, [['node', '--test', 'brief/scope-brief.md'], ['node', '--test', 'brief/scope-brief.md']]);
     assert.deepEqual(requests[1]!.tool_choice, { type: 'auto' });
     assert.deepEqual(requests[0]!.tools.find((item) => item.name === 'read_file')?.input_schema.properties.scope?.enum,
-      ['scratch', 'output']);
+      ['wiki', 'scratch', 'output']);
     const firstResults = requests[1]!.messages.at(-1)!.content as Array<{ type: string; tool_use_id: string }>;
     assert.deepEqual(firstResults.map((item) => item.tool_use_id), ['a', 'b']);
     const readResult = (requests[2]!.messages.at(-1)!.content as Array<{ content: string }>)[0]!.content;
@@ -92,11 +98,102 @@ test('multi-tool turn reads a draft, repairs a failing test by edit, and complet
   } finally { state.db.close(); }
 });
 
+test('fresh role workspace reads the pinned role Wiki without copying it into scratch', async () => {
+  const steps = [
+    [use('a', 'read_file', { scope: 'scratch', path: 'wiki/WIKI.md' })],
+    [use('b', 'read_file', { scope: 'wiki', wiki_path: 'wiki/WIKI.md' }),
+      use('c', 'load_skill', { skill: 'scope-clarify-and-dispatch' })],
+    [use('d', 'write_file', { scope: 'output', artifact_id: 'scope_brief', content: '范围已整理' }),
+      use('e', 'submit_questions', { questions: [] })],
+    [],
+  ];
+  const requests: Array<{ system: string; messages: Array<{ content: unknown }>;
+    tools: Array<{ name: string; input_schema: { properties: { wiki_path?: { enum: string[] } } } }> }> = [];
+  let index = 0;
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return reply(steps[index++]!);
+  }) as typeof fetch;
+  const state = await fixture(fetchImpl);
+  try {
+    await assert.rejects(access(path.join(state.workspace.scratchDir, 'wiki/WIKI.md')));
+    const result = await state.execute();
+    assert.equal(result.artifacts.scope_brief, '范围已整理');
+    assert.match(requests[0]!.system, /scratch 是本项目的空白可写草稿区/);
+    assert.ok(requests[0]!.tools.find((item) => item.name === 'read_file')?.input_schema.properties.wiki_path?.enum.includes('wiki/WIKI.md'));
+    const missing = (requests[1]!.messages.at(-1)!.content as Array<{ content: string; is_error: boolean }>)[0]!;
+    assert.equal(missing.is_error, true);
+    assert.match(missing.content, /TOOL_SCRATCH_FILE_MISSING.*scope=wiki/);
+    const read = (requests[2]!.messages.at(-1)!.content as Array<{ content: string }>)[0]!;
+    const pinnedWiki = await readFile(path.join(state.pack.dir, 'roles/coordinator/wiki/WIKI.md'), 'utf8');
+    assert.equal(read.content, pinnedWiki);
+    await assert.rejects(access(path.join(state.workspace.scratchDir, 'wiki/WIKI.md')));
+  } finally { state.db.close(); }
+});
+
+test('draft schema failure feeds back to the model for an in-loop edit before publication', async () => {
+  const draft = '# 架构契约\n```ts\ninterface Input { title: string }\n```\n```mermaid\nflowchart TD\nA --> B\n```';
+  const steps = [
+    [use('a', 'load_skill', { skill: 'executable-prd-and-contract' }),
+      use('b', 'write_file', { scope: 'output', artifact_id: 'system_spec', content: draft })],
+    [],
+    [use('c', 'edit_file', { scope: 'output', artifact_id: 'system_spec', before: 'interface Input',
+      after: 'const InputSchema = z.object({ title: z.string() });\ninterface Input' })],
+    [],
+  ];
+  const requests: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+  let index = 0;
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return reply(steps[index++]!);
+  }) as typeof fetch;
+  const state = await fixture(fetchImpl, { nodeId: 'design_contract' });
+  try {
+    const result = await state.execute();
+    assert.match(result.artifacts.system_spec!, /z\.object/);
+    assert.match(result.artifacts.system_spec!, /```mermaid/);
+    assert.equal(requests.length, 4);
+    assert.match(String(requests[2]!.messages.at(-1)!.content), /SCHEMA_REQUIRED: system_spec/);
+    assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_draft_rejected'").get(state.project.id)!.n, 1);
+    await assert.rejects(access(path.join(state.workspace.artifactsDir, 'specs/system-contract.md')));
+  } finally { state.db.close(); }
+});
+
+test('declared output read through input scope or before writing gets a correctable tool reply', async () => {
+  const valid = '# 架构契约\nconst InputSchema = z.object({ title: z.string() });\n```mermaid\nflowchart TD\nA --> B\n```';
+  const steps = [
+    [use('a', 'load_skill', { skill: 'executable-prd-and-contract' }),
+      use('b', 'read_file', { scope: 'input', artifact_id: 'system_spec' })],
+    [use('c', 'read_file', { scope: 'output', artifact_id: 'system_spec' })],
+    [use('d', 'write_file', { scope: 'output', artifact_id: 'system_spec', content: valid })],
+    [],
+  ];
+  const requests: Array<{ messages: Array<{ content: unknown }> }> = [];
+  let index = 0;
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return reply(steps[index++]!);
+  }) as typeof fetch;
+  const state = await fixture(fetchImpl, { nodeId: 'design_contract' });
+  try {
+    const result = await state.execute();
+    assert.equal(result.artifacts.system_spec, valid);
+    const mismatch = (requests[1]!.messages.at(-1)!.content as Array<{ content: string; is_error?: boolean }>)[1]!;
+    assert.equal(mismatch.is_error, true);
+    assert.match(mismatch.content, /TOOL_SCOPE_MISMATCH.*write_file scope=output/);
+    const missing = (requests[2]!.messages.at(-1)!.content as Array<{ content: string; is_error?: boolean }>)[0]!;
+    assert.equal(missing.is_error, true);
+    assert.match(missing.content, /TOOL_OUTPUT_FILE_MISSING.*write_file scope=output/);
+    assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_rejected' AND json_extract(payload_json,'$.status')='failed'").get(state.project.id)!.n, 2);
+  } finally { state.db.close(); }
+});
+
 test('tool fence denies traversal, undeclared input, symlink, arbitrary test command and unknown tools', async () => {
   const cases: Array<{ call: ToolCall; error: RegExp; withTest?: boolean }> = [
     { call: use('a', 'read_file', { scope: 'scratch', path: '../secret.txt' }), error: /TOOL_SCRATCH_PATH_DENIED/ },
     { call: use('a', 'read_file', { scope: 'input', artifact_id: 'system_spec' }), error: /TOOL_INPUT_NOT_DECLARED/ },
     { call: use('a', 'read_file', { scope: 'scratch', path: 'leak/secret.txt' }), error: /SYMLINK_PATH/ },
+    { call: use('a', 'read_file', { scope: 'wiki', wiki_path: 'wiki/private.md' }), error: /TOOL_WIKI_PATH_DENIED/ },
     { call: use('a', 'test', { command: 'rm -rf /' }), error: /TOOL_COMMAND_DENIED/, withTest: true },
     { call: use('a', 'shell', { command: 'echo bad' }), error: /MODEL_TOOL_UNKNOWN/ },
   ];

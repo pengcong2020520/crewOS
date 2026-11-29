@@ -40,6 +40,8 @@ PR04 动态装包：立项时按 `channels.default_pack_id` 选择可执行团�
 
 PR06 工具循环只写节点隔离草稿；`end_turn` 必须提交全部声明输出并满足测试要求。模型请求中累计费用一旦触及单步或项目限额，工作流转为 `budget_paused`，记录已知费用但不发布草稿或写完成书签。
 
+PR08 真实节点发现架构师交付了 TS interface 和 Mermaid，但 `contains_zod_or_json_schema` 严格要求 Zod 或 JSON Schema，导致产物在模型结束后才被工作流拒绝。正式工具循环应在 `end_turn` 前根据节点声明预检草稿，对可修正的契约缺项回传模型继续编辑；重试仍受节点轮数、工具次数、时长和费用上限。最终工作流纯校验保持原门禁，不因一次模型输出绕过。
+
 ## Harness 验收
 
 杀进程后复跑只执行未完成节点；打回清除受影响书签；双实例不并发执行同一节点；外部副作用不重复。
@@ -49,5 +51,7 @@ PR06 工具循环只写节点隔离草稿；`end_turn` 必须提交全部声明�
 PR04 另验：两个群选择不同默认包；改默认后旧项目续跑仍命中原哈希快照；删除或篡改快照时明确报错，不能执行另一版本。
 
 当前 harness：`test/pack-runtime-registry.test.ts` 验证群切包、旧项目哈希与本体模板钉住、篡改拒绝及参考包拒绝；`test/dynamic-feishu-pack-routing.test.ts` 验证入站选择 Runner。全量 `npm test` 77 项通过。[PR04 真实飞书记录](../implementation/service-guard-pack-routing-acceptance.md)证明单群临时切到 `mvp-brief-spec-crew` 后，新项目按此包入库、产出范围书并响应预算；候选进程重启后旧项目预算命令仍可路由。真实多群切包和排队节点重启续跑未验收。
+
+增量 harness：模拟模型先提交仅有 TS interface 的架构草稿并结束，收到 `SCHEMA_REQUIRED` 工具反馈后用 `edit_file` 加 Zod/JSON Schema；最终才产生完成回执。新旧包的声明均要遵守同一 validator，不能放宽工作流校验；旧项目锁定包可在 `/retry` 时受益于执行器修复。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。

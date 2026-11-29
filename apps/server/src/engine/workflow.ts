@@ -6,6 +6,7 @@ import { CrewDb, type ProjectRow } from '../store/db.js';
 import { assertSafePath, prepareRoleWorkspace, roleAllowsArtifact, type RoleWorkspace } from '../../../../packages/core-guard/src/access.js';
 import { nodeById, type CrewPack, type WorkflowNode } from '../../../../packages/protocol/src/crew.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
+import { contentValidationFailure } from '../../../../packages/protocol/src/content-validator.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { Lanes } from './lanes.js';
 import { Publication, publicationCommitKey, recoverProjectPublications } from './artifact-publication.js';
@@ -342,12 +343,15 @@ export class WorkflowRunner {
         for (const id of node.outputs ?? []) {
           const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
           const file = await readFile(await assertSafePath(stageDir, artifact.path), 'utf8');
-          if (!/z\.(?:object|string|number|array)\s*\(|\"type\"\s*:\s*\"object\"/.test(file)) throw new Error(`SCHEMA_REQUIRED: ${id}`);
+          const failure = contentValidationFailure(name, id, file);
+          if (failure) throw new Error(failure);
         }
       } else if (name === 'contains_mermaid_block') {
         for (const id of node.outputs ?? []) {
           const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
-          if (!(await readFile(await assertSafePath(stageDir, artifact.path), 'utf8')).includes('```mermaid')) throw new Error(`MERMAID_REQUIRED: ${id}`);
+          const file = await readFile(await assertSafePath(stageDir, artifact.path), 'utf8');
+          const failure = contentValidationFailure(name, id, file);
+          if (failure) throw new Error(failure);
         }
       } else if (name === 'no_todo_or_mock_hardcode') {
         for (const id of node.outputs ?? []) {

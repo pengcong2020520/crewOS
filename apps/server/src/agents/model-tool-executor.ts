@@ -6,6 +6,7 @@ import type { CrewDb } from '../store/db.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
+import { contentValidationFailure, type DraftContentValidator } from '../../../../packages/protocol/src/content-validator.js';
 import { loadRoleProfile, roleTaskPrompt } from './role-profile.js';
 import { priceOpenCodeGoUsage, type TokenUsage } from './model-pricing.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
@@ -134,10 +135,11 @@ export class ModelToolExecutor implements RoleExecutor {
     const tools = [
       tool('load_skill', '加载当前节点声明的技能原文', { type: 'object', additionalProperties: false,
         properties: { skill: { type: 'string', enum: node.skills } }, required: ['skill'] }),
-      tool('read_file', '读取当前角色 scratch、声明的上游输入或当前节点隔离输出。input/output 使用 artifact_id，scratch 使用相对路径 path。', {
+      tool('read_file', '只读角色 Wiki 使用 scope=wiki 与列出的 wiki_path；scratch 是空白可写草稿区，使用相对路径 path；input 只接受 dependsOnArtifacts 的上游 artifact_id；output 只接受本节点已由 write_file 写入的输出 artifact_id。', {
         type: 'object', additionalProperties: false, properties: {
-          scope: { type: 'string', enum: node.dependsOnArtifacts?.length ? ['scratch', 'input', 'output'] : ['scratch', 'output'] },
+          scope: { type: 'string', enum: node.dependsOnArtifacts?.length ? ['wiki', 'scratch', 'input', 'output'] : ['wiki', 'scratch', 'output'] },
           artifact_id: { type: 'string', enum: [...(node.dependsOnArtifacts ?? []), ...node.outputs] }, path: { type: 'string' },
+          wiki_path: { type: 'string', enum: profile.wiki.map((page) => page.path) },
         }, required: ['scope'],
       }),
       tool('write_file', '写入当前角色 scratch 或当前节点声明的隔离输出。output 使用 artifact_id，scratch 使用相对路径 path。', {
@@ -248,9 +250,18 @@ export class ModelToolExecutor implements RoleExecutor {
       }
       if (call.name === 'read_file') {
         const scope = stringField(args, 'scope');
+        const artifactId = scope === 'input' || scope === 'output' ? stringField(args, 'artifact_id') : undefined;
+        if (scope === 'input' && node.outputs?.includes(artifactId!) && !node.dependsOnArtifacts?.includes(artifactId!)) {
+          throw new Error(`TOOL_SCOPE_MISMATCH: ${artifactId} 是当前节点的 output；若尚未写入，请先用 write_file scope=output artifact_id=${artifactId}。`);
+        }
         const content = scope === 'scratch' ? await toolWorkspace.readScratch(stringField(args, 'path'))
-          : scope === 'input' ? await toolWorkspace.readInput(stringField(args, 'artifact_id'))
-          : scope === 'output' ? await toolWorkspace.readOutput(stringField(args, 'artifact_id'))
+          : scope === 'wiki' ? (() => {
+            const page = profile.wiki.find((item) => item.path === stringField(args, 'wiki_path'));
+            if (!page) throw new Error('TOOL_WIKI_PATH_DENIED');
+            return page.content;
+          })()
+          : scope === 'input' ? await toolWorkspace.readInput(artifactId!)
+          : scope === 'output' ? await toolWorkspace.readOutput(artifactId!)
           : (() => { throw new Error('TOOL_SCOPE_DENIED'); })();
         assertActive();
         return success(content, { sha256: createHash('sha256').update(content).digest('hex'), bytes: Buffer.byteLength(content, 'utf8') });
@@ -303,6 +314,21 @@ export class ModelToolExecutor implements RoleExecutor {
         const unloaded = node.skills.filter((id) => !loadedSkills.has(id));
         if (blocks.some((block) => block.type === 'tool_use') || missing.length || unloaded.length || (needsTest && !testPassed)) {
           throw failure(`MODEL_TOOL_REQUIRED: missing=${missing.join(',')}; skills=${unloaded.join(',')}; test=${needsTest && !testPassed}`);
+        }
+        const draftIssue = node.outputs.flatMap((id) => (node.validators ?? [])
+          .filter((name): name is DraftContentValidator => name === 'contains_zod_or_json_schema' || name === 'contains_mermaid_block')
+          .map((name) => ({ validator: name, artifactId: id, code: contentValidationFailure(name, id, artifacts[id]!) })))
+          .find((item) => item.code);
+        if (draftIssue) {
+          this.db.emitEvent(project.id, 'agent_draft_rejected', { nodeId: node.id, roleId: node.role,
+            validator: draftIssue.validator, artifactId: draftIssue.artifactId, code: draftIssue.code });
+          if (++recoverableFailures > 4) throw failure(`AGENT_DRAFT_VALIDATION_LIMIT: ${draftIssue.code}`);
+          messages.push({ role: 'assistant', content: blocks.length ? blocks : '草稿已提交' });
+          const guidance = draftIssue.validator === 'contains_zod_or_json_schema'
+            ? '补上可执行的 z.object(...) 或 JSON Schema {"type":"object"} 对象约束'
+            : '补上闭合的 ```mermaid 代码块';
+          messages.push({ role: 'user', content: `隔离草稿 ${draftIssue.artifactId} 未通过 ${draftIssue.validator}：${draftIssue.code}。请用 edit_file 修改此 output 产物，${guidance}；保留已有内容，再结束本轮。` });
+          continue;
         }
         this.db.emitEvent(project.id, 'agent_execution', { nodeId: node.id, roleId: node.role, model: modelUsed,
           inputTokens, outputTokens, cacheReadTokens, costUsd, rounds: round + 1, toolCalls });
