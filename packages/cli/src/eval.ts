@@ -105,6 +105,10 @@ export function validateEvalConfig(raw: unknown, env: NodeJS.ProcessEnv = proces
     throw new Error('EVAL_PROVIDER_CONFIG_INVALID');
   }
   const providerId = modelId(provider.id, env);
+  const maxOutputTokens = configOptions.max_tokens ?? configOptions.max_completion_tokens;
+  if (!Number.isSafeInteger(maxOutputTokens) || (maxOutputTokens as number) < 1 ||
+    (configOptions.max_tokens !== undefined && configOptions.max_completion_tokens !== undefined &&
+      configOptions.max_tokens !== configOptions.max_completion_tokens)) throw new Error('EVAL_OUTPUT_LIMIT_INVALID');
   const baseUrl = configOptions.apiBaseUrl ?? (providerType === 'anthropic-messages' ? env.MODEL_BASE_URL ?? env.ANTHROPIC_BASE_URL : env.OPENAI_API_BASE_URL);
   const key = providerType === 'anthropic-messages' ? env.MODEL_API_KEY ?? env.ANTHROPIC_API_KEY : env.OPENAI_API_KEY;
   if (!key) throw new Error('EVAL_PROVIDER_CREDENTIAL_MISSING');
@@ -119,7 +123,9 @@ export function validateEvalConfig(raw: unknown, env: NodeJS.ProcessEnv = proces
   childEnv.DO_NOT_TRACK = '1';
   // Promptfoo's evaluator retry layer is disabled. The pinned Anthropic SDK
   // still has its own retries, so the child process also enforces a request cap.
-  let resolvedProviderConfig: Record<string, unknown> = { ...configOptions, maxRetries: 0 };
+  let resolvedProviderConfig: Record<string, unknown> = providerType === 'openai-chat'
+    ? { ...configOptions, max_tokens: maxOutputTokens, max_completion_tokens: maxOutputTokens, maxRetries: 0 }
+    : { ...configOptions, max_tokens: maxOutputTokens, maxRetries: 0 };
   if (providerType === 'anthropic-messages') {
     childEnv.ANTHROPIC_API_KEY = key;
     if (baseUrl) {

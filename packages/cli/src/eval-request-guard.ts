@@ -37,7 +37,12 @@ export function boundedEvalFetch(send: typeof fetch, limit: EvalRequestLimit): t
       (outputTokens as number) > limit.maxOutputTokens) throw new Error('EVAL_REQUEST_OUTPUT_LIMIT');
     if (attempts >= limit.maxRequests) throw new Error('EVAL_MODEL_REQUEST_LIMIT');
     attempts++;
-    return send(input, init);
+    const response = await send(input, { ...init, redirect: 'manual' });
+    if (response.status >= 300 && response.status < 400 || response.type === 'opaqueredirect' ||
+      response.redirected || (response.url && response.url !== url.href)) {
+      throw new Error('EVAL_REQUEST_REDIRECT_DENIED');
+    }
+    return response;
   };
 }
 

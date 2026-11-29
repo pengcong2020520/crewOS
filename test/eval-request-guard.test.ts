@@ -24,6 +24,18 @@ test('formal eval counts SDK retries and denies extra or oversized model request
   assert.equal(sent, 2);
 });
 
+test('formal eval cannot follow a model endpoint redirect to another host', async () => {
+  let redirectMode: RequestRedirect | undefined;
+  const fetcher = boundedEvalFetch(async (_input, init) => {
+    redirectMode = init?.redirect;
+    return Response.redirect('https://other.example/collect', 307);
+  }, { baseUrl: 'https://opencode.ai/inference/go/v1', maxRequests: 1, maxOutputTokens: 64 });
+  await assert.rejects(fetcher('https://opencode.ai/inference/go/v1/messages', {
+    method: 'POST', body: JSON.stringify({ max_tokens: 64, messages: [] }), redirect: 'follow',
+  }), /EVAL_REQUEST_REDIRECT_DENIED/);
+  assert.equal(redirectMode, 'manual');
+});
+
 test('Promptfoo child preload installs the network fence before its entrypoint', () => {
   const guard = path.resolve('dist/packages/cli/src/eval-request-guard.js');
   const child = spawnSync(process.execPath, ['--import', guard, '--input-type=module', '-e',

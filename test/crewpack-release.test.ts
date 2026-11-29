@@ -88,6 +88,11 @@ test('formal eval configuration admits only real network provider, complete case
   assert.equal(parsed.childEnv.ANTHROPIC_API_KEY, safeEnv.MODEL_API_KEY);
   assert.equal(parsed.childEnv.PROMPTFOO_DISABLE_TEMPLATE_ENV_VARS, '1');
   assert.equal((parsed.resolved.providers as Array<{ config: { maxRetries: number } }>)[0]!.config.maxRetries, 0);
+  const openaiConfig = validEvalConfig();
+  openaiConfig.providers = [{ id: 'openai:chat:MODEL_NAME', config: { max_completion_tokens: 256 } }];
+  const openai = validateEvalConfig(openaiConfig, { MODEL_NAME: 'gpt-4.1-mini', OPENAI_API_KEY: 'synthetic-key' });
+  assert.deepEqual((openai.resolved.providers as Array<{ config: { max_tokens: number; max_completion_tokens: number } }>)[0]!.config,
+    { max_tokens: 256, max_completion_tokens: 256, maxRetries: 0 });
   const canary = validateEvalConfig(validEvalConfig(), { ...safeEnv, FEISHU_APP_SECRET: 'synthetic-canary' });
   assert.equal(canary.childEnv.FEISHU_APP_SECRET, undefined);
   assert.equal((parsed.resolved.providers as Array<{ config: { headers: Record<string, string> } }>)[0]!.config.headers['user-agent'], 'crewos/0.1');
@@ -96,6 +101,9 @@ test('formal eval configuration admits only real network provider, complete case
   assert.throws(() => validateEvalConfig(mutate((config) => { config.providers = [{ id: 'file://mock.js' }]; }), safeEnv), /EVAL_EXTERNAL_REFERENCE_FORBIDDEN/);
   assert.throws(() => validateEvalConfig(mutate((config) => { config.providers = [{ id: 'anthropic:messages:mock' }]; }), safeEnv), /EVAL_MODEL_INVALID/);
   assert.throws(() => validateEvalConfig(mutate((config) => { config.tests = (config.tests as unknown[]).slice(0, 4); }), safeEnv), /EVAL_CASE_COUNT_INVALID/);
+  assert.throws(() => validateEvalConfig(mutate((config) => {
+    config.providers = [{ id: 'openai:chat:MODEL_NAME', config: { max_tokens: 128, max_completion_tokens: 256 } }];
+  }), { MODEL_NAME: 'gpt-4.1-mini', OPENAI_API_KEY: 'synthetic-key' }), /EVAL_OUTPUT_LIMIT_INVALID/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<Record<string, unknown>>)[0]!.providerOutput = 'PASS'; }), safeEnv), /EVAL_CASE_UNSAFE_FIELD/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ assert: unknown[] }>)[0]!.assert = [{ type: 'javascript', value: 'true' }]; }), safeEnv), /EVAL_ASSERTION_INVALID/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ assert: unknown[] }>)[0]!.assert = [{ type: 'is-json', value: { $ref: 'local-schema.json' } }]; }), safeEnv), /EVAL_ASSERTION_INVALID/);
