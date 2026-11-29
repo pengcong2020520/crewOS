@@ -277,13 +277,13 @@ export class FeishuGateCards {
   }
 
   handle(event: CardActionEvent, runner: WorkflowRunner):
-    { accepted: boolean; projectId?: string; cardToken?: string; reason: string; resume: boolean } {
+    { accepted: boolean; projectId?: string; cardToken?: string; reason: string; decision?: 'approve' | 'reject' } {
     const value = event.action.value;
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return { accepted: false, reason: 'CARD_VALUE_INVALID', resume: false };
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { accepted: false, reason: 'CARD_VALUE_INVALID' };
     const input = value as Record<string, unknown>;
     if (input.action !== 'crewos_gate' || (input.decision !== 'approve' && input.decision !== 'reject')
       || typeof input.token !== 'string' || typeof input.projectId !== 'string' || typeof input.nodeId !== 'string') {
-      return { accepted: false, reason: 'CARD_ACTION_INVALID', resume: false };
+      return { accepted: false, reason: 'CARD_ACTION_INVALID' };
     }
     const token = input.token as string;
     const projectId = input.projectId as string;
@@ -292,14 +292,14 @@ export class FeishuGateCards {
     const raw = rawCardAction(event);
     const known = this.db.raw.prepare('SELECT union_id FROM feishu_user_identities WHERE app_id=? AND open_id=?')
       .get(this.appId, event.operator.openId) as { union_id: string } | undefined;
-    if (raw.unionId && known && raw.unionId !== known.union_id) return { accepted: false, reason: 'CARD_IDENTITY_CONFLICT', resume: false };
+    if (raw.unionId && known && raw.unionId !== known.union_id) return { accepted: false, reason: 'CARD_IDENTITY_CONFLICT' };
     const actor = raw.unionId ?? known?.union_id;
-    if (!actor) return { accepted: false, reason: 'CARD_FORBIDDEN', resume: false };
+    if (!actor) return { accepted: false, reason: 'CARD_FORBIDDEN' };
     const answers: Record<string, string> = {};
     if (decision === 'approve' && raw.formValue) {
       for (const [key, answer] of Object.entries(raw.formValue)) {
         if (typeof answer !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(key) || answer.length > 64) {
-          return { accepted: false, reason: 'CARD_ANSWER_INVALID', resume: false };
+          return { accepted: false, reason: 'CARD_ANSWER_INVALID' };
         }
         answers[key] = answer;
       }
@@ -335,10 +335,10 @@ export class FeishuGateCards {
         decided = { project, row };
         return undefined;
       });
-      if (rejection) return { accepted: false, reason: rejection, resume: false };
-    } catch (error) { return { accepted: false, reason: error instanceof Error ? error.message : String(error), resume: false }; }
+      if (rejection) return { accepted: false, reason: rejection };
+    } catch (error) { return { accepted: false, reason: error instanceof Error ? error.message : String(error) }; }
     const { project, row } = decided!;
-    return { accepted: true, projectId: project.id, cardToken: row.card_token, reason: 'OK', resume: decision === 'approve' };
+    return { accepted: true, projectId: project.id, cardToken: row.card_token, reason: 'OK', decision };
   }
 
   async closeAfterSlash(projectId: string, decision: 'approve' | 'reject' | 'stop',

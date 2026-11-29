@@ -51,7 +51,7 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
     return { kind: 'slash', text: '本话题只处理所属项目；请切换到目标项目的话题，或在群主输入框明确发送项目 ID。' };
   }
   const slash = (message.mentionedBusinessBot || text.startsWith('/') || Boolean(inThread && current))
-    ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: inThread ? threadRoot : undefined,
+    ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: inThread ? threadRoot : undefined, messageId: message.messageId,
       actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id),
       releaseGateIds: new Set(config.pack.workflow.nodes.filter((node) => node.releaseEvidence).map((node) => node.id)), runner: config.runner })
     : { handled: false as const };
