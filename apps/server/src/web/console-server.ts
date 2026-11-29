@@ -2,10 +2,11 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { CrewDb } from '../store/db.js';
-import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
+import type { CrewDb, ProjectRow } from '../store/db.js';
+import { loadCrewPack, type CrewPack } from '../../../../packages/protocol/src/crew.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import type { Lanes } from '../engine/lanes.js';
+import { readArtifactRevision } from '../engine/artifact-revisions.js';
 
 interface ChannelView {
   chatId: string;
@@ -95,32 +96,40 @@ function listProjects(options: ConsoleOptions): ProjectView[] {
   return rows.map((row) => projectView(options.db, row));
 }
 
+async function pinnedPack(options: ConsoleOptions, project: ProjectRow): Promise<CrewPack | undefined> {
+  const row = options.db.raw.prepare('SELECT storage_dir FROM crew_packs WHERE pack_id=? AND version=? AND pack_hash=?')
+    .get(project.pack_id, project.pack_version, project.pack_hash) as { storage_dir: string } | undefined;
+  const snapshots = path.resolve(options.repoRoot, 'data', 'pack-snapshots') + path.sep;
+  const directories = [
+    ...(row && path.resolve(row.storage_dir).startsWith(snapshots) ? [path.resolve(row.storage_dir)] : []),
+    ...(/^[a-z][a-z0-9-]*$/.test(project.pack_id) ? [path.resolve(options.repoRoot, 'crews', project.pack_id)] : []),
+  ];
+  for (const dir of directories) {
+    try {
+      const pack = await loadCrewPack(dir);
+      if (pack.manifest.id === project.pack_id && pack.manifest.version === project.pack_version
+        && await hashPack(dir) === project.pack_hash) return pack;
+    } catch { /* The next candidate may still match the pinned version. */ }
+  }
+  return undefined;
+}
+
 async function projectDetail(options: ConsoleOptions, projectId: string): Promise<unknown | undefined> {
   const project = options.db.getProject(projectId);
   if (!project || !options.allowedChatIds.has(project.feishu_chat_id)) return undefined;
   const steps = options.db.raw.prepare(`SELECT node_id,status,agent_id,runtime_kind,model_used,input_tokens,cache_read_tokens,
     output_tokens,cost_usd,duration_ms,updated_at FROM step_checkpoints WHERE project_id=? ORDER BY updated_at`)
     .all(projectId);
-  const artifacts = options.db.raw.prepare(`SELECT artifact_id,version,rel_path,content_sha256,created_at
+  const artifacts = options.db.raw.prepare(`SELECT artifact_id,version,rel_path,content_sha256,created_by_agent,trigger_reason,created_at
     FROM artifact_revisions WHERE project_id=? ORDER BY artifact_id,version DESC`).all(projectId);
   const documents = options.db.raw.prepare('SELECT artifact_id,feishu_doc_id,last_synced_ver FROM feishu_doc_bindings WHERE project_id=?')
     .all(projectId);
-  const packRow = options.db.raw.prepare('SELECT storage_dir FROM crew_packs WHERE pack_id=? AND version=? AND pack_hash=?')
-    .get(project.pack_id, project.pack_version, project.pack_hash) as { storage_dir: string } | undefined;
   let workflow: unknown = { status: 'unavailable' };
   let roles: unknown[] = [];
-  if (packRow) {
-    const snapshots = path.resolve(options.repoRoot, 'data', 'pack-snapshots') + path.sep;
-    const dir = path.resolve(packRow.storage_dir);
-    if (dir.startsWith(snapshots)) {
-      try {
-        const pack = await loadCrewPack(dir);
-        if (await hashPack(dir) === project.pack_hash) {
-          workflow = pack.workflow;
-          roles = pack.manifest.roles.map((role) => ({ id: role.id, runtime: role.runtime }));
-        }
-      } catch { /* A missing or altered snapshot is shown as unavailable. */ }
-    }
+  const pack = await pinnedPack(options, project);
+  if (pack) {
+    workflow = pack.workflow;
+    roles = pack.manifest.roles.map((role) => ({ id: role.id, runtime: role.runtime }));
   }
   return { project: projectView(options.db, project as unknown as Record<string, unknown>),
     workflow, roles, steps, artifacts, documents };
@@ -199,6 +208,22 @@ async function route(options: ConsoleOptions, port: number, req: IncomingMessage
     return;
   }
   if (url.pathname === '/api/stream') { stream(options, req, res, url); return; }
+  const revision = /^\/api\/projects\/([a-f0-9-]{36})\/artifacts\/([a-zA-Z0-9][a-zA-Z0-9_-]*)\/revisions\/([1-9]\d{0,8})$/.exec(url.pathname);
+  if (revision) {
+    const project = options.db.getProject(revision[1]!);
+    if (!project || !options.allowedChatIds.has(project.feishu_chat_id)) {
+      respond(res, 404, { error: 'PROJECT_NOT_FOUND' }); return;
+    }
+    try {
+      const pack = await pinnedPack(options, project);
+      const declaration = pack?.manifest.artifacts.find((item) => item.id === revision[2]);
+      if (!declaration) { respond(res, 404, { error: 'ARTIFACT_NOT_DECLARED' }); return; }
+      const content = await readArtifactRevision(options.db, options.repoRoot, project.id, revision[2]!, Number(revision[3]));
+      if (content && content.relPath !== declaration.path) { respond(res, 409, { error: 'REVISION_DECLARATION_MISMATCH' }); return; }
+      respond(res, content ? 200 : 404, content ?? { error: 'REVISION_NOT_FOUND' });
+    } catch { respond(res, 409, { error: 'REVISION_SNAPSHOT_INVALID' }); }
+    return;
+  }
   const match = /^\/api\/projects\/([a-f0-9-]{36})$/.exec(url.pathname);
   if (match) {
     const detail = await projectDetail(options, match[1]!);
