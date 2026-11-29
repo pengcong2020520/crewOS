@@ -1,6 +1,6 @@
 import { createRefreshCoordinator } from './refresh-coordinator.js';
 import { diffLines } from './revision-diff.js';
-import { createRevisionViewState, groupArtifactRevisions, revisionPair } from './revision-selection.js';
+import { createRevisionViewState, groupArtifactRevisions, reconcileVisibleSelection, revisionPair } from './revision-selection.js';
 
 const state = { snapshot: null, chatId: null, projectId: null, detail: null, source: null,
   latestLanes: null, detailRequest: 0 };
@@ -74,7 +74,6 @@ function renderChannels() {
   const select = $('channel-select');
   select.replaceChildren();
   const channels = state.snapshot.channels;
-  if (!channels.some((item) => item.chatId === state.chatId)) state.chatId = channels[0]?.chatId || null;
   for (const channel of channels) {
     const option = element('option', '', channel.name || channel.chatId);
     option.value = channel.chatId;
@@ -295,10 +294,11 @@ async function loadSnapshot() {
 async function applySnapshot(snapshot) {
   if (state.latestLanes) snapshot.lanes = state.latestLanes;
   state.snapshot = snapshot;
-  if (state.projectId && !state.snapshot.projects.some((item) => item.id === state.projectId)) {
-    state.projectId = null;
-    clearDetail();
-  }
+  const selection = reconcileVisibleSelection(snapshot, state.chatId, state.projectId);
+  const changed = selection.chatId !== state.chatId || selection.projectId !== state.projectId;
+  state.chatId = selection.chatId;
+  state.projectId = selection.projectId;
+  if (changed) clearDetail();
   renderChannels();
   renderBoard();
   $('event-seq').textContent = `seq ${state.snapshot.seq}`;

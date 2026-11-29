@@ -211,6 +211,24 @@ test('artifact revision selection supports nonadjacent and same-version comparis
   assert.equal(module.revisionPair(groups[0]!, 0, 1), null);
 });
 
+test('snapshot selection clears a project whose channel disappeared even if its row remains', async () => {
+  const url = pathToFileURL(path.resolve('apps/server/src/web/public/revision-selection.js')).href;
+  const module = await import(url) as { reconcileVisibleSelection: (snapshot: {
+    channels: Array<{ chatId: string }>; projects: Array<{ id: string; chatId: string }>;
+  }, chatId: string | null, projectId: string | null) => { chatId: string | null; projectId: string | null } };
+  const both = { channels: [{ chatId: 'chat-a' }, { chatId: 'chat-b' }],
+    projects: [{ id: 'project-a', chatId: 'chat-a' }, { id: 'project-b', chatId: 'chat-b' }] };
+  assert.deepEqual(module.reconcileVisibleSelection(both, 'chat-b', 'project-b'),
+    { chatId: 'chat-b', projectId: 'project-b' });
+  const removedChannel = { ...both, channels: [{ chatId: 'chat-a' }] };
+  assert.deepEqual(module.reconcileVisibleSelection(removedChannel, 'chat-b', 'project-b'),
+    { chatId: 'chat-a', projectId: null }, 'the old project must not appear beneath the newly selected channel');
+  assert.deepEqual(module.reconcileVisibleSelection(removedChannel, 'chat-a', 'project-b'),
+    { chatId: 'chat-a', projectId: null }, 'a project from another channel is not the selected detail');
+  assert.deepEqual(module.reconcileVisibleSelection({ ...both, channels: [] }, 'chat-b', 'project-b'),
+    { chatId: null, projectId: null });
+});
+
 test('revision view keeps an open comparison and draft selectors across unrelated SSE refreshes', async () => {
   const url = pathToFileURL(path.resolve('apps/server/src/web/public/revision-selection.js')).href;
   const module = await import(url) as { createRevisionViewState: () => {

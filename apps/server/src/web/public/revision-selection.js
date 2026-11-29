@@ -15,6 +15,14 @@ export function revisionPair(group, baseVersion, targetVersion) {
   return { artifactId: group.artifactId, baseVersion, targetVersion };
 }
 
+export function reconcileVisibleSelection(snapshot, chatId, projectId) {
+  const nextChatId = snapshot.channels.some((channel) => channel.chatId === chatId)
+    ? chatId : snapshot.channels[0]?.chatId ?? null;
+  const nextProjectId = snapshot.projects.some((project) =>
+    project.id === projectId && project.chatId === nextChatId) ? projectId : null;
+  return { chatId: nextChatId, projectId: nextProjectId };
+}
+
 function revisionViewKey(detail) {
   const artifacts = detail.artifacts.map((item) => JSON.stringify([
     item.artifact_id, item.version, item.rel_path, item.content_sha256,
