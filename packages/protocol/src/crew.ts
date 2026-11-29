@@ -120,7 +120,7 @@ export function validateCrewDefinition(manifest: CrewManifest, workflow: Workflo
     const role = manifest.roles.find((item) => item.id === node.role);
     for (const skill of node.skills ?? []) required(role?.skills?.includes(skill), `undeclared skill ${skill} on ${node.id}`);
     if (node.instructions !== undefined) required(typeof node.instructions === 'string' && node.instructions.trim().length > 0, `empty instructions on ${node.id}`);
-    if (node.maxAutoRetries !== undefined) required(node.type === 'review' && Number.isSafeInteger(node.maxAutoRetries) && node.maxAutoRetries > 0, `invalid maxAutoRetries on ${node.id}`);
+    if (node.maxAutoRetries !== undefined) required(node.type === 'review' && Number.isSafeInteger(node.maxAutoRetries) && node.maxAutoRetries >= 0, `invalid maxAutoRetries on ${node.id}`);
     if (node.agentLimits) {
       required(node.type === 'task' || node.type === 'review', `agentLimits requires task/review on ${node.id}`);
       for (const [name, value] of Object.entries(node.agentLimits)) {

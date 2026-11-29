@@ -275,15 +275,38 @@ export class PiAgentExecutor implements RoleExecutor {
         throw new Error('BUDGET_RESTART_DRAFT_CHANGED');
       }
       let priorAudit: string | undefined;
-      const blockedRow = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
-        AND kind='audit_blocked' AND json_extract(payload_json,'$.retryNode')=? ORDER BY seq DESC LIMIT 1`)
-        .get(project.id, node.id) as { payload_json: string } | undefined;
-      if (blockedRow) {
+      // A retry of this same task may follow a BLOCK. Locate the most recent
+      // workflow entry, rather than any historical BLOCK for this node.
+      const entry = this.db.raw.prepare(`SELECT seq,kind,payload_json FROM project_events WHERE project_id=?
+        AND kind IN ('step_completed','audit_manual_repair','gate_decision') ORDER BY seq DESC LIMIT 1`)
+        .get(project.id) as { seq: number; kind: string; payload_json: string } | undefined;
+      let auditReviewerId: string | undefined;
+      if (entry?.kind === 'step_completed') {
+        const route = JSON.parse(entry.payload_json) as { nodeId?: string; next?: string };
+        if (route.next === node.id) {
+          const previous = this.db.raw.prepare(`SELECT kind,payload_json FROM project_events
+            WHERE project_id=? AND seq<? ORDER BY seq DESC LIMIT 1`)
+            .get(project.id, entry.seq) as { kind: string; payload_json: string } | undefined;
+          const blocked = previous?.kind === 'audit_blocked'
+            ? JSON.parse(previous.payload_json) as { nodeId?: string; retryNode?: string } : undefined;
+          if (blocked?.nodeId === route.nodeId && blocked?.retryNode === node.id) auditReviewerId = route.nodeId;
+        }
+      } else if (entry?.kind === 'audit_manual_repair') {
+        const route = JSON.parse(entry.payload_json) as { fromNode?: string; retryNode?: string };
+        if (route.retryNode === node.id && route.fromNode) {
+          const exhausted = this.db.raw.prepare(`SELECT seq FROM project_events WHERE project_id=?
+            AND kind='audit_retry_exhausted' AND json_extract(payload_json,'$.nodeId')=?
+            AND seq<? AND seq>coalesce((SELECT max(seq) FROM project_events WHERE project_id=?
+              AND kind='audit_manual_repair' AND seq<?),0) ORDER BY seq DESC LIMIT 1`)
+            .get(project.id, route.fromNode, entry.seq, project.id, entry.seq) as { seq: number } | undefined;
+          if (exhausted) auditReviewerId = route.fromNode;
+        }
+      }
+      if (auditReviewerId) {
         if (project.status !== 'queued' || project.current_node_id !== node.id
           || project.pack_id !== pack.manifest.id || project.pack_version !== pack.manifest.version
           || project.pack_hash !== hashPackSync(pack.dir)) throw new Error('PI_AUDIT_FEEDBACK_PACK_OR_STATE_INVALID');
-        const blocked = JSON.parse(blockedRow.payload_json) as { nodeId?: string; retryNode?: string };
-        const reviewer = pack.workflow.nodes.find((item) => item.id === blocked.nodeId
+        const reviewer = pack.workflow.nodes.find((item) => item.id === auditReviewerId
           && item.type === 'review' && item.onFailRetry === node.id);
         const reportId = reviewer?.validatorConfig?.audit_verdict_pass?.artifactId;
         const report = pack.manifest.artifacts.find((artifact) => artifact.id === reportId);

@@ -240,12 +240,17 @@ async function setup(scenario: string | string[] = 'success', nodeId = 'clarify_
 async function setupFullstack(scenario: 'builder_fix' | 'builder_asset_repair' | 'builder_no_retest' | 'builder_many_retests'
   | 'builder_repair_exhaustion' | 'builder_infra'
   | 'builder_invalid_exit' | 'builder_docker_cli_exit' | 'builder_timeout' | 'audit_receipt'
-  | 'audit_block_then_builder_repair') {
+  | 'audit_block_then_builder_repair', options: { maxAutoRetries?: number } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-fullstack-test-'));
   const packDir = path.join(root, 'crews/mvp-fullstack-crew');
   await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), packDir, { recursive: true });
   const manifestFile = path.join(packDir, 'crew.yaml');
   await writeFile(manifestFile, (await readFile(manifestFile, 'utf8')).replaceAll('runtime: messages-tool-use', 'runtime: pi'));
+  if (options.maxAutoRetries !== undefined) {
+    const workflowFile = path.join(packDir, 'workflow.yaml');
+    await writeFile(workflowFile, (await readFile(workflowFile, 'utf8'))
+      .replace('maxAutoRetries: 2', `maxAutoRetries: ${options.maxAutoRetries}`));
+  }
   const pack = await loadCrewPack(packDir);
   const nodeId = scenario === 'audit_receipt' || scenario === 'audit_block_then_builder_repair'
     ? 'independent_audit' : 'implement_app';
@@ -327,7 +332,21 @@ async function seedBlockedReport(state: Awaited<ReturnType<typeof setupFullstack
       'qa-security-auditor', 'fixture', new Date().toISOString());
   state.db.emitEvent(state.project.id, 'audit_blocked', {
     nodeId: 'independent_audit', retryNode: 'implement_app', attempt: 1 });
+  state.db.emitEvent(state.project.id, 'step_completed', {
+    nodeId: 'independent_audit', next: 'implement_app' });
   return file;
+}
+
+async function retainBuilderDraft(state: Awaited<ReturnType<typeof setupFullstack>>): Promise<void> {
+  const builder = state.pack.workflow.nodes.find((item) => item.id === 'implement_app')!;
+  const stage = path.join(state.root, 'workspace', state.project.id,
+    'roles/fullstack-builder/scratch/.agent-tools/implement_app');
+  for (const id of builder.outputs ?? []) {
+    const relative = state.pack.manifest.artifacts.find((item) => item.id === id)!.path;
+    const target = path.join(stage, relative);
+    await mkdir(path.dirname(target), { recursive: true });
+    await cp(path.join(state.workspace.artifactsDir, relative), target);
+  }
 }
 
 test('pinned Pi SDK creates a private session without host tools, skills or context files', async () => {
@@ -675,14 +694,7 @@ test('a published BLOCK report reaches the matching Pi builder for a targeted ed
   try {
     const builder = state.pack.workflow.nodes.find((item) => item.id === 'implement_app')!;
     builder.next = 'done'; // End this harness after the audited rework checkpoint.
-    const stage = path.join(state.root, 'workspace', state.project.id,
-      'roles/fullstack-builder/scratch/.agent-tools/implement_app');
-    for (const id of builder.outputs ?? []) {
-      const relative = state.pack.manifest.artifacts.find((item) => item.id === id)!.path;
-      const target = path.join(stage, relative);
-      await mkdir(path.dirname(target), { recursive: true });
-      await cp(path.join(state.workspace.artifactsDir, relative), target);
-    }
+    await retainBuilderDraft(state);
     const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
       state.executor.options.sandbox);
     assert.equal((await runner.resume(state.project.id)).status, 'done');
@@ -695,6 +707,44 @@ test('a published BLOCK report reaches the matching Pi builder for a targeted ed
     assert.deepEqual(state.sessions[1]!.called.filter((name) => ['read_file', 'edit_file', 'test'].includes(name)),
       ['read_file', 'edit_file', 'read_file', 'read_file', 'test']);
     assert.match(await readFile(path.join(state.workspace.artifactsDir, 'app/server.mjs'), 'utf8'), /return 201/);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('zero automatic audit retries still deliver the formal BLOCK report after owner manual repair', async () => {
+  const state = await setupFullstack('audit_block_then_builder_repair', { maxAutoRetries: 0 });
+  try {
+    const builder = state.pack.workflow.nodes.find((item) => item.id === 'implement_app')!;
+    builder.next = 'done';
+    await retainBuilderDraft(state);
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
+      state.executor.options.sandbox);
+    const exhausted = await runner.resume(state.project.id);
+    assert.equal(exhausted.status, 'failed');
+    assert.equal(exhausted.error_message, 'AUDIT_RETRY_EXHAUSTED');
+    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='audit_blocked'")
+      .get(state.project.id) as { n: number }).n, 0);
+    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='audit_retry_exhausted'")
+      .get(state.project.id) as { n: number }).n, 1);
+    assert.throws(() => runner.retryFailed(state.project.id, 'intruder'), /RETRY_FORBIDDEN/);
+    assert.equal(runner.retryFailed(state.project.id, 'owner').current_node_id, 'implement_app');
+    assert.equal((await runner.resume(state.project.id)).status, 'done');
+    assert.equal(state.sessions.length, 2);
+    assert.match(state.sessions[1]!.lastPrompt, /AUDIT_FIXTURE: change status to 201/);
+    assert.deepEqual(state.sessions[1]!.called.filter((name) => ['read_file', 'edit_file', 'test'].includes(name)),
+      ['read_file', 'edit_file', 'read_file', 'read_file', 'test']);
+    assert.match(await readFile(path.join(state.workspace.artifactsDir, 'app/server.mjs'), 'utf8'), /return 201/);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('a later non-audit route does not reuse an old BLOCK report in the Pi prompt', async () => {
+  const state = await setupFullstack('builder_fix');
+  try {
+    await seedBlockedReport(state, 'VERDICT: BLOCK\nSTALE_AUDIT_FIXTURE');
+    state.db.emitEvent(state.project.id, 'step_completed', {
+      nodeId: 'design_contract', next: 'implement_app' });
+    await state.execute();
+    assert.equal(state.sessions.length, 1);
+    assert.doesNotMatch(state.sessions[0]!.lastPrompt, /STALE_AUDIT_FIXTURE|上次独立审计的已发布 BLOCK/);
   } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });
 

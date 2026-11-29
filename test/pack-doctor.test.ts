@@ -67,6 +67,17 @@ test('pack parser rejects missing validator outputs and invalid release evidence
   unknownValidator.nodes.find((node) => node.id === 'clarify_scope')!.validators = ['unknown_validator'];
   await writeFile(file, YAML.stringify(unknownValidator));
   await assert.rejects(loadCrewPack(dir), /unknown validator/);
+
+  const noAutoRetry = YAML.parse(source) as { nodes: Array<Record<string, unknown>> };
+  const review = noAutoRetry.nodes.find((node) => node.id === 'independent_audit')!;
+  review.maxAutoRetries = 0;
+  await writeFile(file, YAML.stringify(noAutoRetry));
+  assert.equal((await loadCrewPack(dir)).workflow.nodes.find((node) => node.id === 'independent_audit')?.maxAutoRetries, 0);
+  for (const invalid of [-1, 1.5]) {
+    review.maxAutoRetries = invalid;
+    await writeFile(file, YAML.stringify(noAutoRetry));
+    await assert.rejects(loadCrewPack(dir), /invalid maxAutoRetries/);
+  }
 });
 
 test('doctor reports missing abstract capabilities without spending model tokens', async () => {
