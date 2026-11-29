@@ -348,15 +348,26 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     }, inbound);
     trace({ stage: 'ingested', kind: result.kind, ...(result.kind === 'ignored' ? { reason: result.reason } : {}) });
     if (result.kind === 'slash') {
+      let cardClosing: Promise<boolean | undefined> | undefined;
+      let closeProject: ProjectRow | undefined;
       if (/^\/(?:stop|approve|reject)(?:\s|$)/i.test(text)) {
         const explicit = text.match(/^\/stop\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
         const gateId = text.match(/^\/(?:approve|reject)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
         const target = explicit || gateId ? options.db.resolveProjectRef((explicit ?? gateId)!)
           : root !== inbound.messageId ? options.db.getProjectByThread(inbound.chatId, root) : undefined;
         if (target?.status === 'stopped') options.roleDiscussion?.abort(target.id);
-        if (target && target.feishu_chat_id === inbound.chatId) gateCards?.closeAfterSlash(target.id, result.text, channel);
+        if (target && target.feishu_chat_id === inbound.chatId && gateCards) {
+          closeProject = target;
+          cardClosing = gateCards.closeAfterSlash(target.id,
+            /^\/approve(?:\s|$)/i.test(text) ? 'approve' : /^\/reject(?:\s|$)/i.test(text) ? 'reject' : 'stop', channel);
+        }
       }
       await channel.send(message.chatId, { text: result.text }, commandReplyOptions(options.db, inbound));
+      if (cardClosing && closeProject && await cardClosing === false) {
+        await channel.send(closeProject.feishu_chat_id,
+          { text: `${options.db.projectLabel(closeProject)}：关口决定已保存；卡片显示暂未同步，服务重启后会重试。` },
+          projectReplyOptions(options.db, closeProject.feishu_chat_id, closeProject.id));
+      }
       if (result.resumeProjectId) schedule(result.resumeProjectId, message.chatId);
     } else if (result.kind === 'project' && result.shouldReply) {
       if (result.isRoot) {
@@ -378,10 +389,20 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     if (!project || project.feishu_chat_id !== event.chatId) return;
     const task = (async () => {
       const runner = options.runtimes ? (await options.runtimes.forProject(project.id)).runner : options.runner;
-      const outcome = gateCards.handle(event, runner, channel);
+      const outcome = gateCards.handle(event, runner);
       if (!outcome.accepted) {
         const token = event.action.value && typeof event.action.value === 'object' && 'token' in event.action.value
           ? (event.action.value as { token?: unknown }).token : undefined;
+        if (outcome.reason === 'CARD_ALREADY_DECIDED' && typeof token === 'string') {
+          const synced = await gateCards.closeUsedCard(token, channel);
+          if (options.db.emitEvent(project.id, 'gate_card_replay_notice', { messageId: event.messageId },
+            `gate-card-replay-notice:${token}`)) {
+            await channel.send(project.feishu_chat_id,
+              { text: `${options.db.projectLabel(project)}：此关口已处理${synced ? '，卡片显示已同步。' : '；卡片显示暂未同步，状态已保存。'}` },
+              projectReplyOptions(options.db, project.feishu_chat_id, project.id));
+          }
+          return;
+        }
         const card = typeof token === 'string' ? options.db.raw.prepare('SELECT message_id,chat_id FROM feishu_gate_cards WHERE card_token=?')
           .get(token) as { message_id: string; chat_id: string } | undefined : undefined;
         if (card?.message_id === event.messageId && card.chat_id === event.chatId
@@ -396,8 +417,9 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         return;
       }
       const label = options.db.projectLabel(project);
+      const closed = await gateCards.closeUsedCard(outcome.cardToken!, channel);
       await channel.send(project.feishu_chat_id,
-        { text: outcome.resume ? `${label}：已确认，开始下一步。` : `${label}：已打回，等待修订。` },
+        { text: `${outcome.resume ? `${label}：已确认，开始下一步。` : `${label}：已打回，等待修订。`}${closed ? '' : ' 卡片显示暂未同步，决定已保存。'}` },
         projectReplyOptions(options.db, project.feishu_chat_id, project.id));
       if (outcome.resume) schedule(project.id, project.feishu_chat_id);
     })().catch((error: unknown) => { console.error('CrewOS card action failed:', error instanceof Error ? error.message : String(error)); });
@@ -433,6 +455,9 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     }
   });
   await channel.connect();
+  const closureRecovery = gateCards?.reconcileClosures(channel, options.ingress.allowedGroupChats)
+    .catch((error: unknown) => { console.error('CrewOS card close recovery failed:', error instanceof Error ? error.message : String(error)); });
+  if (closureRecovery) options.lifecycle?.track(closureRecovery);
   for (const chatId of options.ingress.allowedGroupChats) {
     for (const project of options.db.listActiveProjects(chatId)) {
       if (project.status === 'queued' && (options.runtimes ||
@@ -446,7 +471,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   }
   let closing: Promise<void> | undefined;
   const stopAccepting = () => { stopping = true; };
-  const drain = async () => { await Promise.allSettled([...active.values()]); };
+  const drain = async () => { await Promise.allSettled([...active.values(), ...(closureRecovery ? [closureRecovery] : [])]); };
   const closeTransport = () => { closing ??= channel.disconnect(); return closing; };
   return { stopAccepting, drain, closeTransport, disconnect: async () => {
     stopAccepting();

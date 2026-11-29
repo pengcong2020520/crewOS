@@ -45,10 +45,15 @@ test('existing SQLite projects gain the card pointer on startup', async () => {
   new CrewDb(file).close();
   const old = new DatabaseSync(file);
   old.exec('ALTER TABLE projects DROP COLUMN active_card_token');
+  old.exec('ALTER TABLE feishu_gate_cards DROP COLUMN close_state');
+  old.exec('ALTER TABLE feishu_gate_cards DROP COLUMN close_decision');
+  old.exec('ALTER TABLE feishu_gate_cards DROP COLUMN close_attempts');
   old.close();
   const migrated = new CrewDb(file);
   try {
     assert.ok((migrated.raw.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>).some((column) => column.name === 'active_card_token'));
+    const cardColumns = (migrated.raw.prepare('PRAGMA table_info(feishu_gate_cards)').all() as Array<{ name: string }>).map((column) => column.name);
+    assert.ok(['close_state', 'close_decision', 'close_attempts'].every((column) => cardColumns.includes(column)));
   } finally { migrated.close(); }
 });
 
@@ -171,11 +176,52 @@ test('gate card binds one thread and rejects mismatched, stale and repeated call
     assert.equal(cards.handle(click, runner).reason, 'CARD_EXPIRED');
     db.raw.prepare('UPDATE feishu_gate_cards SET issued_at=? WHERE card_token=?').run(new Date().toISOString(), row.card_token);
     assert.equal(decisions.length, 0);
-    assert.equal(cards.handle(click, runner, channel).accepted, true);
+    assert.equal(cards.handle(click, runner).accepted, true);
+    assert.equal(db.raw.prepare('SELECT close_state FROM feishu_gate_cards WHERE card_token=?').get(row.card_token)!.close_state, 'pending');
+    assert.equal(await cards.closeUsedCard(row.card_token, channel), true);
     assert.deepEqual(decisions, [{ decision: 'approve', answers: { Q1: 'A' } }]);
-    assert.equal(cards.handle(click, runner).reason, 'CARD_STALE_OR_MISMATCH');
+    assert.equal(cards.handle(click, runner).reason, 'CARD_ALREADY_DECIDED');
     assert.equal(db.raw.prepare("SELECT state FROM feishu_gate_cards WHERE project_id=?").get(project.id)!.state, 'used');
+    assert.equal(db.raw.prepare('SELECT close_state FROM feishu_gate_cards WHERE card_token=?').get(row.card_token)!.close_state, 'applied');
     assert.deepEqual(updated, ['om_card']);
+  } finally { db.close(); }
+});
+
+test('failed card close is audited and reconciled on startup without replaying the gate', async () => {
+  const { db, root, pack, project } = await fixture();
+  const cards = new FeishuGateCards(db, 'cli_test', root);
+  cards.rememberIdentity('ou_owner', 'on_owner');
+  const sender = { send: async () => ({ messageId: 'om_card' }) } as unknown as Pick<LarkChannel, 'send'>;
+  let decisions = 0;
+  const runner = { submitGate: (id: string) => {
+    decisions++;
+    db.setProjectState(id, 'design_contract', 'queued');
+  } } as unknown as WorkflowRunner;
+  try {
+    assert.equal(await cards.publish(project.id, pack, '范围待确认', sender, { replyTo: 'om_root', replyInThread: true }), 'sent');
+    const row = db.raw.prepare('SELECT card_token FROM feishu_gate_cards WHERE project_id=?').get(project.id) as { card_token: string };
+    const click = action('om_card', row.card_token, project.id);
+    assert.equal(cards.handle(click, runner).accepted, true);
+    const failure = { updateCard: async () => { throw new Error('REMOTE_TIMEOUT'); } } as unknown as Pick<LarkChannel, 'updateCard'>;
+    assert.equal(await cards.closeUsedCard(row.card_token, failure), false);
+    const failed = db.raw.prepare('SELECT close_state,close_attempts FROM feishu_gate_cards WHERE card_token=?').get(row.card_token);
+    assert.equal(failed?.close_state, 'failed');
+    assert.equal(failed?.close_attempts, 1);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='gate_card_close_failed'").get(project.id)!.n, 1);
+    db.raw.prepare('UPDATE feishu_gate_cards SET issued_at=? WHERE card_token=?')
+      .run(new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString(), row.card_token);
+    let updates = 0;
+    const good = { updateCard: async (messageId: string) => { assert.equal(messageId, 'om_card'); updates++; } } as
+      unknown as Pick<LarkChannel, 'updateCard'>;
+    const restarted = new FeishuGateCards(db, 'cli_test', root);
+    await restarted.reconcileClosures(good, new Set(['oc_group']));
+    assert.equal(updates, 1);
+    const applied = db.raw.prepare('SELECT close_state,close_attempts FROM feishu_gate_cards WHERE card_token=?').get(row.card_token);
+    assert.equal(applied?.close_state, 'applied');
+    assert.equal(applied?.close_attempts, 2);
+    assert.equal(restarted.handle(click, runner).reason, 'CARD_ALREADY_DECIDED');
+    assert.equal(decisions, 1);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='gate_card_closed'").get(project.id)!.n, 1);
   } finally { db.close(); }
 });
 
@@ -265,6 +311,105 @@ test('role discussion routes explicit role and records priced read-only reply', 
   } finally { db.close(); }
 });
 
+test('completed role discussion sees approved B and published authorized artifacts without private scratch', async () => {
+  const { db, root, pack, project } = await fixture();
+  const artifactRoot = path.join(root, 'workspace', project.id, 'artifacts');
+  await writeFile(path.join(artifactRoot, 'brief/scope-brief.md'), '范围初稿：名单导出待负责人决定。');
+  await mkdir(path.join(artifactRoot, 'specs'), { recursive: true });
+  await writeFile(path.join(artifactRoot, 'specs/system-contract.md'), '最终契约：include_roster_export=B，包含合成名单 CSV。');
+  const scratch = path.join(root, 'workspace', project.id, 'roles/coordinator/scratch');
+  await mkdir(scratch, { recursive: true });
+  await writeFile(path.join(scratch, 'private.md'), 'PRIVATE_COORDINATOR_SCRATCH');
+  db.saveCheckpoint(project.id, 'design_contract', 'lineage', 'spec-architect', 'messages-tool-use', 0, 1);
+  db.emitEvent(project.id, 'gate_decision', { nodeId: 'gate_kickoff', decision: 'approve', answers: { include_roster_export: 'B' } });
+  db.emitEvent(project.id, 'gate_decision', { nodeId: 'gate_release_accept', decision: 'approve', answers: {} });
+  db.setProjectState(project.id, 'done', 'done');
+  let calls = 0;
+  const discussion = new RoleDiscussion(db, { baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'test', model: 'gpt-6-luna', repoRoot: root,
+    execute: async (_profile, turns) => {
+      calls++;
+      const context = turns.map((turn) => turn.content).join('\n');
+      assert.match(context, /项目当前状态：done/);
+      assert.match(context, /include_roster_export":"B"/);
+      assert.match(context, /范围初稿：名单导出待负责人决定/);
+      assert.match(context, /最终契约：include_roster_export=B/);
+      assert.doesNotMatch(context, /PRIVATE_COORDINATOR_SCRATCH/);
+      return { text: '负责人已选择 B，纳入合成名单导出。', inputTokens: 200, outputTokens: 30,
+        cacheReadTokens: 0, model: 'gpt-6-luna', estimatedCostUsd: 0.0001 };
+    } });
+  try {
+    const answer = await discussion.ask({ project, pack, roleId: 'spec-architect',
+      question: '导出是否纳入第一版？', messageId: 'om_done_ask', actorUnionId: 'on_owner' });
+    assert.match(answer, /已选择 B/);
+    assert.equal(db.getProject(project.id)?.status, 'done');
+    assert.equal(calls, 1);
+    db.setProjectState(project.id, 'done', 'stopped');
+    await assert.rejects(discussion.ask({ project, pack, roleId: 'spec-architect',
+      question: '还能继续吗？', messageId: 'om_stopped_ask', actorUnionId: 'on_owner' }), /CHAT_PROJECT_CLOSED/);
+    assert.equal(calls, 1);
+  } finally { db.close(); }
+});
+
+test('role discussion cannot read another role published artifact outside its declared directories', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-discussion-fence-'));
+  const db = new CrewDb(path.join(root, 'test.sqlite'));
+  const pack = await loadCrewPack(path.resolve('crews/mvp-fullstack-crew'));
+  const project = db.createProject({ title: '隔离测试', demand: '只讨论已发布契约', chatId: 'oc_group',
+    rootId: 'om_root', ownerId: 'on_owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
+    packHash: await hashPack(pack.dir), entryNodeId: pack.workflow.entry, budgetLimitUsd: 2.5, stepLimitUsd: 0.45 });
+  const artifacts = path.join(root, 'workspace', project.id, 'artifacts');
+  await mkdir(path.join(artifacts, 'specs'), { recursive: true });
+  await mkdir(path.join(artifacts, 'app'), { recursive: true });
+  await writeFile(path.join(artifacts, 'specs/system-contract.md'), 'ARCHITECT_OWN_SPEC');
+  await writeFile(path.join(artifacts, 'app/server.mjs'), 'BUILDER_PRIVATE_SOURCE');
+  db.saveCheckpoint(project.id, 'design_contract', 'plan', 'spec-architect', 'messages-tool-use', 0, 1);
+  db.saveCheckpoint(project.id, 'implement_app', 'build', 'fullstack-builder', 'messages-tool-use', 0, 1);
+  db.setProjectState(project.id, 'done', 'done');
+  const discussion = new RoleDiscussion(db, { baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'test',
+    model: 'gpt-6-luna', repoRoot: root, execute: async (_profile, turns) => {
+      const context = turns.map((turn) => turn.content).join('\n');
+      assert.match(context, /ARCHITECT_OWN_SPEC/);
+      assert.doesNotMatch(context, /BUILDER_PRIVATE_SOURCE/);
+      return { text: '已发布契约可供讨论。', inputTokens: 100, outputTokens: 30,
+        cacheReadTokens: 0, model: 'gpt-6-luna', estimatedCostUsd: 0.0001 };
+    } });
+  try {
+    await discussion.ask({ project, pack, roleId: 'spec-architect', question: '目前有什么契约？',
+      messageId: 'om_question', actorUnionId: 'on_owner' });
+  } finally { db.close(); }
+});
+
+test('completed documentation role sees its own published handbook within the four-artifact cap', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-discussion-priority-'));
+  const db = new CrewDb(path.join(root, 'test.sqlite'));
+  const pack = await loadCrewPack(path.resolve('crews/mvp-fullstack-crew'));
+  const project = db.createProject({ title: '交付讨论', demand: '讨论已交付内容', chatId: 'oc_group',
+    rootId: 'om_root', ownerId: 'on_owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
+    packHash: await hashPack(pack.dir), entryNodeId: pack.workflow.entry, budgetLimitUsd: 2.5, stepLimitUsd: 0.45 });
+  const artifacts = path.join(root, 'workspace', project.id, 'artifacts');
+  for (const artifact of pack.manifest.artifacts) {
+    const file = path.join(artifacts, artifact.path);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, artifact.id === 'delivery_handbook' ? 'OWN_PUBLISHED_HANDBOOK' : `OTHER_${artifact.id}`);
+  }
+  for (const node of pack.workflow.nodes.filter((item) => item.outputs?.length)) {
+    db.saveCheckpoint(project.id, node.id, 'lineage', node.role!, 'messages-tool-use', 0, 1);
+  }
+  db.setProjectState(project.id, 'done', 'done');
+  const discussion = new RoleDiscussion(db, { baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'test',
+    model: 'gpt-6-luna', repoRoot: root, execute: async (_profile, turns) => {
+      const context = turns.map((turn) => turn.content).join('\n');
+      assert.match(context, /OWN_PUBLISHED_HANDBOOK/);
+      assert.ok((context.match(/已发布的授权产物 /g) ?? []).length <= 4);
+      return { text: '交付手册已发布。', inputTokens: 100, outputTokens: 30,
+        cacheReadTokens: 0, model: 'gpt-6-luna', estimatedCostUsd: 0.0001 };
+    } });
+  try {
+    await discussion.ask({ project, pack, roleId: 'docs-growth-specialist', question: '手册写了什么？',
+      messageId: 'om_handbook_ask', actorUnionId: 'on_owner' });
+  } finally { db.close(); }
+});
+
 test('role discussion abort suppresses late answer', async () => {
   const { db, pack, project } = await fixture();
   let started!: () => void;
@@ -334,6 +479,11 @@ test('channel sends the gate card in the project thread and routes an authentica
     const cardMessage = sent.find((item) => item.input.card);
     assert.ok(cardMessage);
     assert.deepEqual(cardMessage.reply, { replyTo: 'om_root', replyInThread: true });
+    const beforeBadApproval = sent.length;
+    await handlers.get('message')!({ ...message, messageId: 'om_bad_approval', rootId: 'om_root',
+      mentionedBot: false, content: '/approve P-0001' } as never);
+    assert.equal(sent.length, beforeBadApproval + 1);
+    assert.doesNotMatch(sent.at(-1)!.input.text!, /卡片显示暂未同步/);
     const row = db.raw.prepare('SELECT card_token FROM feishu_gate_cards WHERE project_id=?').get(project.id) as { card_token: string };
     await handlers.get('cardAction')!(action(cardMessage.messageId, row.card_token, project.id,
       { raw: { action: { form_value: { Q1: 'B' } } } }) as never);

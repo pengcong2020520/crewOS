@@ -16,12 +16,14 @@
 
 PR08 的[关口卡与虚拟角色讨论计划](../implementation/feishu-card-role-chat-plan.md)进一步限定 Card JSON 2.0、回调操作者 `union_id`、一次性卡片 token、锁定包角色身份、只读讨论和真实飞书点击 harness。卡片 UI 与群内讨论必须保留既有根话题路由；[PR08 测试群实测记录](../implementation/feishu-card-role-chat-acceptance-2026-11-30.md)列出两条完整链与未覆盖项。
 
-PR08 离线实现已接入业务长连接入口：待确认关口卡发送到项目话题，卡片回调核对消息、群、负责人、节点、锁定包和一次性 token；角色讨论以 `#角色 问题` 或 `/ask 项目ID 角色 问题` 显式发起，费用与事件入账。五角色本体声明的头像 PNG 已补齐；这是卡片与文本中的虚拟身份，飞书消息发送者仍是同一个业务 Bot。旧 SQLite 在启动时补 `active_card_token` 字段，真实卡片点击、原位更新与用户体验仍待单消费者现场验收。
+PR08 已接入业务长连接入口：待确认关口卡发送到项目话题，卡片回调核对消息、群、负责人、节点、锁定包和一次性 token；角色讨论以 `#角色 问题` 或 `/ask 项目ID 角色 问题` 显式发起，费用与事件入账。五角色本体声明的头像 PNG 已补齐；这是卡片与文本中的虚拟身份，飞书消息发送者仍是同一个业务 Bot。旧 SQLite 在启动时补齐所需字段；两条 brief 项目的真实卡片点击、原位更新和主屏交互已有[现场证据](../implementation/feishu-card-role-chat-acceptance-2026-11-30.md)，远端更新失败后的自动恢复仍只有离线回归。
+审查补充：卡片决策成功只代表数据库关口已推进，远端卡片更新可能失败。每张已使用卡记录关闭决策与 `pending/applied/failed` 状态；更新成功落 `applied`，失败保留审计与主话题可见提示。服务启动后异步分批重试全部未完成关闭，单次远端请求有 10 秒本地上限，避免阻塞消息接入；超过飞书 14 天交互有效期的卡片也尝试一次并保留失败记录，若飞书拒绝则无法保证原位关闭。旧卡重复点击对原负责人给一次“已处理”提示并尝试关闭；错人/伪造仍静默拒绝，不能再次推进节点。
 
 项目呈现统一使用持久短编号与标题，例如 `P-0007｜报名页需求`；完整 UUID 保留为内部键及兼容命令。群主屏 `/status` 展示最多五个可读项目，话题内重复补充只确认入账；真实 UI 应检查主屏和话题列表是否仍被长消息或 UUID 干扰，不能把 Bot 回执等同于可修改用户根消息标题。
 用户在群主输入框发送 `/status`、`/budget 编号`、`/ask 编号 角色 问题` 等命令时，Bot 的唯一直接回执回复该命令消息并设置 `replyInThread=false`，确保主屏可见；话题内命令与正式工作流进展仍回到项目根话题。主屏命令不能只在旧项目话题偷偷出现回执，造成用户以为无人回复。
 
 默认 `feishu:dev` 已把消息入站接到五角色真实工具工作流；角色轻讨论只有显式点名才走只读适配器，不作为正式节点回执。
+角色轻讨论每轮读取锁定项目最新状态、跨关口汇总的负责人批准选项及已经完成节点发布的产物摘录，只能读该角色 `readDirs` 或其自身 `writeDirs` 允许的已发布路径，内容、份数和历史轮次均限长。`done` 项目允许继续讨论已交付内容并计费，`stopped` 项目不再调用模型；讨论不会改写正式产物或推进工作流。
 
 五角色 MVP 增量：阶段回执必须显示当前节点、真实产物/沙箱/审计结果与唯一文档 URL；最终关口批准前不得回复“交付完成”。群主输入框可自然 @Bot 对话，已绑定话题可自然补充；控制命令按项目 ID 或当前话题定位。
 
@@ -50,7 +52,7 @@ PR04 群配置：白名单群在 `channels` 落库，保留现有 `default_pack_
 - `npm run feishu:dev` 通过官方 `@larksuiteoapi/node-sdk@1.77.0` 长连接仅接一个测试群；本地 `.env.local` 提供飞书和模型配置。
 - 默认开发命令运行五角色真实模型工具工作流；PR08 卡片审批与显式角色讨论已在两角色 brief pack 的测试群实测，管理员 Bot 仍待实现。
 - 2026-11-29 真实群联调发现：用户在已绑定话题的补充消息没有结构化 @Bot；根消息仍要求 @，已知项目的话题补充改为不要求重复 @，并对其他群消息维持拒绝。
-- [首轮真实联调](../implementation/feishu-live-acceptance-2026-11-29.md)证明同群两根消息、Bot 同话题回执及无 @ 的项目话题补充；[历史讨论会话续测](../implementation/feishu-role-chat-live-2026-11-29.md)证明群内对话与手动角色讨论；[五角色工具工作流联调](../implementation/full-mvp-live-acceptance-2026-11-29.md)证明真实交付链。[本次话题路由复测](../implementation/feishu-thread-routing-pr2-acceptance.md)证明同群 A/B 双项目的真实首回、补充及预算回帖归属。当前正式工作流不接受手动 `/role`；卡片仍缺真实验收。
+- [首轮真实联调](../implementation/feishu-live-acceptance-2026-11-29.md)证明同群两根消息、Bot 同话题回执及无 @ 的项目话题补充；[历史讨论会话续测](../implementation/feishu-role-chat-live-2026-11-29.md)证明群内对话与手动角色讨论；[五角色工具工作流联调](../implementation/full-mvp-live-acceptance-2026-11-29.md)证明真实交付链。[本次话题路由复测](../implementation/feishu-thread-routing-pr2-acceptance.md)证明同群 A/B 双项目的真实首回、补充及预算回帖归属。[PR08 现场记录](../implementation/feishu-card-role-chat-acceptance-2026-11-30.md)证明真实 Card 2.0 点击与原位关闭。当前正式工作流不接受手动 `/role`。
 - [PR #6 急停回执证据](../implementation/feishu-stop-pr3-acceptance.md)记录 2026-11-29 22:55 真实飞书 UI 的取消误报、修复后的同话题单一停机回执复测及数据库费用/事件证据。
 
 ## Harness 验收
@@ -62,6 +64,7 @@ PR04 群配置：白名单群在 `channels` 落库，保留现有 `default_pack_
 主屏命令回归另断言：`/status`、`/budget 编号`、`/ask 编号 角色 问题` 只产生一条 `replyTo=命令 messageId, replyInThread=false` 的可见答复；相同命令在项目话题内仍以项目根消息为锚点且 `replyInThread=true`。该断言还需唯一消费者真实飞书 UI 复核。
 
 故障回归：把绝对路径、UUID 与高长度内容嵌入 `error_message` 和同步异常，飞书回执只见固定错误码、简短人话与 `/retry 编号`，不见原始路径或 UUID；内部状态仍保留可诊断原文。
+审查回归：卡片远端更新失败后 DB 留 `failed` 与审计事件，负责人收到一次可见提示；重启后从 `failed/pending` 精确重试原卡消息，成功才标 `applied`，不重新提交 gate。重复点击不产生第二个决策。角色讨论在 P-0004 已完成后仍能读出批准的 `include_roster_export=B` 和角色授权的已发布 brief 与自身 system_spec，无法读到其他角色的私有产物或 scratch。
 
 急停回归另断言：模型请求取消后，话题中只有 `/stop` 的一条停机确认，没有 `MODEL_ABORTED` 失败回执或重复停机回执；真实失败仍发送一次可操作错误摘要。
 

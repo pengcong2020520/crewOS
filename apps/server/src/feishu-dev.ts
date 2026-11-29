@@ -30,7 +30,7 @@ async function main(): Promise<void> {
   const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
   const roleModels = process.env.MODEL_BUILDER_NAME ? { 'fullstack-builder': process.env.MODEL_BUILDER_NAME } : undefined;
   const executor = new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels, sandbox });
-  const roleDiscussion = new RoleDiscussion(db, { baseUrl, apiKey, model });
+  const roleDiscussion = new RoleDiscussion(db, { baseUrl, apiKey, model, repoRoot });
   const docSink = new FeishuDocSink(db, appId, appSecret, domain);
   const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, executor, lanes, sandbox, docSink));
   if (!/^[a-z][a-z0-9-]*$/.test(defaultPackId)) throw new Error('CREWOS_DEFAULT_PACK_ID_INVALID');

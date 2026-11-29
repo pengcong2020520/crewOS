@@ -49,6 +49,16 @@ export class CrewDb {
     if (!columns.some((column) => column.name === 'active_card_token')) {
       this.raw.exec('ALTER TABLE projects ADD COLUMN active_card_token TEXT');
     }
+    const cardColumns = this.raw.prepare('PRAGMA table_info(feishu_gate_cards)').all() as Array<{ name: string }>;
+    if (!cardColumns.some((column) => column.name === 'close_state')) {
+      this.raw.exec("ALTER TABLE feishu_gate_cards ADD COLUMN close_state TEXT NOT NULL DEFAULT 'none' CHECK(close_state IN ('none','pending','applied','failed'))");
+    }
+    if (!cardColumns.some((column) => column.name === 'close_decision')) {
+      this.raw.exec("ALTER TABLE feishu_gate_cards ADD COLUMN close_decision TEXT CHECK(close_decision IN ('approve','reject','stop'))");
+    }
+    if (!cardColumns.some((column) => column.name === 'close_attempts')) {
+      this.raw.exec('ALTER TABLE feishu_gate_cards ADD COLUMN close_attempts INTEGER NOT NULL DEFAULT 0');
+    }
     this.raw.exec(`INSERT INTO project_refs(project_id)
       SELECT p.id FROM projects p
       WHERE NOT EXISTS (SELECT 1 FROM project_refs r WHERE r.project_id=p.id)

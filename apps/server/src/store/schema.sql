@@ -128,7 +128,10 @@ CREATE TABLE IF NOT EXISTS feishu_gate_cards (
   pack_hash TEXT NOT NULL,
   state TEXT NOT NULL CHECK(state IN ('sending','open','used','failed')),
   issued_at TEXT NOT NULL,
-  decided_at TEXT
+  decided_at TEXT,
+  close_state TEXT NOT NULL DEFAULT 'none' CHECK(close_state IN ('none','pending','applied','failed')),
+  close_decision TEXT CHECK(close_decision IN ('approve','reject','stop')),
+  close_attempts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_gate_cards_project ON feishu_gate_cards(project_id, issued_at DESC);
 

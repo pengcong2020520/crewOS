@@ -1,5 +1,8 @@
-import type { CrewPack } from '../../../../packages/protocol/src/crew.js';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import type { ArtifactDefinition, CrewPack } from '../../../../packages/protocol/src/crew.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
+import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import type { CrewDb, ProjectRow } from '../store/db.js';
 import { runRoleChat, type ChatResult, type ChatTurn } from './model-chat.js';
 import { priceOpenCodeGoUsage } from './model-pricing.js';
@@ -30,7 +33,7 @@ export function resolveRole(pack: CrewPack, requested: string): string | undefin
 function priorTurns(db: CrewDb, project: ProjectRow, roleId: string): ChatTurn[] {
   const rows = db.raw.prepare(`SELECT kind,payload_json FROM project_events WHERE project_id=?
     AND kind IN ('role_chat_question','role_chat_reply') ORDER BY seq DESC LIMIT 24`).all(project.id) as Array<{ kind: string; payload_json: string }>;
-  const turns: ChatTurn[] = [{ role: 'user', content: `项目原需求：${project.demand_raw.slice(0, 2000)}` }];
+  const turns: ChatTurn[] = [];
   for (const row of rows.reverse()) {
     const payload = JSON.parse(row.payload_json) as { roleId?: string; text?: string };
     if (payload.roleId !== roleId || !payload.text) continue;
@@ -39,11 +42,11 @@ function priorTurns(db: CrewDb, project: ProjectRow, roleId: string): ChatTurn[]
     if (previous?.role === role) previous.content += `\n${payload.text.slice(0, 2000)}`;
     else turns.push({ role, content: payload.text.slice(0, 2000) });
   }
-  return turns.slice(-8);
+  return turns.slice(-6);
 }
 
 export interface RoleDiscussionOptions {
-  baseUrl: string; apiKey: string; model: string;
+  baseUrl: string; apiKey: string; model: string; repoRoot?: string;
   execute?: (profile: RoleProfile, turns: ChatTurn[], options: { baseUrl: string; apiKey: string; model: string; signal: AbortSignal }) => Promise<ChatResult>;
 }
 
@@ -56,6 +59,50 @@ export class RoleDiscussion {
   async abortAndDrain(projectId: string): Promise<void> {
     const active = this.active.get(projectId);
     if (active) { active.controller.abort(); await active.done; }
+  }
+
+  private async projectContext(project: ProjectRow, pack: CrewPack, roleId: string): Promise<string> {
+    const role = pack.manifest.roles.find((item) => item.id === roleId);
+    if (!role) throw new Error('CHAT_ROLE_NOT_FOUND');
+    const parts = [
+      `项目原需求：${project.demand_raw.slice(0, 1200)}`,
+      `项目当前状态：${project.status}；节点：${project.current_node_id}。以下已批准选项优先于原需求中尚未确定的表述。`,
+    ];
+    const gates = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=? AND kind='gate_decision'
+      AND json_extract(payload_json,'$.decision')='approve' ORDER BY seq DESC LIMIT 24`)
+      .all(project.id) as Array<{ payload_json: string }>;
+    const approved = new Map<string, string>();
+    for (const gate of gates.reverse()) {
+      const raw = (JSON.parse(gate.payload_json) as { answers?: unknown }).answers;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const [key, value] of Object.entries(raw)) {
+          if (!/^[A-Za-z0-9_-]{1,64}$/.test(key) || typeof value !== 'string' || value.length > 120) continue;
+          approved.delete(key);
+          approved.set(key, value);
+        }
+      }
+    }
+    if (approved.size) parts.push(`负责人已批准选项：${JSON.stringify(Object.fromEntries([...approved].slice(-12)))}`);
+    const checkpoints = this.db.raw.prepare(`SELECT node_id FROM step_checkpoints WHERE project_id=? AND status='done'
+      ORDER BY updated_at DESC,node_id DESC`).all(project.id) as Array<{ node_id: string }>;
+    const publishedIds = new Set(checkpoints.flatMap((item) =>
+      pack.workflow.nodes.find((node) => node.id === item.node_id)?.outputs ?? []));
+    const root = path.join(this.options.repoRoot ?? process.cwd(), 'workspace', project.id, 'artifacts');
+    const readableDirs = [...role.readDirs, ...role.writeDirs];
+    const artifacts = [...publishedIds].map((id) => pack.manifest.artifacts.find((item) => item.id === id))
+      .filter((item): item is ArtifactDefinition => Boolean(item && roleAllowsArtifact(readableDirs, item.path)))
+      .sort((left, right) => Number(roleAllowsArtifact(role.writeDirs, right.path))
+        - Number(roleAllowsArtifact(role.writeDirs, left.path)));
+    for (const artifact of artifacts.slice(0, 4)) {
+      let content: string;
+      try { content = await readFile(await assertSafePath(root, artifact.path), 'utf8'); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
+      parts.push(`已发布的授权产物 ${artifact.id}：${content.slice(0, 650)}${content.length > 650 ? '…' : ''}`);
+    }
+    return parts.join('\n\n');
   }
 
   async ask(input: { project: ProjectRow; pack: CrewPack; roleId: string; question: string; messageId: string;
@@ -72,7 +119,7 @@ export class RoleDiscussion {
       const packHash = await hashPack(pack.dir);
       controller.signal.throwIfAborted();
       const fresh = this.db.getProject(project.id);
-      if (!fresh || fresh.status === 'stopped' || fresh.status === 'done') throw new Error('CHAT_PROJECT_CLOSED');
+      if (!fresh || fresh.status === 'stopped') throw new Error('CHAT_PROJECT_CLOSED');
       if (fresh.pack_hash !== packHash) throw new Error('PACK_PIN_MISMATCH');
       const maximum = priceOpenCodeGoUsage(this.options.baseUrl, this.options.model,
         { input_tokens: 50_000, output_tokens: 1200 });
@@ -80,13 +127,14 @@ export class RoleDiscussion {
       if (maximum.costUsd > fresh.step_limit_usd || fresh.spent_usd + maximum.costUsd > fresh.budget_limit_usd) {
         throw new Error('CHAT_BUDGET_LIMIT');
       }
-      const history = priorTurns(this.db, fresh, roleId);
+      const [history, context] = [priorTurns(this.db, fresh, roleId), await this.projectContext(fresh, pack, roleId)];
       if (!this.db.emitEvent(project.id, 'role_chat_question', { messageId, roleId, text: question, actorUnionId },
         `role-chat:${messageId}`)) throw new Error('CHAT_DUPLICATE_MESSAGE');
       const [profile, visual] = await Promise.all([loadRoleProfile(pack, roleId), loadRoleVisual(pack, roleId)]);
       controller.signal.throwIfAborted();
       const execute = this.options.execute ?? runRoleChat;
-      const turns = [...history, { role: 'user' as const, content: question }].reduce<ChatTurn[]>((joined, turn) => {
+      const turns = [{ role: 'user' as const, content: context }, ...history,
+        { role: 'user' as const, content: question }].reduce<ChatTurn[]>((joined, turn) => {
         const prior = joined.at(-1);
         if (prior?.role === turn.role) prior.content += `\n${turn.content}`;
         else joined.push({ ...turn });
