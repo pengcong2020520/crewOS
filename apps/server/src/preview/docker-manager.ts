@@ -138,7 +138,7 @@ export class DockerPreviewManager {
       if (this.healthProbe) await this.healthProbe(lease.container_name, signal);
       else await this.waitHealthy(lease.container_name, signal);
       const ready = this.leases.healthy(lease.lease_id);
-      return { lease: ready, url: `http://127.0.0.1:4871/p/${projectId}/${lease.lease_id}/` };
+      return { lease: ready, url: `http://${lease.lease_id}.localhost:4871/` };
     } catch (error) {
       this.leases.fail(lease.lease_id, error instanceof Error ? error.message.split(':', 1)[0]! : 'PREVIEW_LAUNCH_FAILED');
       let cleanupFailed = false;

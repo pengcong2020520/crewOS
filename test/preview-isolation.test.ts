@@ -27,9 +27,10 @@ async function fixture(): Promise<{ dir: string; db: CrewDb; projectId: string }
     entryNodeId: 'clarify_scope', budgetLimitUsd: 2, stepLimitUsd: 0.4 });
   return { dir, db, projectId: project.id };
 }
-function rawGet(port: number, route: string): Promise<{ status: number; body: string }> {
+function rawGet(port: number, route: string, host?: string): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
-    const req = httpRequest({ hostname: '127.0.0.1', port, path: route }, (res) => {
+    const req = httpRequest({ hostname: '127.0.0.1', port, path: route,
+      headers: host ? { Host: host } : undefined }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (chunk: Buffer) => chunks.push(chunk));
       res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }));
@@ -41,9 +42,9 @@ function rawGet(port: number, route: string): Promise<{ status: number; body: st
 
 test('preview gateway requires a live lease, strips cookies and blocks traversal and external redirects', async () => {
   const { dir, db, projectId } = await fixture();
-  const received: Array<{ cookie: string | undefined; auth: string | undefined }> = [];
+  const received: Array<{ cookie: string | undefined; auth: string | undefined; host: string | undefined }> = [];
   const upstream = createServer((req, res) => {
-    received.push({ cookie: req.headers.cookie, auth: req.headers.authorization });
+    received.push({ cookie: req.headers.cookie, auth: req.headers.authorization, host: req.headers.host });
     if (req.url === '/redirect') { res.writeHead(302, { location: 'https://example.com/' }); res.end(); return; }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'set-cookie': 'token=secret; HttpOnly' });
     res.end('<script>document.body.textContent="preview"</script>');
@@ -55,22 +56,29 @@ test('preview gateway requires a live lease, strips cookies and blocks traversal
   store.healthy(lease.lease_id);
   const gateway = createPreviewGateway(store, { upstreamForLease: () => ({ host: '127.0.0.1', port }) });
   const gatewayPort = await listen(gateway);
-  const base = `http://127.0.0.1:${gatewayPort}/p/${projectId}/${lease.lease_id}`;
+  const host = `${lease.lease_id}.localhost:${gatewayPort}`;
+  const base = `http://${host}`;
   try {
     const response = await fetch(`${base}/`, { headers: { cookie: 'control=private', authorization: 'Bearer secret' } });
     assert.equal(response.status, 200);
     assert.match(await response.text(), /preview/);
     assert.equal(response.headers.get('set-cookie'), null);
-    assert.match(response.headers.get('content-security-policy') ?? '', /sandbox allow-scripts allow-forms/);
+    assert.match(response.headers.get('content-security-policy') ?? '', /sandbox allow-scripts allow-forms allow-same-origin/);
     assert.match(response.headers.get('content-security-policy') ?? '', /frame-ancestors http:\/\/127\.0\.0\.1:4870/);
-    assert.deepEqual(received, [{ cookie: undefined, auth: undefined }]);
-    assert.equal((await rawGet(gatewayPort, `/p/${projectId}/${lease.lease_id}/%2e%2e/secret`)).status, 404);
-    assert.equal((await rawGet(gatewayPort, `/p/${projectId}/${lease.lease_id}/redirect`)).status, 502);
+    assert.deepEqual(received, [{ cookie: undefined, auth: undefined, host }]);
+    assert.equal((await rawGet(gatewayPort, '/%2e%2e/secret', host)).status, 404);
+    assert.equal((await rawGet(gatewayPort, '/%252e%252e/secret', host)).status, 404);
+    assert.equal((await rawGet(gatewayPort, '/api/secret')).status, 404);
+    assert.equal((await rawGet(gatewayPort, '/redirect', host)).status, 502);
     const foreignOrigin = await fetch(`${base}/`, { method: 'POST', headers: { origin: 'https://example.com', 'content-type': 'application/json' }, body: '{}' });
     assert.equal(foreignOrigin.status, 403);
     assert.equal(received.length, 2); // only the valid request and blocked redirect reached the app
+    const sameOrigin = await fetch(`${base}/api`, { method: 'POST',
+      headers: { origin: base, 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(sameOrigin.status, 200);
+    assert.equal(received.at(-1)?.host, host);
     db.raw.prepare("UPDATE preview_leases SET expires_at='2000-01-01T00:00:00.000Z' WHERE lease_id=?").run(lease.lease_id);
-    assert.equal((await rawGet(gatewayPort, `/p/${projectId}/${lease.lease_id}/`)).status, 404);
+    assert.equal((await rawGet(gatewayPort, '/', host)).status, 404);
   } finally { await close(gateway); await close(upstream); db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -160,7 +168,7 @@ test('preview manager accepts only approved release and rootless gateway, using 
     assert.ok(docker.calls.some((call) => call[0] === 'network' && call[1] === 'connect' && call.includes('crewos-preview-gateway')));
     assert.ok(create.includes(`type=volume,source=crewos-preview-data-${launched.lease.lease_id},target=/work/app,readonly`));
     assert.ok(!create.includes('--volume') && !create.includes('--privileged') && !create.includes('host'));
-    assert.match(launched.url, /^http:\/\/127\.0\.0\.1:4871\/p\//);
+    assert.equal(launched.url, `http://${launched.lease.lease_id}.localhost:4871/`);
     assert.throws(() => manager.leases.begin(projectId, 'a'.repeat(64)), /UNIQUE constraint failed/);
     db.setProjectState(projectId, 'done', 'stopped');
     assert.equal(manager.leases.resolve(projectId, launched.lease.lease_id), undefined);

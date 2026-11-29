@@ -6,6 +6,7 @@ import type { CrewDb } from '../store/db.js';
 import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import type { Lanes } from '../engine/lanes.js';
+import { PreviewLeaseStore } from '../preview/lease-store.js';
 
 interface ChannelView {
   chatId: string;
@@ -52,7 +53,7 @@ const headers = {
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
   'Cross-Origin-Resource-Policy': 'same-origin',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-src http://*.localhost:4871; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 };
 
 function respond(res: ServerResponse, status: number, body: unknown): void {
@@ -122,8 +123,15 @@ async function projectDetail(options: ConsoleOptions, projectId: string): Promis
       } catch { /* A missing or altered snapshot is shown as unavailable. */ }
     }
   }
+  const previewStore = new PreviewLeaseStore(options.db);
+  const previewLease = previewStore.activeForProject(projectId).find((lease) =>
+    previewStore.resolve(projectId, lease.lease_id));
+  const preview = previewLease ? {
+    url: `http://${previewLease.lease_id}.localhost:4871/`,
+    expiresAt: previewLease.expires_at,
+  } : null;
   return { project: projectView(options.db, project as unknown as Record<string, unknown>),
-    workflow, roles, steps, artifacts, documents };
+    workflow, roles, steps, artifacts, documents, preview };
 }
 
 function validOrigin(req: IncomingMessage, port: number): boolean {

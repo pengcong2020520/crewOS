@@ -90,7 +90,13 @@ function renderBoard() {
       button.append(element('span', 'id', `${shortId(project)} · ${statusLabel(project.status)}`),
         element('strong', '', project.title), element('span', 'node', `当前步骤：${project.nodeId}`),
         element('span', 'money', `${money(project.spentUsd)} / ${money(project.budgetUsd)}`));
-      button.addEventListener('click', () => { state.projectId = project.id; renderBoard(); void loadDetail(); });
+      button.addEventListener('click', () => {
+        state.projectId = project.id;
+        state.detail = null;
+        $('preview').replaceChildren();
+        renderBoard();
+        void loadDetail();
+      });
       column.append(button);
     }
     board.append(column);
@@ -162,6 +168,21 @@ function renderDetail() {
     artifacts.append(row);
   }
 
+  const preview = $('preview');
+  preview.className = '';
+  preview.replaceChildren();
+  if (!detail.preview) {
+    preview.append(element('div', 'empty-state', '该项目暂无有效预览租约。批准发布后可从独立预览服务启动。'));
+  } else {
+    const frame = element('iframe', 'preview-frame');
+    frame.title = `${project.title} · 隔离预览`;
+    frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-same-origin');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.setAttribute('loading', 'lazy');
+    frame.src = detail.preview.url;
+    preview.append(frame, element('div', 'muted', `预览到期：${new Date(detail.preview.expiresAt).toLocaleString('zh-CN')}`));
+  }
+
   const roles = $('roles');
   roles.replaceChildren();
   if (!detail.roles.length) roles.append(element('span', 'muted', '角色快照暂不可用。'));
@@ -174,14 +195,18 @@ function renderDetail() {
 
 async function loadDetail() {
   if (!state.projectId) return;
+  const requestedId = state.projectId;
   try {
-    const response = await fetch(`/api/projects/${state.projectId}`);
+    const response = await fetch(`/api/projects/${requestedId}`);
     if (!response.ok) throw new Error('PROJECT_UNAVAILABLE');
     const detail = await response.json();
     if (detail.project.id !== state.projectId) return;
     state.detail = detail;
     renderDetail();
   } catch {
+    if (requestedId !== state.projectId) return;
+    state.detail = null;
+    $('preview').replaceChildren();
     $('project-meta').textContent = '项目详情暂时不可用，请稍后重试。';
   }
 }
@@ -198,6 +223,7 @@ async function applySnapshot(snapshot) {
   if (state.projectId && !state.snapshot.projects.some((item) => item.id === state.projectId)) {
     state.projectId = null;
     state.detail = null;
+    $('preview').replaceChildren();
   }
   renderChannels();
   renderBoard();
@@ -232,6 +258,6 @@ $('channel-select').addEventListener('change', (event) => {
   renderBoard();
   $('project-title').textContent = '选择一个项目';
   $('project-meta').textContent = '从看板选择项目，查看锁定的步骤、产物与账单。';
-  for (const id of ['workflow', 'budget', 'traces', 'artifacts', 'roles']) $(id).replaceChildren();
+  for (const id of ['workflow', 'budget', 'traces', 'artifacts', 'preview', 'roles']) $(id).replaceChildren();
 });
 void refresh.request().then(() => connect(state.snapshot.seq)).catch(showError);

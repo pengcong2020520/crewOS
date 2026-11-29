@@ -1,7 +1,7 @@
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { PreviewLease, PreviewLeaseStore } from './lease-store.js';
 
-const projectIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const leaseHostPattern = /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.localhost:(\d{1,5})$/i;
 const maxRequestBytes = 1024 * 1024;
 const maxResponseBytes = 8 * 1024 * 1024;
 const csp = [
@@ -9,14 +9,13 @@ const csp = [
   "img-src 'self' data:", "font-src 'self' data:", "connect-src 'self'", "form-action 'self'",
   "base-uri 'none'", "object-src 'none'", "frame-src 'none'",
   'frame-ancestors http://127.0.0.1:4870 http://localhost:4870',
-  'sandbox allow-scripts allow-forms',
+  'sandbox allow-scripts allow-forms allow-same-origin',
 ].join('; ');
 
 export function setPreviewHeaders(res: ServerResponse): void {
   res.setHeader('Content-Security-Policy', csp);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
 }
@@ -27,18 +26,19 @@ function fail(res: ServerResponse, status: number, code: string): void {
   res.end(code);
 }
 
-function route(rawUrl: string): { projectId: string; leaseId: string; upstreamPath: string } | undefined {
-  if (rawUrl.length > 4096 || /[\\\x00-\x1f]/.test(rawUrl) || /%(?:2f|5c|00|2e)/i.test(rawUrl)) return undefined;
+function route(rawUrl: string, rawHost: string | undefined, port: number): { leaseId: string; upstreamPath: string } | undefined {
+  const host = leaseHostPattern.exec(rawHost ?? '');
+  if (!host || Number(host[2]) !== port) return undefined;
+  if (rawUrl.length > 4096 || /[\\\x00-\x1f]/.test(rawUrl) || /%(?:25|2f|5c|00|2e)/i.test(rawUrl)) return undefined;
   const [rawPath, ...query] = rawUrl.split('?');
   if (!rawPath || query.length > 1) return undefined;
   let decoded: string;
   try { decoded = decodeURIComponent(rawPath); } catch { return undefined; }
   const parts = decoded.split('/');
-  if (parts.length < 4 || parts[0] !== '' || parts[1] !== 'p' ||
-    !projectIdPattern.test(parts[2] ?? '') || !projectIdPattern.test(parts[3] ?? '') ||
-    parts.slice(4).some((part) => part === '..' || part === '.')) return undefined;
-  const upstreamPath = `/${parts.slice(4).join('/')}${query.length ? `?${query[0]}` : ''}`;
-  return { projectId: parts[2]!, leaseId: parts[3]!, upstreamPath };
+  if (parts[0] !== '' || parts[1] === '' && parts.length > 2 ||
+    parts.slice(1).some((part) => part === '..' || part === '.')) return undefined;
+  const upstreamPath = `${decoded}${query.length ? `?${query[0]}` : ''}`;
+  return { leaseId: host[1]!.toLowerCase(), upstreamPath };
 }
 
 function permittedContentType(value: string): boolean {
@@ -68,7 +68,7 @@ export interface PreviewGatewayOptions {
 export function createPreviewGateway(store: PreviewLeaseStore, options: PreviewGatewayOptions = {}): Server {
   const timeoutMs = options.timeoutMs ?? 5000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 30_000) throw new Error('PREVIEW_TIMEOUT_INVALID');
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     setPreviewHeaders(res);
     void (async () => {
       if (!req.url) return fail(res, 400, 'PREVIEW_BAD_ROUTE');
@@ -78,14 +78,17 @@ export function createPreviewGateway(store: PreviewLeaseStore, options: PreviewG
         return;
       }
       if (!['GET', 'HEAD', 'POST'].includes(req.method ?? '')) return fail(res, 405, 'PREVIEW_METHOD_DENIED');
-      const parsed = route(req.url);
+      const address = server.address();
+      if (!address || typeof address === 'string') return fail(res, 503, 'PREVIEW_NOT_READY');
+      const parsed = route(req.url, req.headers.host, address.port);
       if (!parsed) return fail(res, 404, 'PREVIEW_NOT_FOUND');
-      const lease = store.resolve(parsed.projectId, parsed.leaseId);
+      const row = store.get(parsed.leaseId);
+      const lease = row && store.resolve(row.project_id, parsed.leaseId);
       if (!lease || lease.container_name !== `crewos-preview-${lease.lease_id}`) return fail(res, 404, 'PREVIEW_NOT_FOUND');
       const upstreamAddress = options.upstreamForLease?.(lease) ?? { host: lease.container_name, port: 8080 };
       if (req.method === 'POST') {
         const origin = req.headers.origin;
-        if (origin && !['null', 'http://127.0.0.1:4871', 'http://localhost:4871'].includes(origin)) {
+        if (origin && origin !== `http://${req.headers.host}`) {
           return fail(res, 403, 'PREVIEW_ORIGIN_DENIED');
         }
         const type = req.headers['content-type'] ?? '';
@@ -96,7 +99,7 @@ export function createPreviewGateway(store: PreviewLeaseStore, options: PreviewG
       let input: Buffer;
       try { input = req.method === 'POST' ? await body(req) : Buffer.alloc(0); }
       catch { return fail(res, 413, 'PREVIEW_REQUEST_TOO_LARGE'); }
-      const headers: Record<string, string> = { host: `${lease.container_name}:8080` };
+      const headers: Record<string, string> = { host: req.headers.host! };
       if (typeof req.headers.accept === 'string') headers.accept = req.headers.accept.slice(0, 256);
       if (req.method === 'POST' && typeof req.headers['content-type'] === 'string') headers['content-type'] = req.headers['content-type'];
       if (input.length) headers['content-length'] = String(input.length);
@@ -125,9 +128,12 @@ export function createPreviewGateway(store: PreviewLeaseStore, options: PreviewG
         });
         received.on('error', () => fail(res, 502, 'PREVIEW_UPSTREAM_FAILED'));
       });
+      const deadline = setTimeout(() => upstream.destroy(new Error('deadline')), timeoutMs);
+      upstream.once('close', () => clearTimeout(deadline));
       upstream.on('timeout', () => upstream.destroy(new Error('timeout')));
       upstream.on('error', () => fail(res, 502, 'PREVIEW_UPSTREAM_FAILED'));
       upstream.end(input);
     })().catch(() => fail(res, 500, 'PREVIEW_INTERNAL_ERROR'));
   });
+  return server;
 }
