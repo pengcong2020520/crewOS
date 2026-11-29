@@ -122,6 +122,24 @@ test('lane semaphore never exceeds configured heavy capacity', async () => {
   assert.equal(lanes.snapshot().heavy_acp.waiting, 0);
 });
 
+test('aborted queued lane task is removed without running or leaking a slot', async () => {
+  const lanes = new Lanes();
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  const busy = Array.from({ length: 3 }, () => lanes.runInLane('heavy_acp', () => hold));
+  const controller = new AbortController();
+  let ran = false;
+  const waiting = lanes.runInLane('heavy_acp', async () => { ran = true; }, controller.signal);
+  assert.equal(lanes.snapshot().heavy_acp.waiting, 1);
+  controller.abort(new Error('PROJECT_STOPPED'));
+  await assert.rejects(waiting, /PROJECT_STOPPED/);
+  assert.equal(lanes.snapshot().heavy_acp.waiting, 0);
+  release();
+  await Promise.all(busy);
+  assert.equal(ran, false);
+  assert.equal(lanes.snapshot().heavy_acp.active, 0);
+});
+
 test('concurrent resume of the same project executes once in one runner', async () => {
   const { root, db, pack, projectId } = await setup();
   let calls = 0;

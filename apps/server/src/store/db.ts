@@ -135,14 +135,17 @@ export class CrewDb {
     return Boolean(this.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done' AND input_lineage_sha=?")
       .get(projectId, nodeId, lineage));
   }
-  saveCheckpoint(projectId: string, nodeId: string, lineage: string, roleId: string, runtime: string, costUsd: number, durationMs: number): void {
+  saveCheckpoint(projectId: string, nodeId: string, lineage: string, roleId: string, runtime: string, costUsd: number, durationMs: number,
+    usage: { modelUsed?: string; inputTokens?: number; cacheReadTokens?: number; outputTokens?: number } = {}): void {
     this.raw.prepare(`INSERT INTO step_checkpoints
-      (project_id,node_id,status,input_lineage_sha,agent_id,runtime_kind,cost_usd,duration_ms,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?)
+      (project_id,node_id,status,input_lineage_sha,agent_id,runtime_kind,model_used,input_tokens,cache_read_tokens,output_tokens,cost_usd,duration_ms,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(project_id,node_id) DO UPDATE SET status=excluded.status,input_lineage_sha=excluded.input_lineage_sha,
-      agent_id=excluded.agent_id,runtime_kind=excluded.runtime_kind,cost_usd=excluded.cost_usd,
+      agent_id=excluded.agent_id,runtime_kind=excluded.runtime_kind,model_used=excluded.model_used,
+      input_tokens=excluded.input_tokens,cache_read_tokens=excluded.cache_read_tokens,output_tokens=excluded.output_tokens,cost_usd=excluded.cost_usd,
       duration_ms=excluded.duration_ms,updated_at=excluded.updated_at`).run(
-        projectId, nodeId, 'done', lineage, roleId, runtime, costUsd, durationMs, new Date().toISOString(),
+        projectId, nodeId, 'done', lineage, roleId, runtime, usage.modelUsed ?? null,
+        usage.inputTokens ?? 0, usage.cacheReadTokens ?? 0, usage.outputTokens ?? 0, costUsd, durationMs, new Date().toISOString(),
       );
   }
   addCost(projectId: string, costUsd: number): ProjectRow {

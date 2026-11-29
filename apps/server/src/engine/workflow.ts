@@ -10,9 +10,10 @@ import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { Lanes } from './lanes.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 
-export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string }
+export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
+  inputTokens?: number; outputTokens?: number; cacheReadTokens?: number }
 export interface RoleExecutor {
-  execute(input: { project: ProjectRow; node: WorkflowNode; workspace: RoleWorkspace; pack: CrewPack; idempotencyKey: string }): Promise<ExecutionResult>;
+  execute(input: { project: ProjectRow; node: WorkflowNode; workspace: RoleWorkspace; pack: CrewPack; idempotencyKey: string; signal: AbortSignal }): Promise<ExecutionResult>;
 }
 export interface DeliveryDocSink {
   sync(project: ProjectRow, artifactId: string, markdown: string, contentHash: string): Promise<{ docId: string; url: string; revision: number }>;
@@ -26,6 +27,7 @@ function sandboxFailureSummary(output: string, timedOut: boolean): string {
 
 export class WorkflowRunner {
   private readonly inFlight = new Map<string, Promise<ProjectRow>>();
+  private readonly controllers = new Map<string, AbortController>();
   constructor(readonly db: CrewDb, readonly repoRoot: string, readonly pack: CrewPack, readonly executor: RoleExecutor,
     readonly lanes = new Lanes(), readonly sandbox?: NodeSandbox, readonly docSink?: DeliveryDocSink) {}
 
@@ -44,12 +46,19 @@ export class WorkflowRunner {
   resume(projectId: string): Promise<ProjectRow> {
     const running = this.inFlight.get(projectId);
     if (running) return running;
-    const task = this.runProject(projectId).finally(() => this.inFlight.delete(projectId));
+    const controller = new AbortController();
+    this.controllers.set(projectId, controller);
+    const task = this.runProject(projectId, controller.signal).finally(() => {
+      this.inFlight.delete(projectId);
+      this.controllers.delete(projectId);
+    });
     this.inFlight.set(projectId, task);
     return task;
   }
 
-  private async runProject(projectId: string): Promise<ProjectRow> {
+  abort(projectId: string): void { this.controllers.get(projectId)?.abort(new Error('PROJECT_STOPPED')); }
+
+  private async runProject(projectId: string, signal: AbortSignal): Promise<ProjectRow> {
     if (this.pack.manifest.executionMode === 'reference-only') throw new Error('REFERENCE_PACK_NOT_EXECUTABLE');
     const pinnedHash = await hashPack(this.pack.dir);
     for (let iteration = 0; iteration < this.pack.workflow.maxSteps; iteration++) {
@@ -66,16 +75,19 @@ export class WorkflowRunner {
         this.db.transaction(() => { this.db.setProjectState(projectId, node.id, 'waiting_gate'); this.db.emitEvent(projectId, 'gate_waiting', { nodeId: node.id }, `gate:${projectId}:${node.id}:waiting`); });
         return this.db.getProject(projectId)!;
       }
-      await this.runTask(project, node);
+      await this.runTask(project, node, signal);
     }
+    if (signal.aborted || this.db.getProject(projectId)?.status === 'stopped') return this.db.getProject(projectId)!;
     this.db.setProjectState(projectId, this.db.getProject(projectId)!.current_node_id, 'failed', 'MAX_STEPS_EXCEEDED');
     return this.db.getProject(projectId)!;
   }
 
-  private async runTask(project: ProjectRow, node: WorkflowNode): Promise<void> {
+  private async runTask(project: ProjectRow, node: WorkflowNode, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
     const role = this.pack.manifest.roles.find((item) => item.id === node.role);
     if (!role) throw new Error(`ROLE_NOT_FOUND: ${node.role}`);
     const workspace = await prepareRoleWorkspace(this.repoRoot, project.pack_id, project.id, role.id);
+    signal.throwIfAborted();
     const upstreamHasher = createHash('sha256');
     for (const id of node.dependsOnArtifacts ?? []) {
       const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
@@ -88,6 +100,7 @@ export class WorkflowRunner {
       catch { throw new Error(`UPSTREAM_ARTIFACT_MISSING: ${id}`); }
     }
     const lineage = createHash('sha256').update(`${project.demand_raw}\0${node.id}\0${project.pack_hash}\0${upstreamHasher.digest('hex')}`).digest('hex');
+    signal.throwIfAborted();
     let reusableCheckpoint = this.db.hasCheckpoint(project.id, node.id, lineage);
     const auditConfig = node.validatorConfig?.auditor_verified_real_files;
     if (reusableCheckpoint && auditConfig) {
@@ -102,6 +115,7 @@ export class WorkflowRunner {
     if (reusableCheckpoint) {
       const next = node.next ?? node.onPass;
       if (!next) throw new Error(`NO_NEXT_NODE: ${node.id}`);
+      signal.throwIfAborted();
       this.db.setProjectState(project.id, next, 'queued');
       return;
     }
@@ -114,13 +128,14 @@ export class WorkflowRunner {
         const sourceHash = await this.codeSourceHash(workspace.artifactsDir, this.sourceArtifacts(node, 'auditor_verified_real_files'));
         const sourceNode = nodeById(this.pack, auditConfig.sourceNodeId!);
         const command = sourceNode.validatorConfig?.sandbox_unit_tests_exit_zero?.testCommand;
-        const tested = await this.sandbox.runTests(workspace.artifactsDir, command);
+        const tested = await this.sandbox.runTests(workspace.artifactsDir, command, signal);
+        signal.throwIfAborted();
         this.db.emitEvent(project.id, 'audit_sandbox_test', { nodeId: node.id, sourceHash, ...tested });
         if (tested.exitCode !== 0 || tested.timedOut) throw new Error(`AUDIT_SANDBOX_TEST_FAILED: ${sandboxFailureSummary(tested.output, tested.timedOut)}`);
       }
       result = await this.lanes.runInLane(lane, () => this.executor.execute({
-        project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`,
-      }));
+        project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`, signal,
+      }), signal);
       if (!Number.isFinite(result.costUsd) || result.costUsd < 0) throw new Error('INVALID_COST');
     } catch (error) {
       this.db.transaction(() => {
@@ -128,7 +143,13 @@ export class WorkflowRunner {
         if (Number.isFinite(billed) && billed > 0) this.db.addCost(project.id, billed);
         if (error && typeof error === 'object' && 'inputTokens' in error && 'outputTokens' in error) {
           this.db.emitEvent(project.id, 'agent_execution_failed', { nodeId: node.id, roleId: role.id,
-            inputTokens: Number(error.inputTokens) || 0, outputTokens: Number(error.outputTokens) || 0, costUsd: billed });
+            inputTokens: Number(error.inputTokens) || 0, outputTokens: Number(error.outputTokens) || 0,
+            cacheReadTokens: 'cacheReadTokens' in error ? Number(error.cacheReadTokens) || 0 : 0,
+            model: 'modelUsed' in error ? error.modelUsed : undefined, costUsd: billed });
+        }
+        if (signal.aborted || this.db.getProject(project.id)?.status === 'stopped') {
+          this.db.emitEvent(project.id, 'step_cancelled', { nodeId: node.id, incurredCostUsd: billed });
+          return;
         }
         this.db.setProjectState(project.id, node.id, 'failed', String(error));
         this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(error), incurredCostUsd: billed });
@@ -137,7 +158,9 @@ export class WorkflowRunner {
     }
     const paused = this.db.transaction(() => {
       const updated = this.db.addCost(project.id, result.costUsd);
-      this.db.emitEvent(project.id, 'telemetry_span', { nodeId: node.id, durationMs: Math.round(performance.now() - started), costUsd: result.costUsd, totalUsd: updated.spent_usd });
+      this.db.emitEvent(project.id, 'telemetry_span', { nodeId: node.id, durationMs: Math.round(performance.now() - started),
+        model: result.modelUsed, inputTokens: result.inputTokens ?? 0, outputTokens: result.outputTokens ?? 0,
+        cacheReadTokens: result.cacheReadTokens ?? 0, costUsd: result.costUsd, totalUsd: updated.spent_usd });
       if (updated.status === 'stopped') return true;
       if (result.costUsd > updated.step_limit_usd || updated.spent_usd >= updated.budget_limit_usd) {
         this.db.setProjectState(project.id, node.id, 'budget_paused', 'BUDGET_CIRCUIT_OPEN');
@@ -152,10 +175,14 @@ export class WorkflowRunner {
     });
     if (paused) return;
     try {
+      signal.throwIfAborted();
       const stageDir = await this.stageArtifacts(node, workspace, result.artifacts);
-      await this.validate(project, node, stageDir);
-      await this.publishArtifacts(node, role.writeDirs, workspace, stageDir);
+      signal.throwIfAborted();
+      await this.validate(project, node, stageDir, signal);
+      signal.throwIfAborted();
+      await this.publishArtifacts(node, role.writeDirs, workspace, stageDir, signal);
       for (const id of node.outputs ?? []) {
+        signal.throwIfAborted();
         const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
         if (!declaration.syncFeishuDoc) continue;
         if (!this.docSink) throw new Error('FEISHU_DOC_SINK_NOT_CONFIGURED');
@@ -167,12 +194,17 @@ export class WorkflowRunner {
       }
     } catch (error) {
       this.db.transaction(() => {
+        if (signal.aborted || this.db.getProject(project.id)?.status === 'stopped') {
+          this.db.emitEvent(project.id, 'step_cancelled', { nodeId: node.id, incurredCostUsd: result.costUsd });
+          return;
+        }
         this.db.setProjectState(project.id, node.id, 'failed', String(error));
         this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(error) });
       });
       throw error;
     }
     this.db.transaction(() => {
+      if (signal.aborted || this.db.getProject(project.id)?.status === 'stopped') return;
       let next = node.next ?? node.onPass;
       let auditBlocked = false;
       const verdictId = node.validatorConfig?.audit_verdict_pass?.artifactId;
@@ -194,7 +226,8 @@ export class WorkflowRunner {
         }
       }
       if (!next) throw new Error(`NO_NEXT_NODE: ${node.id}`);
-      if (!auditBlocked) this.db.saveCheckpoint(project.id, node.id, lineage, role.id, role.runtime, result.costUsd, Math.round(performance.now() - started));
+      if (!auditBlocked) this.db.saveCheckpoint(project.id, node.id, lineage, role.id, role.runtime,
+        result.costUsd, Math.round(performance.now() - started), result);
       this.db.setProjectState(project.id, next, 'queued');
       this.db.emitEvent(project.id, 'step_completed', { nodeId: node.id, next });
     });
@@ -215,7 +248,7 @@ export class WorkflowRunner {
     return stageDir;
   }
 
-  private async publishArtifacts(node: WorkflowNode, writeDirs: string[], workspace: RoleWorkspace, stageDir: string): Promise<void> {
+  private async publishArtifacts(node: WorkflowNode, writeDirs: string[], workspace: RoleWorkspace, stageDir: string, signal: AbortSignal): Promise<void> {
     const files = [];
     for (const id of node.outputs ?? []) {
       const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
@@ -226,13 +259,16 @@ export class WorkflowRunner {
       files.push({ source, target });
     }
     for (const { source, target } of files) {
+      signal.throwIfAborted();
       await mkdir(path.dirname(target), { recursive: true });
+      signal.throwIfAborted();
       await rename(source, target);
     }
   }
 
-  private async validate(project: ProjectRow, node: WorkflowNode, stageDir: string): Promise<void> {
+  private async validate(project: ProjectRow, node: WorkflowNode, stageDir: string, signal: AbortSignal): Promise<void> {
     for (const name of node.validators ?? []) {
+      signal.throwIfAborted();
       if (name === 'non_empty_outputs') {
         for (const id of node.outputs ?? []) {
           const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
@@ -270,7 +306,8 @@ export class WorkflowRunner {
       } else if (name === 'sandbox_unit_tests_exit_zero') {
         if (!this.sandbox) throw new Error('SANDBOX_NOT_CONFIGURED');
         const sourceHash = await this.codeSourceHash(stageDir, this.sourceArtifacts(node, name));
-        const tested = await this.sandbox.runTests(stageDir, node.validatorConfig?.[name]?.testCommand);
+        const tested = await this.sandbox.runTests(stageDir, node.validatorConfig?.[name]?.testCommand, signal);
+        signal.throwIfAborted();
         this.db.emitEvent(project.id, 'sandbox_test', { nodeId: node.id, sourceHash, ...tested });
         if (tested.exitCode !== 0 || tested.timedOut) throw new Error(`SANDBOX_TEST_FAILED: ${sandboxFailureSummary(tested.output, tested.timedOut)}`);
         const minTests = node.validatorConfig?.[name]?.minTests;

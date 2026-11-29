@@ -13,14 +13,15 @@ export interface SandboxResult {
   image: string;
   timedOut: boolean;
 }
-export interface NodeSandbox { runTests(sourceDir: string, command?: readonly string[]): Promise<SandboxResult> }
+export interface NodeSandbox { runTests(sourceDir: string, command?: readonly string[], signal?: AbortSignal): Promise<SandboxResult> }
 
 export class DockerNodeSandbox implements NodeSandbox {
   constructor(readonly image = DEFAULT_NODE_IMAGE, readonly dockerBin = process.env.CREWOS_DOCKER_BIN ?? 'docker') {
     if (!/^node@sha256:[a-f0-9]{64}$/.test(image)) throw new Error('SANDBOX_IMAGE_NOT_PINNED');
   }
 
-  async runTests(sourceDir: string, command?: readonly string[]): Promise<SandboxResult> {
+  async runTests(sourceDir: string, command?: readonly string[], signal?: AbortSignal): Promise<SandboxResult> {
+    signal?.throwIfAborted();
     if (!command || command.length < 3 || command[0] !== 'node' || command[1] !== '--test'
       || command.slice(2).some((arg) => !/^[a-zA-Z0-9_./-]+$/.test(arg) || arg.startsWith('-') || arg.startsWith('/') || arg.split('/').includes('..')))
       throw new Error('SANDBOX_TEST_COMMAND_INVALID');
@@ -38,10 +39,15 @@ export class DockerNodeSandbox implements NodeSandbox {
       this.image, ...command,
     ];
     try {
-      const { stdout, stderr } = await runFile(this.dockerBin, args, { timeout: 20_000, maxBuffer: 1_000_000 });
+      const { stdout, stderr } = await runFile(this.dockerBin, args, { timeout: 20_000, maxBuffer: 1_000_000, signal });
+      signal?.throwIfAborted();
       return { exitCode: 0, output: `${stdout}\n${stderr}`.slice(-16_000), durationMs: Math.round(performance.now() - started), image: this.image, timedOut: false };
     } catch (error) {
       const failed = error as Error & { code?: number | string; killed?: boolean; stdout?: string; stderr?: string };
+      if (signal?.aborted) {
+        try { await runFile(this.dockerBin, ['rm', '-f', name], { timeout: 10_000 }); } catch { /* container already gone */ }
+        throw signal.reason ?? new Error('PROJECT_STOPPED');
+      }
       let diagnostic = '';
       if (failed.killed) {
         try { await runFile(this.dockerBin, ['rm', '-f', name], { timeout: 10_000 }); } catch { /* already removed */ }
@@ -49,9 +55,13 @@ export class DockerNodeSandbox implements NodeSandbox {
         diagnosticArgs[4] = `${name}-diag`;
         diagnosticArgs.splice(diagnosticArgs.indexOf(this.image) + 2, 0, '--test-force-exit');
         try {
-          const details = await runFile(this.dockerBin, diagnosticArgs, { timeout: 15_000, maxBuffer: 1_000_000 });
+          const details = await runFile(this.dockerBin, diagnosticArgs, { timeout: 15_000, maxBuffer: 1_000_000, signal });
           diagnostic = `${details.stdout}\n${details.stderr}`;
         } catch (diagnosticError) {
+          if (signal?.aborted) {
+            try { await runFile(this.dockerBin, ['rm', '-f', `${name}-diag`], { timeout: 10_000 }); } catch { /* container already gone */ }
+            throw signal.reason ?? new Error('PROJECT_STOPPED');
+          }
           const details = diagnosticError as Error & { stdout?: string; stderr?: string };
           diagnostic = `${details.stdout ?? ''}\n${details.stderr ?? ''}`;
         }

@@ -14,7 +14,8 @@ const scope = '# 范围确认书\n\n## 核心目标\n做报名页。\n## 输入�
 const questions = JSON.stringify([{ id: 'Q1', question: '报名是否需要审批？', reason: '影响状态机与权限设计。', options: [{ key: 'A', label: '不需要' }, { key: 'B', label: '需要' }], default_option: 'A' }]);
 const spec = '# 架构契约\n\n```ts\nconst Submit = z.object({ name: z.string() });\n```\n\n```mermaid\nflowchart LR\nA-->B\n```\n\nGiven A When B Then C\nGiven D When E Then F\nGiven G When H Then I\nGiven J When K Then L\nGiven M When N Then O';
 
-async function setup(fetchImpl: typeof fetch, roleModels?: Readonly<Record<string, string>>) {
+async function setup(fetchImpl: typeof fetch, roleModels?: Readonly<Record<string, string>>,
+  modelOptions: { baseUrl?: string; model?: string } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-mvp-'));
   await mkdir(path.join(root, 'crews'), { recursive: true });
   await cp(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'), path.join(root, 'crews/mvp-brief-spec-crew'), { recursive: true });
@@ -24,11 +25,14 @@ async function setup(fetchImpl: typeof fetch, roleModels?: Readonly<Record<strin
     packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir), entryNodeId: pack.workflow.entry,
     budgetLimitUsd: 2.5, stepLimitUsd: .45 });
   db.emitEvent(project.id, 'project_message', { text: project.demand_raw });
-  const runner = new WorkflowRunner(db, root, pack, new ModelToolExecutor(db, { baseUrl: 'https://model.test', apiKey: 'test-only', model: 'test-model', roleModels, fetchImpl }));
+  const runner = new WorkflowRunner(db, root, pack, new ModelToolExecutor(db, {
+    baseUrl: modelOptions.baseUrl ?? 'https://model.test', apiKey: 'test-only', model: modelOptions.model ?? 'test-model', roleModels, fetchImpl,
+  }));
   return { root, db, pack, project, runner };
 }
 
-function fakeModel(cost = .001, override?: (name: string, system: string) => unknown): { fetchImpl: typeof fetch; calls: () => number } {
+function fakeModel(cost: number | null = .001, override?: (name: string, system: string) => unknown,
+  responseModel = 'test-model'): { fetchImpl: typeof fetch; calls: () => number } {
   let count = 0;
   const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
     count++;
@@ -40,8 +44,9 @@ function fakeModel(cost = .001, override?: (name: string, system: string) => unk
       : { artifact_id: request.tools[0]!.input_schema.properties?.artifact_id?.enum?.[0],
         content: request.tools[0]!.input_schema.properties?.artifact_id?.enum?.[0] === 'scope_brief' ? scope
           : request.tools[0]!.input_schema.properties?.artifact_id?.enum?.[0] === 'clarify_questions' ? questions : spec });
-    return new Response(JSON.stringify({ model: 'test-model', stop_reason: 'tool_use',
-      content: [{ type: 'tool_use', id: `tool-${count}`, name, input }], usage: { input_tokens: 10, output_tokens: 20, cost } }), { status: 200 });
+    return new Response(JSON.stringify({ model: responseModel, stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', id: `tool-${count}`, name, input }],
+      usage: { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 30, ...(cost === null ? {} : { cost }) } }), { status: 200 });
   }) as typeof fetch;
   return { fetchImpl, calls: () => count };
 }
@@ -154,4 +159,80 @@ test('one invalid artifact tool call is corrected in the same billed role execut
   assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_rejected'").get(project.id)!.n, 1);
   assert.equal(db.getProject(project.id)!.spent_usd, .04);
   db.close();
+});
+
+test('OpenCode Go fallback records cost and checkpoint model, input, output and cache tokens', async () => {
+  const fake = fakeModel(null, undefined, 'gpt-6-luna');
+  const { db, project, runner } = await setup(fake.fetchImpl, undefined,
+    { baseUrl: 'https://opencode.ai/inference/go/anthropic', model: 'gpt-6-luna' });
+  try {
+    assert.equal((await runner.resume(project.id)).status, 'waiting_gate');
+    const each = (10 * .1 + 20 * .5 + 30 * .01) / 1_000_000;
+    assert.ok(Math.abs(db.getProject(project.id)!.spent_usd - each * 3) < 1e-12);
+    const checkpoint = db.raw.prepare(`SELECT model_used,input_tokens,cache_read_tokens,output_tokens,cost_usd
+      FROM step_checkpoints WHERE project_id=? AND node_id='clarify_scope'`).get(project.id) as {
+      model_used: string; input_tokens: number; cache_read_tokens: number; output_tokens: number; cost_usd: number;
+    };
+    assert.deepEqual({ ...checkpoint }, { model_used: 'gpt-6-luna', input_tokens: 30,
+      cache_read_tokens: 90, output_tokens: 60, cost_usd: each * 3 });
+    assert.equal(fake.calls(), 3);
+  } finally { db.close(); }
+});
+
+test('unpriced unknown model fails closed and emits an audit event', async () => {
+  const fake = fakeModel(null, undefined, 'unlisted-model');
+  const { root, db, project, runner } = await setup(fake.fetchImpl, undefined,
+    { baseUrl: 'https://opencode.ai/inference/go/anthropic', model: 'unlisted-model' });
+  try {
+    await assert.rejects(runner.resume(project.id), /MODEL_COST_UNKNOWN/);
+    assert.equal(db.getProject(project.id)?.status, 'failed');
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='model_cost_unpriced'").get(project.id)!.n, 1);
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?').get(project.id)!.n, 0);
+    await assert.rejects(access(path.join(root, 'workspace', project.id, 'artifacts/brief/scope-brief.md')));
+  } finally { db.close(); }
+});
+
+test('/stop aborts an in-flight model request and cannot be overwritten by failure', async () => {
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const fetchImpl = ((_url: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+    entered();
+    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+  })) as typeof fetch;
+  const { root, db, project, runner } = await setup(fetchImpl);
+  try {
+    const running = runner.resume(project.id);
+    await started;
+    assert.match(handleSlash(db, runner.lanes,
+      { text: '/stop', chatId: 'chat-mvp', rootId: 'root-mvp', actorId: 'owner', runner }).text!, /已停止/);
+    await assert.rejects(running, /MODEL_ABORTED/);
+    assert.equal(db.getProject(project.id)?.status, 'stopped');
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?').get(project.id)!.n, 0);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='step_cancelled'").get(project.id)!.n, 1);
+    await assert.rejects(access(path.join(root, 'workspace', project.id, 'artifacts/brief/scope-brief.md')));
+  } finally { db.close(); }
+});
+
+test('/stop keeps fees from a completed model call when the next call is cancelled', async () => {
+  const first = fakeModel(.001);
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  let calls = 0;
+  const fetchImpl = ((url: string | URL | Request, init?: RequestInit) => {
+    if (++calls === 1) return first.fetchImpl(url, init);
+    return new Promise<Response>((_resolve, reject) => {
+      entered();
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+    });
+  }) as typeof fetch;
+  const { db, project, runner } = await setup(fetchImpl);
+  try {
+    const running = runner.resume(project.id);
+    await started;
+    handleSlash(db, runner.lanes, { text: '/stop', chatId: 'chat-mvp', rootId: 'root-mvp', actorId: 'owner', runner });
+    await assert.rejects(running, /MODEL_ABORTED/);
+    assert.equal(db.getProject(project.id)?.status, 'stopped');
+    assert.equal(db.getProject(project.id)?.spent_usd, .001);
+    assert.deepEqual(db.modelUsage(project.id), { inputTokens: 10, outputTokens: 20, replies: 1 });
+  } finally { db.close(); }
 });
