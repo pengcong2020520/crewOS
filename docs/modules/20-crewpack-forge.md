@@ -14,6 +14,8 @@ Harness：非管理员、业务群、缺 `union_id`、重放/跨会话消息均�
 
 PR10 候选 harness：`test/admin-crewforge.test.ts` 覆盖白名单与业务群隔离、`F-0001` 短码、幂等立项、跨会话拒绝、五题门禁、旧评测哈希失效、卡片 ID/token 一次性发布授权。合成签名夹具验证 PR09 签名、内容哈希和正式包输出，并拒绝篡改报告、越界路径与本体变更；当前全量 `npm test` 149/149。合成签名只验证本地发布机制，不能证明真实模型评测或飞书卡片已可用。
 
+本轮离线步骤和断点恢复见[验收记录](../archive/acceptance/2026-11-30-admin-forge-offline.md)。
+
 ## Spec
 
 - **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L5，里程碑 M4，目标源码 `cli/ & studio/crew-forge.ts`。
