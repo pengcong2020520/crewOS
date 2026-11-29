@@ -53,7 +53,7 @@ app.onRequest(methods.agent.session.prompt, async ({ params, client }) => {
   if (scenario === 'symlink') {
     await symlink(path.join(process.cwd(), 'skills/scope-clarify-and-dispatch.md'), 'outputs/brief/scope-brief.md');
   } else {
-    const leaked = ['FEISHU_APP_SECRET', 'MODEL_API_KEY', 'CREWOS_DB_PATH']
+    const leaked = ['FEISHU_APP_SECRET', 'MODEL_API_KEY', 'CREWOS_DB_PATH', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY']
       .filter((name) => Object.hasOwn(process.env, name));
     await writeFile('outputs/brief/scope-brief.md', `范围说明。环境越权变量数量：${leaked.length}`);
   }

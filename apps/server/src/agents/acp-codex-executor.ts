@@ -20,7 +20,7 @@ type ExecuteInput = Parameters<RoleExecutor['execute']>[0];
 
 function childEnvironment(stageDir: string, credential?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const name of ['PATH', 'LANG', 'LC_ALL', 'SSL_CERT_FILE', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY']) {
+  for (const name of ['PATH', 'LANG', 'LC_ALL', 'SSL_CERT_FILE']) {
     if (process.env[name]) env[name] = process.env[name];
   }
   env.HOME = path.join(stageDir, 'home');

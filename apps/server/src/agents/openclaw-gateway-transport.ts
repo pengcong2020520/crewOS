@@ -31,7 +31,12 @@ export class OpenClawGatewayTransport implements GatewayRpc {
 
   constructor(readonly options: { url: string; bootstrapToken: string; identityFile: string;
     deviceTokenFile: string }) {
-    if (!/^wss?:\/\//.test(options.url) || !options.bootstrapToken || !path.isAbsolute(options.identityFile)
+    let endpoint: URL;
+    try { endpoint = new URL(options.url); } catch { throw new Error('GATEWAY_CONFIG_INVALID'); }
+    const localPlaintext = endpoint.protocol === 'ws:'
+      && ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname);
+    if (!(endpoint.protocol === 'wss:' || localPlaintext) || endpoint.username || endpoint.password
+      || endpoint.hash || !options.bootstrapToken || !path.isAbsolute(options.identityFile)
       || !path.isAbsolute(options.deviceTokenFile)) throw new Error('GATEWAY_CONFIG_INVALID');
   }
 

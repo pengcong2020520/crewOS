@@ -5,7 +5,7 @@ import { access, cp, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { OpenClawGatewayExecutor } from '../apps/server/src/agents/openclaw-gateway-executor.js';
-import type { GatewayEvent, GatewayRpc } from '../apps/server/src/agents/openclaw-gateway-transport.js';
+import { OpenClawGatewayTransport, type GatewayEvent, type GatewayRpc } from '../apps/server/src/agents/openclaw-gateway-transport.js';
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
@@ -86,6 +86,14 @@ async function setup(scenario = 'success') {
   const execute = () => executor.execute({ project, node, workspace, pack, idempotencyKey: `${project.id}:${node.id}`, signal: controller.signal });
   return { root, db, pack, project, node, workspace, gateway, executor, controller, execute };
 }
+
+test('Gateway rejects remote plaintext and URL-embedded credentials before connecting', () => {
+  const config = { bootstrapToken: 'fixture', identityFile: '/tmp/identity.json', deviceTokenFile: '/tmp/device-token.json' };
+  assert.throws(() => new OpenClawGatewayTransport({ ...config, url: 'ws://gateway.example.net:18789' }), /GATEWAY_CONFIG_INVALID/);
+  assert.throws(() => new OpenClawGatewayTransport({ ...config, url: 'wss://user:pass@gateway.example.net' }), /GATEWAY_CONFIG_INVALID/);
+  assert.doesNotThrow(() => new OpenClawGatewayTransport({ ...config, url: 'ws://127.0.0.1:18789' }));
+  assert.doesNotThrow(() => new OpenClawGatewayTransport({ ...config, url: 'wss://gateway.example.net' }));
+});
 
 test('Gateway runs one remote turn, waits through timeout, bills exact session delta, and gates collected files', async () => {
   const state = await setup('timeout_then_ok');
