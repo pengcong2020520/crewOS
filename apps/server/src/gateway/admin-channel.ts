@@ -3,7 +3,29 @@ import { isDeepStrictEqual } from 'node:util';
 import { createLarkChannel, Domain, type CardActionEvent, type LarkChannel, type NormalizedMessage } from '@larksuiteoapi/node-sdk';
 import type { CrewDb } from '../store/db.js';
 import { authorizeAdminCard, authorizeAdminMessage, type AdminPolicy } from './admin-policy.js';
-import { CrewForge, forgeLabel, type ForgeActor, type ForgeReviewEvidence, type ForgeSession } from '../ops/crew-forge.js';
+import { CrewForge, forgeLabel, type ForgeActor, type ForgeGoalProposal, type ForgeReviewEvidence, type ForgeSession } from '../ops/crew-forge.js';
+
+const proposalTemplate: ForgeGoalProposal = {
+  roles: [
+    { id: 'coordinator', purpose: '收敛目标与分工', duty: 'coordinate', skills: ['scope-clarify'], wikiTopics: ['目标与范围'] },
+    { id: 'builder', purpose: '完成核心产物', duty: 'produce', skills: ['build'], wikiTopics: ['实现约定'] },
+    { id: 'auditor', purpose: '独立检查交付质量', duty: 'audit', skills: ['review'], wikiTopics: ['验收标准'] },
+  ],
+  workflow: { nodes: ['clarify_scope', 'build', 'approval', 'done'], humanGates: ['approval'] },
+  environmentContract: { crewosCompat: '>=0.2.0', requiredModelCapabilities: { default: ['tool_use'] },
+    requiredMcpTools: [], sandboxProfile: 'py-node-calc' },
+};
+
+function parseProposalDraft(raw: string): ForgeGoalProposal {
+  if (Buffer.byteLength(raw) > 16_000) throw new Error('FORGE_PROPOSAL_INVALID');
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { throw new Error('FORGE_PROPOSAL_INVALID'); }
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+    Object.keys(value).sort().join(',') !== 'environmentContract,roles,workflow') {
+    throw new Error('FORGE_PROPOSAL_INVALID');
+  }
+  return value as ForgeGoalProposal;
+}
 
 interface AlertRow { fingerprint: string; severity: string; pack_id: string | null; sample_project_id: string | null;
   failed_node_id: string | null; occurrence_count: number; window_start_at: string; notify_card_id: string | null;
@@ -34,15 +56,15 @@ export function renderForgeStartCard(label: string, packId: string, goal: string
     header: { title: { tag: 'plain_text', content: '🧰 CrewForge · 第 1 步：拆解' }, template: 'blue' },
     body: { elements: [
       { tag: 'markdown', content: `团队：${safe(packId)}\n目标：${safe(goal.slice(0, 500))}` },
-      { tag: 'markdown', content: `会话：${safe(label)}\n接下来应形成角色、Skill、Workflow、Wiki 与来源版本的拆解清单。` },
+      { tag: 'markdown', content: `会话：${safe(label)}\n用 /forge template ${safe(label)} 获取角色、Skill、Workflow、Wiki 与环境契约的可编辑提案。` },
     ] },
   };
 }
 
 export function renderForgeStageCard(session: ForgeSession): object {
   const stage = {
-    deconstruct: ['第 1 步：拆解', '确认来源版本、角色职责、Skill、Workflow、Wiki 和环境能力契约。'],
-    scaffold: ['第 2 步：搭建', '在该会话创建草稿，只在团队包目录内写入资产；完成静态检查后才能试跑。'],
+    deconstruct: ['第 1 步：拆解', `用 /forge template ${forgeLabel(session)} 获取示例，编辑后以 /forge propose ${forgeLabel(session)} <JSON> 提交角色、Skill、Workflow、Wiki 与环境契约。`],
+    scaffold: ['第 2 步：搭建', `用 /forge init ${forgeLabel(session)} 创建或确认草稿；/forge files、/forge show 查看文件与旧哈希；/forge put ${forgeLabel(session)} <路径> <旧SHA|new> 后换行输入完整内容，或用 /forge delete 删除；/forge ready 运行静态门禁。`],
     trial: ['第 3 步：试跑', '运行真实模型的包感知评测，至少五题全绿并绑定当前包哈希。'],
     review: ['第 4 步：定型', '核对资产差异、环境契约、评测和费用证据后再确认发布。'],
     publishing: ['发布中', '正在按会话固定路径核验并签发正式包。'],
@@ -54,7 +76,11 @@ export function renderForgeStageCard(session: ForgeSession): object {
     body: { elements: [
       { tag: 'markdown', content: `${forgeLabel(session)}｜${session.pack_id}` },
       { tag: 'markdown', content: stage[1] },
-      { tag: 'markdown', content: '当前为离线步骤引导；在线搭建与审批按钮尚未启用。' },
+      { tag: 'markdown', content: session.stage === 'deconstruct' || session.stage === 'scaffold'
+        ? '当前使用管理员消息命令；真实模型试跑与审批发布仍需后续接线。'
+        : session.stage === 'trial' ? '管理员入口尚无评测触发命令；需先取得签名的真实模型报告。'
+          : session.stage === 'review' ? '线上审批回调尚未启用；请先核对本地评测与资产证据。'
+            : '详情以本机会话审计为准。' },
     ] },
   };
 }
@@ -243,6 +269,11 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
     if (!identity) return;
     const text = message.content.trim();
     const actor: ForgeActor = { unionId: identity.unionId, chatId: identity.chatId };
+    let activeSession: ForgeSession | undefined;
+    const sendInSession = async (session: ForgeSession, input: { text: string } | { card: object }) =>
+      channel.send(identity.chatId, input,
+        { replyTo: message.chatType === 'group' ? session.origin_root_id ?? identity.messageId : identity.messageId,
+          replyInThread: message.chatType === 'group' });
     try {
       const match = text.match(/^\/forge\s+new\s+([a-z][a-z0-9-]*)\s+([\s\S]+)$/i);
       if (match) {
@@ -256,20 +287,89 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
       }
       const status = text.match(/^\/forge\s+status\s+(F-\d{4,}|[a-f0-9-]{36})$/i);
       if (status) {
-        const session = options.forge.get(status[1]!, actor);
+        const session = activeSession = options.forge.get(status[1]!, actor);
         const card = session.stage === 'review'
           ? renderForgeReviewCard(await options.forge.reviewEvidence(session.id, actor))
           : renderForgeStageCard(session);
-        await channel.send(identity.chatId, { card },
-          { replyTo: message.chatType === 'group' ? session.origin_root_id ?? identity.messageId : identity.messageId,
-            replyInThread: message.chatType === 'group' });
+        await sendInSession(session, { card });
         return;
       }
-      await channel.send(identity.chatId, { text: '管家命令：/forge new <pack-id> <目标>；/forge status <会话ID>。后续搭建、评测与发布需等待独立能力接线。' },
+      const template = text.match(/^\/forge\s+template\s+(F-\d{4,}|[a-f0-9-]{36})$/i);
+      if (template) {
+        const session = activeSession = options.forge.get(template[1]!, actor);
+        if (session.stage !== 'deconstruct') throw new Error('FORGE_STAGE_CONFLICT');
+        await sendInSession(session, { text: `请按目标修改各字段，提交后提案不可覆盖。\n/forge propose ${forgeLabel(session)}\n${JSON.stringify(proposalTemplate, null, 2)}` });
+        return;
+      }
+      const propose = text.match(/^\/forge\s+propose\s+(F-\d{4,}|[a-f0-9-]{36})\s+([\s\S]+)$/i);
+      if (propose) {
+        const session = activeSession = options.forge.get(propose[1]!, actor);
+        const updated = options.forge.recordGoalDeconstruction(session.id, actor, parseProposalDraft(propose[2]!),
+          `${options.appId}:message:${identity.messageId}`);
+        await sendInSession(updated, { card: renderForgeStageCard(updated) });
+        return;
+      }
+      const init = text.match(/^\/forge\s+init\s+(F-\d{4,}|[a-f0-9-]{36})$/i);
+      if (init) {
+        const session = activeSession = options.forge.get(init[1]!, actor);
+        const updated = await options.forge.initScaffold(session.id, actor);
+        await sendInSession(updated, { text: `草稿 ${updated.pack_id} 已创建并写入审计。使用 /forge files ${forgeLabel(updated)} 查看文件与旧哈希。` });
+        return;
+      }
+      const files = text.match(/^\/forge\s+files\s+(F-\d{4,}|[a-f0-9-]{36})(?:\s+(\d{1,3}))?$/i);
+      if (files) {
+        const session = activeSession = options.forge.get(files[1]!, actor);
+        const assets = await options.forge.listScaffoldAssets(session.id, actor);
+        const page = Number(files[2] ?? '1');
+        const pages = Math.max(1, Math.ceil(assets.length / 15));
+        if (page < 1 || page > pages) throw new Error('FORGE_ASSET_PAGE_INVALID');
+        const listed = assets.slice((page - 1) * 15, page * 15);
+        await sendInSession(session, { text: `草稿文件 ${page}/${pages}：\n${listed.map((item) =>
+          `${item.relativePath}  ${item.sha256}  ${item.size} B`).join('\n')}\n用 /forge show ${forgeLabel(session)} <路径> 读取文件内容。` });
+        return;
+      }
+      const show = text.match(/^\/forge\s+show\s+(F-\d{4,}|[a-f0-9-]{36})\s+(\S+)$/i);
+      if (show) {
+        const session = activeSession = options.forge.get(show[1]!, actor);
+        const asset = await options.forge.readScaffoldAsset(session.id, actor, show[2]!);
+        await sendInSession(session, { text: `${asset.relativePath}\nSHA-256: ${asset.sha256}\n\n${asset.content}` });
+        return;
+      }
+      const put = message.content.match(/^\/forge\s+put\s+(F-\d{4,}|[a-f0-9-]{36})\s+(\S+)\s+(new|[a-f0-9]{64})\r?\n([\s\S]*)$/i);
+      if (put) {
+        const session = activeSession = options.forge.get(put[1]!, actor);
+        const content = put[4]!;
+        const receipt = await options.forge.applyAssetChange(session.id, actor,
+          { relativePath: put[2]!, beforeSha256: put[3]!.toLowerCase() === 'new' ? null : put[3]!.toLowerCase(),
+            afterSha256: createHash('sha256').update(content).digest('hex'), content },
+          `${options.appId}:message:${identity.messageId}`);
+        await sendInSession(session, { text: `已审计 ${receipt.relativePath}\n旧哈希：${receipt.beforeSha256 ?? 'new'}\n新哈希：${receipt.afterSha256}\n包哈希：${receipt.nextPackHash}` });
+        return;
+      }
+      const remove = text.match(/^\/forge\s+delete\s+(F-\d{4,}|[a-f0-9-]{36})\s+(\S+)\s+([a-f0-9]{64})$/i);
+      if (remove) {
+        const session = activeSession = options.forge.get(remove[1]!, actor);
+        const receipt = await options.forge.applyAssetChange(session.id, actor,
+          { relativePath: remove[2]!, beforeSha256: remove[3]!.toLowerCase(), afterSha256: null, content: null },
+          `${options.appId}:message:${identity.messageId}`);
+        await sendInSession(session, { text: `已审计删除 ${receipt.relativePath}\n旧哈希：${receipt.beforeSha256}\n包哈希：${receipt.nextPackHash}` });
+        return;
+      }
+      const ready = text.match(/^\/forge\s+ready\s+(F-\d{4,}|[a-f0-9-]{36})$/i);
+      if (ready) {
+        const session = activeSession = options.forge.get(ready[1]!, actor);
+        const updated = await options.forge.recordScaffold(session.id, actor);
+        await sendInSession(updated, { card: renderForgeStageCard(updated) });
+        return;
+      }
+      await channel.send(identity.chatId, { text: '管家命令：\n/forge new <pack-id> <目标>\n/forge status|template|init|files|ready <会话号>\n/forge propose <会话号> 后换行输入 JSON\n/forge show <会话号> <路径>\n/forge put <会话号> <路径> <旧SHA|new> 后换行输入完整文件\n/forge delete <会话号> <路径> <旧SHA>\n真实模型评测与审批发布尚未接线。' },
         { replyTo: identity.messageId, replyInThread: message.chatType === 'group' });
     } catch (error) {
       const code = error instanceof Error && /^[A-Z][A-Z0-9_]+/.test(error.message) ? error.message.match(/^[A-Z][A-Z0-9_]+/)![0] : 'ADMIN_ACTION_FAILED';
-      await channel.send(identity.chatId, { text: `管家操作未完成：${code}。` },
+      const details = error instanceof Error && error.message.startsWith('FORGE_STATIC_GATE_FAILED: ')
+        ? `\n${error.message.slice('FORGE_STATIC_GATE_FAILED: '.length, 1200)}` : '';
+      if (activeSession) await sendInSession(activeSession, { text: `管家操作未完成：${code}。${details}` });
+      else await channel.send(identity.chatId, { text: `管家操作未完成：${code}。${details}` },
         { replyTo: identity.messageId, replyInThread: message.chatType === 'group' });
     }
   });

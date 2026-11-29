@@ -112,6 +112,169 @@ test('admin status cards return to the original Forge thread and legacy sessions
   } finally { connection.stopAccepting(); await connection.closeTransport(); db.close(); }
 });
 
+test('admin Forge messages guide a fenced scaffold with replay-safe proposal and audited file edits', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-online-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const forge = new CrewForge(db, root, {}, new Set([actor.unionId]));
+  let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
+  const sent: Array<{ replyTo?: string; replyInThread?: boolean; text?: string; card?: object }> = [];
+  const channel = { on: (name: string, handler: (message: NormalizedMessage) => Promise<void>) => {
+    if (name === 'message') onMessage = handler;
+    return () => {};
+  }, connect: async () => {}, disconnect: async () => {},
+  send: async (_chat: string, input: { text?: string; card?: object }, options: { replyTo?: string; replyInThread?: boolean }) => {
+    sent.push({ ...options, ...input }); return { messageId: `bot-${sent.length}` };
+  } } as unknown as LarkChannel;
+  const connection = await connectAdminChannel({ appId: 'admin-app', appSecret: 'secret', domain: 'feishu',
+    db, forge, policy: { unionIds: new Set(['admin-union']), opsChatIds: new Set(['ops-chat']) },
+    notifyChatId: 'ops-chat', channelFactory: (() => channel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+  const deliver = async (messageId: string, content: string, chatId = 'ops-chat', unionId = 'admin-union') => {
+    assert.ok(onMessage);
+    await onMessage({ messageId, chatId, chatType: 'group', senderId: 'admin-open', content,
+      rawContentType: 'text', resources: [], mentions: [], mentionAll: false, mentionedBot: true,
+      createTime: Date.now(), raw: { sender: { sender_id: { union_id: unionId } } },
+    } as NormalizedMessage);
+  };
+  try {
+    const goal = '组建产品交付团队';
+    await deliver('new-root', `/forge new online-team ${goal}`);
+    const session = forge.get('F-0001', actor);
+    await deliver('template-other-root', '/forge template F-0001');
+    assert.match(sent.at(-1)?.text ?? '', /\/forge propose F-0001/);
+    assert.equal(sent.at(-1)?.replyTo, 'new-root');
+    const { source: _source, ...draft } = proposal(goal);
+    await deliver('bad-proposal', `/forge propose F-0001 ${JSON.stringify({ ...draft, source: proposal(goal).source })}`);
+    assert.match(sent.at(-1)?.text ?? '', /FORGE_PROPOSAL_INVALID/);
+    assert.equal(forge.get(session.id, actor).stage, 'deconstruct');
+    await deliver('proposal-message', `/forge propose F-0001\n${JSON.stringify(draft)}`);
+    assert.equal(forge.get(session.id, actor).stage, 'scaffold');
+    assert.equal(sent.at(-1)?.replyTo, 'new-root');
+    await deliver('proposal-message', `/forge propose F-0001\n${JSON.stringify(draft)}`);
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='forge_proposal'").get() as { n: number }).n, 1);
+    await deliver('proposal-message', `/forge propose F-0001\n${JSON.stringify({ ...draft, roles: [
+      { ...draft.roles[0], purpose: '改写目标' }, ...draft.roles.slice(1) ] })}`);
+    assert.match(sent.at(-1)?.text ?? '', /FORGE_REPLAY_CONFLICT/);
+    await deliver('files-before-init', '/forge files F-0001');
+    assert.match(sent.at(-1)?.text ?? '', /FORGE_DRAFT_NOT_INITIALIZED/);
+    await deliver('init-message', '/forge init F-0001');
+    const packDir = path.join(root, 'crews/online-team');
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM ontology_tuning_commits WHERE pack_id='online-team'").get() as { n: number }).n, 1);
+    assert.equal(sent.at(-1)?.replyTo, 'new-root');
+    await deliver('init-message', '/forge init F-0001');
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM ontology_tuning_commits WHERE pack_id='online-team'").get() as { n: number }).n, 1);
+    await deliver('files-message', '/forge files F-0001');
+    assert.match(sent.at(-1)?.text ?? '', /crew\.yaml  [0-9a-f]{64}/);
+    await deliver('show-message', '/forge show F-0001 roles/coordinator/IDENTITY.md');
+    const before = hashText(await readFile(path.join(packDir, 'roles/coordinator/IDENTITY.md'), 'utf8'));
+    assert.match(sent.at(-1)?.text ?? '', new RegExp(before));
+    const content = '# 团队协调员\n\n负责产品交付范围。\n';
+    await deliver('put-message', `/forge put F-0001 roles/coordinator/IDENTITY.md ${before}\n${content}`);
+    assert.equal(await readFile(path.join(packDir, 'roles/coordinator/IDENTITY.md'), 'utf8'), content);
+    assert.equal(sent.at(-1)?.replyTo, 'new-root');
+    await deliver('put-message', `/forge put F-0001 roles/coordinator/IDENTITY.md ${before}\n${content}`);
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM ontology_tuning_commits WHERE pack_id='online-team'").get() as { n: number }).n, 2);
+    await deliver('stale-put', `/forge put F-0001 roles/coordinator/IDENTITY.md ${'a'.repeat(64)}\nchanged`);
+    assert.match(sent.at(-1)?.text ?? '', /FORGE_PREIMAGE_CHANGED/);
+    await deliver('outside-put', '/forge put F-0001 ../outside.md new\nbad');
+    assert.match(sent.at(-1)?.text ?? '', /ONTOLOGY_FENCE_DENIED/);
+    const oldIndex = hashText(await readFile(path.join(packDir, 'roles/coordinator/wiki/index.md'), 'utf8'));
+    await deliver('delete-message', `/forge delete F-0001 roles/coordinator/wiki/index.md ${oldIndex}`);
+    await assert.rejects(readFile(path.join(packDir, 'roles/coordinator/wiki/index.md'), 'utf8'), { code: 'ENOENT' });
+    await deliver('ready-message', '/forge ready F-0001');
+    assert.match(sent.at(-1)?.text ?? '', /FORGE_PROPOSAL_PACK_MISMATCH/);
+    assert.equal(forge.get(session.id, actor).stage, 'scaffold');
+    const count = sent.length;
+    await deliver('wrong-chat', '/forge ready F-0001', 'business-chat');
+    await deliver('wrong-actor', '/forge ready F-0001', 'ops-chat', 'other-union');
+    assert.equal(sent.length, count);
+    const current = await readFile(path.join(packDir, 'roles/coordinator/IDENTITY.md'), 'utf8');
+    await writeFile(path.join(packDir, 'roles/coordinator/IDENTITY.md'), `${current}unlogged`);
+    await deliver('files-after-tamper', '/forge files F-0001');
+    assert.match(sent.at(-1)?.text ?? '', /FORGE_AUDIT_CHAIN_MISMATCH/);
+    await writeFile(path.join(packDir, 'roles/coordinator/IDENTITY.md'), current);
+    const originalTransaction = db.transaction.bind(db);
+    let advanced = false;
+    db.transaction = <T>(fn: () => T): T => {
+      if (!advanced) {
+        advanced = true;
+        db.raw.prepare("UPDATE crewforge_sessions SET stage='trial' WHERE id=?").run(session.id);
+      }
+      return originalTransaction(fn);
+    };
+    await assert.rejects(forge.applyAssetChange(session.id, actor,
+      { relativePath: 'roles/coordinator/IDENTITY.md', beforeSha256: hashText(current),
+        afterSha256: hashText(`${current}late`), content: `${current}late` }, 'late-after-stage'), /FORGE_STAGE_CONFLICT/);
+    assert.equal(await readFile(path.join(packDir, 'roles/coordinator/IDENTITY.md'), 'utf8'), current);
+    assert.equal((db.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get() as { n: number }).n, 0);
+  } finally { connection.stopAccepting(); await connection.closeTransport(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('admin ready command advances an audited and doctor-clean draft to trial without evaluating or publishing', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-online-ready-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const forge = new CrewForge(db, root, {}, new Set([actor.unionId]));
+  const source = await loadCrewPack(path.resolve('crews/mvp-fullstack-crew'));
+  const goal = '组建五角色产品交付团队';
+  const draft: ForgeProposal = {
+    source: { kind: 'goal', locator: '管理员原始目标', revision: '1', contentSha256: hashText(goal) },
+    roles: source.manifest.roles.map((role) => ({ id: role.id, purpose: `${role.id} 的交付职责`,
+      skills: role.skills ?? [], wikiTopics: ['角色工作约定'],
+      duty: role.id === 'coordinator' ? 'coordinate' : role.id === 'qa-security-auditor' ? 'audit' : 'produce' })),
+    workflow: { nodes: source.workflow.nodes.map((node) => node.id),
+      humanGates: source.workflow.nodes.filter((node) => node.type === 'human_gate').map((node) => node.id) },
+    environmentContract: source.manifest.environmentContract,
+  };
+  try {
+    const session = forge.start(actor, 'online-ready-team', goal, 'ready-new', 'ready-root');
+    forge.recordDeconstruction(session.id, actor, draft);
+    await forge.initScaffold(session.id, actor);
+    const packDir = path.join(root, 'crews/online-ready-team');
+    const oldSkill = 'roles/coordinator/skills/scope-clarify/SKILL.md';
+    const oldSkillBody = await readFile(path.join(packDir, oldSkill), 'utf8');
+    await forge.applyAssetChange(session.id, actor,
+      { relativePath: oldSkill, beforeSha256: hashText(oldSkillBody), afterSha256: null, content: null }, 'ready-remove-starter');
+    for (const file of await collectPackFiles(source.dir)) {
+      if (!/\.(?:md|ya?ml)$/.test(file.path)) continue;
+      let content = Buffer.from(file.bytes).toString('utf8');
+      if (file.path === 'crew.yaml') {
+        const manifest = YAML.parse(content) as Record<string, unknown>;
+        manifest.id = 'online-ready-team';
+        content = YAML.stringify(manifest);
+      }
+      let before: string | null;
+      try { before = await readFile(path.join(packDir, file.path), 'utf8'); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; before = null; }
+      if (before === content) continue;
+      await forge.applyAssetChange(session.id, actor,
+        { relativePath: file.path, beforeSha256: before === null ? null : hashText(before),
+          afterSha256: hashText(content), content }, `ready-file:${file.path}`);
+    }
+    let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
+    const sent: Array<{ replyTo?: string; card?: object; text?: string }> = [];
+    const channel = { on: (name: string, handler: (message: NormalizedMessage) => Promise<void>) => {
+      if (name === 'message') onMessage = handler;
+      return () => {};
+    }, connect: async () => {}, disconnect: async () => {},
+    send: async (_chat: string, input: { text?: string; card?: object }, options: { replyTo?: string }) => {
+      sent.push({ ...options, ...input }); return { messageId: `bot-${sent.length}` };
+    } } as unknown as LarkChannel;
+    const connection = await connectAdminChannel({ appId: 'admin-app', appSecret: 'secret', domain: 'feishu',
+      db, forge, policy: { unionIds: new Set(['admin-union']), opsChatIds: new Set(['ops-chat']) },
+      notifyChatId: 'ops-chat', channelFactory: (() => channel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+    try {
+      assert.ok(onMessage);
+      await onMessage({ messageId: 'ready-message', chatId: 'ops-chat', chatType: 'group', senderId: 'admin-open',
+        content: '/forge ready F-0001', rawContentType: 'text', resources: [], mentions: [], mentionAll: false,
+        mentionedBot: true, createTime: Date.now(), raw: { sender: { sender_id: { union_id: 'admin-union' } } },
+      } as NormalizedMessage);
+      assert.equal(forge.get(session.id, actor).stage, 'trial');
+      assert.equal(sent.at(-1)?.replyTo, 'ready-root');
+      assert.match(JSON.stringify(sent.at(-1)?.card), /第 3 步：试跑/);
+      assert.equal((db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='forge_release'").get() as { n: number }).n, 0);
+    } finally { connection.stopAccepting(); await connection.closeTransport(); }
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test('CrewForge persists four-stage evidence and rejects forged or stale release approval', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-'));
   await cp(path.resolve('crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
@@ -185,7 +348,7 @@ test('offline guided CrewForge builds a new fenced pack, records each diff, and 
     forge.recordDeconstruction(session.id, actor, guidedProposal);
     await assert.rejects(forge.recordScaffold(session.id, actor), { code: 'ENOENT' });
     await forge.initScaffold(session.id, actor);
-    await assert.rejects(forge.initScaffold(session.id, actor), /CREWPACK_ALREADY_EXISTS/);
+    assert.equal((await forge.initScaffold(session.id, actor)).id, session.id);
     const packDir = path.join(root, 'crews/guided-team');
     assert.deepEqual(await readdir(path.join(root, 'crews')), ['guided-team']);
     const write = async (relativePath: string, content: string | null, key: string) => {
@@ -301,7 +464,7 @@ test('CrewForge resumes a persisted init intent after audit failure and partial 
     assert.match(await readFile(path.join(packDir, 'roles/coordinator/wiki/index.md'), 'utf8'), /索引/);
     assert.equal((reopened.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get() as { n: number }).n, 0);
     assert.equal((reopened.raw.prepare('SELECT count(*) AS n FROM ontology_tuning_commits').get() as { n: number }).n, 1);
-    await assert.rejects(resumed.initScaffold(session.id, actor), /CREWPACK_ALREADY_EXISTS/);
+    assert.equal((await resumed.initScaffold(session.id, actor)).id, session.id);
   } finally { reopened.close(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -325,7 +488,9 @@ test('CrewForge recovers a process exit after asset rename and rejects gaps in t
   const forgeModule = pathToFileURL(path.resolve('dist/apps/server/src/ops/crew-forge.js')).href;
   await writeFile(script, `import { CrewDb } from ${JSON.stringify(dbModule)};\nimport { CrewForge } from ${JSON.stringify(forgeModule)};\n` +
     `const db = new CrewDb(process.argv[2]);\nconst forge = new CrewForge(db, process.argv[3], {}, new Set(['admin-union']));\n` +
-    `db.transaction = () => process.exit(77);\nawait forge.applyAssetChange(process.argv[4], { unionId: 'admin-union', chatId: 'ops-chat' }, JSON.parse(process.argv[5]), 'crash-asset');\n`);
+    `const originalTransaction = db.transaction.bind(db);\n` +
+    `db.transaction = (fn) => { if (db.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get().n) process.exit(77); return originalTransaction(fn); };\n` +
+    `await forge.applyAssetChange(process.argv[4], { unionId: 'admin-union', chatId: 'ops-chat' }, JSON.parse(process.argv[5]), 'crash-asset');\n`);
   const child = spawnSync(process.execPath, [script, dbPath, root, session.id, JSON.stringify(change)], { encoding: 'utf8' });
   assert.equal(child.status, 77, child.stderr);
   const reopened = new CrewDb(dbPath);
