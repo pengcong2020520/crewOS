@@ -32,8 +32,8 @@ test('group roots are independent projects; retries, replies and commands stay o
     assert.equal(db.raw.prepare('SELECT count(*) AS n FROM projects').get()!.n, 2);
 
     const reply = { ...msg, messageId: 'r-1', rootId: 'm-1', text: '补充约束' };
-    ingestBusinessMessage(db, lanes, config, reply);
-    ingestBusinessMessage(db, lanes, config, reply);
+    ingestBusinessMessage(db, lanes, config, { ...reply, mentionedBusinessBot: false });
+    ingestBusinessMessage(db, lanes, config, { ...reply, mentionedBusinessBot: false });
     assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='thread_message'").get()!.n, 1);
     assert.deepEqual(ingestBusinessMessage(db, lanes, config, { ...reply, rootId: 'unknown' }), { kind: 'ignored', reason: 'UNKNOWN_THREAD' });
 

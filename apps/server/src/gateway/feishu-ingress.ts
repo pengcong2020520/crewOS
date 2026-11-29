@@ -32,12 +32,13 @@ export interface IngressConfig {
 export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressConfig, message: InboundGroupMessage): IngressResult {
   if (message.chatType !== 'group') return { kind: 'ignored', reason: 'GROUP_ONLY' };
   if (!config.allowedGroupChats.has(message.chatId)) return { kind: 'ignored', reason: 'GROUP_NOT_ALLOWED' };
-  if (!message.mentionedBusinessBot) return { kind: 'ignored', reason: 'BOT_NOT_MENTIONED' };
   if (!message.chatId || !message.messageId || !message.senderUnionId) return { kind: 'ignored', reason: 'MISSING_IDENTITY' };
 
   const text = message.text.trim();
   const threadRoot = message.rootId || message.messageId;
-  const slash = handleSlash(db, lanes, { text, chatId: message.chatId, rootId: threadRoot, actorId: message.senderUnionId });
+  const slash = message.mentionedBusinessBot
+    ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: threadRoot, actorId: message.senderUnionId })
+    : { handled: false as const };
   if (slash.handled) return { kind: 'slash', text: slash.text ?? '' };
   if (!text) return { kind: 'ignored', reason: 'EMPTY_DEMAND' };
 
@@ -47,6 +48,8 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
     db.emitEvent(project.id, 'thread_message', { messageId: message.messageId, actorUnionId: message.senderUnionId, text }, `message:${message.messageId}`);
     return { kind: 'project', project, isRoot: false };
   }
+
+  if (!message.mentionedBusinessBot) return { kind: 'ignored', reason: 'BOT_NOT_MENTIONED' };
 
   const pack = config.pack.manifest;
   const project = db.createProject({

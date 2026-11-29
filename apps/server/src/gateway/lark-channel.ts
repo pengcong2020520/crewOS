@@ -40,7 +40,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     domain: options.domain === 'feishu' ? Domain.Feishu : Domain.Lark,
     includeRawEvent: true,
     policy: {
-      requireMention: true,
+      requireMention: false, // Root demands still require @Bot in our durable ingress.
       dmMode: 'disabled',
       groupAllowlist: [...options.ingress.allowedGroupChats],
       respondToMentionAll: false,

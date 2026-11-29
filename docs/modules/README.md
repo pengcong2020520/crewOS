@@ -13,7 +13,7 @@
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，压力及取消未测。 |
 | [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：本地 SQLite 书签与关口已测；pi-durable、多实例和外部 outbox 未做。 |
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：本地费用与耗时入库、熔断已测；真实用量未接。 |
-| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：官方 SDK 长连接适配器、白名单群、union_id、话题键与斜杠已编译及模拟测试；真实飞书/Lark、管理员 Bot 和卡片回调未验收。 |
+| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：官方 SDK 长连接及根消息入站、Bot 话题回执已通过真实飞书测试；话题补充、管理员 Bot 和卡片回调仍待验收。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 未开始。 |
 | [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 未开始。 |
 | [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 未开始。 |
