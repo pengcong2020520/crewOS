@@ -5,6 +5,7 @@ import os from 'node:os';
 import { test } from 'node:test';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { startConsoleServer } from '../apps/server/src/web/console-server.js';
+import { Lanes } from '../apps/server/src/engine/lanes.js';
 
 test('console isolates allowlisted chats and serves a read-only real database snapshot', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'crewos-console-'));
@@ -79,5 +80,34 @@ test('SSE replays from seq and pushes new project events without an idle databas
     assert.match(text, /"kind":"step_completed"/);
     assert.doesNotMatch(text, /"kind":"project_created"/);
     replayController.abort();
+  } finally { controller.abort(); await consoleServer.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('lane occupancy is live and independent of persisted project event seq', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'crewos-console-lanes-'));
+  const db = new CrewDb(path.join(root, 'state.sqlite'));
+  const lanes = new Lanes();
+  const consoleServer = await startConsoleServer({ db, lanes, repoRoot: root, allowedChatIds: new Set(), port: 0 });
+  const controller = new AbortController();
+  try {
+    const stream = await fetch(`${consoleServer.address}/api/stream?sinceSeq=0`, { signal: controller.signal });
+    const reader = stream.body!.getReader();
+    const initial = new TextDecoder().decode((await reader.read()).value);
+    assert.match(initial, /event: lane_snapshot/);
+    assert.match(initial, /"active":0/);
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const running = lanes.runInLane('standard', () => hold);
+    const update = new TextDecoder().decode((await reader.read()).value);
+    assert.match(update, /event: lane_snapshot/);
+    assert.match(update, /"standard":\{"active":1/);
+    const snapshot = await (await fetch(`${consoleServer.address}/api/snapshot`)).json() as
+      { seq: number; lanes: { standard: { active: number; capacity: number } } };
+    assert.equal(snapshot.seq, 0);
+    assert.deepEqual(snapshot.lanes.standard, { active: 1, waiting: 0, capacity: 10 });
+    release();
+    await running;
+    const final = new TextDecoder().decode((await reader.read()).value);
+    assert.match(final, /"standard":\{"active":0/);
   } finally { controller.abort(); await consoleServer.close(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
