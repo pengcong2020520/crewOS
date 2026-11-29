@@ -1,0 +1,47 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+export interface MermaidRenderer { render(code: string): Promise<Buffer> }
+const run = promisify(execFile);
+const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const rendererEnvironment = () => Object.fromEntries([
+  'PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'DISPLAY', 'XDG_RUNTIME_DIR',
+  'PUPPETEER_EXECUTABLE_PATH', 'PUPPETEER_CACHE_DIR', 'FONTCONFIG_PATH',
+].flatMap((key) => process.env[key] ? [[key, process.env[key]!]] : []));
+
+export class MmdcRenderer implements MermaidRenderer {
+  private checked?: Promise<void>;
+  constructor(readonly executablePath: string) {
+    if (!path.isAbsolute(executablePath)) throw new Error('MERMAID_RENDERER_PATH_NOT_ABSOLUTE');
+  }
+  private async checkVersion(): Promise<void> {
+    this.checked ??= (async () => {
+      const { stdout } = await run(this.executablePath, ['--version'], { timeout: 10_000, maxBuffer: 32_000, env: rendererEnvironment() });
+      if (stdout.trim() !== '12.2.0') throw new Error('MERMAID_RENDERER_VERSION_MISMATCH');
+    })();
+    await this.checked;
+  }
+  async render(code: string): Promise<Buffer> {
+    if (!code.trim() || code.length > 30_000 || /%%\{|(?:https?|file|data|javascript):|<\/?[a-z!]|^\s*click\b/mi.test(code)) {
+      throw new Error('MERMAID_RENDERER_INPUT_REJECTED');
+    }
+    await this.checkVersion();
+    const dir = await mkdtemp(path.join(tmpdir(), 'crewos-mermaid-'));
+    const input = path.join(dir, 'diagram.mmd');
+    const output = path.join(dir, 'diagram.png');
+    try {
+      await writeFile(input, code, { mode: 0o600 });
+      await run(this.executablePath, ['-i', input, '-o', output, '-b', 'white', '-s', '2'], { timeout: 30_000, maxBuffer: 100_000, env: rendererEnvironment() });
+      const bytes = await readFile(output);
+      if (bytes.length <= pngSignature.length || bytes.length > 20_000_000 || !bytes.subarray(0, pngSignature.length).equals(pngSignature)) {
+        throw new Error('MERMAID_RENDERER_PNG_INVALID');
+      }
+      return bytes;
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+}

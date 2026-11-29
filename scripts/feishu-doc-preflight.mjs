@@ -17,7 +17,7 @@ const chatId = process.env.FEISHU_TEST_CHAT_ID;
 if (!appId || !appSecret || !chatId) throw new Error('FEISHU_APP_ID, FEISHU_APP_SECRET and FEISHU_TEST_CHAT_ID are required');
 const domain = process.env.FEISHU_DOMAIN === 'lark' ? 'lark' : 'feishu';
 const sha = (value) => createHash('sha256').update(value).digest('hex');
-const first = '# 第一节\n\n首节保持不变。\n\n# 第二节\n\n版本一。\n\n# 第三节\n\n末节保持不变。';
+const first = '# 第一节\n\n首节保持不变。\n\n# 第二节\n\n版本一。\n\n```mermaid\ngraph TD\nA[需求]-->B[交付]\n```\n\n# 第三节\n\n末节保持不变。';
 const second = first.replace('版本一。', '版本二：局部修订。');
 const third = first.replace('版本一。', '版本三：断点恢复。');
 const fourth = first.replace('版本一。', '版本四：删除断点恢复。');
@@ -37,6 +37,7 @@ try {
     const created = await sync(project, first);
     const before = map();
     assert.equal(before.sections.length, 3);
+    if (process.env.CREWOS_MERMAID_CLI_PATH) assert.equal(before.sections[1]?.diagrams?.length, 1);
     await sync(project, second);
     const revised = map();
     assert.deepEqual(revised.sections[0], before.sections[0]);
@@ -91,6 +92,7 @@ try {
     assert.deepEqual(deleteRecovered.sections[2], recovered.sections[2]);
     console.log(JSON.stringify({ status: 'prepare_passed', documentUrl: created.url, databasePath: file,
       projectId: project.id, revision: row().last_doc_rev_id, unchangedSections: ['第一节', '第三节'],
+      mermaidImage: process.env.CREWOS_MERMAID_CLI_PATH ? 'image_api_completed_check_visual_in_ui' : 'code_only_fallback',
       nextStep: 'Edit this new test document manually, then run verify-conflict with databasePath.' }, null, 2));
   } else {
     const project = db.raw.prepare('SELECT * FROM projects LIMIT 1').get();
