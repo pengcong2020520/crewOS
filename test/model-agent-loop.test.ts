@@ -55,7 +55,8 @@ test('multi-tool turn reads a draft, repairs a failing test by edit, and complet
     [use('h', 'submit_questions', { questions: [] })],
     [],
   ];
-  const requests: Array<{ messages: Array<{ role: string; content: unknown }>; tool_choice: unknown }> = [];
+  const requests: Array<{ messages: Array<{ role: string; content: unknown }>; tool_choice: unknown;
+    tools: Array<{ name: string; input_schema: { properties: { scope?: { enum: string[] } } } }> }> = [];
   let index = 0;
   const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
     requests.push(JSON.parse(String(init?.body)));
@@ -77,6 +78,8 @@ test('multi-tool turn reads a draft, repairs a failing test by edit, and complet
     assert.equal(result.costUsd, .008);
     assert.deepEqual(commands, [['node', '--test', 'brief/scope-brief.md'], ['node', '--test', 'brief/scope-brief.md']]);
     assert.deepEqual(requests[1]!.tool_choice, { type: 'auto' });
+    assert.deepEqual(requests[0]!.tools.find((item) => item.name === 'read_file')?.input_schema.properties.scope?.enum,
+      ['scratch', 'output']);
     const firstResults = requests[1]!.messages.at(-1)!.content as Array<{ type: string; tool_use_id: string }>;
     assert.deepEqual(firstResults.map((item) => item.tool_use_id), ['a', 'b']);
     const readResult = (requests[2]!.messages.at(-1)!.content as Array<{ content: string }>)[0]!.content;

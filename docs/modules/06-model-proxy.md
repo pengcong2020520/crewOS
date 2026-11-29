@@ -30,4 +30,8 @@ PR06 开发期 Messages 适配器遵循 [Claude 官方工具往返协议](https:
 
 PR06 定向 harness 覆盖多轮读、写、改、测，越权路径、未声明文件、未知工具、重复 ID、轮数与费用上限、取消传播，并运行完整 `npm test`。这些离线回执不能替代真实模型与飞书验收。
 
-2026-11-29 本地回归：`npm test` 75/75 通过；直接工具循环用模拟 Messages 响应和沙箱替身完成失败测试→局部编辑→复测通过，另覆盖遍历、未声明输入、符号链接、任意命令、重复 ID、调用/轮数/时长上限与测试中取消。真实模型、Docker、飞书上的 PR06 往返尚未验收。
+2026-11-29 本地回归：`npm test` 85/85 通过；直接工具循环用模拟 Messages 响应和沙箱替身完成失败测试→局部编辑→复测通过，另覆盖遍历、未声明输入、符号链接、任意命令、重复 ID、调用/轮数/时长上限与测试中取消。
+
+真实模型预检运行 `npm run build` 后，使用现有 `MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_NAME` 执行 `node --env-file=/absolute/path/to/.env.local scripts/model-tool-live-preflight.mjs`。脚本在系统临时目录复制两角色包、建立独立 SQLite 与工作区，只跑 `clarify_scope` 到人工关口；要求真实服务商至少两轮调用 `load_skill`、`write_file`、`submit_questions`，账单大于零、双产物与 checkpoint 存在。终端只输出工具名、轮数、模型 ID、费用和产物哈希，删除临时工作区；任何配置缺失、费用未知、模型不调用工具、预算越线或产物/关口缺失均失败。此预检不连接飞书，不能证明飞书体验、ACP/OpenClaw 或 Docker 沙箱。
+
+预检首先暴露 `read_file` 的声明缺口：没有上游产物的 `clarify_scope` 仍向模型展示 `scope=input`，真实模型尝试读取后被守卫以 `TOOL_INPUT_NOT_DECLARED` 拒绝。现按 `dependsOnArtifacts` 生成可用 scope；节点无上游时不展示 input，同时保留执行时的越权拒绝。定向测试核对请求 Schema，真实复跑结果见[预检记录](../implementation/model-tool-loop-live-preflight-2026-11-29.md)。

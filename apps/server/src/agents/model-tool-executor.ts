@@ -136,7 +136,7 @@ export class ModelToolExecutor implements RoleExecutor {
         properties: { skill: { type: 'string', enum: node.skills } }, required: ['skill'] }),
       tool('read_file', '读取当前角色 scratch、声明的上游输入或当前节点隔离输出。input/output 使用 artifact_id，scratch 使用相对路径 path。', {
         type: 'object', additionalProperties: false, properties: {
-          scope: { type: 'string', enum: ['scratch', 'input', 'output'] },
+          scope: { type: 'string', enum: node.dependsOnArtifacts?.length ? ['scratch', 'input', 'output'] : ['scratch', 'output'] },
           artifact_id: { type: 'string', enum: [...(node.dependsOnArtifacts ?? []), ...node.outputs] }, path: { type: 'string' },
         }, required: ['scope'],
       }),
