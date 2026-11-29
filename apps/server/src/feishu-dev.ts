@@ -75,6 +75,8 @@ async function main(): Promise<void> {
   channel = await connectBusinessChannel({
     appId, appSecret, domain, db, lanes, runner: initial.runner, runtimes, lifecycle, workGate,
     ingress: { allowedGroupChats: new Set(chatIds), pack: initial.pack, packHash: initial.packHash, runner: initial.runner },
+    onIngressTrace: process.env.CREWOS_INGRESS_TRACE === '1'
+      ? (event) => console.info('CrewOS ingress trace:', JSON.stringify(event)) : undefined,
     onWorkflowFailure: async (project, error) => {
       if (db.getProject(project.id)?.status === 'stopped') return;
       const detail = error instanceof Error ? error.stack ?? error.message : String(error);

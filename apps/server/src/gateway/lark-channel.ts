@@ -42,7 +42,20 @@ export interface BusinessChannelOptions {
   lifecycle?: GracefulLifecycle;
   workGate?: ServiceWorkGate;
   onWorkflowFailure?: (project: ProjectRow, error: unknown) => Promise<void>;
+  onIngressTrace?: (event: IngressTrace) => void;
   channelFactory?: typeof createLarkChannel;
+}
+export interface IngressTrace {
+  stage: 'sdk' | 'filtered' | 'admitted' | 'pack_resolved' | 'ingested' | 'error';
+  reason?: string;
+  chatType?: string;
+  allowlisted?: boolean;
+  hasRootLink?: boolean;
+  mentionedBot?: boolean;
+  startsWithSlash?: boolean;
+  hasNewToken?: boolean;
+  leadingInvisible?: boolean;
+  kind?: string;
 }
 export interface BusinessChannelConnection {
   stopAccepting(): void;
@@ -96,6 +109,10 @@ export function commandReplyOptions(db: CrewDb, inbound: InboundGroupMessage): S
 export async function connectBusinessChannel(options: BusinessChannelOptions): Promise<BusinessChannelConnection> {
   const active = new Map<string, Promise<void>>();
   let stopping = false;
+  const trace = (event: IngressTrace) => {
+    try { options.onIngressTrace?.(event); }
+    catch { /* diagnostics must never change message routing */ }
+  };
   const projectStatusText = async (projectId: string): Promise<string> => {
     const project = options.db.getProject(projectId);
     if (!project) return '项目不存在。';
@@ -222,21 +239,34 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     if (stopping) return;
     const inbound = fromLarkMessage(message, options.domain);
     if (!inbound) {
+      trace({ stage: 'filtered', reason: 'MISSING_UNION_ID' });
       console.warn('CrewOS dropped an event without union_id; check the test app identity permissions.');
       return; // Never authorize with senderId's open_id fallback.
     }
-    if (inbound.chatType !== 'group' || !options.ingress.allowedGroupChats.has(inbound.chatId)) return;
+    if (inbound.chatType !== 'group' || !options.ingress.allowedGroupChats.has(inbound.chatId)) {
+      trace({ stage: 'filtered', reason: inbound.chatType !== 'group' ? 'GROUP_ONLY' : 'GROUP_NOT_ALLOWED' });
+      return;
+    }
     const text = inbound.text.trim();
     const root = inbound.rootId || inbound.replyToMessageId || inbound.messageId;
-    if (root !== inbound.messageId && !options.db.getProjectByThread(inbound.chatId, root)) return;
+    if (root !== inbound.messageId && !options.db.getProjectByThread(inbound.chatId, root)) {
+      trace({ stage: 'filtered', reason: 'UNKNOWN_THREAD' });
+      return;
+    }
     if (root === inbound.messageId && !inbound.mentionedBusinessBot
-      && !/^\/(?:status|budget|stop|help|role|approve|reject|retry|new)(?:\s|$)/i.test(text)) return;
+      && !/^\/(?:status|budget|stop|help|role|approve|reject|retry|new)(?:\s|$)/i.test(text)) {
+      trace({ stage: 'filtered', reason: 'BOT_NOT_MENTIONED_OR_COMMAND' });
+      return;
+    }
+    trace({ stage: 'admitted' });
     const runtime = await runtimeForInbound(options, inbound);
+    trace({ stage: 'pack_resolved' });
     const channelSettings = options.runtimes?.getChannel(inbound.chatId);
     const result = ingestBusinessMessage(options.db, options.lanes, {
       ...options.ingress, pack: runtime.pack, packHash: runtime.packHash, runner: runtime.runner,
       ...(channelSettings ? { projectBudgetUsd: channelSettings.default_budget_usd, stepBudgetUsd: channelSettings.step_budget_usd } : {}),
     }, inbound);
+    trace({ stage: 'ingested', kind: result.kind, ...(result.kind === 'ignored' ? { reason: result.reason } : {}) });
     if (result.kind === 'slash') {
       await channel.send(message.chatId, { text: result.text }, commandReplyOptions(options.db, inbound));
       if (result.resumeProjectId) schedule(result.resumeProjectId, message.chatId);
@@ -253,11 +283,17 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     }
   };
   channel.on('message', async (message) => {
+    const rawText = message.content.trim();
+    trace({ stage: 'sdk', chatType: message.chatType, allowlisted: options.ingress.allowedGroupChats.has(message.chatId),
+      hasRootLink: Boolean(message.rootId || message.replyToMessageId), mentionedBot: message.mentionedBot,
+      startsWithSlash: rawText.startsWith('/'), hasNewToken: /\/new(?:\s|$)/i.test(rawText),
+      leadingInvisible: /^[\u200B-\u200D\u2060]/.test(rawText) });
     if (stopping) return;
     const task = () => options.workGate ? options.workGate.runWork(() => handleMessage(message)) : handleMessage(message);
     try { if (options.lifecycle) await options.lifecycle.run(task); else await task(); }
     catch (error) {
       if ((error as Error).message === 'SERVER_SHUTTING_DOWN') return;
+      trace({ stage: 'error', reason: error instanceof Error ? error.name : 'UNKNOWN' });
       console.error('CrewOS inbound handling failed:', error instanceof Error ? error.message : String(error));
       const inbound = fromLarkMessage(message, options.domain);
       if (!inbound || inbound.chatType !== 'group' || !options.ingress.allowedGroupChats.has(inbound.chatId)) return;

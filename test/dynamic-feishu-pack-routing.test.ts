@@ -8,7 +8,7 @@ import { CrewDb } from '../apps/server/src/store/db.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
 import { PackRuntimeRegistry } from '../apps/server/src/engine/pack-runtime-registry.js';
 import type { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
-import { connectBusinessChannel, runtimeForInbound } from '../apps/server/src/gateway/lark-channel.js';
+import { connectBusinessChannel, runtimeForInbound, type IngressTrace } from '../apps/server/src/gateway/lark-channel.js';
 import { GracefulLifecycle } from '../apps/server/src/ops/graceful-lifecycle.js';
 import { ServiceWorkGate } from '../apps/server/src/ops/service-work-gate.js';
 import { IncidentHealer } from '../apps/server/src/ops/incident-healer.js';
@@ -37,6 +37,7 @@ test('transport selects each group default for new roots and pinned runner for p
   const initial = await runtimes.forChat('chat-a');
   let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
   const sent: Array<{ chat: string; text: string }> = [];
+  const ingressTrace: IngressTrace[] = [];
   const fakeChannel = {
     on: (_name: string, handler: typeof onMessage) => { onMessage = handler; return () => {}; },
     connect: async () => {}, disconnect: async () => {},
@@ -44,6 +45,7 @@ test('transport selects each group default for new roots and pinned runner for p
   } as unknown as LarkChannel;
   const options = { appId: 'app', appSecret: 'secret', domain: 'feishu' as const, db, lanes: new Lanes(),
     runner: initial.runner, runtimes,
+    onIngressTrace: (event: IngressTrace) => ingressTrace.push(event),
     ingress: { allowedGroupChats: new Set(['chat-a', 'chat-b']), pack: initial.pack, packHash: initial.packHash },
     channelFactory: (() => fakeChannel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel };
   const connection = await connectBusinessChannel(options);
@@ -56,8 +58,12 @@ test('transport selects each group default for new roots and pinned runner for p
     assert.ok(onMessage);
     await onMessage(message('chat-a', 'root-a1', 'Brief request'));
     await onMessage(message('chat-b', 'root-b1', 'Full request'));
+    await onMessage({ ...message('chat-a', 'root-a-no-mention', '/new Unmentioned request'), mentionedBot: false });
     const old = db.getProjectByThread('chat-a', 'root-a1')!;
     const other = db.getProjectByThread('chat-b', 'root-b1')!;
+    assert.equal(db.getProjectByThread('chat-a', 'root-a-no-mention')?.pack_id, briefId);
+    assert.ok(ingressTrace.some((event) => event.stage === 'sdk' && event.hasNewToken && !event.mentionedBot));
+    assert.ok(ingressTrace.some((event) => event.stage === 'ingested' && event.kind === 'project'));
     assert.equal(old.pack_id, briefId);
     assert.equal(other.pack_id, fullId);
     assert.equal(old.budget_limit_usd, 3);
@@ -77,10 +83,15 @@ test('transport selects each group default for new roots and pinned runner for p
     assert.deepEqual(aborted, [{ id: old.id, packId: briefId }]);
     db.raw.prepare('UPDATE channels SET default_pack_id=? WHERE chat_id=?').run('missing-pack', 'chat-b');
     const beforeUnrelated = sent.length;
+    const beforeTrace = ingressTrace.length;
     await onMessage({ ...message('chat-b', 'ordinary', '群主屏闲聊'), mentionedBot: false });
     await onMessage({ ...message('chat-b', 'orphan', '未知话题'), rootId: 'unknown-root', mentionedBot: false });
     assert.equal(sent.length, beforeUnrelated);
-    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM projects').get()!.n, 3);
+    assert.deepEqual(ingressTrace.slice(beforeTrace).map((event) => [event.stage, event.reason]), [
+      ['sdk', undefined], ['filtered', 'BOT_NOT_MENTIONED_OR_COMMAND'],
+      ['sdk', undefined], ['filtered', 'UNKNOWN_THREAD'],
+    ]);
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM projects').get()!.n, 4);
   } finally { await connection.disconnect(); db.close(); }
 });
 
