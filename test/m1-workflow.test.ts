@@ -202,6 +202,7 @@ test('direct executor cannot publish a false document-delivery claim or touch th
       /DOC_DELIVERY_STATUS_CLAIM: scope_brief/);
     assert.equal(db.getProject(projectId)?.status, 'failed');
     assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 0);
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM artifact_revisions').get()!.n, 0);
     assert.equal(db.raw.prepare('SELECT count(*) AS n FROM doc_delivery_outbox').get()!.n, 0);
     assert.equal(remoteCalls, 0);
     await assert.rejects(access(path.join(root, `workspace/${projectId}/artifacts/brief/scope-brief.md`)));
