@@ -76,11 +76,21 @@ export class DockerPreviewManager {
   async launch(projectId: string, pack: CrewPack, ttlMs = 30 * 60_000, signal?: AbortSignal): Promise<PreviewLaunchResult> {
     signal?.throwIfAborted();
     await this.verifyEnvironment();
-    await this.leases.requireApprovedRelease(projectId, pack);
+    const approved = await this.leases.requireApprovedRelease(projectId, pack);
     if (this.leases.activeForProject(projectId).length) throw new Error('PREVIEW_LEASE_ALREADY_ACTIVE');
+    if (!approved.sourceArtifacts.includes('app_server') || !approved.sourceArtifacts.includes('app_html')) {
+      throw new Error('PREVIEW_APP_NOT_IN_APPROVED_SOURCES');
+    }
     const root = path.join(this.repoRoot, 'workspace', projectId, 'artifacts');
-    const server = await publishedFile(root, artifactPath(pack, 'app_server'), 256 * 1024);
-    const html = await publishedFile(root, artifactPath(pack, 'app_html'), 1024 * 1024);
+    const sourceBytes = await Promise.all(approved.sourceArtifacts.map((id) => publishedFile(root,
+      artifactPath(pack, id), id === 'app_server' ? 256 * 1024 : 1024 * 1024)));
+    const sourceHash = createHash('sha256');
+    for (let index = 0; index < approved.sourceArtifacts.length; index++) {
+      sourceHash.update(approved.sourceArtifacts[index]!).update(sourceBytes[index]!);
+    }
+    if (sourceHash.digest('hex') !== approved.sourceHash) throw new Error('PREVIEW_APPROVED_SOURCE_CHANGED');
+    const server = sourceBytes[approved.sourceArtifacts.indexOf('app_server')]!;
+    const html = sourceBytes[approved.sourceArtifacts.indexOf('app_html')]!;
     const artifactHash = createHash('sha256').update('app_server\0').update(server).update('\0app_html\0').update(html).digest('hex');
     const lease = this.leases.begin(projectId, artifactHash, ttlMs);
     const stage = await mkdtemp(path.join(tmpdir(), 'crewos-preview-stage-'));

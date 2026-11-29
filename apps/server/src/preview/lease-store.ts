@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { CrewDb, ProjectRow } from '../store/db.js';
+import type { CrewDb } from '../store/db.js';
 import type { CrewPack } from '../../../../packages/protocol/src/crew.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 
@@ -17,10 +17,15 @@ export interface PreviewLease {
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const hashPattern = /^[0-9a-f]{64}$/;
 
+export interface ApprovedPreviewRelease {
+  sourceArtifacts: string[];
+  sourceHash: string;
+}
+
 export class PreviewLeaseStore {
   constructor(readonly db: CrewDb) {}
 
-  async requireApprovedRelease(projectId: string, pack: CrewPack): Promise<ProjectRow> {
+  async requireApprovedRelease(projectId: string, pack: CrewPack): Promise<ApprovedPreviewRelease> {
     if (!idPattern.test(projectId)) throw new Error('PREVIEW_PROJECT_ID_INVALID');
     const project = this.db.getProject(projectId);
     if (!project || project.status !== 'done') throw new Error('PREVIEW_PROJECT_NOT_RELEASED');
@@ -28,11 +33,21 @@ export class PreviewLeaseStore {
       await hashPack(pack.dir) !== project.pack_hash) throw new Error('PREVIEW_PACK_PIN_MISMATCH');
     const gate = pack.workflow.nodes.find((node) => node.type === 'human_gate' && node.releaseEvidence);
     if (!gate) throw new Error('PREVIEW_RELEASE_GATE_MISSING');
-    const decision = this.db.raw.prepare(`SELECT 1 FROM project_events WHERE project_id=? AND kind='gate_decision'
-      AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.decision')='approve' LIMIT 1`)
-      .get(projectId, gate.id);
-    if (!decision) throw new Error('PREVIEW_RELEASE_NOT_APPROVED');
-    return project;
+    const decision = this.db.raw.prepare(`SELECT seq, json_extract(payload_json,'$.decision') AS decision
+      FROM project_events WHERE project_id=? AND kind='gate_decision'
+      AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1`)
+      .get(projectId, gate.id) as { seq: number; decision: string } | undefined;
+    if (decision?.decision !== 'approve') throw new Error('PREVIEW_RELEASE_NOT_APPROVED');
+    const evidence = gate.releaseEvidence!;
+    const audit = this.db.raw.prepare(`SELECT json_extract(payload_json,'$.exitCode') AS exit_code,
+      json_extract(payload_json,'$.sourceHash') AS source_hash FROM project_events
+      WHERE project_id=? AND kind='audit_sandbox_test' AND json_extract(payload_json,'$.nodeId')=?
+      AND seq<? ORDER BY seq DESC LIMIT 1`)
+      .get(projectId, evidence.auditNodeId, decision.seq) as { exit_code: number; source_hash: string } | undefined;
+    if (audit?.exit_code !== 0 || !hashPattern.test(audit.source_hash)) {
+      throw new Error('PREVIEW_APPROVED_AUDIT_MISSING');
+    }
+    return { sourceArtifacts: evidence.sourceArtifacts, sourceHash: audit.source_hash };
   }
 
   begin(projectId: string, artifactSha256: string, ttlMs = 30 * 60_000): PreviewLease {

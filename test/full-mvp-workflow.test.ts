@@ -7,6 +7,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { WorkflowRunner, type DeliveryDocSink, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
+import { DockerPreviewManager } from '../apps/server/src/preview/docker-manager.js';
 import type { NodeSandbox } from '../apps/server/src/sandbox/docker-node.js';
 import { loadCrewPack, type CrewManifest, type WorkflowDefinition } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
@@ -74,6 +75,17 @@ test('five roles deliver real files through sandbox, audit, document and two own
   ctx.runner.submitGate(ctx.project.id, 'owner', 'approve');
   assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'done');
   assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?').get(ctx.project.id)!.n, 5);
+  const preview = new DockerPreviewManager(ctx.db, ctx.root, { run: async (args) => {
+    if (args[0] === 'info') return JSON.stringify(args.includes('{{json .Labels}}')
+      ? ['crewos.preview.dedicated=true'] : ['name=rootless']);
+    if (args[0] === 'inspect' && args.at(-1) === 'crewos-preview-gateway') return JSON.stringify({ 'crewos.kind': 'preview_gateway' });
+    throw new Error('DOCKER_NOT_EXPECTED_BEFORE_SOURCE_CHECK');
+  } });
+  const sourcePath = path.join(ctx.root, 'workspace', ctx.project.id, 'artifacts/app/server.mjs');
+  const approvedSource = await readFile(sourcePath, 'utf8');
+  await writeFile(sourcePath, `${approvedSource}\n// edited after real owner approval`);
+  await assert.rejects(preview.launch(ctx.project.id, ctx.pack), /PREVIEW_APPROVED_SOURCE_CHANGED/);
+  await writeFile(sourcePath, approvedSource);
   ctx.db.close();
   const restarted = new CrewDb(path.join(ctx.root, 'data/crewos.sqlite'));
   const runner = new WorkflowRunner(restarted, ctx.root, ctx.pack, { execute: async () => { throw new Error('must not run'); } });

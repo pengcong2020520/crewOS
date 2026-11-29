@@ -12,7 +12,7 @@ Docker 控制器只接受服务端固定的 Node 镜像与参数。它把受限�
 
 | 验证 | 结果 | 证据范围 |
 | --- | --- | --- |
-| `npm test` | 138/138 通过 | 包括网关租约/Host/Header/路径/跳转、关口、rootless/专用标签拒绝、固定容器参数、项目停止清理、W-07 API 与既有回归。 |
+| `npm test` | 190/190 通过 | 包括网关租约/Host/Header/路径/跳转、关口与审计源码绑定、rootless/专用标签拒绝、固定容器参数、项目停止清理、W-07 API 与既有回归。 |
 | `docker compose -f deploy/preview.compose.yaml config -q` | 通过 | Compose 语法和必填变量可解析；不等于服务启动。 |
 | `docker build -f deploy/preview.Dockerfile -t crewos-preview-gateway:pr13 .` | 通过 | 本机 Colima `linux/arm64` 构建成功；镜像中 Docker CLI `29.5.2` 可运行。镜像未发布。 |
 | 本机 Colima socket 执行 `npm run preview:compose -- config` | 按预期失败，`PREVIEW_ROOTLESS_DAEMON_REQUIRED` | 同时验证入口不会退回共享 daemon；没有启动 Compose 服务。 |
@@ -33,6 +33,6 @@ Docker 控制器只接受服务端固定的 Node 镜像与参数。它把受限�
 
 原入口脚本的 `config` 与 `up` 均成功，两个 Compose 服务启动；客机和 Mac 宿主的 `http://127.0.0.1:4871/healthz` 均返回 200，网关健康状态为 `healthy`。网关为 UID/GID `501:1000`、只读根文件系统，只挂空的运行目录；socket proxy 无宿主发布端口、Socket 只读挂载。网关经代理读取 `/info` 得到上述 rootless 状态与专用标签；读取 `/containers/json` 仅得到该 daemon 中的 2 个 Compose 容器；`GET /secrets` 与 `GET /build` 均返回 403。网关内不存在主项目凭据路径。对未知租约 Host 的宿主请求返回 404，响应含 CSP sandbox 与 `nosniff`。测试结束已执行 Compose `down`，并停止、删除临时 VM 与目录。
 
-这证明隔离 VM 的入口脚本、镜像构建、Compose、健康探针及部分代理禁用端点可运行；不证明独立生产账户、其他代理 API 无越权、真实项目租约、浏览器视觉行为、跨 VM SQLite WAL 或备份恢复。以上门禁仍保持未通过。
+这证明隔离 VM 的入口脚本、镜像构建、Compose、健康探针及部分代理禁用端点可运行；不证明独立生产账户、其他代理 API 无越权、真实项目租约、浏览器视觉行为、跨 VM SQLite WAL 或备份恢复。以上门禁仍保持未通过。代码复核另发现预览原先只检查历史批准事件，未核对当前源码。现已在启动前将全部发布源码与该关口之前的同项目审计回执 `sourceHash` 比对；回归确认实际 `WorkflowRunner.submitGate` 批准后更改源码、或数据库夹具中更改服务源码和测试文件，均会拒绝启动，未修改的批准产物仍可启动。此项是离线回归，不替代真实项目预览验收。
 
 部署说明见[独立预览部署](../reference/preview.md)，设计约束见[PR13 计划](preview-compose-plan.md)。

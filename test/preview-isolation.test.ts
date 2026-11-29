@@ -185,13 +185,34 @@ test('preview manager accepts only approved release and rootless gateway, using 
   db.raw.prepare('UPDATE projects SET pack_hash=? WHERE id=?').run(await hashPack(packDir), projectId);
   const artifactRoot = path.join(dir, 'workspace', projectId, 'artifacts', 'app');
   await mkdir(path.join(artifactRoot, 'public'), { recursive: true });
-  await writeFile(path.join(artifactRoot, 'server.mjs'), 'import http from "node:http"; http.createServer((_,r)=>r.end("ok")).listen(8080)');
+  const approvedServer = 'import http from "node:http"; http.createServer((_,r)=>r.end("ok")).listen(8080)';
+  await writeFile(path.join(artifactRoot, 'server.mjs'), approvedServer);
   await writeFile(path.join(artifactRoot, 'public', 'index.html'), '<!doctype html><title>test</title>');
+  const testsRoot = path.join(dir, 'workspace', projectId, 'artifacts', 'tests');
+  await mkdir(testsRoot, { recursive: true });
+  const approvedTests = 'test("approved", () => {})';
+  await writeFile(path.join(testsRoot, 'server.test.mjs'), approvedTests);
   try {
     await assert.rejects(manager.launch(projectId, pack), /PREVIEW_PROJECT_NOT_RELEASED/);
     db.setProjectState(projectId, 'done', 'done');
     await assert.rejects(manager.launch(projectId, pack), /PREVIEW_RELEASE_NOT_APPROVED/);
     db.emitEvent(projectId, 'gate_decision', { nodeId: 'gate_release_accept', decision: 'approve', actorId: 'owner', answers: {} });
+    await assert.rejects(manager.launch(projectId, pack), /PREVIEW_APPROVED_AUDIT_MISSING/);
+    const sourceHash = createHash('sha256');
+    for (const id of ['app_server', 'app_html', 'app_tests']) {
+      const declaration = pack.manifest.artifacts.find((artifact) => artifact.id === id)!;
+      sourceHash.update(id).update(await readFile(path.join(dir, 'workspace', projectId, 'artifacts', declaration.path)));
+    }
+    db.emitEvent(projectId, 'audit_sandbox_test', { nodeId: 'independent_audit', sourceHash: sourceHash.digest('hex'), exitCode: 0 });
+    await assert.rejects(manager.launch(projectId, pack), /PREVIEW_APPROVED_AUDIT_MISSING/);
+    db.emitEvent(projectId, 'gate_decision', { nodeId: 'gate_release_accept', decision: 'approve', actorId: 'owner', answers: {} });
+    await writeFile(path.join(artifactRoot, 'server.mjs'), `${approvedServer}\n// changed after approval`);
+    await assert.rejects(manager.launch(projectId, pack), /PREVIEW_APPROVED_SOURCE_CHANGED/);
+    assert.equal(manager.leases.activeForProject(projectId).length, 0);
+    await writeFile(path.join(artifactRoot, 'server.mjs'), approvedServer);
+    await writeFile(path.join(testsRoot, 'server.test.mjs'), `${approvedTests}\n// changed after approval`);
+    await assert.rejects(manager.launch(projectId, pack), /PREVIEW_APPROVED_SOURCE_CHANGED/);
+    await writeFile(path.join(testsRoot, 'server.test.mjs'), approvedTests);
     docker.rootless = false;
     await assert.rejects(manager.launch(projectId, pack), /PREVIEW_ROOTLESS_DAEMON_REQUIRED/);
     docker.rootless = true;
