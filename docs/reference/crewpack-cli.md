@@ -30,7 +30,7 @@ npm run crewpack -- doctor ./my-team.crew.zip ./host-environment.json
 npm run crewpack -- install ./my-team.crew.zip --host ./host-environment.json --into ./crews
 ```
 
-`eval` 先离线加载每个角色身份、立场、工作约定、声明技能与 Wiki，遍历工作流可达节点和成功路径；再把每题绑定到对应节点的上下文，使用固定的 `promptfoo@0.126.0` 请求白名单内的真实网络 provider。任一节点缺题、题目失败、跳过或超时都不生成报告。签名报告记录节点上下文摘要、工作流路径、包与配置哈希、逐题类别和结果。`pack` 重新计算这些证据，只接受 24 小时内本机 `eval` 签发的全绿报告；`doctor` 和 `install` 校验压缩包、签名、文件哈希、资产与宿主能力。已存在的 `crews/<packId>` 不会被覆盖。签名密钥保存在本机 `~/.crewos/eval-signing-key`（文件权限 600）；在另一台机器安装时须重新评测和打包。
+`eval` 先离线加载每个角色身份、立场、工作约定、声明技能与 Wiki，遍历工作流可达节点和成功路径；再把每题绑定到对应节点的上下文，使用固定的 `promptfoo@0.126.0` 请求白名单内的真实网络 provider。任一节点缺题、题目失败、跳过或超时都不生成报告。签名报告记录节点上下文摘要、工作流路径、包与配置哈希、逐题类别、结果和模型外发尝试数/上限；外发尝试数不等于供应商账单。`pack` 重新计算这些证据，只接受 24 小时内本机 `eval` 签发的全绿报告；`doctor` 和 `install` 校验压缩包、签名、文件哈希、资产与宿主能力。已存在的 `crews/<packId>` 不会被覆盖。签名密钥保存在本机 `~/.crewos/eval-signing-key`（文件权限 600）；在另一台机器安装时须重新评测和打包。
 
 CrewForge 管家生成的多角色包也使用此评测器。生成时的 `evals/promptfooconfig.yaml` 是依据提案写出的**候选题**；维护者须检查问题、分类、逐节点覆盖和断言，再把报告输出到本机 `data/forge-reports/<文件名>.json`，由同一造队会话用 `/forge trial <会话号> <文件名>.json` 导入。报告必须由此机真实网络模型评测签发；群消息不能上传分数、密钥或任意路径。
 
@@ -47,5 +47,6 @@ CrewForge 管家生成的多角色包也使用此评测器。生成时的 `evals
 - `EVAL_TEMPLATE_FORBIDDEN`：删除配置中的 Nunjucks 表达式；正式评测使用固定 prompt 和系统注入的 `packContext`。
 - `PACK_EVAL_REPORT_MISMATCH`：评测后包或评测配置发生变化；重新运行 `eval`。
 - `EVAL_SIGNING_KEY_MISSING`：当前机器没有签发此报告的本地密钥；在此机重新评测和打包。
+- `EVAL_REPORT_REQUEST_EVIDENCE_REQUIRED`：旧版签名报告缺少模型外发次数证据；对当前团队包重新运行真实 `eval`，不能给旧报告补字段或重新签名。
 
 Promptfoo 契约参见[CLI 文档](https://www.promptfoo.dev/docs/usage/command-line/)、[Anthropic provider](https://www.promptfoo.dev/docs/providers/anthropic/)和[OpenAI provider](https://www.promptfoo.dev/docs/providers/openai/)。

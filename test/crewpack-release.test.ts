@@ -191,6 +191,10 @@ test('synthetic signed fixture checks deterministic ZIP, tamper rejection and at
   process.env.CREWOS_EVAL_STATE_DIR = path.join(dir, 'state');
   try {
     const report = await fixtureReport(packDir, process.env.CREWOS_EVAL_STATE_DIR);
+    const { modelRequests: _oldRequests, signature: _oldSignature, ...legacyBody } = report;
+    const legacyReport = { ...legacyBody, signature: createHmac('sha256',
+      await readFile(path.join(dir, 'state/eval-signing-key'))).update(JSON.stringify(legacyBody)).digest('hex') } as EvalReport;
+    await assert.rejects(verifyEvalReport(legacyReport), /EVAL_REPORT_REQUEST_EVIDENCE_REQUIRED/);
     const reportPath = path.join(dir, 'report.json');
     await writeFile(reportPath, JSON.stringify(report));
     const first = path.join(dir, 'first.crew.zip');

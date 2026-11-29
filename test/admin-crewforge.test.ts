@@ -923,6 +923,7 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
       harnessVersion: 1, harnessHash: harness.harnessHash, nodeEvidence: harness.nodes,
       successPath: harness.successPath, total: 5, passed: 5, failures: 0, errors: 0, cached: 0,
       evaluatedAt: new Date().toISOString(), outputHash: sha256(Buffer.from('offline signed fixture')),
+      modelRequests: { dispatched: 5, limit: 5 },
     };
     const report: EvalReport = { ...body,
       signature: createHmac('sha256', key).update(JSON.stringify(body)).digest('hex') };

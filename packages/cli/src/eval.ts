@@ -30,7 +30,7 @@ export interface EvalReport {
   packHash: string; configHash: string; providerId: string; providerType: string; cases: EvalCase[];
   harnessVersion: 1; harnessHash: string; nodeEvidence: NodeEvidence[]; successPath: string[];
   total: number; passed: number; failures: 0; errors: 0; cached: 0; evaluatedAt: string;
-  outputHash: string; modelRequests?: ModelRequestUsage; signature: string;
+  outputHash: string; modelRequests: ModelRequestUsage; signature: string;
 }
 export interface EvalResult { reportPath: string; packHash: string; providerId: string; passed: number; harnessHash: string; evaluatedNodes: number;
   evaluationScope: typeof evaluationScope; modelRequests: ModelRequestUsage }
@@ -254,6 +254,7 @@ export async function verifyEvalReport(report: EvalReport, requireFresh = true):
   const actual = Buffer.from(report.signature ?? '', 'hex');
   const expected = createHmac('sha256', key).update(JSON.stringify(unsigned(report))).digest();
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) throw new Error('EVAL_REPORT_SIGNATURE_INVALID');
+  if (!report.modelRequests) throw new Error('EVAL_REPORT_REQUEST_EVIDENCE_REQUIRED: 重新运行 crewpack eval 生成含请求计数的报告');
   const age = Date.now() - Date.parse(report.evaluatedAt);
   if (!Number.isFinite(age) || age < -300_000 || (requireFresh && age > reportAgeMs)) throw new Error('EVAL_REPORT_EXPIRED');
   if (report.source !== 'crewpack-eval' || report.schemaVersion !== 2 || report.evaluationKind !== 'pack-aware' ||
@@ -273,9 +274,9 @@ export async function verifyEvalReport(report: EvalReport, requireFresh = true):
     report.cases.some((item) => !item || typeof item.description !== 'string' || !item.description || !categories.has(item.category) ||
       !report.nodeEvidence.some((node) => node.nodeId === item.nodeId && node.roleId === item.roleId)) ||
     report.nodeEvidence.some((node) => !report.cases.some((item) => item.nodeId === node.nodeId)) ||
-    (report.modelRequests !== undefined && (!report.modelRequests || typeof report.modelRequests !== 'object' ||
-      Array.isArray(report.modelRequests) || !Number.isSafeInteger(report.modelRequests.dispatched) ||
-      report.modelRequests.dispatched !== report.total || report.modelRequests.limit !== report.total)) ||
+    (!report.modelRequests || typeof report.modelRequests !== 'object' || Array.isArray(report.modelRequests) ||
+      !Number.isSafeInteger(report.modelRequests.dispatched) ||
+      report.modelRequests.dispatched !== report.total || report.modelRequests.limit !== report.total) ||
     [...categories].some((category) => !report.cases.some((item) => item.category === category))) throw new Error('EVAL_REPORT_INVALID');
 }
 
