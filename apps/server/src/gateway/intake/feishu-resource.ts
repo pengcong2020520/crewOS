@@ -14,13 +14,19 @@ export async function downloadFeishuMessageResource(
   }
   if (input.signal?.aborted) throw new IntakeError('INTAKE_CANCELLED');
   let stream: Readable | undefined;
-  const onAbort = () => stream?.destroy(new IntakeError('INTAKE_CANCELLED'));
+  let rejectPending: ((error: Error) => void) | undefined;
+  const aborted = new Promise<never>((_, reject: (error: Error) => void) => { rejectPending = reject; });
+  const onAbort = () => {
+    const error = new IntakeError('INTAKE_CANCELLED');
+    stream?.destroy(error);
+    rejectPending?.(error);
+  };
   input.signal?.addEventListener('abort', onAbort, { once: true });
   try {
     // This SDK method binds the file key to the message ID. Arbitrary body URLs
     // are never fetched as attachments.
-    const response = await client.get({ params: { type: input.type },
-      path: { message_id: input.messageId, file_key: input.fileKey } });
+    const response = await Promise.race([client.get({ params: { type: input.type },
+      path: { message_id: input.messageId, file_key: input.fileKey } }), aborted]);
     if (input.signal?.aborted) throw new IntakeError('INTAKE_CANCELLED');
     stream = response.getReadableStream();
     const chunks: Buffer[] = [];

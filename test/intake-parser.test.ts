@@ -226,6 +226,11 @@ test('official message resource loader binds message and file key and caps strea
   const large = { get: async () => ({ getReadableStream: () => Readable.from([Buffer.alloc(20 * 1024 * 1024 + 1)]) }) } as unknown as Parameters<typeof downloadFeishuMessageResource>[0];
   await assert.rejects(() => downloadFeishuMessageResource(large, { messageId: 'm', fileKey: 'k', type: 'file' }),
     (error: unknown) => error instanceof IntakeError && error.code === 'INTAKE_SIZE_LIMIT');
+  const controller = new AbortController();
+  const pending = { get: async () => new Promise<never>(() => {}) } as unknown as Parameters<typeof downloadFeishuMessageResource>[0];
+  const downloading = downloadFeishuMessageResource(pending, { messageId: 'm', fileKey: 'k', type: 'file', signal: controller.signal });
+  controller.abort();
+  await assert.rejects(downloading, (error: unknown) => error instanceof IntakeError && error.code === 'INTAKE_CANCELLED');
 });
 
 test('isolated parser is terminated on timeout and abort', async () => {

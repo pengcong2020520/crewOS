@@ -20,4 +20,11 @@
 
 ## 依赖与风险
 
-使用 PR04 的项目锁定 Pack 与 PR06/07 的工具/预算/取消边界。原始规范中的 markitdown/PyMuPDF/SheetJS 是选型方向；落地前锁定版本、许可与输入安全，并在当前测试环境实测。当前 `media_parse_cache` 只有 `file_sha256` 主键，不足以表达解析器版本和失败状态，需迁移而不清空历史记录。所有附件快照和临时文件写入被 Git 忽略的 `data/`，不得随团队包导出。
+使用 PR04 的项目锁定 Pack 与 PR06/07 的工具/预算/取消边界。原始规范中的 markitdown/PyMuPDF/SheetJS 是选型方向；本实现改用固定版本的 PDF.js、Mammoth 和限定范围的 OOXML 读取器，解析器选择以本模块文档及锁文件为准。旧版 `media_parse_cache` SHA 主键表迁为 `media_parse_cache_legacy` 保留，不复用其缺少版本契约的结果。附件快照和临时文件写入被 Git 忽略的 `data/`，不得随团队包导出。
+
+## PR08 合并后的入口接线顺序
+
+1. 在单例 `connectBusinessChannel` 中，从 SDK `NormalizedMessage.resources` 只取 `image` 和 `file`；先完成白名单群、真实发送者和话题项目归属检查。已有项目话题中的纯附件消息可入站；群主屏仍需文字需求才能创建项目。不要从正文 URL 生成附件任务。
+2. 先持久化项目/消息并发首条 ACK，再把资源任务交给生命周期追踪。用该消息的 `messageId` 和每个 `fileKey` 调官方 `im.messageResource.get`，流式限制 20 MiB；每个附件独立写账本，失败不能阻塞同消息其他附件。资源解析完成后把来源摘要、失败或 `needs_vision` 状态回复到项目话题。
+3. 新项目有附件时等本条附件处理完再调度首个 Agent 节点，使模型能看到来源引用；已有项目的补充附件更新来源上下文并按其当前状态决定继续工作流或等待人工关口。每个项目维护取消控制器，`/stop` 立即中断流、子进程和后续调度。不要另开飞书 WS consumer。
+4. 无视觉 provider 时图片仅保留 `needs_vision`，不写成功缓存、不交给未声明 `visionAccess` 的角色。真实飞书联调分别发送 PDF、DOCX、XLSX、图片，查消息 ID、文件哈希、来源定位、Agent 引用和群内回执。生产无网容器隔离另验；当前 Node 权限模式本身不阻断网络。SDK 请求尚未返回流时，取消可立即结束 CrewOS 等待，但 SDK 内部 HTTP 请求不一定同步终止，不能声称已物理断链。
