@@ -5,22 +5,22 @@
 | 模块 | 层级 | 批次 | 状态 |
 | --- | --- | --- | --- |
 | [01-sqlite-store · SQLite WAL 与持久账本](01-sqlite-store.md) | L5 | M1 | 部分：13 表 DDL、事务、复合唯一键、30 天已完成事件压缩归档、45 天媒体缓存淘汰与 WAL 回收已测；迁移版本和多实例维护锁未做。 |
-| [02-graceful-lifecycle · 优雅启停](02-graceful-lifecycle.md) | L5 | M1 | 部分：停收、在途任务排空、25 秒超时、租约释放与刷盘顺序已实现并有单元测试；尚未接真实服务、容器和信号验收。 |
+| [02-graceful-lifecycle · 优雅启停](02-graceful-lifecycle.md) | L5 | M1 | 部分：停收、排空、租约释放与刷盘已测；macOS LaunchAgent 常驻和杀进程恢复通过真实飞书续测；跨平台服务管理未做。 |
 | [03-ontology-fence · 只改团队本体围栏](03-ontology-fence.md) | L5 | M1 | 部分：已实现本体文件路径白名单与符号链接、越界拦截，并有单元验收；补丁事务、审计和回滚未做。 |
-| [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | OpenClaw 未开始；另有直接 Messages 工具适配器通过两角色真实飞书切片，不等于 OpenClaw 验收。 |
+| [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | OpenClaw 未开始；开发期直接 Messages 工具适配器完成五角色真实项目，不等于 OpenClaw 验收。 |
 | [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、符号链接祖先检查、目录准备和声明产物读写校验已测；OS 级隔离未做。 |
-| [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 未开始。 |
+| [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 部分：真实工具调用、角色模型覆盖、用量费用入账与预算熔断已测；网关级多提供商治理未做。 |
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，压力及取消未测。 |
-| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：两角色真实飞书切片运行 SQLite 书签与负责人关口；pi-durable、多实例和外部 outbox 未做。 |
-| [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型用量/费用已入账且发布前熔断有回归；账单核对与故障注入待验。 |
-| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：根消息、话题补充和两角色工具/关口链已通过真实飞书测试；管理员 Bot 和卡片回调未做。 |
+| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：五角色真实飞书链、SQLite 书签、两道关口、失败重试和最终完成已测；pi-durable、多实例和外部 outbox 未做。 |
+| [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型用量/估算费用入账、群内 `/budget` 回执及发布前熔断已测；服务商账单对账未做。 |
+| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：五角色链、群主输入框普通补充与命令、最终关口及完成回执已通过真实飞书测试；管理员 Bot 和卡片回调未做。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 未开始。 |
 | [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 未开始。 |
-| [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 未开始。 |
+| [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 部分：研发及独立审计在真实无网、只读、非 root Docker 中测试通过；预览容器与更广泛语言运行时未做。 |
 | [14-safe-fetch · 公网抓取防 SSRF](14-safe-fetch.md) | L4 | M2 | 部分：公网 IP 分类、DNS 答案验证、固定 IP 建连、逐跳重定向核验及大小/超时限制已实现；Fake-IP DoH 与真实网络对抗测试未做。 |
-| [15-feishu-doc-sync · 唯一文档乐观锁同步](15-feishu-doc-sync.md) | L1 | M2 | 未开始。 |
+| [15-feishu-doc-sync · 唯一文档乐观锁同步](15-feishu-doc-sync.md) | L1 | M2 | 部分：真实飞书 Docx 初次同步、分享、读回、同 ID 重试及 revision 保护已测；块级局部修订、批注与画板未做。 |
 | [16-board-and-surgery · 公共事实黑板与局部修订](16-board-and-surgery.md) | L4 | M2 | 未开始。 |
 | [17-incident-healer · 线上故障聚合与热修](17-incident-healer.md) | L2 | M2 | 部分：故障指纹、十分钟滑窗聚合、去敏黑匣子与通知幂等键已实现并测试；只读诊断、补丁审批、续跑和真实 Bot 通知未做。 |
-| [18-agent-wiki · 角色专属知识库](18-agent-wiki.md) | L4 | M3 | 部分：角色 Wiki Markdown 注入提示，未实现编译、检索和引用证据。 |
+| [18-agent-wiki · 角色专属知识库](18-agent-wiki.md) | L4 | M3 | 部分：五角色分别加载声明的 Skill 与私有 Wiki；编译、检索和引用证据未做。 |
 | [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 未开始。 |
 | [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：`environmentContract` 静态 doctor、压缩包大小/路径/hash 预检、反空壳检查和白名单确定性草稿打包已实现并有测试；init/eval/install、正式发版门禁、跨环境真实验证与 CrewForge 尚未做。 |

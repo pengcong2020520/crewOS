@@ -8,15 +8,26 @@ import { nodeById, type CrewPack, type WorkflowNode } from '../../../../packages
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { Lanes } from './lanes.js';
+import type { NodeSandbox } from '../sandbox/docker-node.js';
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string }
 export interface RoleExecutor {
   execute(input: { project: ProjectRow; node: WorkflowNode; workspace: RoleWorkspace; pack: CrewPack; idempotencyKey: string }): Promise<ExecutionResult>;
 }
+export interface DeliveryDocSink {
+  sync(project: ProjectRow, artifactId: string, markdown: string, contentHash: string): Promise<{ docId: string; url: string; revision: number }>;
+}
+
+function sandboxFailureSummary(output: string, timedOut: boolean): string {
+  const titles = [...new Set([...output.matchAll(/(?:^|\n)✖ ([^\n]+)/g)].map((match) => match[1]!.trim()))];
+  const cause = titles.slice(0, 4).join('; ') || output.split('\n').find((line) => /SyntaxError:|Error:/.test(line))?.trim() || 'nonzero exit';
+  return `${timedOut ? 'timeout; ' : ''}${cause}`.slice(0, 360);
+}
 
 export class WorkflowRunner {
   private readonly inFlight = new Map<string, Promise<ProjectRow>>();
-  constructor(readonly db: CrewDb, readonly repoRoot: string, readonly pack: CrewPack, readonly executor: RoleExecutor, readonly lanes = new Lanes()) {}
+  constructor(readonly db: CrewDb, readonly repoRoot: string, readonly pack: CrewPack, readonly executor: RoleExecutor,
+    readonly lanes = new Lanes(), readonly sandbox?: NodeSandbox, readonly docSink?: DeliveryDocSink) {}
 
   resume(projectId: string): Promise<ProjectRow> {
     const running = this.inFlight.get(projectId);
@@ -52,14 +63,27 @@ export class WorkflowRunner {
     const role = this.pack.manifest.roles.find((item) => item.id === node.role);
     if (!role) throw new Error(`ROLE_NOT_FOUND: ${node.role}`);
     const workspace = await prepareRoleWorkspace(this.repoRoot, project.pack_id, project.id, role.id);
+    const upstreamHasher = createHash('sha256');
     for (const id of node.dependsOnArtifacts ?? []) {
       const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
       if (!roleAllowsArtifact(role.readDirs, artifact.path)) throw new Error(`ROLE_READ_DENIED: ${role.id}:${artifact.path}`);
-      try { await access(await assertSafePath(workspace.artifactsDir, artifact.path)); }
+      try {
+        const file = await assertSafePath(workspace.artifactsDir, artifact.path);
+        await access(file);
+        upstreamHasher.update(id).update(await readFile(file));
+      }
       catch { throw new Error(`UPSTREAM_ARTIFACT_MISSING: ${id}`); }
     }
-    const lineage = createHash('sha256').update(`${project.demand_raw}\0${node.id}\0${project.pack_hash}`).digest('hex');
-    if (this.db.hasCheckpoint(project.id, node.id, lineage)) {
+    const lineage = createHash('sha256').update(`${project.demand_raw}\0${node.id}\0${project.pack_hash}\0${upstreamHasher.digest('hex')}`).digest('hex');
+    let reusableCheckpoint = this.db.hasCheckpoint(project.id, node.id, lineage);
+    if (reusableCheckpoint && node.id === 'independent_audit') {
+      const prior = await readFile(await assertSafePath(workspace.artifactsDir, 'audit/audit-verdict.md'), 'utf8').catch(() => '');
+      const auditTest = this.db.raw.prepare("SELECT json_extract(payload_json,'$.exitCode') AS code,json_extract(payload_json,'$.sourceHash') AS hash FROM project_events WHERE project_id=? AND kind='audit_sandbox_test' ORDER BY seq DESC LIMIT 1")
+        .get(project.id) as { code: number; hash: string } | undefined;
+      reusableCheckpoint = prior.startsWith('VERDICT: PASS') && auditTest?.code === 0 && auditTest.hash === await this.codeSourceHash(workspace.artifactsDir);
+      if (!reusableCheckpoint) this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, node.id);
+    }
+    if (reusableCheckpoint) {
       const next = node.next ?? node.onPass;
       if (!next) throw new Error(`NO_NEXT_NODE: ${node.id}`);
       this.db.setProjectState(project.id, next, 'queued');
@@ -69,6 +93,13 @@ export class WorkflowRunner {
     const started = performance.now();
     let result: ExecutionResult;
     try {
+      if (node.id === 'independent_audit') {
+        if (!this.sandbox) throw new Error('AUDIT_SANDBOX_NOT_CONFIGURED');
+        const sourceHash = await this.codeSourceHash(workspace.artifactsDir);
+        const tested = await this.sandbox.runTests(workspace.artifactsDir);
+        this.db.emitEvent(project.id, 'audit_sandbox_test', { nodeId: node.id, sourceHash, ...tested });
+        if (tested.exitCode !== 0 || tested.timedOut) throw new Error(`AUDIT_SANDBOX_TEST_FAILED: ${sandboxFailureSummary(tested.output, tested.timedOut)}`);
+      }
       result = await this.lanes.runInLane(lane, () => this.executor.execute({
         project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`,
       }));
@@ -104,8 +135,18 @@ export class WorkflowRunner {
     if (paused) return;
     try {
       const stageDir = await this.stageArtifacts(node, workspace, result.artifacts);
-      await this.validate(node, stageDir);
+      await this.validate(project, node, stageDir);
       await this.publishArtifacts(node, role.writeDirs, workspace, stageDir);
+      for (const id of node.outputs ?? []) {
+        const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
+        if (!declaration.syncFeishuDoc) continue;
+        if (!this.docSink) throw new Error('FEISHU_DOC_SINK_NOT_CONFIGURED');
+        const markdown = result.artifacts[id];
+        if (typeof markdown !== 'string') throw new Error(`DOC_ARTIFACT_MISSING: ${id}`);
+        const hash = createHash('sha256').update(markdown).digest('hex');
+        const synced = await this.docSink.sync(project, id, markdown, hash);
+        this.db.emitEvent(project.id, 'feishu_doc_synced', { nodeId: node.id, artifactId: id, ...synced, contentHash: hash });
+      }
     } catch (error) {
       this.db.transaction(() => {
         this.db.setProjectState(project.id, node.id, 'failed', String(error));
@@ -114,9 +155,27 @@ export class WorkflowRunner {
       throw error;
     }
     this.db.transaction(() => {
-      const next = node.next ?? node.onPass;
+      let next = node.next ?? node.onPass;
+      let auditBlocked = false;
+      if (node.type === 'review' && node.outputs?.includes('audit_report')) {
+        const report = result.artifacts.audit_report ?? '';
+        if (report.startsWith('VERDICT: BLOCK')) {
+          auditBlocked = true;
+          const prior = this.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='audit_blocked' AND seq>coalesce((SELECT max(seq) FROM project_events WHERE project_id=? AND kind='audit_manual_repair'),0)")
+            .get(project.id, project.id) as { n: number };
+          if (prior.n >= 2) {
+            this.db.setProjectState(project.id, node.id, 'failed', 'AUDIT_RETRY_EXHAUSTED');
+            this.db.emitEvent(project.id, 'audit_retry_exhausted', { nodeId: node.id });
+            return;
+          }
+          next = node.onFailRetry;
+          if (next) this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, next);
+          this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, node.id);
+          this.db.emitEvent(project.id, 'audit_blocked', { nodeId: node.id, retryNode: next, attempt: prior.n + 1 });
+        }
+      }
       if (!next) throw new Error(`NO_NEXT_NODE: ${node.id}`);
-      this.db.saveCheckpoint(project.id, node.id, lineage, role.id, role.runtime, result.costUsd, Math.round(performance.now() - started));
+      if (!auditBlocked) this.db.saveCheckpoint(project.id, node.id, lineage, role.id, role.runtime, result.costUsd, Math.round(performance.now() - started));
       this.db.setProjectState(project.id, next, 'queued');
       this.db.emitEvent(project.id, 'step_completed', { nodeId: node.id, next });
     });
@@ -153,7 +212,7 @@ export class WorkflowRunner {
     }
   }
 
-  private async validate(node: WorkflowNode, stageDir: string): Promise<void> {
+  private async validate(project: ProjectRow, node: WorkflowNode, stageDir: string): Promise<void> {
     for (const name of node.validators ?? []) {
       if (name === 'non_empty_outputs') {
         for (const id of node.outputs ?? []) {
@@ -181,10 +240,55 @@ export class WorkflowRunner {
           const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
           if (!(await readFile(await assertSafePath(stageDir, artifact.path), 'utf8')).includes('```mermaid')) throw new Error(`MERMAID_REQUIRED: ${id}`);
         }
+      } else if (name === 'no_todo_or_mock_hardcode') {
+        for (const id of node.outputs ?? []) {
+          const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
+          const file = await readFile(await assertSafePath(stageDir, artifact.path), 'utf8');
+          if (/\b(?:TODO|FIXME)\b|expect\(true\)\.toBe\(true\)|assert\.ok\(true\)/i.test(file)) throw new Error(`PLACEHOLDER_CODE: ${id}`);
+        }
+      } else if (name === 'sandbox_unit_tests_exit_zero') {
+        if (!this.sandbox) throw new Error('SANDBOX_NOT_CONFIGURED');
+        const sourceHash = await this.codeSourceHash(stageDir);
+        const tested = await this.sandbox.runTests(stageDir);
+        this.db.emitEvent(project.id, 'sandbox_test', { nodeId: node.id, sourceHash, ...tested });
+        if (tested.exitCode !== 0 || tested.timedOut) throw new Error(`SANDBOX_TEST_FAILED: ${sandboxFailureSummary(tested.output, tested.timedOut)}`);
+        if (this.pack.manifest.id === 'mvp-fullstack-crew') {
+          const tests = Number(tested.output.match(/(?:^|\n)ℹ tests (\d+)/)?.[1]);
+          const passed = Number(tested.output.match(/(?:^|\n)ℹ pass (\d+)/)?.[1]);
+          const failed = Number(tested.output.match(/(?:^|\n)ℹ fail (\d+)/)?.[1]);
+          if (!Number.isFinite(tests) || tests < 8 || passed !== tests || failed !== 0) throw new Error(`SANDBOX_COVERAGE_INSUFFICIENT: ${tests}/${passed}/${failed}`);
+        }
+      } else if (name === 'auditor_verified_real_files') {
+        const latest = this.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='audit_sandbox_test' ORDER BY seq DESC LIMIT 1")
+          .get(project.id) as { payload_json: string } | undefined;
+        const evidence = latest ? JSON.parse(latest.payload_json) as { exitCode: number; sourceHash: string } : undefined;
+        const published = path.join(this.repoRoot, 'workspace', project.id, 'artifacts');
+        if (!evidence || evidence.exitCode !== 0 || evidence.sourceHash !== await this.codeSourceHash(published)) throw new Error('AUDIT_SANDBOX_EVIDENCE_MISSING');
+        const audit = await readFile(await assertSafePath(stageDir, 'audit/audit-verdict.md'), 'utf8');
+        if (!audit.includes('app/server.mjs') || !audit.includes('tests/server.test.mjs')) throw new Error('AUDIT_FILE_EVIDENCE_MISSING');
+      } else if (name === 'audit_verdict_pass') {
+        const audit = await readFile(await assertSafePath(stageDir, 'audit/audit-verdict.md'), 'utf8');
+        if (!/^VERDICT: (?:PASS|BLOCK)\b/.test(audit)) throw new Error('AUDIT_VERDICT_INVALID');
+      } else if (name === 'valid_source_ledger_refs') {
+        const doc = await readFile(await assertSafePath(stageDir, 'docs/delivery-handbook.md'), 'utf8');
+        for (const match of doc.matchAll(/\[ref:(src_[A-Za-z0-9_-]+)(?:#[^\]]+)?\]/g)) {
+          const exists = this.db.raw.prepare('SELECT 1 FROM source_ledger WHERE project_id=? AND source_id=?').get(project.id, match[1]!);
+          if (!exists) throw new Error(`SOURCE_REF_MISSING: ${match[1]}`);
+        }
       } else {
         throw new Error(`VALIDATOR_NOT_IMPLEMENTED: ${name}`);
       }
     }
+  }
+
+  private async codeSourceHash(root: string): Promise<string> {
+    const hash = createHash('sha256');
+    for (const id of ['app_server', 'app_html', 'app_tests']) {
+      const artifact = this.pack.manifest.artifacts.find((item) => item.id === id);
+      if (!artifact) throw new Error(`CODE_ARTIFACT_UNDECLARED: ${id}`);
+      hash.update(id).update(await readFile(await assertSafePath(root, artifact.path)));
+    }
+    return hash.digest('hex');
   }
 
   submitGate(projectId: string, actorId: string, decision: 'approve' | 'reject', answers: Record<string, string> = {}): ProjectRow {
@@ -224,6 +328,27 @@ export class WorkflowRunner {
           }
           if (Object.keys(answers).length !== rows.length) throw new Error('GATE_ANSWERS_INVALID');
         }
+        if (node.id === 'gate_release_accept') {
+          const auditTest = this.db.raw.prepare("SELECT json_extract(payload_json,'$.exitCode') AS code, json_extract(payload_json,'$.sourceHash') AS hash FROM project_events WHERE project_id=? AND kind='audit_sandbox_test' ORDER BY seq DESC LIMIT 1")
+            .get(projectId) as { code: number; hash: string } | undefined;
+          if (auditTest?.code !== 0 || auditTest.hash !== createHash('sha256').update(
+            ['app_server', 'app_html', 'app_tests'].map((id) => {
+              const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
+              return id + readFileSync(safePublished(artifact.path), 'utf8');
+            }).join('')).digest('hex')) throw new Error('RELEASE_AUDIT_SANDBOX_MISSING');
+          const binding = this.db.raw.prepare('SELECT feishu_doc_id,last_synced_ver FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
+            .get(projectId, 'delivery_handbook') as { feishu_doc_id: string; last_synced_ver: number } | undefined;
+          if (!binding?.feishu_doc_id || binding.last_synced_ver < 1) throw new Error('RELEASE_DOC_NOT_SYNCED');
+          const audit = readFileSync(safePublished('audit/audit-verdict.md'), 'utf8');
+          if (!audit.startsWith('VERDICT: PASS')) throw new Error('RELEASE_AUDIT_NOT_PASSED');
+          const auditSha = this.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.artifactId')='audit_report' ORDER BY seq DESC LIMIT 1")
+            .get(projectId) as { sha: string } | undefined;
+          if (!auditSha?.sha || auditSha.sha !== createHash('sha256').update(audit).digest('hex')) throw new Error('RELEASE_AUDIT_TAMPERED');
+          const doc = readFileSync(safePublished('docs/delivery-handbook.md'), 'utf8');
+          const synced = this.db.raw.prepare("SELECT json_extract(payload_json,'$.contentHash') AS sha FROM project_events WHERE project_id=? AND kind='feishu_doc_synced' ORDER BY seq DESC LIMIT 1")
+            .get(projectId) as { sha: string } | undefined;
+          if (!synced?.sha || synced.sha !== createHash('sha256').update(doc).digest('hex')) throw new Error('RELEASE_DOC_TAMPERED');
+        }
       }
       const next = decision === 'approve' ? node.next : node.rejectTarget;
       if (!next) throw new Error(`NO_GATE_TARGET: ${node.id}`);
@@ -241,8 +366,14 @@ export class WorkflowRunner {
       if (project.owner_union_id !== actorId) throw new Error('RETRY_FORBIDDEN');
       if (project.status !== 'failed') throw new Error('RETRY_NOT_FAILED');
       if (project.spent_usd >= project.budget_limit_usd) throw new Error('RETRY_BUDGET_EXHAUSTED');
-      this.db.setProjectState(projectId, project.current_node_id, 'queued');
-      this.db.emitEvent(projectId, 'project_retry_requested', { nodeId: project.current_node_id, actorId });
+      const auditRepair = project.current_node_id === 'independent_audit' && project.error_message === 'AUDIT_RETRY_EXHAUSTED';
+      const next = auditRepair ? 'implement_app' : project.current_node_id;
+      if (auditRepair) {
+        this.db.raw.prepare("DELETE FROM step_checkpoints WHERE project_id=? AND node_id IN ('implement_app','independent_audit')").run(projectId);
+        this.db.emitEvent(projectId, 'audit_manual_repair', { actorId, fromNode: project.current_node_id, retryNode: next });
+      }
+      this.db.setProjectState(projectId, next, 'queued');
+      this.db.emitEvent(projectId, 'project_retry_requested', { nodeId: next, actorId });
       return this.db.getProject(projectId)!;
     });
   }
