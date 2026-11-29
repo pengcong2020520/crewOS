@@ -85,6 +85,9 @@ test('CrewForge persists four-stage evidence and rejects forged or stale release
   assert.equal(publishCount, 1);
   assert.equal((db.raw.prepare("SELECT count(*) AS n FROM ontology_tuning_commits WHERE pack_id='mvp-fullstack-crew'").get() as { n: number }).n, 1);
   db.close();
+  const reopened = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  assert.equal(new CrewForge(reopened, root, {}, new Set([actor.unionId])).get('F-0001', actor).stage, 'published');
+  reopened.close();
 });
 
 test('admin incident pump sends one card then edits it for the ten-minute aggregate', async () => {
