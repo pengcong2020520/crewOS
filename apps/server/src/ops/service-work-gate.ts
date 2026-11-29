@@ -28,6 +28,7 @@ export class ServiceWorkGate {
 
 export class DailyMaintenanceScheduler {
   private timer?: NodeJS.Timeout;
+  private ticking = false;
   private lastSuccessfulDay?: string;
   constructor(
     private readonly db: CrewDb,
@@ -51,13 +52,16 @@ export class DailyMaintenanceScheduler {
   }
 
   async tick(): Promise<boolean> {
-    if (!this.lifecycle.isAccepting) return false;
-    const now = this.now();
-    const day = now.toISOString().slice(0, 10);
-    if (this.lastSuccessfulDay === day) return false;
-    const result = await this.gate.runIfIdle(() => this.lifecycle.run(() => this.maintain(this.db, this.root, now)));
-    if (!result.ran) return false;
-    this.lastSuccessfulDay = day;
-    return true;
+    if (this.ticking || !this.lifecycle.isAccepting) return false;
+    this.ticking = true;
+    try {
+      const now = this.now();
+      const day = now.toISOString().slice(0, 10);
+      if (this.lastSuccessfulDay === day) return false;
+      const result = await this.gate.runIfIdle(() => this.lifecycle.run(() => this.maintain(this.db, this.root, now)));
+      if (!result.ran) return false;
+      this.lastSuccessfulDay = day;
+      return true;
+    } finally { this.ticking = false; }
   }
 }

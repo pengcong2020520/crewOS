@@ -39,6 +39,9 @@ test('scheduler runs once per day only in an idle lifecycle and stops after shut
   day = 30;
   assert.equal(await scheduler.tick(), true);
   assert.equal(count, 2);
+  day = 31;
+  assert.deepEqual(await Promise.all([scheduler.tick(), scheduler.tick()]), [true, false]);
+  assert.equal(count, 3);
   await lifecycle.shutdown();
   assert.equal(await scheduler.tick(), false);
 });
