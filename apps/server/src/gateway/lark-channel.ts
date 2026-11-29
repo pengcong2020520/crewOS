@@ -443,6 +443,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         } catch (error) {
           const code = error instanceof Error ? error.message : String(error);
           text = code === 'CHAT_BUDGET_LIMIT' ? '讨论预算不足；用 /budget 查看已登记费用。'
+            : code.startsWith('SOURCE_PARSE_CACHE_UNAVAILABLE')
+              ? '附件解析结果不可用；请重新上传附件后再提问。'
             : code === 'CHAT_INTERRUPTED_AFTER_USAGE'
               ? '本次讨论已计费但回复未能保存；请重新提问，系统不会自动重复计费。'
               : code === 'CHAT_REMOTE_OUTCOME_UNKNOWN'
@@ -678,6 +680,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
           const code = error instanceof Error ? error.message : String(error);
           if (code === 'CHAT_DUPLICATE_MESSAGE' || options.db.getProject(project.id)?.status === 'stopped') return;
           const replyText = code === 'CHAT_BUDGET_LIMIT' ? '讨论预算不足；用 /budget 查看已登记费用。'
+            : code.startsWith('SOURCE_PARSE_CACHE_UNAVAILABLE')
+              ? '附件解析结果不可用；请重新上传附件后再提问。'
             : code === 'CHAT_ALREADY_RUNNING' ? '本项目已有一条角色讨论在处理中，请稍后再问。'
               : '角色讨论未完成；请稍后重试或查看服务状态。';
           await channel.send(inbound.chatId, { text: replyText }, discussionReply);

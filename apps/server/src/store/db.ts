@@ -86,6 +86,8 @@ export class CrewDb {
     this.raw.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_source_ledger_message_resource
       ON source_ledger(project_id,message_id,resource_key)
       WHERE message_id IS NOT NULL AND resource_key IS NOT NULL`);
+    this.raw.exec(`CREATE INDEX IF NOT EXISTS idx_source_ledger_ready_cache
+      ON source_ledger(cache_key) WHERE status='ready' AND cache_key IS NOT NULL`);
   }
   close(): void { this.raw.close(); }
   subscribeEvents(listener: () => void): () => void {
@@ -174,9 +176,16 @@ export class CrewDb {
     }, []);
   }
   projectSourceContext(id: string, includeImages = false, maxChars = 20_000): string {
+    const unavailable = this.raw.prepare(`SELECT l.source_id FROM source_ledger l
+      LEFT JOIN media_parse_cache c ON c.cache_key=l.cache_key
+      WHERE l.project_id=? AND l.status='ready'
+        AND (?=1 OR l.detected_mime IS NULL OR l.detected_mime NOT LIKE 'image/%')
+        AND c.cache_key IS NULL LIMIT 1`).get(id, includeImages ? 1 : 0) as { source_id: string } | undefined;
+    if (unavailable) throw new Error(`SOURCE_PARSE_CACHE_UNAVAILABLE: ${unavailable.source_id}`);
     const rows = this.raw.prepare(`SELECT l.source_id,l.original_name,l.detected_mime,c.parsed_markdown
       FROM source_ledger l JOIN media_parse_cache c ON c.cache_key=l.cache_key
-      WHERE l.project_id=? AND l.status='ready' AND (?=1 OR l.detected_mime NOT LIKE 'image/%')
+      WHERE l.project_id=? AND l.status='ready'
+        AND (?=1 OR l.detected_mime IS NULL OR l.detected_mime NOT LIKE 'image/%')
       ORDER BY l.fetched_at DESC,l.rowid DESC LIMIT 8`)
       .all(id, includeImages ? 1 : 0) as Array<{ source_id: string; original_name: string | null; detected_mime: string | null; parsed_markdown: string }>;
     let remaining = maxChars;

@@ -236,8 +236,11 @@ export class IntakeParser {
   getParsed(projectId: string, sourceId: string, visionAuthorized = false): ParsedAttachment | undefined {
     const row = this.db.raw.prepare('SELECT kind,detected_mime,cache_key,status FROM source_ledger WHERE project_id=? AND source_id=?')
       .get(projectId, sourceId) as { kind: string; detected_mime: string | null; cache_key: string | null; status: string } | undefined;
-    if (!row || row.status !== 'ready' || !row.cache_key) return undefined;
+    if (!row || row.status !== 'ready') return undefined;
     if (row.detected_mime?.startsWith('image/') && !visionAuthorized) throw new IntakeError('INTAKE_VISION_FORBIDDEN');
-    return this.cached(row.cache_key);
+    if (!row.cache_key) throw new IntakeError('SOURCE_PARSE_CACHE_UNAVAILABLE');
+    const parsed = this.cached(row.cache_key);
+    if (!parsed) throw new IntakeError('SOURCE_PARSE_CACHE_UNAVAILABLE');
+    return parsed;
   }
 }

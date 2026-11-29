@@ -6,6 +6,7 @@ const publicCodes = new Set([
   'MODEL_ABORTED', 'MODEL_COST_UNKNOWN', 'MODEL_TOOL_REQUIRED', 'MODEL_STOP_UNSUPPORTED', 'MODEL_UNAVAILABLE',
   'SCHEMA_REQUIRED', 'MERMAID_REQUIRED', 'SANDBOX_TEST_FAILED', 'SANDBOX_COVERAGE_INSUFFICIENT',
   'AUDIT_RETRY_EXHAUSTED', 'BUDGET_CIRCUIT_OPEN', 'PACK_PIN_MISMATCH',
+  'SOURCE_PARSE_CACHE_UNAVAILABLE',
 ]);
 
 export function publicFailureSummary(error: unknown): string {
@@ -15,6 +16,7 @@ export function publicFailureSummary(error: unknown): string {
     ? candidate : 'WORKFLOW_FAILED';
   const hint = code.startsWith('MODEL_') ? '模型调用未完成'
     : code.startsWith('AGENT_') || code.startsWith('TOOL_') || code.startsWith('SKILL_') ? '角色工具执行未完成'
+      : code.startsWith('SOURCE_') ? '附件解析结果不可用'
       : code.startsWith('SANDBOX_') ? '自动验证未通过'
         : code.startsWith('SCHEMA_') || code.startsWith('MERMAID_') || code.startsWith('VALIDATOR_') ? '交付内容未通过校验'
           : code.startsWith('FEISHU_') || code.startsWith('DOC_') ? '飞书交付未完成'
