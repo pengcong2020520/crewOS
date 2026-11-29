@@ -32,6 +32,9 @@ export interface IntakeInput {
   visionBudgetUsd?: number;
 }
 
+export type IntakeIntent = Pick<IntakeInput, 'projectId' | 'messageId' | 'resourceKey' | 'fileName' |
+  'resourceType' | 'resourceIndex' | 'declaredMimeType'>;
+
 export interface IntakeParserOptions {
   snapshotRoot: string;
   parserVersionSuffix?: string;
@@ -64,6 +67,15 @@ function checkAbort(signal?: AbortSignal): void {
 
 export class IntakeParser {
   constructor(private readonly db: CrewDb, private readonly options: IntakeParserOptions) {}
+
+  // Synchronous so a caller can reserve every resource in the same transaction
+  // as the project message, before acknowledging the Feishu event.
+  reserve(input: IntakeIntent): void {
+    if (!input.messageId || !input.resourceKey || !input.fileName || !this.db.getProject(input.projectId)) {
+      throw new IntakeError('INTAKE_INVALID_IDENTITY');
+    }
+    this.ledger(input);
+  }
 
   private ledger(input: IntakeInput): LedgerRow {
     const now = new Date().toISOString();

@@ -30,10 +30,11 @@ function message(messageId: string, content: string, resources: ResourceDescript
     ...overrides };
 }
 
-async function fixture(loader: (messageId: string, resource: ResourceDescriptor, signal: AbortSignal) => Promise<Buffer>) {
+async function fixture(loader: (messageId: string, resource: ResourceDescriptor, signal: AbortSignal) => Promise<Buffer>,
+  beforeSend?: (text: string) => void | Promise<void>, packPath = 'crews/harness-crew') {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-mainline-intake-'));
   const db = new CrewDb(path.join(root, 'crewos.sqlite'));
-  const pack = await loadCrewPack(path.resolve('crews/harness-crew'));
+  const pack = await loadCrewPack(path.resolve(packPath));
   const packHash = await hashPack(pack.dir);
   const sent: Array<{ text: string; reply: unknown }> = [];
   let onMessage!: (input: NormalizedMessage) => Promise<void>;
@@ -53,10 +54,12 @@ async function fixture(loader: (messageId: string, resource: ResourceDescriptor,
   const fake = { on: (name: string, handler: typeof onMessage) => { if (name === 'message') onMessage = handler; return () => {}; },
     connect: async () => {}, disconnect: async () => {},
     send: async (_chat: string, input: { text?: string }, reply: unknown) => {
+      await beforeSend?.(input.text ?? '');
       sent.push({ text: input.text ?? '', reply }); return { messageId: `om_bot_${sent.length}` };
     } } as unknown as LarkChannel;
-  const connect = () => connectBusinessChannel({ appId: 'cli_test', appSecret: 'secret', domain: 'feishu',
+  const connect = (roleDiscussion?: RoleDiscussion) => connectBusinessChannel({ appId: 'cli_test', appSecret: 'secret', domain: 'feishu',
     db, lanes: new Lanes(), runner, intake, resourceLoader: loader,
+    ...(roleDiscussion ? { roleDiscussion } : {}),
     ingress: { allowedGroupChats: new Set(['oc_group']), pack, packHash },
     channelFactory: (() => fake) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
   return { root, db, pack, packHash, sent, connect, receive: (input: NormalizedMessage) => onMessage(input),
@@ -111,6 +114,111 @@ test('root demand ACK precedes PDF download and first workflow node sees the par
     assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM source_ledger WHERE status='ready'").get()!.n, 3);
     assert.ok(h.sent.some((item) => item.text.includes('scope.docx：已解析') && item.text.includes('budget.xlsx：已解析')));
     assert.equal(h.db.getProject(project.id)?.status, 'done');
+    const topicReplies = h.sent.length;
+    await h.receive(topic);
+    await connection.drain();
+    assert.equal(h.sent.length, topicReplies);
+    assert.equal(downloads, 3);
+  } finally { await connection.disconnect(); h.db.close(); }
+});
+
+test('root ACK commits every pending attachment before a simulated send crash; restart parses before resume', async () => {
+  let failAck = true;
+  let downloads = 0;
+  let h!: Awaited<ReturnType<typeof fixture>>;
+  h = await fixture(async () => { downloads++; return pdf; }, (text) => {
+    if (!failAck || !text.includes('已接收')) return;
+    failAck = false;
+    const project = h.db.getProjectByThread('oc_group', 'om_crash')!;
+    assert.equal(project.status, 'queued');
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM source_ledger WHERE project_id=? AND status='pending'")
+      .get(project.id)!.n, 2);
+    throw new Error('SIMULATED_ACK_TRANSPORT_CRASH');
+  });
+  const first = await h.connect();
+  try {
+    await h.receive(message('om_crash', '请做范围 <file key="a"/><file key="b"/>', [
+      { type: 'file', fileKey: 'a', fileName: 'a.pdf' },
+      { type: 'file', fileKey: 'b', fileName: 'b.pdf' },
+    ]));
+    assert.equal(downloads, 0);
+    await first.disconnect();
+    const restarted = await h.connect();
+    try {
+      await restarted.drain();
+      assert.equal(downloads, 2);
+      assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM source_ledger WHERE status='ready'").get()!.n, 2);
+      assert.equal([...h.seenAtResume[0]!.matchAll(/\[ref:src_/g)].length, 2);
+    } finally { await restarted.disconnect(); }
+  } finally { h.db.close(); }
+});
+
+for (const mode of ['topic #role', 'root /ask'] as const) {
+  test(`${mode} with an attachment ACKs, parses, then answers from that source`, async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    let answered!: () => void;
+    const replySent = new Promise<void>((resolve) => { answered = resolve; });
+    let modelCalls = 0;
+    const h = await fixture(async () => { entered(); await held; return pdf; },
+      (text) => { if (text.includes('MODEL_ANSWER')) answered(); }, 'crews/mvp-brief-spec-crew');
+    const project = h.db.createProject({ title: '角色附件问答', demand: '角色附件问答', chatId: 'oc_group', rootId: 'om_root',
+      ownerId: 'on_owner', packId: h.pack.manifest.id, packVersion: h.pack.manifest.version,
+      packHash: h.packHash, entryNodeId: h.pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+    h.db.setProjectState(project.id, 'done', 'done');
+    const discussion = new RoleDiscussion(h.db, { baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'test',
+      model: 'gpt-6-luna', repoRoot: h.root, execute: async (_profile, turns) => {
+        modelCalls++;
+        const context = turns.map((turn) => turn.content).join('\n');
+        assert.match(context, /\[ref:src_.*PARSED_pdf/s);
+        return { text: 'MODEL_ANSWER', inputTokens: 100, outputTokens: 20,
+          cacheReadTokens: 0, model: 'gpt-6-luna', estimatedCostUsd: .0001 };
+      } });
+    const connection = await h.connect(discussion);
+    try {
+      const content = mode === 'topic #role'
+        ? '#协调官 请根据附件回答 <file key="role_pdf"/>'
+        : `/ask ${h.db.projectCode(project.id)} 协调官 请根据附件回答 <file key="role_pdf"/>`;
+      const input = message('om_role_attachment', content,
+        [{ type: 'file', fileKey: 'role_pdf', fileName: 'role.pdf' }],
+        mode === 'topic #role' ? { rootId: 'om_root', mentionedBot: false } : { mentionedBot: false });
+      await h.receive(input);
+      await started;
+      assert.match(h.sent[0]!.text, /附件处理中/);
+      assert.equal(modelCalls, 0);
+      release();
+      await replySent;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(modelCalls, 1);
+      assert.ok(h.sent.findIndex((item) => item.text.includes('role.pdf：已解析'))
+        < h.sent.findIndex((item) => item.text.includes('MODEL_ANSWER')));
+      const replies = h.sent.length;
+      await h.receive(input);
+      await connection.drain();
+      assert.equal(h.sent.length, replies);
+    } finally { await connection.disconnect(); h.db.close(); }
+  });
+}
+
+test('failed same-message attachment does not let a role answer without its source', async () => {
+  const h = await fixture(async () => { throw new IntakeError('INTAKE_RESOURCE_MISSING'); });
+  const project = h.db.createProject({ title: '失败附件提问', demand: '失败附件提问', chatId: 'oc_group', rootId: 'om_root',
+    ownerId: 'on_owner', packId: h.pack.manifest.id, packVersion: h.pack.manifest.version,
+    packHash: h.packHash, entryNodeId: h.pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+  h.db.setProjectState(project.id, 'done', 'done');
+  let modelCalls = 0;
+  const discussion = { ask: async () => { modelCalls++; return 'UNSAFE_ANSWER'; } } as unknown as RoleDiscussion;
+  const connection = await h.connect(discussion);
+  try {
+    await h.receive(message('om_failed_ask', '#coordinator 请读附件 <file key="missing"/>',
+      [{ type: 'file', fileKey: 'missing', fileName: 'missing.pdf' }],
+      { rootId: 'om_root', mentionedBot: false }));
+    await connection.drain();
+    assert.equal(modelCalls, 0);
+    assert.ok(h.sent.some((item) => item.text.includes('角色没有依据附件作答')));
+    assert.ok(!h.sent.some((item) => item.text.includes('UNSAFE_ANSWER')));
   } finally { await connection.disconnect(); h.db.close(); }
 });
 
@@ -191,6 +299,29 @@ test('startup retries a pending source before resuming its queued project', asyn
     assert.equal(h.db.raw.prepare("SELECT status FROM source_ledger WHERE source_id='src_pending'").get()!.status, 'ready');
     assert.match(h.seenAtResume[0]!, /\[ref:src_pending\]/);
     assert.equal(h.db.getProject(project.id)?.status, 'done');
+  } finally { await connection.disconnect(); h.db.close(); }
+});
+
+test('startup queues more than 100 pending message groups before any project resumes', async () => {
+  const h = await fixture(async () => pdf);
+  const insert = h.db.raw.prepare(`INSERT INTO source_ledger
+    (source_id,project_id,kind,locator,content_sha256,snapshot_path,fetched_at,message_id,resource_key,resource_type,
+     resource_index,original_name,status,locator_json,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  for (let index = 0; index < 101; index++) {
+    const messageId = `om_recovery_${index}`;
+    const project = h.db.createProject({ title: messageId, demand: '恢复附件', chatId: 'oc_group', rootId: messageId,
+      ownerId: 'on_owner', packId: h.pack.manifest.id, packVersion: h.pack.manifest.version,
+      packHash: h.packHash, entryNodeId: h.pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+    const now = new Date().toISOString();
+    insert.run(`src_recovery_${index}`, project.id, 'attachment', `feishu:${messageId}:file`, '', '', now,
+      messageId, 'file', 'file', 0, `${index}.pdf`, 'pending', '[]', now);
+  }
+  const connection = await h.connect();
+  try {
+    await connection.drain();
+    assert.equal(h.seenAtResume.length, 101);
+    assert.ok(h.seenAtResume.every((context) => context.includes('[ref:src_recovery_')));
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM source_ledger WHERE status='ready'").get()!.n, 101);
   } finally { await connection.disconnect(); h.db.close(); }
 });
 

@@ -42,6 +42,11 @@ function safeAttachmentName(resource: ResourceDescriptor): string {
   return value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) || '附件';
 }
 
+function attachmentFileName(resource: ResourceDescriptor): string {
+  return resource.fileName ? path.posix.basename(resource.fileName.replaceAll('\\', '/'))
+    : resource.type === 'image' ? 'image' : 'unnamed.bin';
+}
+
 function intakeResultLine(resource: ResourceDescriptor, result: IntakeResult): string {
   const name = safeAttachmentName(resource);
   if (result.status === 'ready') return `${name}：已解析，后续节点可引用。`;
@@ -161,6 +166,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   const intakeTasks = new Map<string, Promise<void>>();
   const intakeTails = new Map<string, Promise<void>>();
   const intakeControllers = new Map<string, Set<AbortController>>();
+  const roleAttachmentClaims = new Set<string>();
+  const roleAttachmentTasks = new Map<string, Promise<void>>();
   const gateCards = options.gateCardsEnabled ? new FeishuGateCards(options.db, options.appId, options.runner.repoRoot) : undefined;
   let stopping = false;
   const trace = (event: IngressTrace) => {
@@ -249,17 +256,24 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     return downloadFeishuMessageResource(channel.rawClient.im.messageResource,
       { messageId, fileKey: resource.fileKey, type: resource.type as 'image' | 'file', signal });
   };
+  const reserveMessageIntake = (projectId: string, messageId: string, resources: ResourceDescriptor[]): boolean => {
+    if (!options.intake || !resources.length) return false;
+    for (const [index, resource] of resources.entries()) {
+      options.intake.reserve({ projectId, messageId, resourceKey: resource.fileKey,
+        resourceType: resource.type as 'image' | 'file', resourceIndex: index,
+        fileName: attachmentFileName(resource) });
+    }
+    return options.db.emitEvent(projectId, 'attachment_intent', { messageId, count: resources.length },
+      `attachment-intent:${projectId}:${messageId}`);
+  };
   const processIntake = async (projectId: string, chatId: string, messageId: string,
     resources: ResourceDescriptor[], signal: AbortSignal): Promise<void> => {
     if (!options.intake) return;
     const outcomes: Array<{ resource: ResourceDescriptor; result: IntakeResult }> = [];
     for (const [index, resource] of resources.entries()) {
       if (signal.aborted || options.db.getProject(projectId)?.status === 'stopped') break;
-      const fileName = resource.fileName
-        ? path.posix.basename(resource.fileName.replaceAll('\\', '/'))
-        : resource.type === 'image' ? 'image' : 'unnamed.bin';
       const result = await options.intake.ingest({ projectId, messageId, resourceKey: resource.fileKey,
-        resourceType: resource.type as 'image' | 'file', resourceIndex: index, fileName,
+        resourceType: resource.type as 'image' | 'file', resourceIndex: index, fileName: attachmentFileName(resource),
         signal, loadBytes: index < MAX_MESSAGE_ATTACHMENTS
           ? (currentSignal) => loadResource(messageId, resource, currentSignal ?? signal)
           : async () => { throw new IntakeError('INTAKE_RESOURCE_COUNT_LIMIT'); } });
@@ -401,6 +415,12 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       trace({ stage: 'filtered', reason: 'UNKNOWN_THREAD' });
       return;
     }
+    if ((message.resources ?? []).some((resource) => (resource.type === 'image' || resource.type === 'file')
+      && (!resource.fileKey || resource.fileKey.length > 512))) {
+      await channel.send(inbound.chatId, { text: '附件标识无效，请重新上传后再发送需求或提问。' },
+        { replyTo: inbound.messageId, replyInThread: root !== inbound.messageId });
+      return;
+    }
     if (!inbound.text.trim() && resources.length) {
       if (root === inbound.messageId) {
         trace({ stage: 'filtered', reason: 'ATTACHMENT_WITHOUT_DEMAND' });
@@ -435,7 +455,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
           discussionReply);
         return;
       }
-      if (active.has(project.id)) {
+      if (active.has(project.id) && !resources.length) {
         await channel.send(inbound.chatId, { text: `${options.db.projectLabel(project)} 正在执行；当前步骤完成后再发起角色讨论。` },
           discussionReply);
         return;
@@ -448,20 +468,59 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
           discussionReply);
         return;
       }
-      const work = options.roleDiscussion!.ask({ project, pack: runtime.pack, roleId, question: request.question,
-        messageId: inbound.messageId, actorUnionId: inbound.senderUnionId })
-        .then(async (answer) => {
-          if (options.db.getProject(project.id)?.status !== 'stopped') {
-            await channel.send(inbound.chatId, { text: answer }, discussionReply);
+      if (resources.length && !options.intake) {
+        await channel.send(inbound.chatId, { text: '附件解析暂不可用，请稍后重试；本次没有依据附件作答。' }, discussionReply);
+        return;
+      }
+      const firstIntent = resources.length ? options.db.transaction(() =>
+        reserveMessageIntake(project.id, inbound.messageId, resources)) : false;
+      const roleAttachmentKey = `${project.id}:${inbound.messageId}`;
+      if (resources.length) {
+        if (roleAttachmentClaims.has(roleAttachmentKey) || options.db.raw.prepare(`SELECT 1 FROM project_events
+          WHERE project_id=? AND dedup_key=?`).get(project.id, `role-chat:${inbound.messageId}`)) return;
+        roleAttachmentClaims.add(roleAttachmentKey);
+      }
+      try {
+        if (resources.length && firstIntent) await channel.send(inbound.chatId,
+          { text: `${options.db.projectLabel(project)}：附件处理中，完成后回答你的问题。` }, discussionReply);
+      } catch (error) {
+        roleAttachmentClaims.delete(roleAttachmentKey);
+        throw error;
+      }
+      const work = (async () => {
+        if (resources.length) {
+          await queueIntake(project.id, inbound.chatId, inbound.messageId, resources);
+          if (stopping || options.db.getProject(project.id)?.status === 'stopped') return;
+          const rows = options.db.raw.prepare(`SELECT status FROM source_ledger
+            WHERE project_id=? AND message_id=?`).all(project.id, inbound.messageId) as Array<{ status: string }>;
+          if (rows.length !== resources.length || rows.some((row) => row.status !== 'ready')) {
+            await channel.send(inbound.chatId,
+              { text: `${options.db.projectLabel(project)}：本条附件尚未全部解析，角色没有依据附件作答；请查看上方处理结果并重新提问。` },
+              discussionReply);
+            return;
           }
-        }).catch(async (error: unknown) => {
+          await active.get(project.id);
+        }
+        if (stopping) return;
+        const answer = await options.roleDiscussion!.ask({ project, pack: runtime.pack, roleId, question: request.question,
+          messageId: inbound.messageId, actorUnionId: inbound.senderUnionId });
+        if (options.db.getProject(project.id)?.status !== 'stopped') {
+          await channel.send(inbound.chatId, { text: answer }, discussionReply);
+        }
+      })().catch(async (error: unknown) => {
           const code = error instanceof Error ? error.message : String(error);
           if (code === 'CHAT_DUPLICATE_MESSAGE' || options.db.getProject(project.id)?.status === 'stopped') return;
           const replyText = code === 'CHAT_BUDGET_LIMIT' ? '讨论预算不足；用 /budget 查看已登记费用。'
             : code === 'CHAT_ALREADY_RUNNING' ? '本项目已有一条角色讨论在处理中，请稍后再问。'
               : '角色讨论未完成；请稍后重试或查看服务状态。';
           await channel.send(inbound.chatId, { text: replyText }, discussionReply);
+        }).finally(() => {
+          if (resources.length) {
+            roleAttachmentClaims.delete(roleAttachmentKey);
+            roleAttachmentTasks.delete(roleAttachmentKey);
+          }
         });
+      if (resources.length) roleAttachmentTasks.set(roleAttachmentKey, work);
       options.lifecycle?.track(work);
       return;
     }
@@ -469,10 +528,15 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     const runtime = await runtimeForInbound(options, inbound);
     trace({ stage: 'pack_resolved' });
     const channelSettings = options.runtimes?.getChannel(inbound.chatId);
-    const result = ingestBusinessMessage(options.db, options.lanes, {
-      ...options.ingress, pack: runtime.pack, packHash: runtime.packHash, runner: runtime.runner,
-      ...(channelSettings ? { projectBudgetUsd: channelSettings.default_budget_usd, stepBudgetUsd: channelSettings.step_budget_usd } : {}),
-    }, inbound);
+    const { result, firstIntent } = options.db.transaction(() => {
+      const result = ingestBusinessMessage(options.db, options.lanes, {
+        ...options.ingress, pack: runtime.pack, packHash: runtime.packHash, runner: runtime.runner,
+        ...(channelSettings ? { projectBudgetUsd: channelSettings.default_budget_usd, stepBudgetUsd: channelSettings.step_budget_usd } : {}),
+      }, inbound);
+      // A root project and every source intent commit together before the first ACK.
+      const firstIntent = result.kind === 'project' ? reserveMessageIntake(result.project.id, inbound.messageId, resources) : false;
+      return { result, firstIntent };
+    });
     trace({ stage: 'ingested', kind: result.kind, ...(result.kind === 'ignored' ? { reason: result.reason } : {}) });
     if (result.kind === 'slash') {
       let cardClosing: Promise<boolean | undefined> | undefined;
@@ -498,11 +562,11 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       if (result.resumeProjectId) schedule(result.resumeProjectId, message.chatId);
     } else if (result.kind === 'project') {
       if (result.isRoot) {
-        if (result.shouldReply) await channel.send(message.chatId,
+        if (result.shouldReply || firstIntent) await channel.send(message.chatId,
           { text: `${options.db.projectLabel(result.project)} 已接收。${resources.length ? '附件处理中；' : '正在整理范围；'}后续进展会回到此话题。` },
           projectReplyOptions(options.db, message.chatId, result.project.id));
       } else {
-        if (result.shouldReply || resources.length) await channel.send(message.chatId,
+        if (result.shouldReply || firstIntent) await channel.send(message.chatId,
           { text: `已记入 ${options.db.projectLabel(result.project)}${resources.length ? '，附件处理中；当前步骤若已开始，附件供后续步骤引用。' : '。'}` },
           projectReplyOptions(options.db, message.chatId, result.project.id));
       }
@@ -607,8 +671,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         GROUP BY l.project_id,l.message_id,p.feishu_chat_id ORDER BY group_key LIMIT 100`).all(...chats, cursor) as Array<{
         project_id: string; message_id: string; feishu_chat_id: string; group_key: string;
       }>;
-      if (!rows.length) return;
-      await Promise.allSettled(rows.map((row) => {
+      if (!rows.length) break;
+      for (const row of rows) {
         const attachments = options.db.raw.prepare(`SELECT resource_key,resource_type,original_name FROM source_ledger
           WHERE project_id=? AND message_id=? ORDER BY coalesce(resource_index,1000000),fetched_at,source_id`)
           .all(row.project_id, row.message_id) as Array<{ resource_key: string | null;
@@ -617,11 +681,14 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
           type: item.resource_type === 'image' || (!item.resource_type && item.original_name === 'image') ? 'image' : 'file',
           fileKey: item.resource_key!, ...(item.original_name ? { fileName: item.original_name } : {}),
         }));
-        return resources.length ? queueIntake(row.project_id, row.feishu_chat_id, row.message_id, resources) : Promise.resolve();
-      }));
+        if (resources.length) queueIntake(row.project_id, row.feishu_chat_id, row.message_id, resources);
+      }
       cursor = rows.at(-1)!.group_key;
-      if (rows.length < 100) return;
+      if (rows.length < 100) break;
     }
+    // Do not yield between pages. Every pending message must own a project tail
+    // before the startup loop is allowed to schedule any queued project.
+    await Promise.allSettled([...intakeTails.values()]);
   })().catch(() => { console.error('CrewOS attachment recovery failed: INTAKE_RECOVERY_FAILED'); }) : undefined;
   if (intakeRecovery) options.lifecycle?.track(intakeRecovery);
   for (const chatId of options.ingress.allowedGroupChats) {
@@ -639,7 +706,9 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   const stopAccepting = () => { stopping = true; };
   const drain = async () => {
     if (intakeRecovery) await intakeRecovery;
-    while (active.size || intakeTasks.size) await Promise.allSettled([...active.values(), ...intakeTasks.values()]);
+    while (active.size || intakeTasks.size || roleAttachmentTasks.size) {
+      await Promise.allSettled([...active.values(), ...intakeTasks.values(), ...roleAttachmentTasks.values()]);
+    }
     if (closureRecovery) await closureRecovery;
   };
   const closeTransport = () => { closing ??= channel.disconnect(); return closing; };
