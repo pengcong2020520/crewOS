@@ -19,6 +19,8 @@
     "service:uninstall": "node scripts/service.mjs uninstall",
     "doctor": "npm run build && node dist/packages/cli/src/cli.js doctor",
     "pack:draft": "npm run build && node dist/packages/cli/src/cli.js pack-draft",
+    "preview": "npm run build && node dist/apps/server/src/preview/cli.js",
+    "preview:compose": "node scripts/preview-compose.mjs",
     "extract:source": "node scripts/extract-source.mjs"
   },
   "dependencies": {

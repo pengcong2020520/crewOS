@@ -1,0 +1,172 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createServer, request as httpRequest, type Server } from 'node:http';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { CrewDb } from '../apps/server/src/store/db.js';
+import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { hashPack } from '../packages/protocol/src/hash.js';
+import { DockerPreviewManager, type PreviewDockerCommand } from '../apps/server/src/preview/docker-manager.js';
+import { createPreviewGateway } from '../apps/server/src/preview/gateway.js';
+import { PreviewLeaseStore } from '../apps/server/src/preview/lease-store.js';
+
+async function listen(server: Server): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('TEST_SERVER_ADDRESS_MISSING');
+  return address.port;
+}
+async function close(server: Server): Promise<void> { await new Promise<void>((resolve) => server.close(() => resolve())); }
+async function fixture(): Promise<{ dir: string; db: CrewDb; projectId: string }> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'crewos-preview-test-'));
+  const db = new CrewDb(path.join(dir, 'data', 'crewos.sqlite'));
+  const project = db.createProject({ title: 'synthetic preview', demand: 'local test only', chatId: 'chat', rootId: 'root',
+    ownerId: 'owner', packId: 'mvp-fullstack-crew', packVersion: '0.2.1', packHash: 'a'.repeat(64),
+    entryNodeId: 'clarify_scope', budgetLimitUsd: 2, stepLimitUsd: 0.4 });
+  return { dir, db, projectId: project.id };
+}
+function rawGet(port: number, route: string): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ hostname: '127.0.0.1', port, path: route }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('preview gateway requires a live lease, strips cookies and blocks traversal and external redirects', async () => {
+  const { dir, db, projectId } = await fixture();
+  const received: Array<{ cookie: string | undefined; auth: string | undefined }> = [];
+  const upstream = createServer((req, res) => {
+    received.push({ cookie: req.headers.cookie, auth: req.headers.authorization });
+    if (req.url === '/redirect') { res.writeHead(302, { location: 'https://example.com/' }); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'set-cookie': 'token=secret; HttpOnly' });
+    res.end('<script>document.body.textContent="preview"</script>');
+  });
+  const port = await listen(upstream);
+  const store = new PreviewLeaseStore(db);
+  db.setProjectState(projectId, 'done', 'done');
+  const lease = store.begin(projectId, 'b'.repeat(64));
+  store.healthy(lease.lease_id);
+  const gateway = createPreviewGateway(store, { upstreamForLease: () => ({ host: '127.0.0.1', port }) });
+  const gatewayPort = await listen(gateway);
+  const base = `http://127.0.0.1:${gatewayPort}/p/${projectId}/${lease.lease_id}`;
+  try {
+    const response = await fetch(`${base}/`, { headers: { cookie: 'control=private', authorization: 'Bearer secret' } });
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /preview/);
+    assert.equal(response.headers.get('set-cookie'), null);
+    assert.match(response.headers.get('content-security-policy') ?? '', /sandbox allow-scripts allow-forms/);
+    assert.match(response.headers.get('content-security-policy') ?? '', /frame-ancestors http:\/\/127\.0\.0\.1:4870/);
+    assert.deepEqual(received, [{ cookie: undefined, auth: undefined }]);
+    assert.equal((await rawGet(gatewayPort, `/p/${projectId}/${lease.lease_id}/%2e%2e/secret`)).status, 404);
+    assert.equal((await rawGet(gatewayPort, `/p/${projectId}/${lease.lease_id}/redirect`)).status, 502);
+    const foreignOrigin = await fetch(`${base}/`, { method: 'POST', headers: { origin: 'https://example.com', 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(foreignOrigin.status, 403);
+    assert.equal(received.length, 2); // only the valid request and blocked redirect reached the app
+    db.raw.prepare("UPDATE preview_leases SET expires_at='2000-01-01T00:00:00.000Z' WHERE lease_id=?").run(lease.lease_id);
+    assert.equal((await rawGet(gatewayPort, `/p/${projectId}/${lease.lease_id}/`)).status, 404);
+  } finally { await close(gateway); await close(upstream); db.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+class FakeDocker implements PreviewDockerCommand {
+  readonly calls: string[][] = [];
+  rootless = true;
+  dedicated = true;
+  gateway = true;
+  async run(args: string[]): Promise<string> {
+    this.calls.push(args);
+    if (args[0] === 'info') return JSON.stringify(args.includes('{{json .Labels}}')
+      ? (this.dedicated ? ['crewos.preview.dedicated=true'] : [])
+      : (this.rootless ? ['name=rootless'] : ['name=seccomp']));
+    if (args[0] === 'network' && args[1] === 'inspect') {
+      const leaseId = args.at(-1)!.replace('crewos-preview-net-', '');
+      const created = this.calls.find((call) => call[0] === 'network' && call[1] === 'create')!;
+      return JSON.stringify({ Internal: true, Labels: { 'crewos.managed': 'true',
+        'crewos.kind': 'preview_network', 'crewos.lease_id': leaseId,
+        'crewos.project_id': created.find((part) => part.startsWith('crewos.project_id='))!.split('=')[1] },
+        Containers: { gateway: { Name: 'crewos-preview-gateway' } } });
+    }
+    if (args[0] === 'network' && args[1] === 'ls') return '';
+    if (args[0] === 'create') return 'container-id';
+    if (args[0] === 'exec') {
+      const copy = this.calls.find((call) => call[0] === 'cp')!;
+      const source = copy[1]!.slice(0, -2);
+      const digest = async (file: string) => createHash('sha256').update(await readFile(file)).digest('hex');
+      return JSON.stringify([await digest(path.join(source, 'server.mjs')), await digest(path.join(source, 'public/index.html'))]);
+    }
+    if (args[0] === 'volume' && args[1] === 'inspect') {
+      const leaseId = args.at(-1)!.replace('crewos-preview-data-', '');
+      const created = this.calls.find((call) => call[0] === 'volume' && call[1] === 'create')!;
+      return JSON.stringify({ 'crewos.managed': 'true', 'crewos.kind': 'preview_source', 'crewos.lease_id': leaseId,
+        'crewos.project_id': created.find((part) => part.startsWith('crewos.project_id='))!.split('=')[1] });
+    }
+    if (args[0] === 'inspect') {
+      if (args.at(-1) === 'crewos-preview-gateway') return JSON.stringify({ 'crewos.kind': this.gateway ? 'preview_gateway' : 'other' });
+      const isLoader = args.at(-1)!.startsWith('crewos-preview-loader-');
+      const leaseId = args.at(-1)!.replace(isLoader ? 'crewos-preview-loader-' : 'crewos-preview-', '');
+      const create = this.calls.find((call) => call[0] === 'create' && call.includes(args.at(-1)!))!;
+      const projectLabel = create.find((part) => part.startsWith('crewos.project_id='))!;
+      return JSON.stringify({ 'crewos.managed': 'true', 'crewos.kind': isLoader ? 'preview_loader' : 'preview',
+        'crewos.lease_id': leaseId, 'crewos.project_id': projectLabel.split('=')[1] });
+    }
+    return '';
+  }
+}
+
+test('preview manager accepts only approved release and rootless gateway, using fixed per-lease network', async () => {
+  const { dir, db, projectId } = await fixture();
+  const upstream = createServer((_req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end('ok'); });
+  const port = await listen(upstream);
+  const docker = new FakeDocker();
+  const manager = new DockerPreviewManager(db, dir, docker, undefined, async () => {
+    const response = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(response.status, 200);
+    await response.body?.cancel();
+  });
+  const packDir = path.join(dir, 'crews', 'mvp-fullstack-crew');
+  await cp(path.resolve('crews/mvp-fullstack-crew'), packDir, { recursive: true });
+  const pack = await loadCrewPack(packDir);
+  db.raw.prepare('UPDATE projects SET pack_hash=? WHERE id=?').run(await hashPack(packDir), projectId);
+  const artifactRoot = path.join(dir, 'workspace', projectId, 'artifacts', 'app');
+  await mkdir(path.join(artifactRoot, 'public'), { recursive: true });
+  await writeFile(path.join(artifactRoot, 'server.mjs'), 'import http from "node:http"; http.createServer((_,r)=>r.end("ok")).listen(8080)');
+  await writeFile(path.join(artifactRoot, 'public', 'index.html'), '<!doctype html><title>test</title>');
+  try {
+    await assert.rejects(manager.launch(projectId, pack), /PREVIEW_PROJECT_NOT_RELEASED/);
+    db.setProjectState(projectId, 'done', 'done');
+    await assert.rejects(manager.launch(projectId, pack), /PREVIEW_RELEASE_NOT_APPROVED/);
+    db.emitEvent(projectId, 'gate_decision', { nodeId: 'gate_release_accept', decision: 'approve', actorId: 'owner', answers: {} });
+    docker.rootless = false;
+    await assert.rejects(manager.launch(projectId, pack), /PREVIEW_ROOTLESS_DAEMON_REQUIRED/);
+    docker.rootless = true;
+    docker.dedicated = false;
+    await assert.rejects(manager.launch(projectId, pack), /PREVIEW_DEDICATED_DAEMON_REQUIRED/);
+    docker.dedicated = true;
+    docker.gateway = false;
+    await assert.rejects(manager.launch(projectId, pack), /PREVIEW_GATEWAY_CONTAINER_REQUIRED/);
+    docker.gateway = true;
+    const launched = await manager.launch(projectId, pack);
+    assert.equal(manager.leases.resolve(projectId, launched.lease.lease_id)?.state, 'healthy');
+    const create = docker.calls.find((call) => call[0] === 'create' && call.includes(launched.lease.container_name))!;
+    assert.ok(create.includes('--read-only') && create.includes('65534:65534') && create.includes('ALL'));
+    assert.ok(create.includes(`crewos-preview-net-${launched.lease.lease_id}`) && !create.includes('--publish'));
+    assert.ok(docker.calls.some((call) => call[0] === 'network' && call[1] === 'create' && call.includes('--internal')));
+    assert.ok(docker.calls.some((call) => call[0] === 'network' && call[1] === 'connect' && call.includes('crewos-preview-gateway')));
+    assert.ok(create.includes(`type=volume,source=crewos-preview-data-${launched.lease.lease_id},target=/work/app,readonly`));
+    assert.ok(!create.includes('--volume') && !create.includes('--privileged') && !create.includes('host'));
+    assert.match(launched.url, /^http:\/\/127\.0\.0\.1:4871\/p\//);
+    assert.throws(() => manager.leases.begin(projectId, 'a'.repeat(64)), /UNIQUE constraint failed/);
+    db.setProjectState(projectId, 'done', 'stopped');
+    assert.equal(manager.leases.resolve(projectId, launched.lease.lease_id), undefined);
+    assert.equal(await manager.sweep(), 1);
+    assert.ok(docker.calls.some((call) => call[0] === 'rm' && call[1] === '-f'));
+    assert.ok(docker.calls.some((call) => call[0] === 'network' && call[1] === 'rm'));
+    assert.ok(docker.calls.some((call) => call[0] === 'volume' && call[1] === 'rm'));
+  } finally { await close(upstream); db.close(); await rm(dir, { recursive: true, force: true }); }
+});

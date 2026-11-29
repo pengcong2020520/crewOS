@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+!.env.local.example
+node_modules
+dist
+data
+workspace
+coverage
+*.crew.zip
+*.sqlite*
+*.zip
+docs/source/assets

@@ -1,0 +1,71 @@
+name: crewos-preview
+
+services:
+  socket-proxy:
+    image: ghcr.io/tecnativa/docker-socket-proxy@sha256:027f9fa5ee70be5836eeaa10ce889d7a83f34a8db16a7f412818b92997e0beab
+    environment:
+      SOCKET_PATH: /run/preview/docker.sock
+      CONTAINERS: "1"
+      ALLOW_START: "1"
+      EXEC: "1"
+      INFO: "1"
+      NETWORKS: "1"
+      VOLUMES: "1"
+      POST: "1"
+    volumes:
+      - type: bind
+        source: ${CREWOS_PREVIEW_ROOTLESS_SOCKET:?dedicated rootless socket required}
+        target: /run/preview/docker.sock
+        read_only: true
+    networks: [control]
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    pids_limit: 64
+    mem_limit: 128m
+
+  preview-gateway:
+    build:
+      context: ..
+      dockerfile: deploy/preview.Dockerfile
+    image: crewos-preview-gateway:local
+    container_name: crewos-preview-gateway
+    labels:
+      crewos.kind: preview_gateway
+    environment:
+      CREWOS_PREVIEW_DOCKER_HOST: tcp://socket-proxy:2375
+      CREWOS_PREVIEW_DOCKER_BIN: /usr/local/bin/docker
+      CREWOS_PREVIEW_BIND: 0.0.0.0
+      CREWOS_DB_PATH: /opt/crewos/data/crewos.sqlite
+    volumes:
+      - type: bind
+        source: ${CREWOS_RUNTIME_ROOT:?runtime root required}/data
+        target: /opt/crewos/data
+      - type: bind
+        source: ${CREWOS_RUNTIME_ROOT:?runtime root required}/workspace
+        target: /opt/crewos/workspace
+        read_only: true
+    user: ${CREWOS_PREVIEW_UID:?uid required}:${CREWOS_PREVIEW_GID:?gid required}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m
+    networks: [control, edge]
+    ports:
+      - 127.0.0.1:4871:4871
+    depends_on: [socket-proxy]
+    init: true
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    pids_limit: 128
+    mem_limit: 384m
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:4871/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+networks:
+  control:
+    internal: true
+  edge: {}

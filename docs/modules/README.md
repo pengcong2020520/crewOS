@@ -16,7 +16,7 @@
 | [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：Card 2.0 确认与非默认选项、虚拟角色讨论、短编号、主屏预算/问答已在测试群实测；管理员 Bot 和独立角色账号未做。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 未开始。 |
 | [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 未开始。 |
-| [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 部分：研发及独立审计在真实无网、只读、非 root Docker 中测试通过；预览容器与更广泛语言运行时未做。 |
+| [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 部分：独立预览网关、租约、固定容器模板与 rootless Compose 入口已实现；专用 rootless daemon 上的正向联调未做。 |
 | [14-safe-fetch · 公网抓取防 SSRF](14-safe-fetch.md) | L4 | M2 | 部分：公网 IP 分类、DNS 答案验证、固定 IP 建连、逐跳重定向核验及大小/超时限制已实现；Fake-IP DoH 与真实网络对抗测试未做。 |
 | [15-feishu-doc-sync · 唯一文档乐观锁同步](15-feishu-doc-sync.md) | L1 | M2 | 部分：新文档局部修订、revision 冲突、Mermaid PNG 图片已在测试租户实测；旧稿迁移仅离线测，批注锚点、原生画板与长明文标记体验未验收。 |
 | [16-board-and-surgery · 公共事实黑板与局部修订](16-board-and-surgery.md) | L4 | M2 | 未开始。 |
