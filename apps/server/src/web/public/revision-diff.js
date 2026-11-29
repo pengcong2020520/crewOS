@@ -2,7 +2,7 @@
 export function diffLines(before, after) {
   if (before.length + after.length > 250_000) return { kind: 'too_large', lines: [] };
   const oldLines = before === '' ? [] : before.split('\n');
-  const newLines = after.split('\n');
+  const newLines = after === '' ? [] : after.split('\n');
   if (oldLines.length > 800 || newLines.length > 800) return { kind: 'too_large', lines: [] };
   const width = newLines.length + 1;
   const values = new Uint16Array((oldLines.length + 1) * width);

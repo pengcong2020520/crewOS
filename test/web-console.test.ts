@@ -184,6 +184,9 @@ test('verified revision comparison marks changed lines and bounds large files', 
   assert.equal(module.diffLines('x\n'.repeat(801), 'y').kind, 'too_large');
   assert.equal(module.diffLines('', 'x\n'.repeat(801)).kind, 'too_large', 'first-version view is bounded too');
   assert.deepEqual(module.diffLines('', '第一行').lines, [{ type: 'added', text: '第一行' }]);
+  assert.deepEqual(module.diffLines('待删除', '').lines, [{ type: 'removed', text: '待删除' }],
+    'deleting all content must not invent an added empty line');
+  assert.deepEqual(module.diffLines('', '').lines, [], 'an empty revision has zero lines');
 });
 
 test('artifact revision selection supports nonadjacent and same-version comparison without crossing artifacts', async () => {
@@ -206,4 +209,48 @@ test('artifact revision selection supports nonadjacent and same-version comparis
     { artifactId: 'scope_brief', baseVersion: 3, targetVersion: 3 });
   assert.equal(module.revisionPair(groups[1]!, 1, 3), null, 'a version from another artifact is unavailable');
   assert.equal(module.revisionPair(groups[0]!, 0, 1), null);
+});
+
+test('revision view keeps an open comparison and draft selectors across unrelated SSE refreshes', async () => {
+  const url = pathToFileURL(path.resolve('apps/server/src/web/public/revision-selection.js')).href;
+  const module = await import(url) as { createRevisionViewState: () => {
+    reset: () => void;
+    shouldRender: (detail: unknown) => boolean;
+    select: (projectId: string, pair: { artifactId: string; baseVersion: number; targetVersion: number }) => number;
+    isCurrent: (ticket: number) => boolean;
+    selection: { projectId: string; artifactId: string; baseVersion: number; targetVersion: number } | null;
+  } };
+  const view = module.createRevisionViewState();
+  const detail = { project: { id: 'project-a', status: 'running', spentUsd: 0 },
+    artifacts: [
+      { artifact_id: 'scope_brief', version: 1, rel_path: 'scope.md', content_sha256: 'a'.repeat(64) },
+      { artifact_id: 'scope_brief', version: 2, rel_path: 'scope.md', content_sha256: 'b'.repeat(64) },
+    ], documents: [{ artifact_id: 'scope_brief', feishu_doc_id: 'doc-a', last_synced_ver: 2 }] };
+  assert.equal(view.shouldRender(detail), true, 'first detail needs controls');
+  const staleReading = view.select('project-a', { artifactId: 'scope_brief', baseVersion: 1, targetVersion: 1 });
+  const reading = view.select('project-a', { artifactId: 'scope_brief', baseVersion: 1, targetVersion: 2 });
+  assert.equal(view.isCurrent(staleReading), false, 'changing the compared version invalidates the old response');
+  assert.equal(view.isCurrent(reading), true);
+  const sseDetail = structuredClone(detail);
+  sseDetail.project.status = 'waiting_gate';
+  sseDetail.project.spentUsd = 0.12;
+  sseDetail.documents[0]!.last_synced_ver = 3;
+  sseDetail.artifacts.reverse();
+  assert.equal(view.shouldRender(sseDetail), false,
+    'unchanged revision metadata must leave the DOM and in-progress select values intact');
+  assert.equal(view.isCurrent(reading), true, 'unrelated SSE must not discard the snapshot response');
+  assert.deepEqual(view.selection, { projectId: 'project-a', artifactId: 'scope_brief', baseVersion: 1, targetVersion: 2 });
+
+  const published = structuredClone(sseDetail);
+  published.artifacts.push({ artifact_id: 'scope_brief', version: 3, rel_path: 'scope.md', content_sha256: 'c'.repeat(64) });
+  assert.equal(view.shouldRender(published), true, 'new version rebuilds the controls');
+  assert.equal(view.isCurrent(reading), false, 'new version invalidates an older response');
+  assert.deepEqual(view.selection, { projectId: 'project-a', artifactId: 'scope_brief', baseVersion: 1, targetVersion: 2 },
+    'a still available comparison remains selected after publication');
+  const reread = view.select('project-a', { artifactId: 'scope_brief', baseVersion: 1, targetVersion: 2 });
+  assert.equal(view.isCurrent(reread), true);
+  view.reset();
+  assert.equal(view.isCurrent(reread), false, 'switching projects invalidates the old response');
+  assert.equal(view.selection, null, 'switching projects clears the old comparison');
+  assert.equal(view.shouldRender({ ...detail, project: { ...detail.project, id: 'project-b' } }), true);
 });

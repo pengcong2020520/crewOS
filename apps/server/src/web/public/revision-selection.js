@@ -14,3 +14,33 @@ export function revisionPair(group, baseVersion, targetVersion) {
   if (!available.has(baseVersion) || !available.has(targetVersion)) return null;
   return { artifactId: group.artifactId, baseVersion, targetVersion };
 }
+
+function revisionViewKey(detail) {
+  const artifacts = detail.artifacts.map((item) => JSON.stringify([
+    item.artifact_id, item.version, item.rel_path, item.content_sha256,
+  ])).sort();
+  const documents = detail.documents.map((item) => JSON.stringify([
+    item.artifact_id, item.feishu_doc_id,
+  ])).sort();
+  return JSON.stringify([detail.project.id, artifacts, documents]);
+}
+
+// Keep the displayed comparison and in-progress select choices while SSE only changes project state.
+export function createRevisionViewState() {
+  let renderedKey = null;
+  let request = 0;
+  let selection = null;
+  return {
+    reset() { renderedKey = null; selection = null; request++; },
+    shouldRender(detail) {
+      const key = revisionViewKey(detail);
+      if (key === renderedKey) return false;
+      renderedKey = key;
+      request++;
+      return true;
+    },
+    select(projectId, pair) { selection = { projectId, ...pair }; return ++request; },
+    isCurrent(ticket) { return ticket === request; },
+    get selection() { return selection; },
+  };
+}

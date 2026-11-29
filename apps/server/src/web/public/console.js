@@ -1,9 +1,10 @@
 import { createRefreshCoordinator } from './refresh-coordinator.js';
 import { diffLines } from './revision-diff.js';
-import { groupArtifactRevisions, revisionPair } from './revision-selection.js';
+import { createRevisionViewState, groupArtifactRevisions, revisionPair } from './revision-selection.js';
 
 const state = { snapshot: null, chatId: null, projectId: null, detail: null, source: null,
-  latestLanes: null, revisionRequest: 0, detailRequest: 0, revisionSelection: null };
+  latestLanes: null, detailRequest: 0 };
+const revisionView = createRevisionViewState();
 const $ = (id) => document.getElementById(id);
 
 function element(tag, className, text) {
@@ -33,8 +34,7 @@ async function showRevision(group, baseVersion, targetVersion) {
   const projectId = state.projectId;
   const pair = revisionPair(group, baseVersion, targetVersion);
   if (!projectId || !pair) return;
-  state.revisionSelection = { projectId, ...pair };
-  const request = ++state.revisionRequest;
+  const request = revisionView.select(projectId, pair);
   const panel = $('artifact-diff');
   panel.replaceChildren(element('span', 'muted', '正在读取已验证的版本快照…'));
   const base = `/api/projects/${projectId}/artifacts/${encodeURIComponent(pair.artifactId)}/revisions/`;
@@ -50,7 +50,7 @@ async function showRevision(group, baseVersion, targetVersion) {
       (prior && (prior.artifactId !== pair.artifactId || prior.version !== pair.baseVersion))) {
       throw new Error('REVISION_ID_MISMATCH');
     }
-    if (state.projectId !== projectId || state.detail?.project.id !== projectId || state.revisionRequest !== request) return;
+    if (state.projectId !== projectId || state.detail?.project.id !== projectId || !revisionView.isCurrent(request)) return;
     const comparison = diffLines(prior?.content ?? '', current.content);
     panel.replaceChildren(element('strong', '', `${pair.artifactId} · ${prior ? `v${pair.baseVersion} → v${pair.targetVersion}` : `v${pair.targetVersion} 内容`}`));
     if (comparison.kind === 'too_large') {
@@ -64,7 +64,7 @@ async function showRevision(group, baseVersion, targetVersion) {
     }
     panel.append(lines);
   } catch {
-    if (state.projectId === projectId && state.detail?.project.id === projectId && state.revisionRequest === request) {
+    if (state.projectId === projectId && state.detail?.project.id === projectId && revisionView.isCurrent(request)) {
       panel.replaceChildren(element('p', 'muted', '版本快照不可读取或校验未通过。'));
     }
   }
@@ -149,8 +149,7 @@ function renderBoard() {
 function clearDetail() {
   state.detail = null;
   state.detailRequest++;
-  state.revisionRequest++;
-  state.revisionSelection = null;
+  revisionView.reset();
   $('project-title').textContent = state.projectId ? '正在读取项目…' : '选择一个项目';
   $('project-meta').textContent = state.projectId ? '正在读取已授权的项目详情。' : '从看板选择项目，查看锁定的步骤、产物与账单。';
   $('project-state').textContent = '';
@@ -201,60 +200,61 @@ function renderDetail() {
     traces.append(row);
   }
 
-  const artifacts = $('artifacts');
-  artifacts.className = '';
-  artifacts.replaceChildren();
-  state.revisionRequest++;
-  $('artifact-diff').replaceChildren();
-  if (!detail.artifacts.length && !detail.documents.length) artifacts.append(element('div', 'empty-state', '当前没有可查看的产物修订。'));
-  let selectedGroup = null;
-  for (const group of groupArtifactRevisions(detail.artifacts)) {
-    const latest = group.revisions.at(-1);
-    const row = element('div', 'artifact-row');
-    const versionLabel = group.revisions.length === 1 ? `v${latest.version}` : `v1–v${latest.version}`;
-    row.append(element('strong', '', `${group.artifactId} · ${versionLabel}`),
-      element('small', '', `${latest.rel_path} · 最新 sha256:${latest.content_sha256.slice(0, 12)}`));
-    const controls = element('div', 'revision-controls');
-    const makeSelect = (labelText, selectedVersion) => {
-      const label = element('label', 'revision-label', labelText);
-      const select = element('select', 'revision-select');
-      select.setAttribute('aria-label', `${group.artifactId} ${labelText}`);
-      for (const item of group.revisions) {
-        const option = element('option', '', `v${item.version}`);
-        option.value = String(item.version);
-        select.append(option);
-      }
-      select.value = String(selectedVersion);
-      select.disabled = group.revisions.length === 1;
-      label.append(select);
-      controls.append(label);
-      return select;
-    };
-    const previous = group.revisions.at(-2) ?? latest;
-    const saved = state.revisionSelection?.projectId === project.id &&
-      state.revisionSelection.artifactId === group.artifactId &&
-      revisionPair(group, state.revisionSelection.baseVersion, state.revisionSelection.targetVersion)
-      ? state.revisionSelection : null;
-    const from = makeSelect('基线版本', saved?.baseVersion ?? previous.version);
-    const to = makeSelect('对照版本', saved?.targetVersion ?? latest.version);
-    const compare = element('button', 'revision-compare', group.revisions.length > 1 ? '查看差异' : '查看内容');
-    compare.type = 'button';
-    compare.addEventListener('click', () => { void showRevision(group, Number(from.value), Number(to.value)); });
-    controls.append(compare);
-    row.append(controls);
-    artifacts.append(row);
-    if (saved) selectedGroup = { group, baseVersion: saved.baseVersion, targetVersion: saved.targetVersion };
-  }
-  if (selectedGroup) void showRevision(selectedGroup.group, selectedGroup.baseVersion, selectedGroup.targetVersion);
-  for (const item of detail.documents) {
-    const row = element('div', 'artifact-row');
-    row.append(element('strong', '', `${item.artifact_id} · 飞书文档`));
-    const link = element('a', '', '打开已同步文档 ↗');
-    link.href = `https://feishu.cn/docx/${encodeURIComponent(item.feishu_doc_id)}`;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    row.append(link);
-    artifacts.append(row);
+  if (revisionView.shouldRender(detail)) {
+    const artifacts = $('artifacts');
+    artifacts.className = '';
+    artifacts.replaceChildren();
+    $('artifact-diff').replaceChildren();
+    if (!detail.artifacts.length && !detail.documents.length) artifacts.append(element('div', 'empty-state', '当前没有可查看的产物修订。'));
+    let selectedGroup = null;
+    for (const group of groupArtifactRevisions(detail.artifacts)) {
+      const latest = group.revisions.at(-1);
+      const row = element('div', 'artifact-row');
+      const versionLabel = group.revisions.length === 1 ? `v${latest.version}` : `v1–v${latest.version}`;
+      row.append(element('strong', '', `${group.artifactId} · ${versionLabel}`),
+        element('small', '', `${latest.rel_path} · 最新 sha256:${latest.content_sha256.slice(0, 12)}`));
+      const controls = element('div', 'revision-controls');
+      const makeSelect = (labelText, selectedVersion) => {
+        const label = element('label', 'revision-label', labelText);
+        const select = element('select', 'revision-select');
+        select.setAttribute('aria-label', `${group.artifactId} ${labelText}`);
+        for (const item of group.revisions) {
+          const option = element('option', '', `v${item.version}`);
+          option.value = String(item.version);
+          select.append(option);
+        }
+        select.value = String(selectedVersion);
+        select.disabled = group.revisions.length === 1;
+        label.append(select);
+        controls.append(label);
+        return select;
+      };
+      const previous = group.revisions.at(-2) ?? latest;
+      const saved = revisionView.selection?.projectId === project.id &&
+        revisionView.selection.artifactId === group.artifactId &&
+        revisionPair(group, revisionView.selection.baseVersion, revisionView.selection.targetVersion)
+        ? revisionView.selection : null;
+      const from = makeSelect('基线版本', saved?.baseVersion ?? previous.version);
+      const to = makeSelect('对照版本', saved?.targetVersion ?? latest.version);
+      const compare = element('button', 'revision-compare', group.revisions.length > 1 ? '查看差异' : '查看内容');
+      compare.type = 'button';
+      compare.addEventListener('click', () => { void showRevision(group, Number(from.value), Number(to.value)); });
+      controls.append(compare);
+      row.append(controls);
+      artifacts.append(row);
+      if (saved) selectedGroup = { group, baseVersion: saved.baseVersion, targetVersion: saved.targetVersion };
+    }
+    if (selectedGroup) void showRevision(selectedGroup.group, selectedGroup.baseVersion, selectedGroup.targetVersion);
+    for (const item of detail.documents) {
+      const row = element('div', 'artifact-row');
+      row.append(element('strong', '', `${item.artifact_id} · 飞书文档`));
+      const link = element('a', '', '打开已同步文档 ↗');
+      link.href = `https://feishu.cn/docx/${encodeURIComponent(item.feishu_doc_id)}`;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      row.append(link);
+      artifacts.append(row);
+    }
   }
 
   const roles = $('roles');
