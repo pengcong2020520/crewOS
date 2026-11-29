@@ -26,7 +26,7 @@ PR08 合并后的短编号契约：`GET /api/snapshot` 的每个项目和 `GET /
 
 断线用 Last-Event-ID 补齐无重复；静置不轮询；预览脚本不能读取控制台 Cookie；未经授权不可改预算。
 
-当前自动化证据：`test/web-console.test.ts` 使用真实 SQLite 验证准入群隔离、只读方法、Origin 拒绝、CSP、SSE 历史补齐与新事件推送，并检查车道占用变化不修改持久事件 seq；新增 opt-in、浏览器真实重连游标与快照并发测试后，`npm test` 118/118。本机真实数据库 HTTP 预检见[验收记录](../archive/acceptance/2026-11-30-web-console-local-readonly.md)。尚未做浏览器视觉验收、真实多群项目联调和生产 SSO。
+当前自动化证据：`test/web-console.test.ts` 使用真实 SQLite 验证准入群隔离、只读方法、Origin 拒绝、CSP、SSE 历史补齐与新事件推送，并检查车道占用变化不修改持久事件 seq；新增 opt-in、浏览器真实重连游标、快照并发及列表/详情短编号一致性测试后，`npm test` 136/136。本机真实数据库 HTTP 预检见[验收记录](../archive/acceptance/2026-11-30-web-console-local-readonly.md)。尚未做浏览器视觉验收、真实多群项目联调和生产 SSO。
 
 复查 harness 再覆盖：同一 URL 带 `sinceSeq`、请求同时带更新的 `Last-Event-ID` 时不重复旧事件；页面并发刷新保持 `seq` 单调；首个和后续项目均显示稳定的 `P-0001` 类编号；未显式启用时飞书服务不监听 `:4870`。
 
