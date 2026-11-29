@@ -6,7 +6,7 @@ import { CrewDb, type ProjectRow } from '../store/db.js';
 import { assertSafePath, prepareRoleWorkspace, roleAllowsArtifact, type RoleWorkspace } from '../../../../packages/core-guard/src/access.js';
 import { nodeById, type CrewPack, type WorkflowNode } from '../../../../packages/protocol/src/crew.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
-import { contentValidationFailure } from '../../../../packages/protocol/src/content-validator.js';
+import { contentValidationFailure, docDeliveryClaimFailure } from '../../../../packages/protocol/src/content-validator.js';
 import { hashPack, hashPackSync } from '../../../../packages/protocol/src/hash.js';
 import { Lanes } from './lanes.js';
 import { Publication, publicationCommitKey, recoverProjectPublications } from './artifact-publication.js';
@@ -343,6 +343,16 @@ export class WorkflowRunner {
   }
 
   private async validate(project: ProjectRow, node: WorkflowNode, stageDir: string, signal: AbortSignal): Promise<void> {
+    // The document sink runs only after publication. Refuse model-authored
+    // delivery status claims before writing a checkpoint or an outbox intent.
+    for (const id of node.outputs ?? []) {
+      const artifact = this.artifact(id);
+      if (!artifact.syncFeishuDoc || !artifact.path.endsWith('.md')) continue;
+      signal.throwIfAborted();
+      const content = await readFile(await assertSafePath(stageDir, artifact.path), 'utf8');
+      const failure = docDeliveryClaimFailure(id, content);
+      if (failure) throw new Error(failure);
+    }
     for (const name of node.validators ?? []) {
       signal.throwIfAborted();
       if (name === 'non_empty_outputs') {

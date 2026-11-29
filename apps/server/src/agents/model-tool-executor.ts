@@ -6,7 +6,7 @@ import type { CrewDb } from '../store/db.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
-import { contentValidationFailure, type DraftContentValidator } from '../../../../packages/protocol/src/content-validator.js';
+import { contentValidationFailure, docDeliveryClaimFailure, type DraftContentValidator } from '../../../../packages/protocol/src/content-validator.js';
 import { loadRoleProfile, roleTaskPrompt } from './role-profile.js';
 import { priceOpenCodeGoUsage, type TokenUsage } from './model-pricing.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
@@ -134,7 +134,7 @@ export class ModelToolExecutor implements RoleExecutor {
       (node.type === 'review' || node.dependsOnArtifacts?.includes(auditArtifactId ?? '')) && auditSandboxEvidence
         && `独立复跑的沙箱回执（只能按此证据引用，不得编造）：${JSON.stringify(auditSandboxEvidence)}`,
       approvedAnswers && `负责人在飞书关口确认的选项：${JSON.stringify(approvedAnswers)}。必须遵守这些选择，不得采用其他默认项。`,
-      `本节点只能提交以下产物：${outputs.map((item) => `${item.id} → ${item.path}`).join('；')}。`,
+      `本节点只能提交以下产物：${outputs.map((item) => `${item.id} → ${item.path}${item.syncFeishuDoc ? '（发布后由系统投递飞书文档，正文不得断言投递状态）' : ''}`).join('；')}。`,
       node.validatorConfig?.max_three_clarify_questions?.artifactId
         && `澄清题产物 ${node.validatorConfig.max_three_clarify_questions.artifactId} 请调用 submit_questions 提交结构化题目；无需澄清时提交空数组。`,
       node.instructions,
@@ -332,16 +332,23 @@ export class ModelToolExecutor implements RoleExecutor {
         if (blocks.some((block) => block.type === 'tool_use') || missing.length || unloaded.length || (needsTest && !testPassed)) {
           throw failure(`MODEL_TOOL_REQUIRED: missing=${missing.join(',')}; skills=${unloaded.join(',')}; test=${needsTest && !testPassed}`);
         }
-        const draftIssue = node.outputs.flatMap((id) => (node.validators ?? [])
+        const declaredIssue = node.outputs.flatMap((id) => (node.validators ?? [])
           .filter((name): name is DraftContentValidator => name === 'contains_zod_or_json_schema' || name === 'contains_mermaid_block')
           .map((name) => ({ validator: name, artifactId: id, code: contentValidationFailure(name, id, artifacts[id]!) })))
           .find((item) => item.code);
+        const deliveryIssue = outputs.filter((item) => item.syncFeishuDoc && item.path.endsWith('.md'))
+          .map((item) => ({ validator: 'doc_delivery_claim', artifactId: item.id,
+            code: docDeliveryClaimFailure(item.id, artifacts[item.id]!) }))
+          .find((item) => item.code);
+        const draftIssue = declaredIssue ?? deliveryIssue;
         if (draftIssue) {
           this.db.emitEvent(project.id, 'agent_draft_rejected', { nodeId: node.id, roleId: node.role,
             validator: draftIssue.validator, artifactId: draftIssue.artifactId, code: draftIssue.code });
           if (++recoverableFailures > 4) throw failure(`AGENT_DRAFT_VALIDATION_LIMIT: ${draftIssue.code}`);
           messages.push({ role: 'assistant', content: blocks.length ? blocks : '草稿已提交' });
-          const guidance = draftIssue.validator === 'contains_zod_or_json_schema'
+          const guidance = draftIssue.validator === 'doc_delivery_claim'
+            ? '删除本角色或下游系统已/未同步、修改或发布外部文档的执行状态自述；只保留业务范围与已核实证据，文档投递由系统另行回执'
+            : draftIssue.validator === 'contains_zod_or_json_schema'
             ? '补上可执行的 z.object(...) 或 JSON Schema {"type":"object"} 对象约束'
             : '补上闭合的 ```mermaid 代码块';
           messages.push({ role: 'user', content: `隔离草稿 ${draftIssue.artifactId} 未通过 ${draftIssue.validator}：${draftIssue.code}。请用 edit_file 修改此 output 产物，${guidance}；保留已有内容，再结束本轮。` });
