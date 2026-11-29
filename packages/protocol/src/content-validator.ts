@@ -1,5 +1,23 @@
 export type DraftContentValidator = 'contains_zod_or_json_schema' | 'contains_mermaid_block';
 
+function hasClosedMermaidBlock(content: string): boolean {
+  let fenceLength = 0;
+  let mermaid = false;
+  for (const line of content.split(/\r?\n/)) {
+    const marker = line.match(/^[ \t]*(`{3,})([^`]*)$/);
+    if (!marker) continue;
+    if (!fenceLength) {
+      fenceLength = marker[1]!.length;
+      mermaid = marker[2]!.trim() === 'mermaid';
+    } else if (marker[1]!.length >= fenceLength && !marker[2]!.trim()) {
+      if (mermaid) return true;
+      fenceLength = 0;
+      mermaid = false;
+    }
+  }
+  return false;
+}
+
 // A synced Markdown artifact is composed before the delivery outbox runs. Its
 // author cannot know whether that later external write succeeded or failed.
 // Match a document as the nearby subject, object, or prepositional object of
@@ -44,6 +62,6 @@ export function contentValidationFailure(validator: DraftContentValidator, artif
     && !/z\.(?:object|string|number|array)\s*\(|"type"\s*:\s*"object"/.test(content)) {
     return `SCHEMA_REQUIRED: ${artifactId}`;
   }
-  if (validator === 'contains_mermaid_block' && !content.includes('```mermaid')) return `MERMAID_REQUIRED: ${artifactId}`;
+  if (validator === 'contains_mermaid_block' && !hasClosedMermaidBlock(content)) return `MERMAID_REQUIRED: ${artifactId}`;
   return undefined;
 }

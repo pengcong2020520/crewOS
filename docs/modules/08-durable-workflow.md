@@ -72,6 +72,12 @@ PR04 另验：两个群选择不同默认包；改默认后旧项目续跑仍命
 
 增量 harness：模拟模型先提交仅有 TS interface 的架构草稿并结束，收到 `SCHEMA_REQUIRED` 工具反馈后用 `edit_file` 加 Zod/JSON Schema；最终才产生完成回执。新旧包的声明均要遵守同一 validator，不能放宽工作流校验；旧项目锁定包可在 `/retry` 时受益于执行器修复。
 
+Pi 增量：在同一私有会话中预检已提交的声明输出，发现 Zod/JSON Schema、闭合 Mermaid 或云文档状态自述问题时只回传产物 ID、稳定错误码和修复提示，再让角色编辑草稿；最多四轮，仍受总轮数、工具次数、时间与预算约束。这个反馈不代替工作流发布前的纯校验，失败尝试仍保持可对账的持久状态。
+
+`contains_mermaid_block` 的现行纯校验须同时找到独立行的 ` ```mermaid` 起始围栏与其后的结束围栏；仅有起始字样不得发布。Pi 与 Messages 预检复用同一校验函数。
+
+五角色本地诊断只可记录测试数、错误类别、容器内 `/work` 下的缺失模块路径与引用测试文件；路径不符合受限字符集时脱敏。失败时可通过显式本地开关保留忽略提交的隔离目录供核查，不把沙箱原文、模型输入或凭据写入日志。零模型 Docker 自检应覆盖真实 `.agent-tools/<node>` 挂载及故意缺失模块的定位。
+
 [飞书文档 outbox 离线记录](../archive/acceptance/2026-11-30-feishu-doc-delivery-outbox-offline.md)覆盖发布事务失败、ACK 失败重启、自动退避、两文档局部重投与停止。
 
 [PR18 飞书测试租户记录](../archive/acceptance/2026-11-30-feishu-doc-delivery-outbox-live.md)覆盖同一文档四次投递和真实 ACK 故障注入；重叠进程缺口由本轮租约修复并以两个 SQLite 连接回归，修复后的真实租户重测仍待执行。

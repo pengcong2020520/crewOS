@@ -10,6 +10,7 @@ import { DockerNodeSandbox } from '../dist/apps/server/src/sandbox/docker-node.j
 import { loadCrewPack } from '../dist/packages/protocol/src/crew.js';
 import { hashPack } from '../dist/packages/protocol/src/hash.js';
 import { validateClarifyQuestions } from '../dist/packages/protocol/src/questions.js';
+import { summarizePiSandboxRun } from './pi-sandbox-diagnostic.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const baseUrl = process.env.MODEL_BASE_URL ?? '';
@@ -55,14 +56,7 @@ if (!process.env.MODEL_API_KEY || !model || !/^https:\/\/opencode\.ai\/inference
     }
     const sandbox = { runTests: async (sourceDir, command, signal) => {
       const result = await docker.runTests(sourceDir, command, signal);
-      const count = (label) => Number(result.output.match(new RegExp(`(?:^|\\n)(?:ℹ|#) ${label} (\\d+)`))?.[1] ?? 0);
-      const classes = ['ERR_MODULE_NOT_FOUND', 'EACCES', 'ENOENT', 'SyntaxError',
-        'ReferenceError', 'TypeError', 'AssertionError', 'ERR_ASSERTION', 'ERR_TEST_FAILURE',
-        'testCodeFailure', 'Could not find']
-        .filter((name) => result.output.includes(name));
-      sandboxRuns.push({ exitCode: result.exitCode, timedOut: result.timedOut,
-        tests: count('tests'), pass: count('pass'), fail: count('fail'),
-        failedCaseCount: [...result.output.matchAll(/(?:^|\n)(?:✖ |not ok \d+ - )/g)].length, classes });
+      sandboxRuns.push(summarizePiSandboxRun(result));
       return result;
     } };
     let docCalls = 0;
@@ -133,6 +127,8 @@ if (!process.env.MODEL_API_KEY || !model || !/^https:\/\/opencode\.ai\/inference
     process.exitCode = 1;
   } finally {
     db?.close();
-    await rm(root, { recursive: true, force: true });
+    if (process.env.CREWOS_PI_KEEP_FAILED === '1' && process.exitCode === 1) {
+      console.error(JSON.stringify({ diagnosticRoot: root, localOnly: true }));
+    } else await rm(root, { recursive: true, force: true });
   }
 }

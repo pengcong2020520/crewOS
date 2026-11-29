@@ -20,6 +20,7 @@ class FakePiSession {
   readonly state = { messages: [] };
   aborted = false;
   readonly called: string[] = [];
+  readonly prompts: string[] = [];
   lastPrompt = '';
   lastTestError = '';
   constructor(readonly tools: ToolDefinition[], readonly scenario: string) {}
@@ -42,6 +43,7 @@ class FakePiSession {
   }
   async prompt(prompt: string): Promise<void> {
     this.lastPrompt = prompt;
+    this.prompts.push(prompt);
     if (this.scenario === 'stop') {
       await new Promise<void>((resolve) => {
         const timer = setInterval(() => { if (this.aborted) { clearInterval(timer); resolve(); } }, 5);
@@ -120,6 +122,13 @@ class FakePiSession {
       return;
     }
     if (this.scenario.startsWith('design_')) {
+      if (this.scenario === 'design_invalid_then_fix' && this.prompts.length === 2) {
+        assert.match(prompt, /SCHEMA_REQUIRED/);
+        await this.call('edit_file', 'design-schema-fix', { scope: 'output', artifact_id: 'system_spec',
+          before: 'interface Signup', after: 'const Signup = z.object({ name: z.string() });\ninterface Signup' });
+        this.charge();
+        return;
+      }
       await this.call('load_skill', 'design-skill', { skill: 'executable-prd-and-contract' });
       if (this.scenario === 'design_limit') {
         for (let n = 1; n <= 5; n++) {
@@ -139,7 +148,9 @@ class FakePiSession {
       assert.match(JSON.stringify(corrected), /合成范围基线/);
       await this.call('read_file', 'design-questions', { scope: 'input', artifact_id: 'clarify_questions' });
       await this.call('write_file', 'design-output', { scope: 'output', artifact_id: 'system_spec',
-        content: '# 系统契约\n\nconst Signup = z.object({ name: z.string() });\n\n```mermaid\nflowchart TD\nA-->B\n```' });
+        content: this.scenario === 'design_invalid_then_fix'
+          ? '# 系统契约\n\ninterface Signup { name: string }\n\n```mermaid\nflowchart TD\nA-->B\n```'
+          : '# 系统契约\n\nconst Signup = z.object({ name: z.string() });\n\n```mermaid\nflowchart TD\nA-->B\n```' });
       this.charge();
       return;
     }
@@ -461,6 +472,22 @@ test('Pi sends blocked undeclared input back for correction and publishes only d
   } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });
 
+test('Pi repairs a declared schema draft in the same bounded session before workflow publication', async () => {
+  const state = await setup('design_invalid_then_fix', 'design_contract');
+  try {
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor);
+    assert.equal((await runner.resume(state.project.id)).status, 'done');
+    assert.equal(state.sessions.length, 1);
+    assert.equal(state.sessions[0]?.prompts.length, 2);
+    assert.match(await readFile(path.join(state.workspace.artifactsDir, 'specs/system-contract.md'), 'utf8'), /z\.object/);
+    assert.equal((state.db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=?
+      AND kind='agent_draft_rejected' AND json_extract(payload_json,'$.code') LIKE 'SCHEMA_REQUIRED%'`)
+      .get(state.project.id) as { n: number }).n, 1);
+    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_attempt_started'")
+      .get(state.project.id) as { n: number }).n, 1);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
 test('Pi repairs a failed Docker test from a bounded redacted receipt, retests and then publishes', async () => {
   const state = await setupFullstack('builder_fix');
   try {
@@ -469,6 +496,10 @@ test('Pi repairs a failed Docker test from a bounded redacted receipt, retests a
     assert.equal((await runner.resume(state.project.id)).status, 'done');
     assert.equal(state.sandboxCalls(), 3); // failed tool test, repaired tool test, workflow's independent check
     const session = state.sessions[0]!;
+    assert.match(session.lastPrompt, /app_server → app\/server\.mjs/);
+    assert.match(session.lastPrompt, /app_tests → tests\/server\.test\.mjs/);
+    assert.match(session.lastPrompt, /system_spec → specs\/system-contract\.md/);
+    assert.match(session.lastPrompt, /按这些路径计算相对 import/);
     assert.deepEqual(session.called.filter((name) => name === 'test'), ['test', 'test']);
     assert.match(session.lastTestError, /expected 200 got 503/);
     assert.ok(session.lastTestError.length <= 4_100);

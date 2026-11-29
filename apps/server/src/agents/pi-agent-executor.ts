@@ -8,6 +8,8 @@ import type { RoleExecutor, ExecutionResult } from '../engine/workflow.js';
 import type { CrewDb } from '../store/db.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
+import { contentValidationFailure, docDeliveryClaimFailure,
+  type DraftContentValidator } from '../../../../packages/protocol/src/content-validator.js';
 import { loadRoleProfile } from './role-profile.js';
 import { priceOpenCodeGoUsage } from './model-pricing.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
@@ -280,6 +282,9 @@ export class PiAgentExecutor implements RoleExecutor {
         `项目需求：\n${project.demand_raw}`,
         node.instructions ?? '',
         `仅有这些上游输入：\n${inputs.join('\n\n') || '无'}`,
+        `锁定团队包的产物路径：上游输入 ${node.dependsOnArtifacts?.map((id) =>
+          `${id} → ${pack.manifest.artifacts.find((artifact) => artifact.id === id)!.path}`).join('；') || '无'}；本节点输出 ${node.outputs.map((id) =>
+          `${id} → ${pack.manifest.artifacts.find((artifact) => artifact.id === id)!.path}`).join('；')}。工具仍使用 artifact_id；若测试文件引用源码，按这些路径计算相对 import，保留声明的 .js/.mjs 等扩展名。`,
         approvedAnswers && `负责人已批准的关口选项：${JSON.stringify(approvedAnswers)}。后续产物必须遵守。`,
         restart && `负责人已提高预算并要求重新执行本节点。前一次尝试已计费 $${restart.priorAttemptCostUsd.toFixed(4)}；以下是未发布的隔离草稿，仅供参考，必须重新提交全部声明输出，最后一次源码修改后重新测试：\n${pausedDraft!.files.map((file) => `### ${file.artifactId}\n${file.content}`).join('\n\n') || '上次没有可读取的隔离输出。'}`,
         auditSummary,
@@ -336,6 +341,8 @@ export class PiAgentExecutor implements RoleExecutor {
       const aborted = new Promise<never>((_, reject) => { rejectAborted = reject; });
       const rejectOnAbort = () => rejectAborted(runSignal.reason ?? new Error('PI_ABORTED'));
       runSignal.addEventListener('abort', rejectOnAbort, { once: true });
+      let artifacts: Record<string, string> = {};
+      let draftRepairs = 0;
       try {
         assertActive();
         const attemptId = randomUUID();
@@ -345,18 +352,45 @@ export class PiAgentExecutor implements RoleExecutor {
           .get(project.id, node.id, input.idempotencyKey) as { n: number }).n + 1;
         this.db.emitEvent(project.id, 'agent_attempt_started', { attemptId, attemptNo,
           nodeId: node.id, roleId: role.id, runtime: 'pi', idempotencyKey: input.idempotencyKey });
-        await Promise.race([session.prompt(prompt, { expandPromptTemplates: false }), aborted]);
+        let nextPrompt = prompt;
+        while (true) {
+          await Promise.race([session.prompt(nextPrompt, { expandPromptTemplates: false }), aborted]);
+          assertActive();
+          if (!sawUsage) throw fail('PI_COST_UNKNOWN');
+          artifacts = toolWorkspace.submittedOutputs();
+          if (node.outputs.some((id) => typeof artifacts[id] !== 'string')
+            || (node.skills ?? []).some((id) => !loadedSkills.has(id)) || (needsTest && !testPassed)) {
+            throw fail('PI_REQUIRED_WORK_MISSING');
+          }
+          const declaredIssue = node.outputs.flatMap((id) => (node.validators ?? [])
+            .filter((name): name is DraftContentValidator => name === 'contains_zod_or_json_schema'
+              || name === 'contains_mermaid_block')
+            .map((name) => ({ validator: name, artifactId: id,
+              code: contentValidationFailure(name, id, artifacts[id]!) })))
+            .find((item) => item.code);
+          const deliveryIssue = node.outputs.filter((id) => {
+            const output = pack.manifest.artifacts.find((artifact) => artifact.id === id);
+            return output?.syncFeishuDoc && output.path.endsWith('.md');
+          }).map((id) => ({ validator: 'doc_delivery_claim', artifactId: id,
+            code: docDeliveryClaimFailure(id, artifacts[id]!) })).find((item) => item.code);
+          const issue = declaredIssue ?? deliveryIssue;
+          if (!issue) break;
+          this.db.emitEvent(project.id, 'agent_draft_rejected', { nodeId: node.id, roleId: role.id,
+            validator: issue.validator, artifactId: issue.artifactId, code: issue.code });
+          if (++draftRepairs > 4) throw fail(`PI_DRAFT_VALIDATION_LIMIT: ${issue.code}`);
+          const guidance = issue.validator === 'doc_delivery_claim'
+            ? '删除本角色或下游系统已/未同步、修改或发布外部文档的执行状态自述；只保留业务范围与已核实证据，文档投递由系统另行回执'
+            : issue.validator === 'contains_zod_or_json_schema'
+              ? '补上可执行的 z.object(...) 或 JSON Schema {"type":"object"} 对象约束'
+              : '补上闭合的 ```mermaid 代码块';
+          nextPrompt = `隔离草稿 ${issue.artifactId} 未通过 ${issue.validator}：${issue.code}。请用 edit_file 修改此 output 产物，${guidance}；保留已有内容，完成后结束本轮。`;
+        }
       } finally {
         runSignal.removeEventListener('abort', onAbort);
         runSignal.removeEventListener('abort', rejectOnAbort);
         unsubscribe();
       }
       assertActive();
-      if (!sawUsage) throw fail('PI_COST_UNKNOWN');
-      const artifacts = toolWorkspace.submittedOutputs();
-      if (node.outputs.some((id) => typeof artifacts[id] !== 'string')
-        || (node.skills ?? []).some((id) => !loadedSkills.has(id)) || (needsTest && !testPassed))
-        throw fail('PI_REQUIRED_WORK_MISSING');
       for (const id of node.outputs) {
         const content = artifacts[id]!;
         this.db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, roleId: role.id,

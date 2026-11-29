@@ -13,8 +13,10 @@
 | Kimi，安全诊断复跑，单步 $0.80 | 5 次容器均 `exitCode=1`、测试数为 0，没有语法或断言错误；同一镜像在 macOS 系统临时目录返回 `Could not find 'tests/server.test.mjs'` | 当前 Colima 不挂载该系统临时目录；工作树忽略的 `data/` 路径用合成测试实测 `exitCode=0`、1 项通过 |
 | Kimi，修正挂载，单步 $0.80 | 研发实际进入测试：2 次模块缺失、3 次 `ENOENT`、2 次超时；第 8 次 14/14 项通过，但模型随后再次改源码，第 9 次出现语法错误，最终 `PI_ROUND_LIMIT`，累计 $0.541268 | 门禁正确拒绝最后一次修改后未复测通过的代码；已加强 Pi 绿测回执与结束提示 |
 | Kimi，缩小为合成待办清单，单步 $0.80 | 仅首角色完成；架构产物最终缺少 Zod 或 JSON Schema，`SCHEMA_REQUIRED`；累计 $0.139678，未进入 Docker 节点 | 纯校验正确拒绝缺少声明契约的产物，五角色闭环仍未通过 |
+| Kimi，Pi 草稿反馈后，单步 $0.80 | 前两角色完成；研发 7 次无网 Docker 测试均为单个 `ERR_MODULE_NOT_FOUND`，最后 `PI_ROUND_LIMIT`；累计 $0.0294294 | 草稿反馈修通架构节点，研发仍未通过 |
+| Kimi，受限诊断复跑一次，单步 $0.80 | 前两角色完成；研发 8 次无网 Docker 测试中第 1 次 `ReferenceError`，后 7 次缺少模块，最后 `PI_ROUND_LIMIT`；累计 $0.02636983 | 保留的隔离草稿显示测试文件从 `tests/server.test.mjs` 用 `createRequire` 加载 `../app/server.js`，实际声明并写入的是 `app/server.mjs`；复跑同一草稿确认缺失 `/work/app/server.js`，引用者 `/work/tests/server.test.mjs` |
 
-脚本现于模型调用前先在同一隔离目录、同一无网镜像执行一项挂载可见性测试；失败直接返回 `PI_DOCKER_MOUNT_UNAVAILABLE`。实际研发测试仍保留八次可修正失败、四次其他工具拒绝、24 轮、48 次工具、10 分钟和费用上限，且最后一次源码修改后必须再次绿测。下一轮改用范围较小的合成待办清单，仍要求五角色、至少八项独立测试和原工作流验证器；会议室需求尚未通过。
+脚本现于模型调用前先在同一隔离目录、同一无网镜像执行一项挂载可见性测试；失败直接返回 `PI_DOCKER_MOUNT_UNAVAILABLE`。零模型 `node scripts/pi-docker-diagnostic-check.mjs` 另证实 `.agent-tools/implement_app` 挂载到 `/work` 后正确的 `../app/server.mjs` 可通过 1/1，故意写错的 ESM 和 `createRequire` 相对 import 都能定位为受限容器内路径，主机绝对路径会脱敏。Docker 的 stdout/stderr 均进入测试失败工具回执；此次根因是 Pi 提示只给产物 ID、没有给声明路径，模型猜了 `.js`。现已把上游和输出的 `ID → path` 放进 Pi 提示并加回归；该修复尚未再做真实模型复测。实际研发测试仍保留八次可修正失败、四次其他工具拒绝、24 轮、48 次工具、10 分钟和费用上限，且最后一次源码修改后必须再次绿测。后续预检仍要求五角色、至少八项独立测试和原工作流验证器；会议室需求尚未通过。
 
 ## 付费尝试恢复门禁
 
