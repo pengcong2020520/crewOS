@@ -1,6 +1,6 @@
 # 04-openclaw-bridge · OpenClaw 角色调度
 
-状态：部分。Gateway RPC 适配器通过假服务契约测试，尚无真实 Gateway；独立 Pi SDK 首节点真实模型预检通过，五角色与线上服务未验收。
+状态：部分。Gateway RPC 适配器通过假服务契约测试，尚无真实 Gateway；独立 Pi SDK 在飞书测试群完成双角色候选链路，五角色与主线常驻运行未验收。
 
 ## Spec
 
@@ -20,6 +20,10 @@ Gateway 主机须配置沙箱 `mode: all`、`scope: session`、`workspaceAccess:
 独立 Pi 路径显式建立每个项目 × 角色的 `createAgentSession`、私有 cwd 和内存会话，不自动发现宿主工具/Skill；只挂受控工具及资源加载器。`abort()` 后等待 `agent_settled`，检查费用和声明输出后才允许提交。这条路径不是 OpenClaw 内部的 Pi 别名，须单独验收。
 
 Pi 的 `read_file` 工具说明和节点提示必须列出当前 `dependsOnArtifacts` 的准确输入 ID 与当前输出 ID，角色 Wiki 只来自本角色加载内容，不得暗示 scratch 含 Wiki。`RoleToolWorkspace` 对未声明输入、未授权目录和路径的拒绝仍是最终围栏；工具被拒后把结构化错误返回同一 Pi 会话，累计最多四次供模型改正，第五次中止并保留已发生费用。外部取消、预算和时限不进入可恢复错误配额，仍立即终止。成功纠正后才能发布产物；失败草稿不能进入关口。
+
+Pi 研发节点的 `test` 工具在固定无网 Docker 命令失败时，向同一会话回传**仅本次沙箱 stdout/stderr** 的有界诊断，供角色修改声明文件后复测；密钥值、凭据字段和宿主私有路径先脱敏，数据库只记录失败码，不保存原始测试输出。Docker 启动异常只回固定错误码，不把宿主异常文本传给模型。非零退出、超时或命令启动故障均不得把 `testPassed` 标为真；即使模型自行声称通过，最终仍须由工作流在提交前独立运行沙箱及最低用例数检查。外部取消仍立即中止，不作为可恢复测试错误。
+
+进入后续角色时，Pi 提示须带入项目当前已批准的关口选项。独立审计角色还须读取工作流刚写下的 `audit_sandbox_test`，核对该回执的源码哈希与当前声明产物一致，然后只传退出状态、用例数与哈希摘要，不把原始测试输出或其他项目事件暴露给角色；缺失或错配时拒绝执行审计角色。
 
 Pi 运行时从独立的 `CREWOS_PI_PROVIDER`、`CREWOS_PI_MODEL`、`CREWOS_PI_API_KEY` 选固定模型；只允许 SDK 静态目录中的已知模型。`DefaultResourceLoader` 明确关闭 extensions、宿主 Skill、上下文文件和模板，`SettingsManager` 与 `SessionManager` 用内存实例。自定义工具仅通过 `RoleToolWorkspace` 读取节点声明输入/Skill、当前角色 scratch 和节点输出；测试工具仅调用节点固定命令的无网 Docker 沙箱。每次工具 ID 唯一，最多 24 轮/48 调用/10 分钟，节点限额只能收紧。逐次响应必须有可核算的 USD 费用：优先供应商回传实收费用；仅 `opencode-go` 的已核实精确模型可使用 [模型价格兜底](06-model-proxy.md)，其余目录估算不直接当账单。急停和预算越线均先中止 Pi 会话，再禁止发布。缺失费用、模型错误或未写齐声明产物不可被文本回复冒充完成。
 
@@ -54,6 +58,8 @@ PR07 分段施工：先 ACP 进程与通用运行时路由，再 Gateway 连接/
 PR07 还须证明未知运行时不回退；Gateway 重连后远端运行不重复；session 文件越权、跨角色工具和缺失费用均阻断；Pi 不复用 OpenClaw 连接。离线 fake server 只证明契约，不证明外部系统已验收。
 
 Pi 增量回归：假会话先以未声明 artifact ID 请求 `read_file(input)`，确认工具实际未读文件、收到可修正错误，然后以声明的输入 ID 成功读取并提交；连续五次越权请求须触发 `PI_TOOL_REJECTION_LIMIT`，不提交 checkpoint/版本或产物。再用原飞书话题 `/retry` 验证真实第二角色能完成，方可声称这条候选链路恢复。
+
+五角色施工前补一条研发回归：第一次 `test` 返回非零及含敏感字符串的长回执，Pi 只收到限长脱敏诊断；角色修改源文件后同会话复测通过，工作流再独立验证并发布。未复测或第二次仍失败不能发布；工具事件不得含原始敏感回执。
 
 2026-11-30 证据：[独立运行时验收记录](../implementation/runtime-adapters-acceptance-2026-11-30.md)。Gateway 假服务验证请求/会话/文件/费用/取消及重启账本；Pi 固定 SDK 在私有目录无网络初始化并完成 OpenCode Go 真实模型首节点两次预检，合入最新主分支后 `npm test` 132/132。真实 Gateway 未具备，不能据此关闭本模块。
 

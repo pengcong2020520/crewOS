@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { access, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,6 +8,7 @@ import type { AgentSession, AgentSessionEvent, ToolDefinition } from '@earendil-
 import { Type } from 'typebox';
 import { createPrivateSession, PiAgentExecutor } from '../apps/server/src/agents/pi-agent-executor.js';
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
+import type { NodeSandbox, SandboxResult } from '../apps/server/src/sandbox/docker-node.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
@@ -18,6 +20,7 @@ class FakePiSession {
   aborted = false;
   readonly called: string[] = [];
   lastPrompt = '';
+  lastTestError = '';
   constructor(readonly tools: ToolDefinition[], readonly scenario: string) {}
   subscribe(listener: (event: AgentSessionEvent) => void): () => void {
     this.listeners.add(listener); return () => { this.listeners.delete(listener); };
@@ -48,6 +51,35 @@ class FakePiSession {
     if (this.scenario === 'budget') { this.charge(1); return; }
     if (this.scenario === 'round_limit') { for (let n = 0; n < 25; n++) this.charge(.000001); return; }
     this.charge();
+    if (this.scenario.startsWith('builder_')) {
+      await this.call('load_skill', 'builder-skill', { skill: 'tdd-slice-implementation' });
+      await this.call('write_file', 'builder-server', { scope: 'output', artifact_id: 'app_server',
+        content: 'export function status() { return 503; }\n' });
+      await this.call('write_file', 'builder-html', { scope: 'output', artifact_id: 'app_html',
+        content: '<!doctype html><title>Pi test</title>\n' });
+      await this.call('write_file', 'builder-tests', { scope: 'output', artifact_id: 'app_tests',
+        content: "import { test } from 'node:test';\ntest('status', () => {});\n" });
+      try { await this.call('test', 'builder-failed-test', {}); }
+      catch (error) { this.lastTestError = String(error); }
+      if (this.scenario === 'builder_infra') {
+        assert.match(this.lastTestError, /PI_TEST_SANDBOX_UNAVAILABLE/);
+        this.charge();
+        return;
+      }
+      assert.match(this.lastTestError, /TOOL_TEST_FAILED:.*expected 200 got 503/s);
+      await this.call('edit_file', 'builder-fix', { scope: 'output', artifact_id: 'app_server',
+        before: 'return 503', after: 'return 200' });
+      if (this.scenario === 'builder_fix') await this.call('test', 'builder-passed-test', {});
+      this.charge();
+      return;
+    }
+    if (this.scenario === 'audit_receipt') {
+      await this.call('load_skill', 'audit-skill', { skill: 'adversarial-verify-and-audit' });
+      await this.call('write_file', 'audit-report', { scope: 'output', artifact_id: 'audit_report',
+        content: 'VERDICT: PASS\napp/server.mjs\napp/public/index.html\ntests/server.test.mjs\n独立沙箱 8/8。' });
+      this.charge();
+      return;
+    }
     if (this.scenario.startsWith('design_')) {
       await this.call('load_skill', 'design-skill', { skill: 'executable-prd-and-contract' });
       if (this.scenario === 'design_limit') {
@@ -124,6 +156,70 @@ async function setup(scenario = 'success', nodeId = 'clarify_scope') {
   return { root, db, pack, project, node, workspace, sessions, controller, executor, execute };
 }
 
+async function setupFullstack(scenario: 'builder_fix' | 'builder_no_retest' | 'builder_infra' | 'audit_receipt') {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-fullstack-test-'));
+  const packDir = path.join(root, 'crews/mvp-fullstack-crew');
+  await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), packDir, { recursive: true });
+  const manifestFile = path.join(packDir, 'crew.yaml');
+  await writeFile(manifestFile, (await readFile(manifestFile, 'utf8')).replaceAll('runtime: messages-tool-use', 'runtime: pi'));
+  const pack = await loadCrewPack(packDir);
+  const nodeId = scenario === 'audit_receipt' ? 'independent_audit' : 'implement_app';
+  const node = pack.workflow.nodes.find((item) => item.id === nodeId)!;
+  if (nodeId === 'implement_app') node.next = 'done';
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const project = db.createProject({ title: 'Pi 五角色工具测试', demand: '合成状态页',
+    chatId: 'test-chat', rootId: 'test-root', ownerId: 'owner', packId: pack.manifest.id,
+    packVersion: pack.manifest.version, packHash: await hashPack(pack.dir), entryNodeId: nodeId,
+    budgetLimitUsd: 2.5, stepLimitUsd: .45 });
+  const workspace = await prepareRoleWorkspace(root, pack.manifest.id, project.id, node.role!, pack.dir);
+  const source = new Map<string, readonly [string, string]>([
+    ['scope_brief', ['brief/scope-brief.md', '合成范围基线']],
+    ['clarify_questions', ['brief/questions.json', '[]']],
+    ['system_spec', ['specs/system-contract.md', 'const Page = z.object({ status: z.number() });']],
+    ['app_server', ['app/server.mjs', 'export function status() { return 200; }']],
+    ['app_html', ['app/public/index.html', '<!doctype html><title>Pi test</title>']],
+    ['app_tests', ['tests/server.test.mjs', "import { test } from 'node:test'; test('status', () => {});"]],
+  ] as const);
+  for (const [id, [relative, content]] of source) {
+    if (nodeId === 'implement_app' && id.startsWith('app_')) continue;
+    const file = path.join(workspace.artifactsDir, relative);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, content);
+  }
+  const passOutput = 'ℹ tests 8\nℹ pass 8\nℹ fail 0\n';
+  const failureOutput = `${'noise\n'.repeat(900)}✖ status: expected 200 got 503\n`
+    + 'MODEL_API_KEY=fixture-api-key-for-pi\nAuthorization: Bearer private-token\n'
+    + 'FEISHU_APP_SECRET=another-secret\n/Users/private/.env.local\n';
+  if (nodeId === 'independent_audit') {
+    const sourceHash = createHash('sha256');
+    for (const id of node.validatorConfig!.auditor_verified_real_files!.sourceArtifacts!) {
+      sourceHash.update(id).update(source.get(id)![1]);
+    }
+    db.emitEvent(project.id, 'audit_sandbox_test', { nodeId, sourceHash: sourceHash.digest('hex'),
+      exitCode: 0, timedOut: false, output: `${passOutput}MODEL_API_KEY=do-not-prompt`, durationMs: 1 });
+  }
+  let sandboxCalls = 0;
+  const sandbox: NodeSandbox = { runTests: async (): Promise<SandboxResult> => {
+    sandboxCalls++;
+    if (scenario === 'builder_infra') throw new Error('MODEL_API_KEY=raw-secret /Users/private/.env.local');
+    return { exitCode: sandboxCalls === 1 ? 1 : 0,
+      output: sandboxCalls === 1 ? failureOutput : passOutput,
+      durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64), timedOut: false };
+  } };
+  const sessions: FakePiSession[] = [];
+  const executor = new PiAgentExecutor(db, { providerId: 'opencode-go', modelId: 'gpt-6-luna',
+    apiKey: 'fixture-api-key-for-pi', sandbox,
+    createSession: async ({ tools }) => {
+      const session = new FakePiSession(tools, scenario);
+      sessions.push(session);
+      return session as unknown as AgentSession;
+    } });
+  return { root, db, pack, project, node, workspace, sessions, executor,
+    sandboxCalls: () => sandboxCalls,
+    execute: () => executor.execute({ project, node, workspace, pack,
+      idempotencyKey: `${project.id}:${node.id}`, signal: new AbortController().signal }) };
+}
+
 test('pinned Pi SDK creates a private session without host tools, skills or context files', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-sdk-'));
   try {
@@ -183,6 +279,75 @@ test('Pi sends blocked undeclared input back for correction and publishes only d
     const published = state.db.raw.prepare(`SELECT COUNT(*) AS n FROM step_checkpoints
       WHERE project_id=? AND node_id='design_contract' AND status='done'`).get(state.project.id) as { n: number };
     assert.equal(published.n, 1);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi repairs a failed Docker test from a bounded redacted receipt, retests and then publishes', async () => {
+  const state = await setupFullstack('builder_fix');
+  try {
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
+      state.executor.options.sandbox);
+    assert.equal((await runner.resume(state.project.id)).status, 'done');
+    assert.equal(state.sandboxCalls(), 3); // failed tool test, repaired tool test, workflow's independent check
+    const session = state.sessions[0]!;
+    assert.deepEqual(session.called.filter((name) => name === 'test'), ['test', 'test']);
+    assert.match(session.lastTestError, /expected 200 got 503/);
+    assert.ok(session.lastTestError.length <= 4_100);
+    assert.doesNotMatch(session.lastTestError, /fixture-api-key-for-pi|private-token|another-secret|\/Users\/private/);
+    assert.match(session.lastTestError, /\[REDACTED\]|\[HOST_PATH\]/);
+    assert.match(await readFile(path.join(state.workspace.artifactsDir, 'app/server.mjs'), 'utf8'), /return 200/);
+    const rejected = state.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
+      AND kind='agent_tool_call' AND json_extract(payload_json,'$.tool')='test'
+      AND json_extract(payload_json,'$.status')='failed'`).get(state.project.id) as { payload_json: string };
+    assert.match(rejected.payload_json, /TOOL_TEST_FAILED/);
+    assert.doesNotMatch(rejected.payload_json, /expected 200|fixture-api-key-for-pi|private-token/);
+    const checkpoint = state.db.raw.prepare("SELECT COUNT(*) AS n FROM step_checkpoints WHERE project_id=? AND node_id='implement_app'")
+      .get(state.project.id) as { n: number };
+    assert.equal(checkpoint.n, 1);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi cannot publish code after a failed test without rerunning the fixed files', async () => {
+  const state = await setupFullstack('builder_no_retest');
+  try {
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
+      state.executor.options.sandbox);
+    await assert.rejects(runner.resume(state.project.id), /PI_REQUIRED_WORK_MISSING/);
+    assert.equal(state.sandboxCalls(), 1);
+    assert.equal(state.db.getProject(state.project.id)?.status, 'failed');
+    assert.equal((state.db.raw.prepare('SELECT COUNT(*) AS n FROM artifact_revisions WHERE project_id=?')
+      .get(state.project.id) as { n: number }).n, 0);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi suppresses raw Docker startup exceptions and keeps the test gate closed', async () => {
+  const state = await setupFullstack('builder_infra');
+  try {
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
+      state.executor.options.sandbox);
+    await assert.rejects(runner.resume(state.project.id), /PI_REQUIRED_WORK_MISSING/);
+    assert.equal(state.sandboxCalls(), 1);
+    assert.match(state.sessions[0]!.lastTestError, /PI_TEST_SANDBOX_UNAVAILABLE/);
+    assert.doesNotMatch(state.sessions[0]!.lastTestError, /raw-secret|\/Users\/private/);
+    assert.equal((state.db.raw.prepare('SELECT COUNT(*) AS n FROM step_checkpoints WHERE project_id=?')
+      .get(state.project.id) as { n: number }).n, 0);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi audit prompt receives only a hash-checked sandbox summary and approved answers', async () => {
+  const state = await setupFullstack('audit_receipt');
+  try {
+    state.db.emitEvent(state.project.id, 'gate_decision', { nodeId: 'gate_kickoff',
+      decision: 'approve', answers: { q1: 'B' } });
+    await state.execute();
+    const prompt = state.sessions[0]!.lastPrompt;
+    assert.match(prompt, /独立无网 Docker 沙箱本次复跑回执：exitCode=0/);
+    assert.match(prompt, /tests=8, pass=8, fail=0/);
+    assert.match(prompt, /负责人已批准的关口选项：\{"q1":"B"\}/);
+    assert.doesNotMatch(prompt, /do-not-prompt/);
+    await writeFile(path.join(state.workspace.artifactsDir, 'app/server.mjs'), 'changed after audit');
+    await assert.rejects(state.execute(), /PI_AUDIT_EVIDENCE_MISMATCH/);
+    assert.equal(state.sessions.length, 1);
   } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });
 

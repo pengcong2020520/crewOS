@@ -19,6 +19,7 @@ type FactoryInput = { cwd: string; agentDir: string; systemPrompt: string; tools
   providerId: string; modelId: string; apiKey: string; signal: AbortSignal };
 const maxPromptBytes = 100_000;
 const maxRecoverableToolFailures = 4;
+const maxTestDiagnosticChars = 4_000;
 
 export async function createPrivateSession(options: FactoryInput): Promise<AgentSession> {
   const runtime = await ModelRuntime.create({ authPath: path.join(options.agentDir, 'auth.json'),
@@ -41,6 +42,27 @@ export async function createPrivateSession(options: FactoryInput): Promise<Agent
 function digest(value: string): string { return createHash('sha256').update(value).digest('hex'); }
 function safeCount(value: unknown): value is number { return Number.isSafeInteger(value) && Number(value) >= 0; }
 function safeCost(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value) && value >= 0; }
+
+function safeTestDiagnostic(output: string, apiKey: string): string {
+  let safe = output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  if (apiKey) safe = safe.replaceAll(apiKey, '[REDACTED]');
+  safe = safe.replace(/\bAuthorization[ \t]*:[ \t]*[^\r\n]+/gi, 'Authorization: [REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b([A-Za-z0-9_-]*(?:api[_-]?key|secret|token|password))[ \t]*([=:])[ \t]*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1$2[REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1[REDACTED]@')
+    .replace(/\/(?:Users|home|root)\/[^\s:'"()]+/g, '[HOST_PATH]')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+  return safe.slice(-maxTestDiagnosticChars).trim() || '(no sandbox stdout/stderr)';
+}
+
+function testCounts(output: string): string {
+  const count = (name: string) => output.match(new RegExp(`(?:^|\\n)ℹ ${name} (\\d+)`))?.[1];
+  const total = count('tests');
+  const passed = count('pass');
+  const failed = count('fail');
+  return total && passed && failed ? `tests=${total}, pass=${passed}, fail=${failed}` : 'test counts unavailable';
+}
 
 /** Independent Pi SDK loop. Its only filesystem tools are CrewOS RoleToolWorkspace operations. */
 export class PiAgentExecutor implements RoleExecutor {
@@ -187,21 +209,51 @@ export class PiAgentExecutor implements RoleExecutor {
         description: 'Run only the fixed network-disabled test command declared by this workflow node.',
         parameters: Type.Object({}, { additionalProperties: false }),
         execute: guarded('test', async () => {
-          const tested = await this.options.sandbox!.runTests(toolWorkspace.stageDir, testConfig.testCommand, runSignal);
+          testPassed = false;
+          let tested;
+          try { tested = await this.options.sandbox!.runTests(toolWorkspace.stageDir, testConfig.testCommand, runSignal); }
+          catch (error) {
+            if (runSignal.aborted) throw error;
+            throw new Error('PI_TEST_SANDBOX_UNAVAILABLE');
+          }
           testPassed = tested.exitCode === 0 && !tested.timedOut;
-          if (!testPassed) throw new Error('TOOL_TEST_FAILED');
+          if (!testPassed) throw new Error(`TOOL_TEST_FAILED: ${safeTestDiagnostic(tested.output, this.options.apiKey)}`);
           return `exitCode=${tested.exitCode}; outputHash=${digest(tested.output)}`;
         }) } satisfies ToolDefinition] : []),
     ];
     const toolNames = new Set(tools.map((tool) => tool.name));
     try {
       const inputs = await Promise.all((node.dependsOnArtifacts ?? []).map(async (id) => `${id}:\n${await toolWorkspace.readInput(id)}`));
+      const gateRow = this.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='gate_decision' AND json_extract(payload_json,'$.decision')='approve' ORDER BY seq DESC LIMIT 1")
+        .get(project.id) as { payload_json: string } | undefined;
+      const approvedAnswers = gateRow ? (JSON.parse(gateRow.payload_json) as { answers?: Record<string, string> }).answers : undefined;
+      if (approvedAnswers && Buffer.byteLength(JSON.stringify(approvedAnswers), 'utf8') > 2_000) throw new Error('PI_GATE_ANSWERS_TOO_LARGE');
+      let auditSummary: string | undefined;
+      const auditConfig = node.validatorConfig?.auditor_verified_real_files;
+      if (auditConfig) {
+        const row = this.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='audit_sandbox_test' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1")
+          .get(project.id, node.id) as { payload_json: string } | undefined;
+        const evidence = row ? JSON.parse(row.payload_json) as {
+          exitCode?: unknown; timedOut?: unknown; sourceHash?: unknown; output?: unknown;
+        } : undefined;
+        if (!evidence || evidence.exitCode !== 0 || evidence.timedOut !== false ||
+          typeof evidence.sourceHash !== 'string' || !/^[a-f0-9]{64}$/.test(evidence.sourceHash) ||
+          typeof evidence.output !== 'string' || !auditConfig.sourceArtifacts?.length) {
+          throw new Error('PI_AUDIT_EVIDENCE_MISSING');
+        }
+        const sourceHash = createHash('sha256');
+        for (const id of auditConfig.sourceArtifacts) sourceHash.update(id).update(await toolWorkspace.readInput(id));
+        if (sourceHash.digest('hex') !== evidence.sourceHash) throw new Error('PI_AUDIT_EVIDENCE_MISMATCH');
+        auditSummary = `独立无网 Docker 沙箱本次复跑回执：exitCode=0, timedOut=false, sourceHash=${evidence.sourceHash}, ${testCounts(evidence.output)}。原始输出不提供；只能按本摘要引用测试结果。`;
+      }
       const prompt = [
         `角色 ${profile.name} (${role.id})，节点 ${node.id}。\n${profile.identity}\n${profile.soul}\n${profile.instructions}`,
         ...profile.wiki.map((page) => `本角色参考 Wiki（${page.path}）：\n${page.content}`),
         `项目需求：\n${project.demand_raw}`,
         node.instructions ?? '',
         `仅有这些上游输入：\n${inputs.join('\n\n') || '无'}`,
+        approvedAnswers && `负责人已批准的关口选项：${JSON.stringify(approvedAnswers)}。后续产物必须遵守。`,
+        auditSummary,
         `read_file 的 input 仅接受当前节点声明的 artifact_id：${node.dependsOnArtifacts?.join(', ') || '无'}；output 仅接受：${node.outputs.join(', ')}。scratch 初始为空，Wiki 已在上文给出，不支持 wiki scope。越权或未声明读取会被拒绝；请按工具错误纠正 ID，不要重复猜测。`,
         `必须先 load_skill 加载这些技能：${(node.skills ?? []).join(', ') || '无'}。`,
         `只写声明输出：${node.outputs.join(', ')}。${questionId ? `${questionId} 必须用 submit_questions 提交，不能用 write_file。` : ''}如需代码测试，调用 test；不要请求 shell 或网络。`,

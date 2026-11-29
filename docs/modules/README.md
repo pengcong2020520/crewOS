@@ -7,7 +7,7 @@
 | [01-sqlite-store · SQLite WAL 与持久账本](01-sqlite-store.md) | L5 | M1 | 部分：18 张现行表、事务、复合唯一键、事件归档与 WAL 回收已测；文档投递 outbox 已离线测，迁移版本和多实例维护锁未做。 |
 | [02-graceful-lifecycle · 优雅启停](02-graceful-lifecycle.md) | L5 | M1 | 部分：停收、排空、租约释放与刷盘已测；macOS LaunchAgent 常驻和杀进程恢复通过真实飞书续测；跨平台服务管理未做。 |
 | [03-ontology-fence · 只改团队本体围栏](03-ontology-fence.md) | L5 | M1 | 部分：已实现本体文件路径白名单与符号链接、越界拦截，并有单元验收；补丁事务、审计和回滚未做。 |
-| [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | 部分：Gateway 假服务契约测试；独立 Pi 真实模型首节点通过；真实 Gateway 与全角色未验收。 |
+| [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | 部分：Gateway 假服务契约测试；独立 Pi 飞书双角色候选链路通过；真实 Gateway 与 Pi 五角色未验收。 |
 | [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、符号链接祖先检查、目录准备和声明产物读写校验已测；OS 级隔离未做。 |
 | [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 部分：真实工具调用、角色模型覆盖、用量费用入账与预算熔断已测；网关级多提供商治理未做。 |
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，压力及取消未测。 |
