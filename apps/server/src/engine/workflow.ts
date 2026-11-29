@@ -10,6 +10,7 @@ import { contentValidationFailure } from '../../../../packages/protocol/src/cont
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { Lanes } from './lanes.js';
 import { Publication, publicationCommitKey, recoverProjectPublications } from './artifact-publication.js';
+import { deliverPendingDocs, enqueueDocDeliveries } from './doc-delivery-outbox.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
@@ -85,6 +86,8 @@ export class WorkflowRunner {
       if (!project) throw new Error('PROJECT_NOT_FOUND');
       if (['stopped', 'done', 'budget_paused', 'failed'].includes(project.status)) return project;
       if (project.pack_id !== this.pack.manifest.id || project.pack_version !== this.pack.manifest.version || project.pack_hash !== pinnedHash) throw new Error('PACK_MISMATCH');
+      await deliverPendingDocs(this.db, projectId, this.docSink, signal);
+      this.assertRunning(projectId, signal);
       const node = nodeById(this.pack, project.current_node_id);
       if (node.type === 'done') {
         this.db.transaction(() => { this.db.setProjectState(projectId, node.id, 'done'); this.db.emitEvent(projectId, 'project_done', {}); });
@@ -209,23 +212,13 @@ export class WorkflowRunner {
       this.assertRunning(project.id, signal);
       await this.validate(project, node, stageDir, signal);
       this.assertRunning(project.id, signal);
+      if ((node.outputs ?? []).some((id) => this.artifact(id).syncFeishuDoc) && !this.docSink) {
+        throw new Error('FEISHU_DOC_SINK_NOT_CONFIGURED');
+      }
       publication = await this.preparePublication(project, node, role.writeDirs, workspace, stageDir);
       await publication.publish(signal, (file) => {
         this.db.emitEvent(project.id, 'artifact_publish_pending', { nodeId: node.id, publicationId: publication!.id, path: file.relativePath });
       });
-      this.assertRunning(project.id, signal);
-      for (const id of node.outputs ?? []) {
-        this.assertRunning(project.id, signal);
-        const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
-        if (!declaration.syncFeishuDoc) continue;
-        if (!this.docSink) throw new Error('FEISHU_DOC_SINK_NOT_CONFIGURED');
-        const markdown = result.artifacts[id];
-        if (typeof markdown !== 'string') throw new Error(`DOC_ARTIFACT_MISSING: ${id}`);
-        const hash = createHash('sha256').update(markdown).digest('hex');
-        const synced = await this.docSink.sync(project, id, markdown, hash, signal);
-        this.assertRunning(project.id, signal);
-        this.db.emitEvent(project.id, 'feishu_doc_synced', { nodeId: node.id, artifactId: id, ...synced, contentHash: hash });
-      }
       this.assertRunning(project.id, signal);
       const committed = this.db.transaction(() => {
         if (signal.aborted || this.db.getProject(project.id)?.status === 'stopped') return false;
@@ -241,7 +234,7 @@ export class WorkflowRunner {
             if (prior.n >= (node.maxAutoRetries ?? 0)) {
               this.db.setProjectState(project.id, node.id, 'failed', 'AUDIT_RETRY_EXHAUSTED');
               this.db.emitEvent(project.id, 'audit_retry_exhausted', { nodeId: node.id });
-              this.markPublicationCommitted(project.id, node.id, publication!);
+              this.markPublicationCommitted(project, node, publication!, result.artifacts);
               return true;
             }
             next = node.onFailRetry;
@@ -255,7 +248,7 @@ export class WorkflowRunner {
           result.costUsd, Math.round(performance.now() - started), result);
         this.db.setProjectState(project.id, next, 'queued');
         this.db.emitEvent(project.id, 'step_completed', { nodeId: node.id, next });
-        this.markPublicationCommitted(project.id, node.id, publication!);
+        this.markPublicationCommitted(project, node, publication!, result.artifacts);
         return true;
       });
       if (!committed) throw new Error('PROJECT_STOPPED');
@@ -281,6 +274,7 @@ export class WorkflowRunner {
     await publication.cleanup().catch((error) => {
       this.db.emitEvent(project.id, 'artifact_publish_cleanup_pending', { nodeId: node.id, message: String(error) });
     });
+    await deliverPendingDocs(this.db, project.id, this.docSink, signal);
   }
 
   private async stageArtifacts(node: WorkflowNode, workspace: RoleWorkspace, artifacts: Record<string, string>): Promise<string> {
@@ -312,11 +306,13 @@ export class WorkflowRunner {
     return Publication.prepare(workspace.artifactsDir, project.id, node.id, files);
   }
 
-  private markPublicationCommitted(projectId: string, nodeId: string, publication: Publication): void {
-    const key = publicationCommitKey(projectId, publication.id);
+  private markPublicationCommitted(project: ProjectRow, node: WorkflowNode, publication: Publication,
+    artifacts: Record<string, string>): void {
+    enqueueDocDeliveries(this.db, project, node, this.pack, artifacts, publication.id);
+    const key = publicationCommitKey(project.id, publication.id);
     this.db.raw.prepare(`INSERT INTO idempotent_hooks(idempotency_key,project_id,hook_name,result_json,executed_at)
-      VALUES (?,?,?,?,?)`).run(key, projectId, 'artifact_publish_committed', JSON.stringify({ nodeId }), new Date().toISOString());
-    this.db.emitEvent(projectId, 'artifact_publish_committed', { nodeId, publicationId: publication.id }, key);
+      VALUES (?,?,?,?,?)`).run(key, project.id, 'artifact_publish_committed', JSON.stringify({ nodeId: node.id }), new Date().toISOString());
+    this.db.emitEvent(project.id, 'artifact_publish_committed', { nodeId: node.id, publicationId: publication.id }, key);
   }
 
   private async validate(project: ProjectRow, node: WorkflowNode, stageDir: string, signal: AbortSignal): Promise<void> {

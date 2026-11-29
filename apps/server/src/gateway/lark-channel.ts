@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { CrewDb, ProjectRow } from '../store/db.js';
 import type { Lanes } from '../engine/lanes.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
+import { DocDeliveryRetryTimers, hasPendingDocDeliveries } from '../engine/doc-delivery-outbox.js';
 import type { PackRuntime, PackRuntimeRegistry } from '../engine/pack-runtime-registry.js';
 import type { GracefulLifecycle } from '../ops/graceful-lifecycle.js';
 import type { ServiceWorkGate } from '../ops/service-work-gate.js';
@@ -52,6 +53,7 @@ export interface BusinessChannelOptions {
   gateCardsEnabled?: boolean;
   roleDiscussion?: RoleDiscussion;
   channelFactory?: typeof createLarkChannel;
+  deliveryRetryDelaysMs?: { initial: number; max: number };
 }
 export interface IngressTrace {
   stage: 'sdk' | 'filtered' | 'admitted' | 'pack_resolved' | 'ingested' | 'error';
@@ -120,6 +122,8 @@ export function commandReplyOptions(db: CrewDb, inbound: InboundGroupMessage): S
 // its in-memory duplicate filter. SQLite remains the durable idempotency layer.
 export async function connectBusinessChannel(options: BusinessChannelOptions): Promise<BusinessChannelConnection> {
   const active = new Map<string, Promise<void>>();
+  const deliveryRetries = new DocDeliveryRetryTimers(options.deliveryRetryDelaysMs?.initial,
+    options.deliveryRetryDelaysMs?.max);
   const gateCards = options.gateCardsEnabled ? new FeishuGateCards(options.db, options.appId, options.runner.repoRoot) : undefined;
   let stopping = false;
   const trace = (event: IngressTrace) => {
@@ -199,8 +203,9 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       respondToMentionAll: false,
     },
   });
-  const schedule = (projectId: string, chatId: string) => {
+  const schedule = (projectId: string, chatId: string, retrying = false) => {
     if (stopping) return;
+    deliveryRetries.cancelTimer(projectId);
     const reply = projectReplyOptions(options.db, chatId, projectId);
     const prior = active.get(projectId) ?? Promise.resolve();
     const execute = async () => {
@@ -229,6 +234,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       try {
         await options.roleDiscussion?.abortAndDrain(projectId);
         const finished = await (options.runtimes ? (await options.runtimes.forProject(projectId)).runner : options.runner).resume(projectId);
+        deliveryRetries.reset(projectId);
         if (finished?.status === 'stopped' || options.db.getProject(projectId)?.status === 'stopped') return;
         if (finished?.status === 'failed' && options.onWorkflowFailure) {
           try { await options.onWorkflowFailure(finished, new Error(finished.error_message ?? 'WORKFLOW_FAILED')); }
@@ -253,12 +259,21 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     const task = prior.catch(() => {}).then(() => options.workGate ? options.workGate.runWork(execute) : execute()).catch(async (error: unknown) => {
       const project = options.db.getProject(projectId);
       if (project?.status === 'stopped') return;
+      const pendingDelivery = project?.status === 'queued' && hasPendingDocDeliveries(options.db, projectId);
+      if (pendingDelivery) deliveryRetries.schedule(projectId, () => {
+        const current = options.db.getProject(projectId);
+        if (current?.status === 'queued' && hasPendingDocDeliveries(options.db, projectId)) {
+          schedule(projectId, current.feishu_chat_id, true);
+        }
+      });
       console.error('CrewOS workflow failed:', error instanceof Error ? error.message : String(error));
+      if (retrying && pendingDelivery) return;
       if (project && options.onWorkflowFailure) {
         try { await options.onWorkflowFailure(project, error); }
         catch (reportError) { console.error('CrewOS incident report failed:', reportError); }
       }
-      const text = project?.status === 'failed' ? await projectStatusText(projectId)
+      const text = pendingDelivery ? `${options.db.projectLabel(project!)}：飞书文档暂未同步，本地产物已保留，服务会自动重试。`
+        : project?.status === 'failed' ? await projectStatusText(projectId)
         : `${project ? options.db.projectLabel(project) : '当前项目'}：工作流未能继续：${publicFailureSummary(error)}。请稍后重试或联系管理员。`;
       try { await channel.send(chatId, { text }, reply); }
       catch (sendError) { console.error('CrewOS failure reply failed:', sendError); }
@@ -470,7 +485,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     }
   }
   let closing: Promise<void> | undefined;
-  const stopAccepting = () => { stopping = true; };
+  const stopAccepting = () => { stopping = true; deliveryRetries.stop(); };
   const drain = async () => { await Promise.allSettled([...active.values(), ...(closureRecovery ? [closureRecovery] : [])]); };
   const closeTransport = () => { closing ??= channel.disconnect(); return closing; };
   return { stopAccepting, drain, closeTransport, disconnect: async () => {
