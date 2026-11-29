@@ -1,6 +1,6 @@
 # 10-feishu-channel · 飞书双 Bot 入站
 
-状态：部分：官方 SDK 长连接、五角色交付与两道关口已有历史实测；同群双项目、话题补充、预算和服务重启路由已真实复测。PR08 卡片回调、虚拟角色和可读短编号已完成离线实现，真实点击与列表体验待验收；管理员 Bot 未做。
+状态：部分：官方 SDK 长连接、五角色交付与两道关口已有历史实测；同群双项目、话题补充、预算和服务重启路由已真实复测。PR08 Card 2.0 真实点击、非默认选项、角色轻讨论、可读短编号和主屏预算/问答已在测试群验收；管理员 Bot、跨账号角色头像未做。
 
 ## Spec
 
@@ -14,7 +14,7 @@
 2. 接飞书/Lark SDK 与事件签名验证；入站去重；卡片回调权限与线程映射。
 3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
 
-PR08 的[关口卡与虚拟角色讨论计划](../implementation/feishu-card-role-chat-plan.md)进一步限定 Card JSON 2.0、回调操作者 `union_id`、一次性卡片 token、锁定包角色身份、只读讨论和真实飞书点击 harness。卡片 UI 与群内讨论必须保留既有根话题路由；只有实际运行 `npm test` 与现场点击后才能更新本页实测状态。
+PR08 的[关口卡与虚拟角色讨论计划](../implementation/feishu-card-role-chat-plan.md)进一步限定 Card JSON 2.0、回调操作者 `union_id`、一次性卡片 token、锁定包角色身份、只读讨论和真实飞书点击 harness。卡片 UI 与群内讨论必须保留既有根话题路由；[PR08 测试群实测记录](../implementation/feishu-card-role-chat-acceptance-2026-11-30.md)列出两条完整链与未覆盖项。
 
 PR08 离线实现已接入业务长连接入口：待确认关口卡发送到项目话题，卡片回调核对消息、群、负责人、节点、锁定包和一次性 token；角色讨论以 `#角色 问题` 或 `/ask 项目ID 角色 问题` 显式发起，费用与事件入账。五角色本体声明的头像 PNG 已补齐；这是卡片与文本中的虚拟身份，飞书消息发送者仍是同一个业务 Bot。旧 SQLite 在启动时补 `active_card_token` 字段，真实卡片点击、原位更新与用户体验仍待单消费者现场验收。
 
@@ -48,7 +48,7 @@ PR04 群配置：白名单群在 `channels` 落库，保留现有 `default_pack_
 
 - `npm test` 的入站和运输测试覆盖同群同负责人双根需求独立立项、无 @ 主屏消息忽略、明确 `/new`、原话题补充、白名单、负责人停止、SDK `union_id` 映射以及首回/进度/命令回帖锚点。
 - `npm run feishu:dev` 通过官方 `@larksuiteoapi/node-sdk@1.77.0` 长连接仅接一个测试群；本地 `.env.local` 提供飞书和模型配置。
-- 默认开发命令运行五角色真实模型工具工作流；PR08 卡片与显式角色讨论有离线测试，管理员 Bot 和真实卡片审批仍待验收。
+- 默认开发命令运行五角色真实模型工具工作流；PR08 卡片审批与显式角色讨论已在两角色 brief pack 的测试群实测，管理员 Bot 仍待实现。
 - 2026-11-29 真实群联调发现：用户在已绑定话题的补充消息没有结构化 @Bot；根消息仍要求 @，已知项目的话题补充改为不要求重复 @，并对其他群消息维持拒绝。
 - [首轮真实联调](../implementation/feishu-live-acceptance-2026-11-29.md)证明同群两根消息、Bot 同话题回执及无 @ 的项目话题补充；[历史讨论会话续测](../implementation/feishu-role-chat-live-2026-11-29.md)证明群内对话与手动角色讨论；[五角色工具工作流联调](../implementation/full-mvp-live-acceptance-2026-11-29.md)证明真实交付链。[本次话题路由复测](../implementation/feishu-thread-routing-pr2-acceptance.md)证明同群 A/B 双项目的真实首回、补充及预算回帖归属。当前正式工作流不接受手动 `/role`；卡片仍缺真实验收。
 - [PR #6 急停回执证据](../implementation/feishu-stop-pr3-acceptance.md)记录 2026-11-29 22:55 真实飞书 UI 的取消误报、修复后的同话题单一停机回执复测及数据库费用/事件证据。
