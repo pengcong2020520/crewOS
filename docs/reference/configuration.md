@@ -25,7 +25,7 @@
 
 同一飞书应用在联调和常驻运行期间应只有一个长连接消费者。启动前检查原服务是否仍加载、是否配置自动重启；切换应用时先停原服务并禁用其自动重启，再启动 CrewOS。双消费者会分流或抢收群消息，表现为 `/new` 和普通群消息偶发无回执；这不是群消息权限的替代配置。当前本机检查记录见[服务路由验收记录](../implementation/service-guard-pack-routing-acceptance.md)。
 
-模型需支持 Anthropic `tool_use`。费用优先取响应中的 `usage.opencode.list_cost` 或 `usage.cost`；缺少费用时，只有已收录单价且返回有效 token 用量的 OpenCode Go 模型可按内置表估算，其余请求以 `MODEL_COST_UNKNOWN` 阻断。查看项目预算用飞书 `/budget 项目ID`；实际费用以模型供应商账单为准。
+模型需支持 Anthropic `tool_use`。费用优先取响应中的 `usage.opencode.list_cost` 或 `usage.cost`；缺少费用时，只有已收录单价且返回有效 token 用量的 OpenCode Go 模型可按内置表估算，其余请求以 `MODEL_COST_UNKNOWN` 阻断。查看项目预算用飞书 `/budget 项目ID`；预算暂停后的负责人重启命令和额度上限见[预算模块](../modules/09-budget-telemetry.md)。实际费用以模型供应商账单为准。
 
 ## 独立管理员应用候选
 

@@ -18,6 +18,8 @@
     "service:stop": "node scripts/service.mjs stop",
     "service:status": "node scripts/service.mjs status",
     "service:uninstall": "node scripts/service.mjs uninstall",
+    "mermaid:install": "node scripts/mermaid-runtime.mjs install",
+    "mermaid:check": "node scripts/mermaid-runtime.mjs check",
     "doctor": "npm run build && node dist/packages/cli/src/cli.js doctor",
     "crewpack": "npm run build && node dist/packages/cli/src/cli.js",
     "crewpack:preflight": "npm run build && node --env-file=.env.local scripts/crewpack-live-preflight.mjs",

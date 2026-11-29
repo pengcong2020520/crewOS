@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { CrewDb, ProjectRow } from '../store/db.js';
 import type { Lanes } from '../engine/lanes.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
+import { DocDeliveryRetryTimers, hasPendingDocDeliveries } from '../engine/doc-delivery-outbox.js';
 import type { PackRuntime, PackRuntimeRegistry } from '../engine/pack-runtime-registry.js';
 import type { GracefulLifecycle } from '../ops/graceful-lifecycle.js';
 import type { ServiceWorkGate } from '../ops/service-work-gate.js';
@@ -52,6 +53,7 @@ export interface BusinessChannelOptions {
   gateCardsEnabled?: boolean;
   roleDiscussion?: RoleDiscussion;
   channelFactory?: typeof createLarkChannel;
+  deliveryRetryDelaysMs?: { initial: number; max: number };
 }
 export interface IngressTrace {
   stage: 'sdk' | 'filtered' | 'admitted' | 'pack_resolved' | 'ingested' | 'error';
@@ -76,7 +78,8 @@ export async function runtimeForInbound(options: BusinessChannelOptions, inbound
   if (!options.runtimes) return { pack: options.ingress.pack, packHash: options.ingress.packHash, runner: options.runner };
   const root = inbound.rootId || inbound.replyToMessageId;
   const threadProject = root ? options.db.getProjectByThread(inbound.chatId, root) : undefined;
-  const explicitId = inbound.text.trim().match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
+  const explicitId = inbound.text.trim().match(/^\/budget\s+raise\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1]
+    ?? inbound.text.trim().match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
   const explicitProject = explicitId ? options.db.resolveProjectRef(explicitId) : undefined;
   const project = threadProject ?? (explicitProject?.feishu_chat_id === inbound.chatId ? explicitProject : undefined);
   return project ? options.runtimes.forProject(project.id) : options.runtimes.forChat(inbound.chatId);
@@ -120,6 +123,8 @@ export function commandReplyOptions(db: CrewDb, inbound: InboundGroupMessage): S
 // its in-memory duplicate filter. SQLite remains the durable idempotency layer.
 export async function connectBusinessChannel(options: BusinessChannelOptions): Promise<BusinessChannelConnection> {
   const active = new Map<string, Promise<void>>();
+  const deliveryRetries = new DocDeliveryRetryTimers(options.deliveryRetryDelaysMs?.initial,
+    options.deliveryRetryDelaysMs?.max);
   const gateCards = options.gateCardsEnabled ? new FeishuGateCards(options.db, options.appId, options.runner.repoRoot) : undefined;
   let stopping = false;
   const trace = (event: IngressTrace) => {
@@ -199,11 +204,20 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       respondToMentionAll: false,
     },
   });
-  const schedule = (projectId: string, chatId: string) => {
+  const shouldDispatch = (projectId: string): boolean => {
+    const project = options.db.getProject(projectId);
+    if (project?.status === 'queued') return true;
+    return Boolean(gateCards && project?.status === 'waiting_gate' && options.db.raw.prepare(`SELECT 1 FROM feishu_gate_cards
+      WHERE project_id=? AND node_id=? AND state='sending'`).get(projectId, project.current_node_id));
+  };
+  const schedule = (projectId: string, chatId: string, retrying = false) => {
     if (stopping) return;
+    if (!shouldDispatch(projectId)) return;
+    deliveryRetries.cancelTimer(projectId);
     const reply = projectReplyOptions(options.db, chatId, projectId);
     const prior = active.get(projectId) ?? Promise.resolve();
     const execute = async () => {
+      if (!shouldDispatch(projectId)) return;
       let cursor = (options.db.raw.prepare('SELECT coalesce(max(seq),0) AS seq FROM project_events WHERE project_id=?').get(projectId) as { seq: number }).seq;
       let progressQueue = Promise.resolve();
       const sendProgress = () => {
@@ -229,6 +243,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       try {
         await options.roleDiscussion?.abortAndDrain(projectId);
         const finished = await (options.runtimes ? (await options.runtimes.forProject(projectId)).runner : options.runner).resume(projectId);
+        deliveryRetries.reset(projectId);
         if (finished?.status === 'stopped' || options.db.getProject(projectId)?.status === 'stopped') return;
         if (finished?.status === 'failed' && options.onWorkflowFailure) {
           try { await options.onWorkflowFailure(finished, new Error(finished.error_message ?? 'WORKFLOW_FAILED')); }
@@ -253,12 +268,21 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     const task = prior.catch(() => {}).then(() => options.workGate ? options.workGate.runWork(execute) : execute()).catch(async (error: unknown) => {
       const project = options.db.getProject(projectId);
       if (project?.status === 'stopped') return;
+      const pendingDelivery = project?.status === 'queued' && hasPendingDocDeliveries(options.db, projectId);
+      if (pendingDelivery) deliveryRetries.schedule(projectId, () => {
+        const current = options.db.getProject(projectId);
+        if (current?.status === 'queued' && hasPendingDocDeliveries(options.db, projectId)) {
+          schedule(projectId, current.feishu_chat_id, true);
+        }
+      });
       console.error('CrewOS workflow failed:', error instanceof Error ? error.message : String(error));
+      if (retrying && pendingDelivery) return;
       if (project && options.onWorkflowFailure) {
         try { await options.onWorkflowFailure(project, error); }
         catch (reportError) { console.error('CrewOS incident report failed:', reportError); }
       }
-      const text = project?.status === 'failed' ? await projectStatusText(projectId)
+      const text = pendingDelivery ? `${options.db.projectLabel(project!)}：飞书文档暂未同步，本地产物已保留，服务会自动重试。`
+        : project?.status === 'failed' ? await projectStatusText(projectId)
         : `${project ? options.db.projectLabel(project) : '当前项目'}：工作流未能继续：${publicFailureSummary(error)}。请稍后重试或联系管理员。`;
       try { await channel.send(chatId, { text }, reply); }
       catch (sendError) { console.error('CrewOS failure reply failed:', sendError); }
@@ -362,13 +386,16 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
             /^\/approve(?:\s|$)/i.test(text) ? 'approve' : /^\/reject(?:\s|$)/i.test(text) ? 'reject' : 'stop', channel);
         }
       }
-      await channel.send(message.chatId, { text: result.text }, commandReplyOptions(options.db, inbound));
-      if (cardClosing && closeProject && await cardClosing === false) {
-        await channel.send(closeProject.feishu_chat_id,
-          { text: `${options.db.projectLabel(closeProject)}：关口决定已保存；卡片显示暂未同步，服务重启后会重试。` },
-          projectReplyOptions(options.db, closeProject.feishu_chat_id, closeProject.id));
+      try {
+        await channel.send(message.chatId, { text: result.text }, commandReplyOptions(options.db, inbound));
+        if (cardClosing && closeProject && await cardClosing === false) {
+          await channel.send(closeProject.feishu_chat_id,
+            { text: `${options.db.projectLabel(closeProject)}：关口决定已保存；卡片显示暂未同步，服务重启后会重试。` },
+            projectReplyOptions(options.db, closeProject.feishu_chat_id, closeProject.id));
+        }
+      } finally {
+        if (result.resumeProjectId) schedule(result.resumeProjectId, message.chatId);
       }
-      if (result.resumeProjectId) schedule(result.resumeProjectId, message.chatId);
     } else if (result.kind === 'project' && result.shouldReply) {
       if (result.isRoot) {
         await channel.send(message.chatId, { text: `${options.db.projectLabel(result.project)} 已接收。正在整理范围；后续进展会回到此话题。` },
@@ -417,11 +444,14 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         return;
       }
       const label = options.db.projectLabel(project);
-      const closed = await gateCards.closeUsedCard(outcome.cardToken!, channel);
-      await channel.send(project.feishu_chat_id,
-        { text: `${outcome.resume ? `${label}：已确认，开始下一步。` : `${label}：已打回，等待修订。`}${closed ? '' : ' 卡片显示暂未同步，决定已保存。'}` },
-        projectReplyOptions(options.db, project.feishu_chat_id, project.id));
-      if (outcome.resume) schedule(project.id, project.feishu_chat_id);
+      try {
+        const closed = await gateCards.closeUsedCard(outcome.cardToken!, channel);
+        await channel.send(project.feishu_chat_id,
+          { text: `${outcome.decision === 'approve' ? `${label}：已确认，开始下一步。` : `${label}：已打回，开始按话题意见修订。`}${closed ? '' : ' 卡片显示暂未同步，决定已保存。'}` },
+          projectReplyOptions(options.db, project.feishu_chat_id, project.id));
+      } finally {
+        schedule(project.id, project.feishu_chat_id);
+      }
     })().catch((error: unknown) => { console.error('CrewOS card action failed:', error instanceof Error ? error.message : String(error)); });
     options.lifecycle?.track(task);
   });
@@ -470,7 +500,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     }
   }
   let closing: Promise<void> | undefined;
-  const stopAccepting = () => { stopping = true; };
+  const stopAccepting = () => { stopping = true; deliveryRetries.stop(); };
   const drain = async () => { await Promise.allSettled([...active.values(), ...(closureRecovery ? [closureRecovery] : [])]); };
   const closeTransport = () => { closing ??= channel.disconnect(); return closing; };
   return { stopAccepting, drain, closeTransport, disconnect: async () => {
