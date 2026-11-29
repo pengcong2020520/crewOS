@@ -19,8 +19,8 @@ async function main(): Promise<void> {
   });
   console.log(`CrewOS ${domain} test channel connected; only the allowlisted group is accepted.`);
   const shutdown = async () => { await channel.disconnect(); db.close(); };
-  process.once('SIGINT', () => { void shutdown(); });
-  process.once('SIGTERM', () => { void shutdown(); });
+  process.once('SIGINT', () => { void shutdown().catch((error) => { console.error(error); process.exitCode = 1; }); });
+  process.once('SIGTERM', () => { void shutdown().catch((error) => { console.error(error); process.exitCode = 1; }); });
 }
 
 main().catch((error) => { console.error(error); process.exitCode = 1; });

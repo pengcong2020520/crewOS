@@ -31,6 +31,7 @@ npm run demo
 `npm run demo` 创建一个离线话题项目，执行范围确认节点，经过负责人批准关口后完成归档；项目状态、事件和产物保存在被 Git 忽略的 `data/`、`workspace/`。规范中的 `fullstack-product-crew` 原样落在 `crews/`，与供离线验证的 `harness-crew` 分开。
 
 飞书测试应用可在本地复制 `.env.local.example` 为 `.env.local`，填入应用 ID、密钥和单个测试群 ID，再运行 `npm run feishu:dev`。应用须订阅 `im.message.receive_v1`、加入该群，并有消息收发及用户 `union_id` 所需权限。该命令只接收白名单群中明确 @Bot 的消息，根消息入库并回执；斜杠直接答复，不会触发模型。密钥文件由 Git 忽略，切勿提交。
+逐步验证方式和预期证据见[飞书测试应用联调手册](docs/implementation/feishu-test-runbook.md)。
 
 `npm run doctor -- crews/fullstack-product-crew [host-environment.json]` 可离线检查五角色本体资产与目标环境的抽象能力，也可将第一个参数换成 `.crew.zip` 对压缩包做大小、路径、文件哈希与反空壳检查。未提供真实宿主能力文件时会报告“尚未核验”；草稿包仍会被标为不可安装。
 

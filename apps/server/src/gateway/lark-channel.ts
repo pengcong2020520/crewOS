@@ -48,7 +48,10 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   });
   channel.on('message', async (message) => {
     const inbound = fromLarkMessage(message, options.domain);
-    if (!inbound) return; // Never authorize with senderId's open_id fallback.
+    if (!inbound) {
+      console.warn('CrewOS dropped an event without union_id; check the test app identity permissions.');
+      return; // Never authorize with senderId's open_id fallback.
+    }
     const result = ingestBusinessMessage(options.db, options.lanes, options.ingress, inbound);
     if (result.kind === 'slash') {
       await channel.send(message.chatId, { text: result.text }, { replyTo: message.messageId, replyInThread: Boolean(message.rootId) });
