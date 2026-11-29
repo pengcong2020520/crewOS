@@ -111,14 +111,19 @@ export class FeishuGateCards {
     const issued = Date.parse(row.issued_at);
     if (!Number.isFinite(issued)) return false;
     try {
+      const root = await channel.rawClient.im.message.get({ path: { message_id: project.feishu_root_id } });
+      if (root?.code && root.code !== 0) throw new Error(`FEISHU_MESSAGE_GET_${root.code}`);
+      const rootMessage = root?.data?.items?.find((item) => item.message_id === project.feishu_root_id
+        && item.chat_id === project.feishu_chat_id);
+      const threadId = rootMessage?.thread_id;
+      if (!threadId) return false;
       const matches: string[] = [];
       let pageToken: string | undefined;
       let complete = false;
       for (let page = 0; page < 20; page++) {
         const response = await channel.rawClient.im.message.list({ params: {
-          container_id_type: 'chat', container_id: project.feishu_chat_id,
-          start_time: String(Math.max(0, Math.floor(issued / 1000) - 60)), sort_type: 'ByCreateTimeAsc',
-          page_size: 50, ...(pageToken ? { page_token: pageToken } : {}),
+          container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeAsc',
+          card_msg_content_type: 'user_card_content', page_size: 50, ...(pageToken ? { page_token: pageToken } : {}),
         } });
         if (response?.code && response.code !== 0) throw new Error(`FEISHU_MESSAGE_LIST_${response.code}`);
         for (const item of response?.data?.items ?? []) {

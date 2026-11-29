@@ -192,11 +192,19 @@ test('an ambiguous card is rebound only after an exact read-only thread match', 
   try {
     await assert.rejects(cards.publish(project.id, pack, 'scope', first, { replyTo: 'om_root', replyInThread: true }), /SEND_TIMEOUT/);
     let listedApp = 'cli_other';
-    const recovered = { send: first.send, rawClient: { im: { message: { list: async () => ({ code: 0, data: { has_more: false,
+    const recovered = { send: first.send, rawClient: { im: { message: {
+      get: async () => ({ code: 0, data: { items: [{ message_id: 'om_root', chat_id: 'oc_group', thread_id: 'ot_thread' }] } }),
+      list: async ({ params }: { params: { container_id_type: string; container_id: string; card_msg_content_type: string } }) => {
+        assert.equal(params.container_id_type, 'thread');
+        assert.equal(params.container_id, 'ot_thread');
+        assert.equal(params.card_msg_content_type, 'user_card_content');
+        return { code: 0, data: { has_more: false,
       items: [{ message_id: 'om_remote_card', root_id: 'om_root', chat_id: 'oc_group', msg_type: 'interactive',
         sender: { id: listedApp, id_type: 'app_id', sender_type: 'app' },
         body: { content: JSON.stringify(sentCard) } }],
-    } }) } } } } as unknown as Pick<LarkChannel, 'send' | 'rawClient'>;
+    } };
+      },
+    } } } } as unknown as Pick<LarkChannel, 'send' | 'rawClient'>;
     assert.equal(await cards.publish(project.id, pack, 'scope', recovered, { replyTo: 'om_root', replyInThread: true }), 'ambiguous');
     listedApp = 'cli_test';
     assert.equal(await cards.publish(project.id, pack, 'scope', recovered, { replyTo: 'om_root', replyInThread: true }), 'existing');
