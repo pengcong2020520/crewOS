@@ -4,7 +4,7 @@ import path from 'node:path';
 import { strFromU8, unzipSync } from 'fflate';
 import YAML from 'yaml';
 import { validateCrewDefinition, type CrewManifest, type WorkflowDefinition } from '../../protocol/src/crew.js';
-import { doctorCheckEnv, type DoctorResult, type HostEnvironment } from './doctor.js';
+import { doctorCheckEnv, skillContentIssues, type DoctorResult, type HostEnvironment } from './doctor.js';
 import { evaluationScope, verifyEvalReport, type EvalReport } from './eval.js';
 import { allowedPackFile, packContentHash, sha256 } from './pack.js';
 
@@ -75,7 +75,6 @@ export async function doctorArchiveBytes(bytes: Uint8Array, host?: HostEnvironme
   const names = preflightZip(bytes);
   const files = unzipSync(bytes);
   const issues: string[] = [];
-  let verifiedEval = false;
   const lockBytes = files['crewpack.lock.json'];
   if (!lockBytes || !files['crew.yaml'] || !files['workflow.yaml']) throw new Error('ARCHIVE_REQUIRED_FILES_MISSING');
   const lock = JSON.parse(decoder.decode(lockBytes)) as LockFile;
@@ -120,17 +119,19 @@ export async function doctorArchiveBytes(bytes: Uint8Array, host?: HostEnvironme
           issues.push('评测报告与团队内容、版本或评测配置不匹配');
         }
       } catch (error) { issues.push(error instanceof Error ? error.message : '评测报告不可验证'); }
-      verifiedEval = lock.evalPassed === true && issues.length === 0;
     }
   }
   for (const role of manifest?.roles ?? []) {
     for (const name of ['IDENTITY.md', 'SOUL.md', 'AGENTS.md', 'wiki/WIKI.md', 'wiki/index.md']) {
-      if (!files[`roles/${role.id}/${name}`]) issues.push(`${role.id}/${name} 缺失`);
+      const body = files[`roles/${role.id}/${name}`];
+      if (!body) issues.push(`${role.id}/${name} 缺失`);
+      else if (!strFromU8(body).trim()) issues.push(`${role.id}/${name} 为空`);
     }
     for (const skill of role.skills ?? []) {
       const name = `roles/${role.id}/skills/${skill}/SKILL.md`;
-      const body = files[name] ? strFromU8(files[name]) : '';
-      if (body.length < 500 || !['## 触发条件', '## 执行步骤', '## 正反例对照', '## 交付验收清单'].every((heading) => body.includes(heading))) issues.push(`${name} 反空壳检查失败`);
+      const body = files[name];
+      if (!body) issues.push(`${name} 缺失`);
+      else issues.push(...skillContentIssues(strFromU8(body), name));
     }
     for (const name of names) {
       const prefix = `roles/${role.id}/skills/`;
@@ -144,6 +145,7 @@ export async function doctorArchiveBytes(bytes: Uint8Array, host?: HostEnvironme
   if (environment && !environment.ok) issues.push(...environment.issues);
   if (!host) issues.push('未提供宿主环境能力，无法判定可安装');
   if (!lock.evalPassed) issues.push('团队包未通过真实评测门禁（草稿包）');
+  const verifiedEval = lock.schemaVersion === 2 && lock.evalPassed === true && issues.length === 0;
   return { ok: issues.length === 0, issues, packId: manifest?.id, version: manifest?.version, evalPassed: verifiedEval,
     ...(verifiedEval ? { evaluationScope } : {}), environment };
 }

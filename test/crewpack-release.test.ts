@@ -10,7 +10,7 @@ import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { doctorArchive, doctorArchiveBytes } from '../packages/cli/src/archive-doctor.js';
 import { doctorCheckExecution, validatePackAssets, type HostEnvironment } from '../packages/cli/src/doctor.js';
 import { bindPackCases, evalCrewPack, evaluationScope, packEvalPrompt, validateEvalConfig, validatePromptfooOutput, verifyEvalReport, type EvalReport } from '../packages/cli/src/eval.js';
-import { collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/pack.js';
+import { buildPackArchive, collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/pack.js';
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { initCrewPack, installCrewPack, packRelease } from '../packages/cli/src/release.js';
 
@@ -199,6 +199,34 @@ test('synthetic signed fixture checks deterministic ZIP, tamper rejection and at
     assert.equal(tampered.ok, false);
     assert.equal(tampered.evalPassed, false);
     assert.ok(tampered.issues.some((issue) => issue.includes('评测报告哈希不匹配')));
+  } finally { if (prior === undefined) delete process.env.CREWOS_EVAL_STATE_DIR; else process.env.CREWOS_EVAL_STATE_DIR = prior; }
+});
+
+test('archive doctor independently rejects hollow role assets even with a consistent local signature', async () => {
+  const { dir, packDir } = await sourcePack();
+  const prior = process.env.CREWOS_EVAL_STATE_DIR;
+  process.env.CREWOS_EVAL_STATE_DIR = path.join(dir, 'state');
+  try {
+    const skill = path.join(packDir, 'roles/coordinator/skills/scope-clarify-and-dispatch/SKILL.md');
+    await writeFile(skill, '\nTODO: placeholder\n', { flag: 'a' });
+    const report = await fixtureReport(packDir, process.env.CREWOS_EVAL_STATE_DIR);
+    const reportBytes = Buffer.from(JSON.stringify(report, null, 2) + '\n');
+    const files = await collectPackFiles(packDir);
+    const lock = { schemaVersion: 2, packId: report.packId, version: report.packVersion, evalPassed: true,
+      packContentHash: packContentHash(files), reportSha256: sha256(reportBytes),
+      files: files.map((file) => ({ path: file.path, size: file.bytes.length, sha256: file.sha256 })) };
+    const archive = buildPackArchive(files, lock, { 'crewpack.eval.json': reportBytes });
+    const archivePath = path.join(dir, 'hollow.crew.zip');
+    await writeFile(archivePath, archive);
+    const diagnosis = await doctorArchive(archivePath, host);
+    assert.equal(diagnosis.ok, false);
+    assert.equal(diagnosis.evalPassed, false);
+    assert.ok(diagnosis.issues.some((issue) => issue.includes('含未完成占位')));
+    await assert.rejects(installCrewPack(archivePath, host, path.join(dir, 'installed', 'crews')), /CREWPACK_INSTALL_REJECTED/);
+    const entries = unzipSync(archive);
+    entries['roles/coordinator/IDENTITY.md'] = Buffer.from('');
+    const emptyIdentity = await doctorArchiveBytes(zipSync(entries), host);
+    assert.ok(emptyIdentity.issues.some((issue) => issue.includes('coordinator/IDENTITY.md 为空')));
   } finally { if (prior === undefined) delete process.env.CREWOS_EVAL_STATE_DIR; else process.env.CREWOS_EVAL_STATE_DIR = prior; }
 });
 
