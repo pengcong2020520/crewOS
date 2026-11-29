@@ -111,7 +111,8 @@ function validateProposal(proposal: ForgeProposal): void {
 export class CrewForge {
   constructor(private readonly db: CrewDb, private readonly repoRoot: string, private readonly adapters: ForgeAdapters = {},
     private readonly allowedAdminUnionIds: ReadonlySet<string> = new Set(),
-    private readonly now: () => Date = () => new Date()) {}
+    private readonly now: () => Date = () => new Date(),
+    private readonly allowPreexistingPackFixture = false) {}
 
   get(id: string, actor: ForgeActor): ForgeSession {
     if (!this.allowedAdminUnionIds.has(actor.unionId)) throw new Error('FORGE_FORBIDDEN');
@@ -291,6 +292,9 @@ export class CrewForge {
     if (pack.manifest.id !== row.pack_id || pack.dir !== path.resolve(packDir)) throw new Error('FORGE_PACK_MISMATCH');
     const initialized = this.db.raw.prepare("SELECT 1 FROM admin_action_receipts WHERE idempotency_key=? AND action_kind='forge_init'")
       .get(`forge:init:${id}`);
+    // Manual packs have no per-file fence/audit trail. The resident admin service
+    // always uses the default false; old test fixtures may opt in explicitly.
+    if (!initialized && !this.allowPreexistingPackFixture) throw new Error('FORGE_DRAFT_NOT_INITIALIZED');
     if (initialized) {
       const proposal = JSON.parse(row.proposal_json) as ForgeProposal;
       const actualRoles = new Map(pack.manifest.roles.map((role) => [role.id, role]));

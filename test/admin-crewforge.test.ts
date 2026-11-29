@@ -65,8 +65,9 @@ test('CrewForge persists four-stage evidence and rejects forged or stale release
     providerId: 'real-provider', costUsd: null };
   let evalResult = valid;
   let publishCount = 0;
-  const forge = new CrewForge(db, root, { verifyEval: async () => evalResult,
-    publish: async () => { publishCount++; return { archivePath: '/safe/release.crew.zip', archiveSha256: 'c'.repeat(64), evalPassed: true, evaluationScope }; } }, new Set([actor.unionId]));
+  const adapters = { verifyEval: async () => evalResult,
+    publish: async () => { publishCount++; return { archivePath: '/safe/release.crew.zip', archiveSha256: 'c'.repeat(64), evalPassed: true as const, evaluationScope }; } };
+  const forge = new CrewForge(db, root, adapters, new Set([actor.unionId]), undefined, true);
   const started = forge.start(actor, 'mvp-fullstack-crew', goal, 'message:m1');
   assert.equal(forgeLabel(started), 'F-0001');
   assert.equal(forge.get('F-0001', actor).id, started.id);
@@ -75,6 +76,10 @@ test('CrewForge persists four-stage evidence and rejects forged or stale release
   assert.throws(() => forge.get(started.id, { unionId: 'other', chatId: actor.chatId }), /FORGE_FORBIDDEN/);
   assert.throws(() => forge.recordDeconstruction(started.id, actor, { ...proposal(goal), roles: proposal(goal).roles.slice(0, 2) }), /FORGE_ROLE_TOPOLOGY_INVALID/);
   assert.equal(forge.recordDeconstruction(started.id, actor, proposal(goal)).stage, 'scaffold');
+  const residentForge = new CrewForge(db, root, adapters, new Set([actor.unionId]));
+  await assert.rejects(residentForge.recordScaffold(started.id, actor), /FORGE_DRAFT_NOT_INITIALIZED/);
+  assert.equal(forge.get(started.id, actor).stage, 'scaffold');
+  assert.equal((db.raw.prepare("SELECT count(*) AS n FROM ontology_tuning_commits WHERE pack_id='mvp-fullstack-crew'").get() as { n: number }).n, 0);
   assert.equal((await forge.recordScaffold(started.id, actor)).stage, 'trial');
   evalResult = { ...valid, total: 4, passed: 4 };
   await assert.rejects(forge.recordTrial(started.id, actor, '/signed-report.json'), /FORGE_EVAL_GATE_FAILED/);
@@ -270,7 +275,7 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     await assert.rejects(adapters.publish(packDir, reportPath, '00000000-0000-4000-8000-000000000001'), /FORGE_RELEASE_PATH_INVALID/);
     await rm(releases);
     const goal = '建立一个有正式发布证据的产品团队';
-    const forge = new CrewForge(db, root, adapters, new Set([actor.unionId]));
+    const forge = new CrewForge(db, root, adapters, new Set([actor.unionId]), undefined, true);
     const session = forge.start(actor, pack.manifest.id, goal, 'message:formal');
     forge.recordDeconstruction(session.id, actor, proposal(goal));
     assert.equal((await forge.recordScaffold(session.id, actor)).pack_hash, body.packHash);
