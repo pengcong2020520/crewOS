@@ -354,23 +354,32 @@ test('Pi budget restart rejects a changed draft before another remote attempt', 
   } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });
 
-test('Pi remote attempt left open after a crash blocks replay until explicit cost reconciliation', async () => {
+test('Pi provider exception remains reconcilable after runner restart and cannot replay before owner retry', async () => {
   const state = await setup('uncertain_provider');
   let restartedDb: CrewDb | undefined;
+  let originalClosed = false;
   try {
-    await assert.rejects(state.execute(), /PROVIDER_OUTCOME_UNCERTAIN/);
+    const running = new WorkflowRunner(state.db, state.root, state.pack, state.executor);
+    await assert.rejects(running.resume(state.project.id), /PROVIDER_OUTCOME_UNCERTAIN/);
+    assert.equal(state.db.getProject(state.project.id)?.status, 'failed');
+    assert.equal(state.db.getProject(state.project.id)?.error_message, 'MODEL_ATTEMPT_UNKNOWN_OUTCOME');
+    assert.equal((state.db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='step_failed'
+      AND json_extract(payload_json,'$.message') LIKE '%PROVIDER_OUTCOME_UNCERTAIN%'`)
+      .get(state.project.id) as { n: number }).n, 1);
     const started = state.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_attempt_started'")
       .get(state.project.id) as { payload_json: string };
     const attemptId = (JSON.parse(started.payload_json) as { attemptId: string }).attemptId;
     assert.ok(attemptId);
     let replayCalls = 0;
     const replay = { execute: async () => { replayCalls++; throw new Error('MUST_NOT_REPLAY'); } };
+    state.db.close();
+    originalClosed = true;
     restartedDb = new CrewDb(path.join(state.root, 'data/crewos.sqlite'));
     const recovered = new WorkflowRunner(restartedDb, state.root, state.pack, replay);
     assert.equal((await recovered.resume(state.project.id)).status, 'failed');
-    assert.equal(state.db.getProject(state.project.id)?.error_message, 'MODEL_ATTEMPT_UNKNOWN_OUTCOME');
+    assert.equal(restartedDb.getProject(state.project.id)?.error_message, 'MODEL_ATTEMPT_UNKNOWN_OUTCOME');
     assert.equal(replayCalls, 0);
-    assert.equal((state.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?')
+    assert.equal((restartedDb.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?')
       .get(state.project.id) as { n: number }).n, 0);
     assert.throws(() => recovered.retryFailed(state.project.id, 'owner'), /RETRY_UNKNOWN_OUTCOME_REQUIRES_RECONCILIATION/);
     assert.throws(() => recovered.reconcileUnknownAttempt(state.project.id, 'intruder', attemptId, .002, 'invoice-test-1'),
@@ -382,11 +391,11 @@ test('Pi remote attempt left open after a crash blocks replay until explicit cos
     assert.equal(recovered.reconcileUnknownAttempt(state.project.id, 'owner', attemptId, .002, 'invoice-test-1').spent_usd, .002);
     assert.throws(() => recovered.reconcileUnknownAttempt(state.project.id, 'owner', attemptId, .003, 'invoice-test-1'),
       /ATTEMPT_RECONCILIATION_CONFLICT/);
-    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_attempt_closed'")
+    assert.equal((restartedDb.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_attempt_closed'")
       .get(state.project.id) as { n: number }).n, 1);
     assert.equal(replayCalls, 0);
     assert.equal(recovered.retryFailed(state.project.id, 'owner').status, 'queued');
-  } finally { restartedDb?.close(); state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+  } finally { restartedDb?.close(); if (!originalClosed) state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });
 
 test('Pi result and charged usage without a committed checkpoint remain unknown after restart', async () => {
@@ -569,7 +578,10 @@ test('Pi stops after five blocked reads and keeps incurred cost without publishi
     const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor);
     await assert.rejects(runner.resume(state.project.id), /PI_TOOL_REJECTION_LIMIT/);
     assert.equal(state.db.getProject(state.project.id)?.status, 'failed');
-    assert.match(state.db.getProject(state.project.id)?.error_message ?? '', /PI_TOOL_REJECTION_LIMIT/);
+    assert.equal(state.db.getProject(state.project.id)?.error_message, 'MODEL_ATTEMPT_UNKNOWN_OUTCOME');
+    assert.equal((state.db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='step_failed'
+      AND json_extract(payload_json,'$.message') LIKE '%PI_TOOL_REJECTION_LIMIT%'`)
+      .get(state.project.id) as { n: number }).n, 1);
     assert.equal(state.db.getProject(state.project.id)?.spent_usd, .002);
     assert.equal(state.sessions[0]?.aborted, true);
     const checkpoints = state.db.raw.prepare('SELECT COUNT(*) AS n FROM step_checkpoints WHERE project_id=?')

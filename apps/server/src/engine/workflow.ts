@@ -235,8 +235,13 @@ export class WorkflowRunner {
         if (role.runtime !== 'pi' || String(error).includes('PI_REQUIRED_WORK_MISSING')) {
           this.closeAttempt(project.id, node.id, 'failed');
         }
-        this.db.setProjectState(project.id, node.id, 'failed', String(error));
+        const openAttempt = role.runtime === 'pi' ? this.unclosedAttempt(project.id, node.id) : undefined;
+        this.db.setProjectState(project.id, node.id, 'failed', openAttempt
+          ? 'MODEL_ATTEMPT_UNKNOWN_OUTCOME' : String(error));
         this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(error), incurredCostUsd: billed });
+        if (openAttempt) this.db.emitEvent(project.id, 'agent_attempt_unknown_outcome', {
+          nodeId: node.id, attemptId: openAttempt.attemptId,
+        }, `agent-attempt-unknown:${openAttempt.attemptId}`);
       });
       if (budgetCircuit && !signal.aborted && this.db.getProject(project.id)?.status === 'budget_paused') return;
       throw error;
