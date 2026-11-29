@@ -11,9 +11,9 @@
 | [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、符号链接祖先检查、目录准备和声明产物读写校验已测；OS 级隔离未做。 |
 | [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 部分：真实工具调用、角色模型覆盖、用量费用入账与预算熔断已测；网关级多提供商治理未做。 |
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，压力及取消未测。 |
-| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：五角色真实飞书链、SQLite 书签、两道关口、失败重试和最终完成已测；Docx 投递 outbox 已离线测，真实飞书重启恢复、pi-durable、多实例和其他外部 outbox 未验收。 |
+| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：五角色真实飞书链、SQLite 书签、两道关口、失败重试和最终完成已测；范围关口两次打回自动续跑已实测。Docx outbox 已离线及单项目租户测，重叠进程修复与真实重启恢复仍待现场复测；pi-durable、完整多实例和其他外部 outbox 未验收。 |
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型用量/估算费用入账、群内 `/budget` 回执及发布前熔断已测；服务商账单对账未做。 |
-| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：Card 2.0 确认与非默认选项、虚拟角色讨论、短编号、主屏预算/问答已在测试群实测；管理员 Bot 和独立角色账号未做。 |
+| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：Card 2.0 确认与非默认选项、虚拟角色讨论、短编号、主屏预算/问答，以及卡片和 `/reject` 打回自动修订已在测试群实测；管理员 Bot 和独立角色账号未做。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 未开始。 |
 | [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 未开始。 |
 | [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 部分：研发及独立审计在真实无网、只读、非 root Docker 中测试通过；预览容器与更广泛语言运行时未做。 |

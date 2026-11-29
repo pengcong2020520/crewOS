@@ -3,7 +3,7 @@ import type { Lanes } from '../engine/lanes.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
 import { publicFailureSummary } from './public-error.js';
 
-export interface SlashInput { text: string; chatId: string; rootId?: string; actorId: string; currentProject?: ProjectRow; roles?: string[];
+export interface SlashInput { text: string; chatId: string; rootId?: string; messageId?: string; actorId: string; currentProject?: ProjectRow; roles?: string[];
   releaseGateIds?: ReadonlySet<string>;
   runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> & Partial<Pick<WorkflowRunner, 'abort'>> }
 export interface SlashResponse { handled: boolean; text?: string; resumeProjectId?: string }
@@ -57,12 +57,17 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
           if (!choice) throw new Error('GATE_ANSWER_FORMAT');
           return [choice[1]!, choice[2]!];
         }) : []);
-      const updated = input.runner.submitGate(target.id, input.actorId, cmd === 'approve' ? 'approve' : 'reject', answers);
+      const updated = db.transaction(() => {
+        if (input.messageId && !db.emitEvent(target.id, 'gate_command_received',
+          { messageId: input.messageId, decision: cmd }, `gate-command:${input.messageId}`)) return undefined;
+        return input.runner!.submitGate(target.id, input.actorId, cmd === 'approve' ? 'approve' : 'reject', answers);
+      });
+      if (!updated) return { handled: true, text: '这条关口指令已处理。' };
       const releaseGate = input.releaseGateIds?.has(target.current_node_id) ?? false;
       return { handled: true, text: cmd === 'approve'
         ? releaseGate ? `${db.projectLabel(updated)}：交付已由负责人批准，正在归档。` : `${db.projectLabel(updated)}：范围已确认，开始下一步。`
-        : releaseGate ? `${db.projectLabel(updated)}：交付文档已打回；请在话题补充修改意见，团队会在同一文档修订。` : `${db.projectLabel(updated)}：已打回；请在话题补充修改要求。`,
-        ...(cmd === 'approve' ? { resumeProjectId: updated.id } : {}) };
+        : releaseGate ? `${db.projectLabel(updated)}：交付文档已打回，开始按话题意见在同一文档修订。` : `${db.projectLabel(updated)}：已打回，开始按话题意见修订。`,
+        resumeProjectId: updated.id };
     } catch (error) {
       const code = error instanceof Error ? error.message : String(error);
       return { handled: true, text: code === 'GATE_FORBIDDEN' ? '只有项目负责人可以确认关口。' : code === 'GATE_NOT_WAITING' ? '项目当前不在待确认关口。' : code.startsWith('GATE_ANSWERS_REQUIRED:') ? `请明确选择每道澄清题，例如 /approve ${code.split(':')[1]}。` : code === 'GATE_ANSWER_FORMAT' ? '答案格式应为 /approve 问题ID=选项键。' : `关口操作失败：${publicFailureSummary(code)}。请联系管理员排查。` };
