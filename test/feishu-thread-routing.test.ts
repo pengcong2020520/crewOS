@@ -8,6 +8,7 @@ import { CrewDb } from '../apps/server/src/store/db.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
 import type { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
 import { connectBusinessChannel, fromLarkMessage } from '../apps/server/src/gateway/lark-channel.js';
+import type { RoleDiscussion } from '../apps/server/src/agents/role-discussion.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 
@@ -30,8 +31,10 @@ test('new projects, progress, commands and thread followups reply under their ow
     db.setProjectState(id, 'implement_app', 'running');
   } } as unknown as WorkflowRunner;
   const packHash = await hashPack(pack.dir);
+  const roleDiscussion = { ask: async () => '🔷 架构师 · 讨论\n这是主屏的答复。',
+    abortAndDrain: async () => {}, abort: () => {} } as unknown as RoleDiscussion;
   const connect = () => connectBusinessChannel({ appId: 'app', appSecret: 'secret', domain: 'feishu', db, lanes: new Lanes(), runner,
-    ingress: { allowedGroupChats: new Set(['chat']), pack, packHash },
+    ingress: { allowedGroupChats: new Set(['chat']), pack, packHash }, roleDiscussion,
     channelFactory: (() => fakeChannel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
   const connection = await connect();
   let restarted: Awaited<ReturnType<typeof connect>> | undefined;
@@ -60,6 +63,18 @@ test('new projects, progress, commands and thread followups reply under their ow
     assert.equal(sent.at(-1)?.options?.replyTo, 'root-1');
     const first = db.getProjectByThread('chat', 'root-1')!;
     await onMessage(message('budget', `/budget ${first.id}`, false));
+    assert.equal(sent.at(-1)?.options?.replyTo, 'budget');
+    assert.equal(sent.at(-1)?.options?.replyInThread, false);
+    await onMessage(message('status', '/status', false));
+    assert.equal(sent.at(-1)?.options?.replyTo, 'status');
+    assert.equal(sent.at(-1)?.options?.replyInThread, false);
+    const beforeAsk = sent.length;
+    await onMessage(message('ask', `/ask ${db.projectCode(first.id)} 架构师 如何验收？`, false));
+    await waitFor(beforeAsk + 1);
+    assert.match(sent.at(-1)!.text, /这是主屏的答复/);
+    assert.equal(sent.at(-1)?.options?.replyTo, 'ask');
+    assert.equal(sent.at(-1)?.options?.replyInThread, false);
+    await onMessage(message('thread-budget', '/budget', false, 'root-1'));
     assert.equal(sent.at(-1)?.options?.replyTo, 'root-1');
     assert.equal(sent.at(-1)?.options?.replyInThread, true);
     assert.equal(db.raw.prepare('SELECT count(*) AS n FROM projects').get()!.n, 2);

@@ -134,10 +134,11 @@ export class ModelToolExecutor implements RoleExecutor {
     const tools = [
       tool('load_skill', '加载当前节点声明的技能原文', { type: 'object', additionalProperties: false,
         properties: { skill: { type: 'string', enum: node.skills } }, required: ['skill'] }),
-      tool('read_file', '读取当前角色 scratch、声明的上游输入或当前节点隔离输出。input/output 使用 artifact_id，scratch 使用相对路径 path。', {
+      tool('read_file', '只读角色 Wiki 使用 scope=wiki 与列出的 wiki_path；scratch 是空白可写草稿区，使用相对路径 path；input/output 使用 artifact_id。', {
         type: 'object', additionalProperties: false, properties: {
-          scope: { type: 'string', enum: node.dependsOnArtifacts?.length ? ['scratch', 'input', 'output'] : ['scratch', 'output'] },
+          scope: { type: 'string', enum: node.dependsOnArtifacts?.length ? ['wiki', 'scratch', 'input', 'output'] : ['wiki', 'scratch', 'output'] },
           artifact_id: { type: 'string', enum: [...(node.dependsOnArtifacts ?? []), ...node.outputs] }, path: { type: 'string' },
+          wiki_path: { type: 'string', enum: profile.wiki.map((page) => page.path) },
         }, required: ['scope'],
       }),
       tool('write_file', '写入当前角色 scratch 或当前节点声明的隔离输出。output 使用 artifact_id，scratch 使用相对路径 path。', {
@@ -249,6 +250,11 @@ export class ModelToolExecutor implements RoleExecutor {
       if (call.name === 'read_file') {
         const scope = stringField(args, 'scope');
         const content = scope === 'scratch' ? await toolWorkspace.readScratch(stringField(args, 'path'))
+          : scope === 'wiki' ? (() => {
+            const page = profile.wiki.find((item) => item.path === stringField(args, 'wiki_path'));
+            if (!page) throw new Error('TOOL_WIKI_PATH_DENIED');
+            return page.content;
+          })()
           : scope === 'input' ? await toolWorkspace.readInput(stringField(args, 'artifact_id'))
           : scope === 'output' ? await toolWorkspace.readOutput(stringField(args, 'artifact_id'))
           : (() => { throw new Error('TOOL_SCOPE_DENIED'); })();

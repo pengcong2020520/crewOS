@@ -79,7 +79,7 @@ test('multi-tool turn reads a draft, repairs a failing test by edit, and complet
     assert.deepEqual(commands, [['node', '--test', 'brief/scope-brief.md'], ['node', '--test', 'brief/scope-brief.md']]);
     assert.deepEqual(requests[1]!.tool_choice, { type: 'auto' });
     assert.deepEqual(requests[0]!.tools.find((item) => item.name === 'read_file')?.input_schema.properties.scope?.enum,
-      ['scratch', 'output']);
+      ['wiki', 'scratch', 'output']);
     const firstResults = requests[1]!.messages.at(-1)!.content as Array<{ type: string; tool_use_id: string }>;
     assert.deepEqual(firstResults.map((item) => item.tool_use_id), ['a', 'b']);
     const readResult = (requests[2]!.messages.at(-1)!.content as Array<{ content: string }>)[0]!.content;
@@ -92,11 +92,45 @@ test('multi-tool turn reads a draft, repairs a failing test by edit, and complet
   } finally { state.db.close(); }
 });
 
+test('fresh role workspace reads the pinned role Wiki without copying it into scratch', async () => {
+  const steps = [
+    [use('a', 'read_file', { scope: 'scratch', path: 'wiki/WIKI.md' })],
+    [use('b', 'read_file', { scope: 'wiki', wiki_path: 'wiki/WIKI.md' }),
+      use('c', 'load_skill', { skill: 'scope-clarify-and-dispatch' })],
+    [use('d', 'write_file', { scope: 'output', artifact_id: 'scope_brief', content: '范围已整理' }),
+      use('e', 'submit_questions', { questions: [] })],
+    [],
+  ];
+  const requests: Array<{ system: string; messages: Array<{ content: unknown }>;
+    tools: Array<{ name: string; input_schema: { properties: { wiki_path?: { enum: string[] } } } }> }> = [];
+  let index = 0;
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return reply(steps[index++]!);
+  }) as typeof fetch;
+  const state = await fixture(fetchImpl);
+  try {
+    await assert.rejects(access(path.join(state.workspace.scratchDir, 'wiki/WIKI.md')));
+    const result = await state.execute();
+    assert.equal(result.artifacts.scope_brief, '范围已整理');
+    assert.match(requests[0]!.system, /scratch 是本项目的空白可写草稿区/);
+    assert.ok(requests[0]!.tools.find((item) => item.name === 'read_file')?.input_schema.properties.wiki_path?.enum.includes('wiki/WIKI.md'));
+    const missing = (requests[1]!.messages.at(-1)!.content as Array<{ content: string; is_error: boolean }>)[0]!;
+    assert.equal(missing.is_error, true);
+    assert.match(missing.content, /TOOL_SCRATCH_FILE_MISSING.*scope=wiki/);
+    const read = (requests[2]!.messages.at(-1)!.content as Array<{ content: string }>)[0]!;
+    const pinnedWiki = await readFile(path.join(state.pack.dir, 'roles/coordinator/wiki/WIKI.md'), 'utf8');
+    assert.equal(read.content, pinnedWiki);
+    await assert.rejects(access(path.join(state.workspace.scratchDir, 'wiki/WIKI.md')));
+  } finally { state.db.close(); }
+});
+
 test('tool fence denies traversal, undeclared input, symlink, arbitrary test command and unknown tools', async () => {
   const cases: Array<{ call: ToolCall; error: RegExp; withTest?: boolean }> = [
     { call: use('a', 'read_file', { scope: 'scratch', path: '../secret.txt' }), error: /TOOL_SCRATCH_PATH_DENIED/ },
     { call: use('a', 'read_file', { scope: 'input', artifact_id: 'system_spec' }), error: /TOOL_INPUT_NOT_DECLARED/ },
     { call: use('a', 'read_file', { scope: 'scratch', path: 'leak/secret.txt' }), error: /SYMLINK_PATH/ },
+    { call: use('a', 'read_file', { scope: 'wiki', wiki_path: 'wiki/private.md' }), error: /TOOL_WIKI_PATH_DENIED/ },
     { call: use('a', 'test', { command: 'rm -rf /' }), error: /TOOL_COMMAND_DENIED/, withTest: true },
     { call: use('a', 'shell', { command: 'echo bad' }), error: /MODEL_TOOL_UNKNOWN/ },
   ];

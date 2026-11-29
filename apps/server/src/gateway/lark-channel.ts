@@ -114,10 +114,7 @@ export function projectReplyOptions(db: CrewDb, chatId: string, projectId: strin
 export function commandReplyOptions(db: CrewDb, inbound: InboundGroupMessage): SendOptions | undefined {
   const threadRoot = inbound.rootId || inbound.replyToMessageId;
   if (threadRoot && db.getProjectByThread(inbound.chatId, threadRoot)) return { replyTo: threadRoot, replyInThread: true };
-  const id = inbound.text.trim().match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
-  if (!id) return undefined;
-  const project = db.resolveProjectRef(id);
-  return project?.feishu_chat_id === inbound.chatId ? { replyTo: project.feishu_root_id, replyInThread: true } : undefined;
+  return { replyTo: inbound.messageId, replyInThread: false };
 }
 
 // The official SDK owns WS handshake, event verification, normalization and
@@ -301,17 +298,20 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         : request.projectId ? options.db.resolveProjectRef(request.projectId) : undefined;
       if (!project || project.feishu_chat_id !== inbound.chatId || (root === inbound.messageId && !request.projectId)) {
         await channel.send(inbound.chatId, { text: '请在项目话题中点名角色，或发送 /ask 编号 角色 问题（如 /ask P-0001 架构师 如何验收）。' },
-          { replyTo: inbound.messageId, replyInThread: true });
+          { replyTo: inbound.messageId, replyInThread: root !== inbound.messageId });
         return;
       }
+      const discussionReply: SendOptions = root === inbound.messageId
+        ? { replyTo: inbound.messageId, replyInThread: false }
+        : projectReplyOptions(options.db, inbound.chatId, project.id);
       if (root !== inbound.messageId && request.projectId && options.db.resolveProjectRef(request.projectId)?.id !== project.id) {
         await channel.send(inbound.chatId, { text: '本话题只讨论所属项目，请切换到目标项目的话题。' },
-          projectReplyOptions(options.db, inbound.chatId, project.id));
+          discussionReply);
         return;
       }
       if (active.has(project.id)) {
         await channel.send(inbound.chatId, { text: `${options.db.projectLabel(project)} 正在执行；当前步骤完成后再发起角色讨论。` },
-          projectReplyOptions(options.db, inbound.chatId, project.id));
+          discussionReply);
         return;
       }
       const runtime = options.runtimes ? await options.runtimes.forProject(project.id)
@@ -319,14 +319,14 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       const roleId = resolveRole(runtime.pack, request.role);
       if (!roleId) {
         await channel.send(inbound.chatId, { text: `这个团队没有“${request.role}”；可选角色：${runtime.pack.manifest.roles.map((role) => role.id).join('、')}。` },
-          projectReplyOptions(options.db, inbound.chatId, project.id));
+          discussionReply);
         return;
       }
       const work = options.roleDiscussion!.ask({ project, pack: runtime.pack, roleId, question: request.question,
         messageId: inbound.messageId, actorUnionId: inbound.senderUnionId })
         .then(async (answer) => {
           if (options.db.getProject(project.id)?.status !== 'stopped') {
-            await channel.send(inbound.chatId, { text: answer }, projectReplyOptions(options.db, inbound.chatId, project.id));
+            await channel.send(inbound.chatId, { text: answer }, discussionReply);
           }
         }).catch(async (error: unknown) => {
           const code = error instanceof Error ? error.message : String(error);
@@ -334,7 +334,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
           const replyText = code === 'CHAT_BUDGET_LIMIT' ? '讨论预算不足；用 /budget 查看已登记费用。'
             : code === 'CHAT_ALREADY_RUNNING' ? '本项目已有一条角色讨论在处理中，请稍后再问。'
               : '角色讨论未完成；请稍后重试或查看服务状态。';
-          await channel.send(inbound.chatId, { text: replyText }, projectReplyOptions(options.db, inbound.chatId, project.id));
+          await channel.send(inbound.chatId, { text: replyText }, discussionReply);
         });
       options.lifecycle?.track(work);
       return;
