@@ -175,6 +175,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       let cursor = (options.db.raw.prepare('SELECT coalesce(max(seq),0) AS seq FROM project_events WHERE project_id=?').get(projectId) as { seq: number }).seq;
       let progressQueue = Promise.resolve();
       const sendProgress = () => {
+        if (options.db.getProject(projectId)?.status === 'stopped') return progressQueue;
         progressQueue = progressQueue.then(async () => {
           if (options.db.getProject(projectId)?.status === 'stopped') return;
           const rows = options.db.raw.prepare("SELECT seq,kind,payload_json FROM project_events WHERE project_id=? AND seq>? AND kind IN ('step_completed','audit_blocked') ORDER BY seq")
@@ -192,7 +193,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       timer.unref();
       try {
         const finished = await (options.runtimes ? (await options.runtimes.forProject(projectId)).runner : options.runner).resume(projectId);
-        if (finished?.status === 'stopped') return;
+        if (finished?.status === 'stopped' || options.db.getProject(projectId)?.status === 'stopped') return;
         if (finished?.status === 'failed' && options.onWorkflowFailure) {
           try { await options.onWorkflowFailure(finished, new Error(finished.error_message ?? 'WORKFLOW_FAILED')); }
           catch (reportError) { console.error('CrewOS incident report failed:', reportError); }
