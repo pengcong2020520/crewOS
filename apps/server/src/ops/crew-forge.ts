@@ -187,6 +187,7 @@ export class CrewForge {
   }
 
   private async finalizePublication(row: ForgeSession): Promise<ForgeSession> {
+    if (!this.allowedAdminUnionIds.has(row.actor_union_id)) throw new Error('FORGE_FORBIDDEN');
     if (row.stage !== 'publishing' || !row.pack_hash || !row.eval_json ||
       !this.adapters.verifyEval || !this.adapters.publish) throw new Error('FORGE_PUBLICATION_NOT_READY');
     const packDir = path.join(this.repoRoot, 'crews', row.pack_id);

@@ -170,6 +170,8 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     assert.equal(forge.get(session.id, actor).stage, 'publishing');
     assert.deepEqual(await readdir(releases), [`${session.id}.crew.zip`]);
     db.raw.exec('DROP TRIGGER forced_forge_audit');
+    assert.deepEqual(await new CrewForge(db, root, adapters, new Set()).recoverPublishing(), { recovered: 0, failed: 1 });
+    assert.equal(forge.get(session.id, actor).stage, 'publishing');
     assert.deepEqual(await forge.recoverPublishing(), { recovered: 1, failed: 0 });
     const released = forge.get(session.id, actor);
     assert.equal(released.stage, 'published');
