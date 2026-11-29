@@ -25,12 +25,12 @@ jobs:
           test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
       - run: npm ci
       - run: npm test
-      - name: Package tested server and team slice
+      - name: Package tested service and versioned team packs
         run: |
-          tar -czf "crewos-${GITHUB_REF_NAME}.tar.gz" dist crews/mvp-brief-spec-crew package.json package-lock.json README.md .env.local.example
+          tar -czf "crewos-${GITHUB_REF_NAME}.tar.gz" dist apps packages scripts test crews docs AGENTS.md tsconfig.json package.json package-lock.json README.md .env.local.example
           sha256sum "crewos-${GITHUB_REF_NAME}.tar.gz" > "crewos-${GITHUB_REF_NAME}.sha256"
       - name: Publish scope-limited prerelease
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "crewos-${GITHUB_REF_NAME}.tar.gz" "crewos-${GITHUB_REF_NAME}.sha256" --verify-tag --prerelease --title "CrewOS ${GITHUB_REF_NAME} · two-role tool workflow slice" --notes-file docs/implementation/release-notes-v0.1.1-mvp.1.md
+          gh release create "$GITHUB_REF_NAME" "crewos-${GITHUB_REF_NAME}.tar.gz" "crewos-${GITHUB_REF_NAME}.sha256" --verify-tag --prerelease --title "CrewOS ${GITHUB_REF_NAME} · five-role Feishu MVP" --notes-file docs/implementation/release-notes-v0.2.0-mvp.1.md

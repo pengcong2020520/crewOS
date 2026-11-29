@@ -14,9 +14,9 @@ CrewOS 是面向飞书 / Lark 业务协作的数字战队平台。它以常驻�
 
 ## 当前进度
 
-仓库处于 **0.1.1-mvp.1 工程验证阶段**。已交付离线 M1 harness：SQLite WAL 数据底座、完整标杆团队包资产、团队声明解析与约束、话题唯一键、角色目录准备与路径守卫、步骤书签、人工关口、预算熔断、三车道信号量、斜杠控制及自动化回归。另有本体围栏、环境 doctor、安全抓取和优雅启停的基础实现。`LocalHarnessExecutor` 是确定性的本地测试替身，不会调用模型或飞书。
+仓库的 **0.2.0-mvp.1 五角色 MVP 已通过真实飞书联调**。已交付 SQLite WAL 数据底座、团队包约束、话题唯一键、角色目录与路径守卫、步骤书签、两道人工关口、预算熔断、三车道信号量、斜杠控制及自动回归。`LocalHarnessExecutor` 仍只是确定性的离线测试替身。
 
-飞书业务 Bot 的**最小真实工作流切片**现已通过测试群真人操作：需求入站 → 协调官实际调用 `load_skill`、`write_artifact`、`submit_questions` → 工作区范围书与结构化澄清题校验 → 负责人在飞书选择并批准 → 架构师读取上游产物并调用工具写出契约 → 状态、预算与书签入库。切片使用独立的 `mvp-brief-spec-crew`，明确止于架构契约；它**不等于**原五角色团队包的研发、审计、文档交付闭环。管理员 Bot、OpenClaw / ACP、pi-durable、多模态、云文档、沙箱、Web 指挥台和 CrewForge 尚未接入。各模块的规格、实施顺序与 harness 验收见[施工总计划](docs/implementation/roadmap.md)及[模块目录](docs/modules/README.md)。任何未通过真实外部环境验收的能力都不标为完成。
+`mvp-fullstack-crew` 把飞书需求接入协调官、架构师、研发、独立审计官和文档官。研发的 Node.js 源码与测试在无网 Docker 沙箱运行；审计官独立复跑并可 BLOCK 返回研发；交付文档由应用写入并读回同一份飞书 Docx；最终发布仍需负责人批准。本地 macOS LaunchAgent 提供常驻、异常重启和单应用长连接切换。真实验收范围和结果记录在[五角色 MVP 联调记录](docs/implementation/full-mvp-live-acceptance-2026-11-29.md)。直接 Messages 工具适配器不代表 OpenClaw / ACP；管理员 Bot、pi-durable、多模态、块级局部修订、Web 指挥台和 CrewForge 仍属于后续里程碑。各模块的规格、实施顺序与 harness 见[施工总计划](docs/implementation/roadmap.md)及[模块目录](docs/modules/README.md)。
 
 ## 本地运行
 
@@ -30,7 +30,9 @@ npm run demo
 
 `npm run demo` 创建一个离线话题项目，执行范围确认节点，经过负责人批准关口后完成归档；项目状态、事件和产物保存在被 Git 忽略的 `data/`、`workspace/`。规范中的 `fullstack-product-crew` 原样落在 `crews/`，与供离线验证的 `harness-crew` 分开。
 
-飞书测试应用可在本地复制 `.env.local.example` 为 `.env.local`，填入应用 ID、密钥、单个测试群 ID 和**已验证支持工具调用且返回费用**的模型配置，再运行 `npm run feishu:dev`。默认使用 `mvp-brief-spec-crew`；应用须订阅 `im.message.receive_v1`、加入该群，并有消息收发及用户 `union_id` 所需权限。群主输入框中 @Bot 发起需求；Bot 发布范围书和澄清题后，负责人发送 `/approve 题目ID=选项键` 或 `/reject`，失败节点用 `/retry 项目ID`。`/budget`、`/status` 和 `/stop` 由本地状态直接答复。正式工作流由节点调度角色，不能手动 `/role`。密钥文件由 Git 忽略，切勿提交。
+飞书测试应用可在本地复制 `.env.local.example` 为 `.env.local`，填入应用 ID、密钥、单个测试群 ID 和**已验证支持工具调用且返回费用**的模型配置，再运行 `npm run feishu:dev`。默认使用 `mvp-fullstack-crew`；应用须订阅 `im.message.receive_v1`、加入该群，并有消息收发、`union_id`、`docx:document` 和 `docs:permission.member:create` 权限。群主输入框中 @Bot 发起新需求；当前群中只有一个可归属的负责人项目时，后续普通群消息及 `/approve`、`/reject`、`/retry`、`/budget`、`/status`、`/stop` 可直接在群主输入框发送。两道关口分别批准范围与最终交付。密钥文件由 Git 忽略，切勿提交。
+
+macOS 常驻部署使用 `npm run service:install`；用 `npm run service:status` 检查状态，用 `npm run service:stop` 暂停。安装前须具备 Node.js 24、Docker 和权限为 `600` 的 `.env.local`，并确保同一飞书应用没有另一个长连接消费者。服务脚本只把密钥文件路径放入 LaunchAgent 配置，不将密钥写入 plist。
 逐步验证方式和预期证据见[飞书测试应用联调手册](docs/implementation/feishu-test-runbook.md)。
 2026-11-29 的真实联调结果与未覆盖项见[飞书业务 Bot 验收记录](docs/implementation/feishu-live-acceptance-2026-11-29.md)。
 同日模型对话及交互体验的续测见[角色会话真实联调记录](docs/implementation/feishu-role-chat-live-2026-11-29.md)。
@@ -49,6 +51,7 @@ npm run demo
 | `docs/modules/` | 20 个模块的独立 spec / plan / harness |
 | `crews/fullstack-product-crew/` | 从原始规范提取的五角色标杆团队包 |
 | `crews/mvp-brief-spec-crew/` | 两角色真实工具与人工关口切片；不代表五角色交付完成 |
+| `crews/mvp-fullstack-crew/` | 五角色、两道关口、沙箱、独立审计与文档交付的 MVP 团队包 |
 | `packages/protocol/` | 团队协议、工作流静态约束与版本哈希 |
 | `packages/core-guard/` | 工作区路径守卫 |
 | `apps/server/` | SQLite、工作流和本地 CLI harness |

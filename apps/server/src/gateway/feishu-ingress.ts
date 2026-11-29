@@ -39,9 +39,13 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
   const text = message.text.trim();
   const threadRoot = message.rootId || message.messageId;
   const inThread = Boolean(message.rootId && message.rootId !== message.messageId);
-  const current = inThread ? db.getProjectByThread(message.chatId, threadRoot)
-    : db.recentProjectForOwner(message.chatId, message.senderUnionId, 10 * 60_000, /^\/retry(?:\s|$)/i.test(text));
-  const slash = (message.mentionedBusinessBot || Boolean(inThread && current))
+  const recent = !inThread ? db.recentProjectForOwner(message.chatId, message.senderUnionId, 30 * 60_000, /^\/retry(?:\s|$)/i.test(text)) : undefined;
+  const recentIncludingFailed = !inThread && !message.mentionedBusinessBot
+    ? db.recentProjectForOwner(message.chatId, message.senderUnionId, 30 * 60_000, true) : undefined;
+  const soleOwnerProject = recentIncludingFailed && db.listActiveProjects(message.chatId)
+    .filter((project) => project.owner_union_id === message.senderUnionId).length === 1 ? recentIncludingFailed : undefined;
+  const current = inThread ? db.getProjectByThread(message.chatId, threadRoot) : message.mentionedBusinessBot ? recent : soleOwnerProject;
+  const slash = (message.mentionedBusinessBot || text.startsWith('/') || Boolean(inThread && current))
     ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: inThread ? threadRoot : undefined,
       actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id), runner: config.runner })
     : { handled: false as const };
@@ -56,7 +60,7 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
     return { kind: 'project', project, isRoot: false, inThread: true, shouldReply: recorded && (message.mentionedBusinessBot || project.owner_union_id === message.senderUnionId) };
   }
 
-  if (!message.mentionedBusinessBot) return { kind: 'ignored', reason: 'BOT_NOT_MENTIONED' };
+  if (!message.mentionedBusinessBot && !soleOwnerProject) return { kind: 'ignored', reason: 'BOT_NOT_MENTIONED' };
 
   if (current && !text.startsWith('/new ')) {
     const recorded = db.emitEvent(current.id, 'group_message', { messageId: message.messageId, actorUnionId: message.senderUnionId, text }, `message:${message.messageId}`);

@@ -19,7 +19,7 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
   if (!match) return { handled: false };
   const cmd = match[1]!.toLowerCase();
   const current = input.rootId ? db.getProjectByThread(input.chatId, input.rootId) : input.currentProject;
-  if (cmd === 'help') return { handled: true, text: '/status · /budget [项目ID] · /approve Q1=A,Q2=B · /reject · /retry · /stop [项目ID] · /new 需求' };
+  if (cmd === 'help') return { handled: true, text: '/status · /budget [项目ID] · /approve [项目ID] [Q1=A,Q2=B] · /reject [项目ID] · /retry [项目ID] · /stop [项目ID] · /new 需求' };
   if (cmd === 'status') {
     const projects = db.listActiveProjects(input.chatId);
     const laneState = lanes.snapshot();
@@ -51,7 +51,10 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
           return [choice[1]!, choice[2]!];
         }) : []);
       const updated = input.runner.submitGate(target.id, input.actorId, cmd === 'approve' ? 'approve' : 'reject', answers);
-      return { handled: true, text: cmd === 'approve' ? `项目 ${updated.id} 的范围已由负责人批准，开始下一步真实执行。` : `项目 ${updated.id} 已打回；请在群里 @Bot 补充修改要求后重新执行范围节点。`,
+      const releaseGate = target.current_node_id === 'gate_release_accept';
+      return { handled: true, text: cmd === 'approve'
+        ? releaseGate ? `项目 ${updated.id} 的交付已由负责人批准，正在归档。` : `项目 ${updated.id} 的范围已由负责人批准，开始下一步真实执行。`
+        : releaseGate ? `项目 ${updated.id} 的交付文档已打回。当前版本不支持覆盖已同步云文档，自动重试会停在 FEISHU_DOC_UPDATE_UNSUPPORTED；原文档会保留。` : `项目 ${updated.id} 已打回；请在群里 @Bot 补充修改要求后重新执行范围节点。`,
         ...(cmd === 'approve' ? { resumeProjectId: updated.id } : {}) };
     } catch (error) {
       const code = error instanceof Error ? error.message : String(error);

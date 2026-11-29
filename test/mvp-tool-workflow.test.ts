@@ -14,7 +14,7 @@ const scope = '# 范围确认书\n\n## 核心目标\n做报名页。\n## 输入�
 const questions = JSON.stringify([{ id: 'Q1', question: '报名是否需要审批？', reason: '影响状态机与权限设计。', options: [{ key: 'A', label: '不需要' }, { key: 'B', label: '需要' }], default_option: 'A' }]);
 const spec = '# 架构契约\n\n```ts\nconst Submit = z.object({ name: z.string() });\n```\n\n```mermaid\nflowchart LR\nA-->B\n```\n\nGiven A When B Then C\nGiven D When E Then F\nGiven G When H Then I\nGiven J When K Then L\nGiven M When N Then O';
 
-async function setup(fetchImpl: typeof fetch) {
+async function setup(fetchImpl: typeof fetch, roleModels?: Readonly<Record<string, string>>) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-mvp-'));
   await mkdir(path.join(root, 'crews'), { recursive: true });
   await cp(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'), path.join(root, 'crews/mvp-brief-spec-crew'), { recursive: true });
@@ -24,7 +24,7 @@ async function setup(fetchImpl: typeof fetch) {
     packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir), entryNodeId: pack.workflow.entry,
     budgetLimitUsd: 2.5, stepLimitUsd: .45 });
   db.emitEvent(project.id, 'project_message', { text: project.demand_raw });
-  const runner = new WorkflowRunner(db, root, pack, new ModelToolExecutor(db, { baseUrl: 'https://model.test', apiKey: 'test-only', model: 'test-model', fetchImpl }));
+  const runner = new WorkflowRunner(db, root, pack, new ModelToolExecutor(db, { baseUrl: 'https://model.test', apiKey: 'test-only', model: 'test-model', roleModels, fetchImpl }));
   return { root, db, pack, project, runner };
 }
 
@@ -70,6 +70,22 @@ test('real tool protocol connects two roles, files, budget, owner gate, and rest
   restartedDb.close();
 });
 
+test('model requests select the declared role override without changing the other role', async () => {
+  const fake = fakeModel();
+  const requested: string[] = [];
+  const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+    requested.push((JSON.parse(String(init?.body)) as { model: string }).model);
+    return fake.fetchImpl(url, init);
+  }) as typeof fetch;
+  const { db, project, runner } = await setup(fetchImpl, { 'spec-architect': 'strong-model' });
+  try {
+    assert.equal((await runner.resume(project.id)).status, 'waiting_gate');
+    runner.submitGate(project.id, 'owner', 'approve', { Q1: 'A' });
+    assert.equal((await runner.resume(project.id)).status, 'done');
+    assert.deepEqual(requested, ['test-model', 'test-model', 'test-model', 'strong-model', 'strong-model']);
+  } finally { db.close(); }
+});
+
 test('text-only model response is a billed failure, never a completed artifact', async () => {
   const fake = (async () => new Response(JSON.stringify({ stop_reason: 'end_turn', content: [{ type: 'text', text: '我已完成' }], usage: { input_tokens: 10, output_tokens: 4, cost: .01 } }), { status: 200 })) as typeof fetch;
   const { root, db, project, runner } = await setup(fake);
@@ -96,7 +112,8 @@ test('extra tool output is rejected and a priced over-budget step publishes noth
     : { artifact_id: 'secret_file', content: 'bad' });
   const first = await setup(malformed.fetchImpl);
   await assert.rejects(first.runner.resume(first.project.id), /ARTIFACT_CONTENT_INVALID/);
-  assert.equal(first.db.getProject(first.project.id)?.spent_usd, .02);
+  assert.equal(first.db.getProject(first.project.id)?.spent_usd, .03);
+  assert.equal(first.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_rejected'").get(first.project.id)!.n, 2);
   await assert.rejects(access(path.join(first.root, 'workspace', first.project.id, 'artifacts/brief/scope-brief.md')));
   first.db.close();
 
@@ -106,4 +123,16 @@ test('extra tool output is rejected and a priced over-budget step publishes noth
   assert.ok(Math.abs(second.db.getProject(second.project.id)!.spent_usd - .9) < 1e-9);
   await assert.rejects(access(path.join(second.root, 'workspace', second.project.id, 'artifacts/brief/scope-brief.md')));
   second.db.close();
+});
+
+test('one invalid artifact tool call is corrected in the same billed role execution', async () => {
+  let writes = 0;
+  const model = fakeModel(.01, (name) => name === 'write_artifact' && writes++ === 0
+    ? { artifact_id: 'wrong_file', content: 'invalid' } : undefined);
+  const { root, db, project, runner } = await setup(model.fetchImpl);
+  assert.equal((await runner.resume(project.id)).status, 'waiting_gate');
+  assert.match(await readFile(path.join(root, 'workspace', project.id, 'artifacts/brief/scope-brief.md'), 'utf8'), /核心目标/);
+  assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_rejected'").get(project.id)!.n, 1);
+  assert.equal(db.getProject(project.id)!.spent_usd, .04);
+  db.close();
 });
