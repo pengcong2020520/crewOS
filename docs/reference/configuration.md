@@ -26,3 +26,17 @@
 同一飞书应用在联调和常驻运行期间应只有一个长连接消费者。启动前检查原服务是否仍加载、是否配置自动重启；切换应用时先停原服务并禁用其自动重启，再启动 CrewOS。双消费者会分流或抢收群消息，表现为 `/new` 和普通群消息偶发无回执；这不是群消息权限的替代配置。当前本机检查记录见[服务路由验收记录](../implementation/service-guard-pack-routing-acceptance.md)。
 
 模型需支持 Anthropic `tool_use`。费用优先取响应中的 `usage.opencode.list_cost` 或 `usage.cost`；缺少费用时，只有已收录单价且返回有效 token 用量的 OpenCode Go 模型可按内置表估算，其余请求以 `MODEL_COST_UNKNOWN` 阻断。查看项目预算用飞书 `/budget 项目ID`；实际费用以模型供应商账单为准。
+
+## 独立管理员应用候选
+
+`npm run admin:dev` 是单独的飞书长连接进程，使用与业务 Bot 不同的应用。当前接收白名单管理员私聊或指定运维群中的 `/forge new <pack-id> <目标>`、`/forge status F-0001`；同一数据库中的聚合故障会向通知会话发送一张 A-04 卡并更新计数。造队的自动拆解、真实评测/打包接线和热修发布仍未完成，此入口只用于受控测试，不能作为生产管家运行。
+
+| 变量 | 默认值 | 必填 | 作用 |
+| --- | --- | --- | --- |
+| `FEISHU_ADMIN_APP_ID` | 无 | 启动管理员入口时是 | 独立管理员应用 ID；必须不同于 `FEISHU_APP_ID`。 |
+| `FEISHU_ADMIN_APP_SECRET` | 无 | 启动管理员入口时是 | 独立管理员应用密钥。 |
+| `FEISHU_ADMIN_UNION_IDS` | 无 | 启动管理员入口时是 | 逗号分隔的管理员 `union_id` 白名单。缺失 `union_id` 的事件不处理。 |
+| `FEISHU_ADMIN_OPS_CHAT_IDS` | 无 | 启动管理员入口时是 | 逗号分隔的运维群 ID；只有这些群的 @管家或显式命令会进入入口。 |
+| `FEISHU_ADMIN_NOTIFY_CHAT_ID` | 无 | 启动管理员入口时是 | 接收聚合告警卡的运维群 ID；必须包含于 `FEISHU_ADMIN_OPS_CHAT_IDS`。管理员私聊仍可使用 `/forge`。 |
+
+管理员入口与业务入口使用同一个 `CREWOS_DB_PATH`，但各自只有一个对应应用的长连接消费者。告警卡投递后落库消息 ID，进程重启可继续更新；远端发送成功而本地事务尚未提交的极短故障窗口仍需外部消息核对，因此不宣称跨进程“恰好一次”。

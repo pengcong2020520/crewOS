@@ -232,3 +232,44 @@ CREATE TABLE IF NOT EXISTS ontology_tuning_commits (
   smoke_eval_passed   INTEGER NOT NULL DEFAULT 0,
   created_at          TEXT NOT NULL
 );
+
+-- 管家独立会话：业务项目不共享此状态机，也不复用业务 Bot 应用凭据。
+CREATE TABLE IF NOT EXISTS crewforge_sessions (
+  id                 TEXT PRIMARY KEY,
+  display_no         INTEGER NOT NULL UNIQUE,
+  actor_union_id     TEXT NOT NULL,
+  chat_id            TEXT NOT NULL,
+  pack_id            TEXT NOT NULL,
+  goal               TEXT NOT NULL,
+  stage              TEXT NOT NULL,
+  proposal_json      TEXT,
+  pack_hash          TEXT,
+  eval_json          TEXT,
+  release_json       TEXT,
+  approval_token_sha TEXT,
+  approval_card_id   TEXT,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_crewforge_owner ON crewforge_sessions(actor_union_id,chat_id,updated_at);
+
+CREATE TABLE IF NOT EXISTS admin_action_receipts (
+  idempotency_key    TEXT PRIMARY KEY,
+  actor_union_id     TEXT NOT NULL,
+  chat_id            TEXT NOT NULL,
+  action_kind        TEXT NOT NULL,
+  result_json        TEXT NOT NULL,
+  created_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS incident_hotfix_approvals (
+  fingerprint        TEXT NOT NULL,
+  window_start_at    TEXT NOT NULL,
+  actor_union_id     TEXT NOT NULL,
+  chat_id            TEXT NOT NULL,
+  card_id            TEXT NOT NULL,
+  token_sha256       TEXT NOT NULL,
+  state              TEXT NOT NULL,
+  approved_at        TEXT,
+  PRIMARY KEY(fingerprint,window_start_at)
+);
