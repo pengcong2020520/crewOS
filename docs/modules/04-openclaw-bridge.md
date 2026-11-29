@@ -19,6 +19,8 @@ Gateway 主机须配置沙箱 `mode: all`、`scope: session`、`workspaceAccess:
 
 独立 Pi 路径显式建立每个项目 × 角色的 `createAgentSession`、私有 cwd 和内存会话，不自动发现宿主工具/Skill；只挂受控工具及资源加载器。`abort()` 后等待 `agent_settled`，检查费用和声明输出后才允许提交。这条路径不是 OpenClaw 内部的 Pi 别名，须单独验收。
 
+Pi 的 `read_file` 工具说明和节点提示必须列出当前 `dependsOnArtifacts` 的准确输入 ID 与当前输出 ID，角色 Wiki 只来自本角色加载内容，不得暗示 scratch 含 Wiki。`RoleToolWorkspace` 对未声明输入、未授权目录和路径的拒绝仍是最终围栏；工具被拒后把结构化错误返回同一 Pi 会话，累计最多四次供模型改正，第五次中止并保留已发生费用。外部取消、预算和时限不进入可恢复错误配额，仍立即终止。成功纠正后才能发布产物；失败草稿不能进入关口。
+
 Pi 运行时从独立的 `CREWOS_PI_PROVIDER`、`CREWOS_PI_MODEL`、`CREWOS_PI_API_KEY` 选固定模型；只允许 SDK 静态目录中的已知模型。`DefaultResourceLoader` 明确关闭 extensions、宿主 Skill、上下文文件和模板，`SettingsManager` 与 `SessionManager` 用内存实例。自定义工具仅通过 `RoleToolWorkspace` 读取节点声明输入/Skill、当前角色 scratch 和节点输出；测试工具仅调用节点固定命令的无网 Docker 沙箱。每次工具 ID 唯一，最多 24 轮/48 调用/10 分钟，节点限额只能收紧。逐次响应必须有可核算的 USD 费用：优先供应商回传实收费用；仅 `opencode-go` 的已核实精确模型可使用 [模型价格兜底](06-model-proxy.md)，其余目录估算不直接当账单。急停和预算越线均先中止 Pi 会话，再禁止发布。缺失费用、模型错误或未写齐声明产物不可被文本回复冒充完成。
 
 ## Plan / Tasks
@@ -50,6 +52,8 @@ PR07 分段施工：先 ACP 进程与通用运行时路由，再 Gateway 连接/
 五角色逐一握手；同节点重试不双写；取消在限定时间生效；角色错误和 token 用量可追踪。
 
 PR07 还须证明未知运行时不回退；Gateway 重连后远端运行不重复；session 文件越权、跨角色工具和缺失费用均阻断；Pi 不复用 OpenClaw 连接。离线 fake server 只证明契约，不证明外部系统已验收。
+
+Pi 增量回归：假会话先以未声明 artifact ID 请求 `read_file(input)`，确认工具实际未读文件、收到可修正错误，然后以声明的输入 ID 成功读取并提交；连续五次越权请求须触发 `PI_TOOL_REJECTION_LIMIT`，不提交 checkpoint/版本或产物。再用原飞书话题 `/retry` 验证真实第二角色能完成，方可声称这条候选链路恢复。
 
 2026-11-30 证据：[独立运行时验收记录](../implementation/runtime-adapters-acceptance-2026-11-30.md)。Gateway 假服务验证请求/会话/文件/费用/取消及重启账本；Pi 固定 SDK 在私有目录无网络初始化并完成 OpenCode Go 真实模型首节点两次预检，合入最新主分支后 `npm test` 132/132。真实 Gateway 未具备，不能据此关闭本模块。
 

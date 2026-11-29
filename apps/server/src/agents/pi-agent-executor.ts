@@ -18,6 +18,7 @@ type PiSession = Pick<AgentSession, 'prompt' | 'abort' | 'subscribe' | 'dispose'
 type FactoryInput = { cwd: string; agentDir: string; systemPrompt: string; tools: ToolDefinition[];
   providerId: string; modelId: string; apiKey: string; signal: AbortSignal };
 const maxPromptBytes = 100_000;
+const maxRecoverableToolFailures = 4;
 
 export async function createPrivateSession(options: FactoryInput): Promise<AgentSession> {
   const runtime = await ModelRuntime.create({ authPath: path.join(options.agentDir, 'auth.json'),
@@ -55,7 +56,7 @@ export class PiAgentExecutor implements RoleExecutor {
     if (!role || role.runtime !== 'pi' || !node.outputs?.length) throw new Error('PI_NODE_UNSUPPORTED');
     signal.throwIfAborted();
     const profile = await loadRoleProfile(pack, role.id);
-    const toolWorkspace = new RoleToolWorkspace(workspace, pack, node);
+    const toolWorkspace = new RoleToolWorkspace(workspace, pack, node, 'prompt');
     await toolWorkspace.prepare();
     const stage = await mkdtemp(path.join(workspace.scratchDir, `.pi-${node.id}-`));
     const agentDir = path.join(stage, 'agent');
@@ -113,9 +114,11 @@ export class PiAgentExecutor implements RoleExecutor {
       } catch (error) {
         const code = String(error).match(/([A-Z][A-Z0-9_]+)(?::|$)/)?.[1] ?? 'PI_TOOL_FAILED';
         event(name, id, args, 'failed', { reason: code });
-        const denied = /(?:DENIED|NOT_DECLARED|UNSAFE_PATH|SYMLINK_|TOOL_READ_TOO_LARGE|TOOL_CONTENT_TOO_LARGE)/.test(code);
-        if (!denied && ++recoverableFailures <= 4) throw error;
-        abortWith(code);
+        if (signal.aborted || duration.aborted || toolSignal?.aborted) {
+          abortWith(code);
+          throw error;
+        }
+        if (++recoverableFailures > maxRecoverableToolFailures) abortWith('PI_TOOL_REJECTION_LIMIT');
         throw error;
       }
     };
@@ -131,8 +134,8 @@ export class PiAgentExecutor implements RoleExecutor {
         }) },
       { name: 'read_file', label: 'read_file',
         description: node.dependsOnArtifacts?.length
-          ? 'Read declared input/output or current role scratch. Use artifact_id for input/output and path for scratch.'
-          : 'Read current node output or role scratch. Use artifact_id for output and path for scratch; this node has no upstream input.',
+          ? `Read input only with artifact_id in [${node.dependsOnArtifacts.join(', ')}]; read output only with artifact_id in [${node.outputs.join(', ')}]; or read current role scratch by path. Wiki is provided in the role prompt, not in scratch.`
+          : `Read output only with artifact_id in [${node.outputs.join(', ')}], or current role scratch by path. This node has no input artifacts; Wiki is provided in the role prompt.`,
         parameters: Type.Object({ scope: node.dependsOnArtifacts?.length
           ? Type.Union([Type.Literal('scratch'), Type.Literal('input'), Type.Literal('output')])
           : Type.Union([Type.Literal('scratch'), Type.Literal('output')]), artifact_id: Type.Optional(Type.String()),
@@ -195,9 +198,11 @@ export class PiAgentExecutor implements RoleExecutor {
       const inputs = await Promise.all((node.dependsOnArtifacts ?? []).map(async (id) => `${id}:\n${await toolWorkspace.readInput(id)}`));
       const prompt = [
         `角色 ${profile.name} (${role.id})，节点 ${node.id}。\n${profile.identity}\n${profile.soul}\n${profile.instructions}`,
+        ...profile.wiki.map((page) => `本角色参考 Wiki（${page.path}）：\n${page.content}`),
         `项目需求：\n${project.demand_raw}`,
         node.instructions ?? '',
         `仅有这些上游输入：\n${inputs.join('\n\n') || '无'}`,
+        `read_file 的 input 仅接受当前节点声明的 artifact_id：${node.dependsOnArtifacts?.join(', ') || '无'}；output 仅接受：${node.outputs.join(', ')}。scratch 初始为空，Wiki 已在上文给出，不支持 wiki scope。越权或未声明读取会被拒绝；请按工具错误纠正 ID，不要重复猜测。`,
         `必须先 load_skill 加载这些技能：${(node.skills ?? []).join(', ') || '无'}。`,
         `只写声明输出：${node.outputs.join(', ')}。${questionId ? `${questionId} 必须用 submit_questions 提交，不能用 write_file。` : ''}如需代码测试，调用 test；不要请求 shell 或网络。`,
       ].filter(Boolean).join('\n\n');
