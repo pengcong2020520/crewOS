@@ -43,9 +43,14 @@ async function main(): Promise<void> {
   const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
   const roleModels = process.env.MODEL_BUILDER_NAME ? { 'fullstack-builder': process.env.MODEL_BUILDER_NAME } : undefined;
   const messages = new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels, sandbox });
-  const acpCodex = process.env.CREWOS_ACP_CODEX_ENABLED === '1'
-    ? new AcpCodexExecutor(db, { credential: process.env.CREWOS_ACP_CODEX_API_KEY }) : undefined;
-  if (acpCodex && !process.env.CREWOS_ACP_CODEX_API_KEY) throw new Error('ACP_CODEX_API_KEY_REQUIRED');
+  const acpEnabled = process.env.CREWOS_ACP_CODEX_ENABLED === '1';
+  if (acpEnabled && !process.env.CREWOS_ACP_CODEX_API_KEY) throw new Error('ACP_CODEX_API_KEY_REQUIRED');
+  const acpProfilePath = process.env.CREWOS_ACP_SANDBOX_PROFILE;
+  const acpProfileSha = process.env.CREWOS_ACP_SANDBOX_PROFILE_SHA256;
+  if (acpEnabled && (!acpProfilePath || !acpProfileSha)) throw new Error('ACP_OS_SANDBOX_PROFILE_REQUIRED');
+  const acpCodex = acpEnabled
+    ? new AcpCodexExecutor(db, { credential: process.env.CREWOS_ACP_CODEX_API_KEY,
+      sandboxProfile: { path: acpProfilePath!, sha256: acpProfileSha! } }) : undefined;
   let gateway: OpenClawGatewayTransport | undefined;
   let openclaw: OpenClawGatewayExecutor | undefined;
   if (gatewayUrl) {

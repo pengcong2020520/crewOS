@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { access, cp, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { access, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { AcpCodexExecutor } from '../apps/server/src/agents/acp-codex-executor.js';
+import { prepareMacAcpSandbox } from '../apps/server/src/agents/acp-os-sandbox.js';
 import { RuntimeExecutorRouter } from '../apps/server/src/agents/runtime-executor-router.js';
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
@@ -13,8 +15,10 @@ import { hashPack } from '../packages/protocol/src/hash.js';
 
 const fakeAgent = path.join(process.cwd(), 'test/fixtures/fake-acp-agent.mjs');
 
-async function setup(scenario: string) {
-  const root = await mkdtemp(path.join(tmpdir(), 'crewos-acp-test-'));
+async function setup(scenario: string, offlineSandbox = false) {
+  const parent = offlineSandbox ? path.join(process.cwd(), 'data') : tmpdir();
+  await mkdir(parent, { recursive: true });
+  const root = await mkdtemp(path.join(parent, 'crewos-acp-test-'));
   const packDir = path.join(root, 'crews/mvp-brief-spec-crew');
   await cp(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'), packDir, { recursive: true });
   const manifestFile = path.join(packDir, 'crew.yaml');
@@ -27,11 +31,52 @@ async function setup(scenario: string) {
     budgetLimitUsd: 2.5, stepLimitUsd: .45 });
   const node = pack.workflow.nodes.find((item) => item.id === 'clarify_scope')!;
   const workspace = await prepareRoleWorkspace(root, pack.manifest.id, project.id, node.role!, pack.dir);
-  const executor = new AcpCodexExecutor(db, { agentScript: fakeAgent, agentArgs: [scenario] });
+  const executor = new AcpCodexExecutor(db, { agentScript: fakeAgent, agentArgs: [scenario],
+    ...(offlineSandbox ? { offlineSandboxPreflight: true } : { testOnlyUnconfinedAgent: true }) });
   const controller = new AbortController();
   const execute = () => executor.execute({ project, node, workspace, pack, idempotencyKey: `${project.id}:${node.id}`, signal: controller.signal });
   return { root, db, pack, project, node, workspace, executor, controller, execute };
 }
+
+test('ACP refuses a real child without a verified OS sandbox profile', async () => {
+  const state = await setup('success', true);
+  try {
+    const executor = new AcpCodexExecutor(state.db, { agentScript: fakeAgent });
+    await assert.rejects(executor.execute({ project: state.project, node: state.node,
+      workspace: state.workspace, pack: state.pack, idempotencyKey: 'sandbox-required',
+      signal: state.controller.signal }),
+    process.platform === 'darwin' ? /ACP_OS_SANDBOX_PROFILE_REQUIRED/ : /ACP_OS_SANDBOX_UNAVAILABLE/);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('macOS offline ACP fixture completes a handshake behind real host and child-process file denials',
+  { skip: process.platform !== 'darwin' }, async () => {
+    const state = await setup('success', true);
+    try {
+      const result = await state.execute();
+      assert.equal(result.costUsd, .001);
+      assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='acp_sandbox_started'")
+        .get(state.project.id)!.n, 1);
+    } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+  });
+
+test('macOS rejects permissive or changed ACP profiles before starting an agent',
+  { skip: process.platform !== 'darwin' }, async () => {
+    await mkdir(path.join(process.cwd(), 'data'), { recursive: true });
+    const root = await mkdtemp(path.join(process.cwd(), 'data/crewos-acp-profile-'));
+    const stage = path.join(root, 'stage');
+    const profile = path.join(root, 'acp.sb');
+    await mkdir(stage);
+    try {
+      const body = '(version 1) (allow default)';
+      await writeFile(profile, body, { mode: 0o600 });
+      const agentPath = path.join(process.cwd(), 'node_modules/@agentclientprotocol/codex-acp/dist/index.js');
+      const run = (sha256: string) => prepareMacAcpSandbox({ stage, agentPath, repoRoot: process.cwd(),
+        profile: { path: profile, sha256 } });
+      await assert.rejects(run('0'.repeat(64)), /ACP_SANDBOX_PROFILE_CHANGED/);
+      await assert.rejects(run(createHash('sha256').update(body).digest('hex')), /ACP_SANDBOX_PROFILE_UNSAFE/);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
 
 test('ACP stdio agent reads its declared skill and returns only declared outputs with a USD cost', async () => {
   const state = await setup('success');
@@ -42,6 +87,8 @@ test('ACP stdio agent reads its declared skill and returns only declared outputs
     assert.match(result.artifacts.scope_brief!, /环境越权变量数量：0/);
     assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_call'")
       .get(state.project.id)!.n, 2);
+    assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='acp_sandbox_started'")
+      .get(state.project.id)!.n, 0);
     await assert.rejects(access(path.join(state.workspace.artifactsDir, 'brief/scope-brief.md')));
   } finally { state.db.close(); }
 });

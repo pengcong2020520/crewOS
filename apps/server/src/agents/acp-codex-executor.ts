@@ -10,6 +10,7 @@ import type { CrewDb } from '../store/db.js';
 import { loadRoleProfile } from './role-profile.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { RuntimeExecutionError } from './runtime-error.js';
+import { prepareMacAcpSandbox, type AcpSandboxProfile } from './acp-os-sandbox.js';
 
 const require = createRequire(import.meta.url);
 const pinnedCodexAcp = require.resolve('@agentclientprotocol/codex-acp');
@@ -24,6 +25,7 @@ function childEnvironment(stageDir: string, credential?: string): NodeJS.Process
     if (process.env[name]) env[name] = process.env[name];
   }
   env.HOME = path.join(stageDir, 'home');
+  env.CODEX_HOME = path.join(stageDir, 'home', '.codex');
   env.TMPDIR = path.join(stageDir, 'tmp');
   env.INITIAL_AGENT_MODE = 'workspace-write';
   env.NO_BROWSER = '1';
@@ -49,9 +51,14 @@ function ensureContent(value: string, code: string): string {
 export class AcpCodexExecutor implements RoleExecutor {
   constructor(readonly db: CrewDb, readonly options: {
     credential?: string;
+    sandboxProfile?: AcpSandboxProfile;
     /** Only protocol harnesses inject a fake agent path; production uses the pinned dependency. */
     agentScript?: string;
     agentArgs?: string[];
+    /** Explicit offline-only fixture mode; never passed by the Feishu service. */
+    testOnlyUnconfinedAgent?: boolean;
+    /** No credential or network; for the real macOS sandbox handshake preflight. */
+    offlineSandboxPreflight?: boolean;
   } = {}) {}
 
   async execute(input: ExecuteInput): Promise<ExecutionResult> {
@@ -66,7 +73,7 @@ export class AcpCodexExecutor implements RoleExecutor {
     const stageInputs = path.join(stage, 'inputs');
     const stageSkills = path.join(stage, 'skills');
     const stageOutputs = path.join(stage, 'outputs');
-    await Promise.all([stageInputs, stageSkills, stageOutputs, path.join(stage, 'home'), path.join(stage, 'tmp')]
+    await Promise.all([stageInputs, stageSkills, stageOutputs, path.join(stage, 'home', '.codex'), path.join(stage, 'tmp')]
       .map((dir) => mkdir(dir, { recursive: true })));
     const toolWorkspace = new RoleToolWorkspace(workspace, pack, node);
     await toolWorkspace.prepare();
@@ -118,10 +125,19 @@ export class AcpCodexExecutor implements RoleExecutor {
       ].filter(Boolean).join('\n\n');
       if (Buffer.byteLength(prompt, 'utf8') > 100_000) throw new Error('ACP_PROMPT_TOO_LARGE');
       const agentPath = this.options.agentScript ?? pinnedCodexAcp;
-      child = spawn(process.execPath, [agentPath, ...(this.options.agentArgs ?? [])], {
+      if ((this.options.testOnlyUnconfinedAgent || this.options.offlineSandboxPreflight)
+        && (!this.options.agentScript || this.options.credential)) throw new Error('ACP_TEST_MODE_INVALID');
+      const launch = this.options.testOnlyUnconfinedAgent
+        ? { command: process.execPath, args: [agentPath], profileKind: 'unconfined-fixture' }
+        : await prepareMacAcpSandbox({ stage, agentPath, repoRoot: process.cwd(),
+          profile: this.options.sandboxProfile, offlinePreflight: this.options.offlineSandboxPreflight });
+      child = spawn(launch.command, [...launch.args, ...(this.options.agentArgs ?? [])], {
         cwd: stage, env: childEnvironment(stage, this.options.credential),
         stdio: ['pipe', 'pipe', 'ignore'], detached: process.platform !== 'win32',
       });
+      this.db.emitEvent(project.id, this.options.testOnlyUnconfinedAgent
+        ? 'acp_protocol_fixture_started' : 'acp_sandbox_started', { nodeId: node.id, roleId: role.id,
+        profileKind: launch.profileKind });
       const acp = client({ name: 'CrewOS' });
       const deny = ({ method }: { method: string }) => {
         violation = `ACP_CLIENT_METHOD_DENIED:${method}`;

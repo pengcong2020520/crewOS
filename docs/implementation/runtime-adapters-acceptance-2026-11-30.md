@@ -39,3 +39,9 @@
 之后用本机已有模型配置对 `opencode-go/kimi-k3.1-pro` 执行同一独立首节点预检：7 轮中实际调用 `load_skill`、`write_file`、`submit_questions`，`scope_brief` 与 `clarify_questions` 有非空 SHA256，`clarify_scope` 写入 1 条 checkpoint，项目进入 `waiting_gate`，兜底费用约 `$0.0620`。脚本结束删除临时数据库和工作区；该结果只证明 Kimi 的首角色工具循环。另尝试以单群、独立数据库启动五角色候选服务，装包检查与长连接成功，但当时 computer use 无法访问已登录的 Chrome/飞书窗口，内置浏览器要求重新扫码；未发起用户消息，也没有产生五角色项目。候选服务已退出，主线单进程恢复。五角色飞书链路仍未验收。
 
 后续五角色 Pi 本地预检揭示 Docker 挂载路径与测试重试计数缺口，并补上付费尝试的崩溃未知结果阻断及 Pi 预算重启契约；各次真实模型/无网容器结果和外部未验收项见[独立验收笔录](../archive/acceptance/2026-11-30-pi-five-role-local-and-recovery.md)。这不改变上文双角色飞书现场结论，也不代表五角色 Pi 已在飞书跑通。
+
+## ACP 无凭据 macOS 宿主围栏预检
+
+PR13 后续补了真实子进程的 OS 边界：macOS ACP 默认不再直接启动 Node 子进程；正式路径必须有 0600、当前用户持有、SHA-256 锁定的 `sandbox-exec` profile，并在每次启动前通过当前 stage 读写、同级和宿主合成文件读写拒绝、stage 内符号链接越界拒绝、派生 Node 读取拒绝的探针。没有 profile 的真实执行在建代理进程前返回 `ACP_OS_SANDBOX_PROFILE_REQUIRED`；非 macOS 返回 `ACP_OS_SANDBOX_UNAVAILABLE`。夹具无沙箱路径只有测试代码显式启用。私有 `CODEX_HOME` 在当前 stage 下创建；未读取或复制本机 ChatGPT 登录资料。
+
+本机 `npm run acp:offline-fixture` 在 `deny default`、无网络、无凭据的 profile 中完成 ACP v1 `initialize` 握手；上述 OS 越权探针以及对本机回环监听端口的网络拒绝探针均通过，模型请求为 0。`npm run acp:offline-preflight` 用同一 profile 启动固定 `codex-acp@2.12.1`，但其原生 app-server 在 `initialize` 阶段被 OS 权限阻断，脚本返回 `ACP_OFFLINE_PREFLIGHT_FAILED`。这说明真实 Codex ACP 仍未握手，更没有真实模型、计费、取消或跨角色完整链；不得放宽成全宿主读写来追求绿灯。当前 `npm test` 为 238/238，包含 macOS 真实围栏夹具负测；CI 的非 macOS 环境只执行 fail-closed 断言，不冒称宿主隔离实测。后续须为固定代理确定最小系统访问与受控模型出站 profile，复跑同一探针、真实登录和费用测试，再考虑关闭本模块。

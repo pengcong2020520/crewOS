@@ -11,6 +11,7 @@
 - **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
 - **精确版本**：2026-11-29 核对 npm 发布包：`@agentclientprotocol/sdk@2.12.0` 的稳定 ACP v1，`@agentclientprotocol/codex-acp@2.12.1`（内含其匹配的 Codex 依赖）。启动固定安装的 `codex-acp`，不在运行时下载未锁定包；不得将本机更旧的 `CODEX_PATH` 强行覆盖它。协议依据见 [ACP TypeScript SDK](https://github.com/agentclientprotocol/typescript-sdk)、[Codex ACP](https://github.com/agentclientprotocol/codex-acp) 和 [ACP 安全模型](https://agentclientprotocol.com/protocol/v1/security)。
 - **会话与空间**：每次节点尝试在私有 staging 目录新建会话；只放当前节点声明的输入、当前角色 Skill 和必要任务说明，只收集声明的输出，写回前经 `RoleToolWorkspace` 校验。`session/new` 使用绝对 staging `cwd`、空 MCP server 列表、无附加目录。子进程采用显式环境变量 allowlist，只传运行代理所需的最小模型认证，移除飞书凭据及其他模型、服务凭据，也不继承可能含认证信息的代理 URL。客户端不广告文件系统、终端、子代理能力，所有 `session/request_permission` 默认返回 cancelled。Codex 进程仍可能直接访问宿主文件或终端，所以 staging 与 ACP 的权限回执不能代替 OS 级沙箱；部署启用前要在目标主机实测跨角色、跨项目和宿主敏感目录均不可读写。
+- **macOS 宿主边界**：真实 `acp:codex` 不得以普通 `node codex-acp` 启动。候选实现先用 `/usr/bin/sandbox-exec` 的 `deny default` 私有 profile 运行无凭据 ACP 协议夹具，仅读取精确的 Node 可执行文件、固定依赖树和必要系统库，只允许当前 staging 读写，默认不放行网络；测试须证明同级项目、宿主合成文件、指向宿主的符号链接及派生进程均不可越界。固定 Codex ACP 代理的同一无凭据握手目前在 `initialize` 阶段被该严格 profile 阻断，不能把夹具通过算作真实代理通过。该命令虽仍存在于本机，Apple 已标为 deprecated，故不得把“能启动”当作生产隔离证明。真实模型请求还需单独给出经 SHA-256 锁定的受控网络 profile 与目标主机负测；缺 profile、hash 不符、不能运行探针、非 macOS 或缺专用凭据时，在启动代理前 fail closed。不会复制或共享当前用户的 ChatGPT 登录会话。`agentScript` 夹具的无沙箱绕行仅供明确标记的离线协议测试，不是部署开关。
 - **取消与故障**：`/stop` 先发 `session/cancel`，短限时等待 `session/prompt` 的 `stopReason: cancelled`，超时杀代理进程树。断连后结果不明时不自动重发 prompt、不发布产物；项目保持可诊断的失败状态。所有远端更新要验证 `sessionId`，重复工具事件去重。
 - **账单**：ACP v1 `usage_update.used` 是当前上下文占用，不是可计费 Token；可选的 `cost.amount/currency` 是会话累计费用。只有同一会话的连续 USD 累计值可计算增量；缺失费用、其他币种或累计值倒退均不可记零，必须保守阻断发布并保留待核算状态。预算中断也须保留已发生费用。版本契约见 [ACP prompt 回合](https://agentclientprotocol.com/protocol/v1/prompt-turn)。
 
@@ -21,6 +22,7 @@
 2. 实现私有 staging、受限启动、ACP initialize/new/prompt/update/cancel；权限默认拒绝，输出哈希进入通用人工关口证据。
 3. 用假 ACP 代理回归读改测、越权请求、重复事件、缺失费用、预算越线、进程崩溃和急停；在具备真实 Codex 登录的隔离环境做同样的外部验收。
 4. 记录目标主机的隔离机制、命令、版本与结果；通过后运行完整 `npm test`。未通过的真实链路继续标记未验收。
+   本机可先运行无凭据 preflight：验证严格离线 profile 下真实子进程握手、声明输入/输出、宿主和跨角色读写拒绝，以及派生进程继承限制；网络和真实计费仍不得据此判通过。
 5. 回归 doctor 的正式发布、离线 eval、单群候选联调三种判断；验证仅设置适配器 opt-in 不能绕过测试模式、仅设置测试模式不能调用未启用适配器、harness 永远不能进入常驻路由，以及跨群项目不能借已缓存 Runner 执行。
 
 ## Harness 验收
