@@ -7,10 +7,13 @@ import { promisify } from 'node:util';
 export interface MermaidRenderer { render(code: string, signal?: AbortSignal): Promise<Buffer> }
 const run = promisify(execFile);
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-const rendererEnvironment = () => Object.fromEntries([
-  'PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'DISPLAY', 'XDG_RUNTIME_DIR',
+const rendererEnvironment = () => ({
+  ...Object.fromEntries([
+  'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'DISPLAY', 'XDG_RUNTIME_DIR',
   'PUPPETEER_EXECUTABLE_PATH', 'PUPPETEER_CACHE_DIR', 'FONTCONFIG_PATH',
-].flatMap((key) => process.env[key] ? [[key, process.env[key]!]] : []));
+].flatMap((key) => process.env[key] ? [[key, process.env[key]!]] : [])),
+  PATH: [path.dirname(process.execPath), process.env.PATH || '/usr/bin:/bin'].join(path.delimiter),
+});
 
 export class MmdcRenderer implements MermaidRenderer {
   private checked = false;

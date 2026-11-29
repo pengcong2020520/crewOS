@@ -44,6 +44,7 @@ export class CrewDb {
   constructor(file: string) {
     mkdirSync(dirname(file), { recursive: true });
     this.raw = new DatabaseSync(file);
+    this.raw.exec('PRAGMA busy_timeout = 5000');
     // The original SHA-only cache cannot prove which parser produced a row.
     // Keep it for audit, but never reuse it as a versioned parse result.
     if (this.raw.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_parse_cache'").get()) {

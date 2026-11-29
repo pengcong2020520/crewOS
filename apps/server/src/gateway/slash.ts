@@ -3,9 +3,9 @@ import type { Lanes } from '../engine/lanes.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
 import { publicFailureSummary } from './public-error.js';
 
-export interface SlashInput { text: string; chatId: string; rootId?: string; actorId: string; currentProject?: ProjectRow; roles?: string[];
+export interface SlashInput { text: string; chatId: string; rootId?: string; messageId?: string; actorId: string; currentProject?: ProjectRow; roles?: string[];
   releaseGateIds?: ReadonlySet<string>;
-  runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> & Partial<Pick<WorkflowRunner, 'abort'>> }
+  runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> & Partial<Pick<WorkflowRunner, 'abort' | 'restartBudgetPaused'>> }
 export interface SlashResponse { handled: boolean; text?: string; resumeProjectId?: string }
 
 const roleAliases: Record<string, string> = {
@@ -25,7 +25,7 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
   if (!match) return { handled: false };
   const cmd = match[1]!.toLowerCase();
   const current = input.rootId ? db.getProjectByThread(input.chatId, input.rootId) : input.currentProject;
-  if (cmd === 'help') return { handled: true, text: '/status · /budget [编号] · /approve [编号] [Q1=A] · /reject [编号] · /retry [编号] · /stop [编号] · /new 需求\n话题讨论：#架构师 问题；群主输入框：/ask 编号 架构师 问题。编号如 P-0001，完整项目 ID 也可用。' };
+  if (cmd === 'help') return { handled: true, text: '/status · /budget [编号] · /budget raise [编号] step=0.80 total=2.50 restart · /approve [编号] [Q1=A] · /reject [编号] · /retry [编号] · /stop [编号] · /new 需求\n话题讨论：#架构师 问题；群主输入框：/ask 编号 架构师 问题。编号如 P-0001，完整项目 ID 也可用。' };
   if (cmd === 'status') {
     const projects = db.listActiveProjects(input.chatId);
     const laneState = lanes.snapshot();
@@ -33,7 +33,49 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
     return { handled: true, text: `${projects.length} 个活动项目${overview ? `\n${overview}` : ''}${projects.length > 5 ? '\n…其余项目请在对应话题查看' : ''}\n队列：控制 ${laneState.control.active}/${laneState.control.capacity}，标准 ${laneState.standard.active}/${laneState.standard.capacity}，重型 ${laneState.heavy_acp.active}/${laneState.heavy_acp.capacity}` };
   }
   if (cmd === 'budget') {
+    const args = match[2]?.trim() ?? '';
+    if (/^raise(?:\s|$)/i.test(args)) {
+      const request = args.match(/^raise(?:\s+([a-f0-9-]{36}|P-\d{1,12}))?\s+step=(\d{1,2}\.\d{2})\s+total=(\d{1,2}\.\d{2})\s+restart$/i);
+      if (!request) return { handled: true, text: '用法：在项目话题发送 /budget raise step=0.80 total=2.50 restart；在群主屏加项目编号，例如 /budget raise P-0001 step=0.80 total=2.50 restart。两项额度都要写，并明确 restart。' };
+      const explicit = request[1] ? db.resolveProjectRef(request[1]) : undefined;
+      if (input.rootId && request[1] && explicit?.id !== current?.id) {
+        return { handled: true, text: '本话题只处理所属项目；请切换到目标项目的话题。' };
+      }
+      if (!input.rootId && !request[1]) return { handled: true, text: '群主输入框必须明确填写项目编号。' };
+      const target = request[1] ? explicit : current;
+      if (!target || target.feishu_chat_id !== input.chatId) return { handled: true, text: '未找到本群中预算暂停的项目。' };
+      if (!input.messageId || !input.runner?.restartBudgetPaused) {
+        return { handled: true, text: '预算重启通路尚未连接；额度没有改变。' };
+      }
+      const stepCents = Number(request[2]!.replace('.', ''));
+      const totalCents = Number(request[3]!.replace('.', ''));
+      try {
+        const previousStep = target.step_limit_usd;
+        const previousTotal = target.budget_limit_usd;
+        const updated = input.runner.restartBudgetPaused(target.id, input.actorId, stepCents, totalCents, input.messageId);
+        if (updated.duplicate) return { handled: true, text: '这条预算指令已处理；不会再次提高额度或重新执行。' };
+        return { handled: true,
+          text: `${db.projectLabel(updated.project)}：单步上限 $${previousStep.toFixed(2)} → $${updated.project.step_limit_usd.toFixed(2)}；项目总额 $${previousTotal.toFixed(2)} → $${updated.project.budget_limit_usd.toFixed(2)}。上一轮已计费 $${updated.priorAttemptCostUsd.toFixed(4)}，项目累计 $${updated.project.spent_usd.toFixed(4)} 均保留。正在重新执行 ${updated.project.current_node_id}，这是一轮新的尝试，可能再次计费。`,
+          resumeProjectId: updated.project.id };
+      } catch (error) {
+        const code = error instanceof Error ? error.message : String(error);
+        const reason = code === 'BUDGET_RESTART_FORBIDDEN' ? '只有项目负责人可以提高预算。'
+          : code === 'BUDGET_RESTART_NOT_PAUSED' ? '项目当前没有预算暂停。'
+            : code === 'BUDGET_RESTART_LIMIT_INVALID' ? '单步额度须高于原值、项目总额不能降低且须覆盖已花费用与新单步额度；硬上限为单步 $2.00、项目 $10.00。'
+              : code === 'BUDGET_RESTART_DRAFT_TOO_LARGE' ? '上次隔离草稿超过 80 KB，无法安全导入，请先联系管理员检查。'
+                : code === 'BUDGET_RESTART_DRAFT_UNSAFE' || code === 'BUDGET_RESTART_DRAFT_CHANGED'
+                  ? '上次隔离草稿缺失、损坏或路径不安全，未重新执行。'
+                  : code === 'BUDGET_RESTART_IN_FLIGHT' ? '上一次执行仍在退出中，稍后重试；额度没有改变。'
+                  : code === 'BUDGET_RESTART_PACK_MISMATCH' ? '项目锁定的团队包内容已变化；额度没有改变，请联系管理员检查。'
+                  : code === 'BUDGET_RESTART_RUNTIME_UNSUPPORTED' ? '该节点没有可安全重新执行的运行时。'
+                    : '预算重启未执行；项目和费用保持原状，请联系管理员检查。';
+        return { handled: true, text: reason };
+      }
+    }
     const target = match[2] ? db.resolveProjectRef(match[2]) : current;
+    if (input.rootId && match[2] && target?.id !== current?.id) {
+      return { handled: true, text: '本话题只处理所属项目；请切换到目标项目的话题。' };
+    }
     if (!target || target.feishu_chat_id !== input.chatId) {
       const projects = db.listActiveProjects(input.chatId).slice(0, 5);
       return { handled: true, text: projects.length
@@ -41,7 +83,7 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
         : '当前群没有活动项目。' };
     }
     const usage = db.modelUsage(target.id);
-    return { handled: true, text: `${db.projectLabel(target)}：模型估算费用 $${target.spent_usd.toFixed(4)} / $${target.budget_limit_usd.toFixed(2)}；${usage.replies} 次执行/回复，输入 ${usage.inputTokens}、输出 ${usage.outputTokens} token。实际费用以服务商账单为准。` };
+    return { handled: true, text: `${db.projectLabel(target)}：模型估算费用 $${target.spent_usd.toFixed(4)} / $${target.budget_limit_usd.toFixed(2)}；单步上限 $${target.step_limit_usd.toFixed(2)}；${usage.replies} 次执行/回复，输入 ${usage.inputTokens}、输出 ${usage.outputTokens} token。实际费用以服务商账单为准。` };
   }
   if (cmd === 'approve' || cmd === 'reject') {
     const arg = match[2]?.trim() ?? '';
@@ -57,12 +99,17 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
           if (!choice) throw new Error('GATE_ANSWER_FORMAT');
           return [choice[1]!, choice[2]!];
         }) : []);
-      const updated = input.runner.submitGate(target.id, input.actorId, cmd === 'approve' ? 'approve' : 'reject', answers);
+      const updated = db.transaction(() => {
+        if (input.messageId && !db.emitEvent(target.id, 'gate_command_received',
+          { messageId: input.messageId, decision: cmd }, `gate-command:${input.messageId}`)) return undefined;
+        return input.runner!.submitGate(target.id, input.actorId, cmd === 'approve' ? 'approve' : 'reject', answers);
+      });
+      if (!updated) return { handled: true, text: '这条关口指令已处理。' };
       const releaseGate = input.releaseGateIds?.has(target.current_node_id) ?? false;
       return { handled: true, text: cmd === 'approve'
         ? releaseGate ? `${db.projectLabel(updated)}：交付已由负责人批准，正在归档。` : `${db.projectLabel(updated)}：范围已确认，开始下一步。`
-        : releaseGate ? `${db.projectLabel(updated)}：交付文档已打回；请在话题补充修改意见，团队会在同一文档修订。` : `${db.projectLabel(updated)}：已打回；请在话题补充修改要求。`,
-        ...(cmd === 'approve' ? { resumeProjectId: updated.id } : {}) };
+        : releaseGate ? `${db.projectLabel(updated)}：交付文档已打回，开始按话题意见在同一文档修订。` : `${db.projectLabel(updated)}：已打回，开始按话题意见修订。`,
+        resumeProjectId: updated.id };
     } catch (error) {
       const code = error instanceof Error ? error.message : String(error);
       return { handled: true, text: code === 'GATE_FORBIDDEN' ? '只有项目负责人可以确认关口。' : code === 'GATE_NOT_WAITING' ? '项目当前不在待确认关口。' : code.startsWith('GATE_ANSWERS_REQUIRED:') ? `请明确选择每道澄清题，例如 /approve ${code.split(':')[1]}。` : code === 'GATE_ANSWER_FORMAT' ? '答案格式应为 /approve 问题ID=选项键。' : `关口操作失败：${publicFailureSummary(code)}。请联系管理员排查。` };

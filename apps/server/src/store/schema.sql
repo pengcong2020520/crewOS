@@ -171,6 +171,32 @@ CREATE TABLE IF NOT EXISTS feishu_doc_bindings (
   PRIMARY KEY (project_id, artifact_id)
 );
 
+-- Durable intent for Docx delivery. Created with the local publication commit;
+-- acknowledged only after the remote adapter has verified the target revision.
+CREATE TABLE IF NOT EXISTS doc_delivery_outbox (
+  publication_id      TEXT NOT NULL,
+  project_id          TEXT NOT NULL REFERENCES projects(id),
+  node_id             TEXT NOT NULL,
+  artifact_id         TEXT NOT NULL,
+  content_sha256      TEXT NOT NULL,
+  markdown            TEXT NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','delivered')),
+  attempts            INTEGER NOT NULL DEFAULT 0,
+  last_error_code     TEXT,
+  created_at          TEXT NOT NULL,
+  delivered_at        TEXT,
+  PRIMARY KEY (publication_id, artifact_id)
+);
+CREATE INDEX IF NOT EXISTS idx_doc_delivery_pending ON doc_delivery_outbox(project_id,status,created_at);
+
+-- Serializes a project's model execution, local publication, and Docx outbox
+-- replay across briefly overlapping service processes. A crashed owner expires.
+CREATE TABLE IF NOT EXISTS project_execution_leases (
+  project_id          TEXT PRIMARY KEY REFERENCES projects(id),
+  owner_token         TEXT NOT NULL,
+  expires_at_ms       INTEGER NOT NULL
+);
+
 -- 9. 多模态 SHA256 解析缓存与外部事实溯源账本
 CREATE TABLE IF NOT EXISTS media_parse_cache (
   cache_key           TEXT PRIMARY KEY,

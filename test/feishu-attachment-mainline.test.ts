@@ -31,7 +31,9 @@ function message(messageId: string, content: string, resources: ResourceDescript
 }
 
 async function fixture(loader: (messageId: string, resource: ResourceDescriptor, signal: AbortSignal) => Promise<Buffer>,
-  beforeSend?: (text: string) => void | Promise<void>, packPath = 'crews/harness-crew') {
+  beforeSend?: (text: string) => void | Promise<void>, packPath = 'crews/harness-crew',
+  replyReport?: (payload: { path: { message_id: string }; data: { content: string; msg_type: string;
+    reply_in_thread?: boolean; uuid?: string } }) => Promise<{ code?: number; data?: { message_id?: string } }>) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-mainline-intake-'));
   const db = new CrewDb(path.join(root, 'crewos.sqlite'));
   const pack = await loadCrewPack(path.resolve(packPath));
@@ -53,6 +55,7 @@ async function fixture(loader: (messageId: string, resource: ResourceDescriptor,
   } } as unknown as WorkflowRunner;
   const fake = { on: (name: string, handler: typeof onMessage) => { if (name === 'message') onMessage = handler; return () => {}; },
     connect: async () => {}, disconnect: async () => {},
+    ...(replyReport ? { rawClient: { im: { message: { reply: replyReport } } } } : {}),
     send: async (_chat: string, input: { text?: string }, reply: unknown) => {
       await beforeSend?.(input.text ?? '');
       sent.push({ text: input.text ?? '', reply }); return { messageId: `om_bot_${sent.length}` };
@@ -120,6 +123,58 @@ test('root demand ACK precedes PDF download and first workflow node sees the par
     assert.equal(h.sent.length, topicReplies);
     assert.equal(downloads, 3);
   } finally { await connection.disconnect(); h.db.close(); }
+});
+
+test('terminal attachment report retries after restart with one UUID and no new download or parse', async () => {
+  let downloads = 0;
+  const attempts: Array<{ root: string; uuid: string | undefined; text: string; inThread: boolean | undefined }> = [];
+  const accepted = new Map<string, string>();
+  const h = await fixture(async (_id, resource) => {
+    downloads++;
+    return resource.fileKey === 'good_pdf' ? pdf : Buffer.from('not-a-document');
+  }, undefined, 'crews/harness-crew', async (payload) => {
+    attempts.push({ root: payload.path.message_id, uuid: payload.data.uuid,
+      text: JSON.parse(payload.data.content).text as string, inThread: payload.data.reply_in_thread });
+    assert.ok(payload.data.uuid);
+    accepted.set(payload.data.uuid!, accepted.get(payload.data.uuid!) ?? 'om_report_once');
+    if (attempts.length === 1) throw new Error('SIMULATED_REPORT_SEND_TIMEOUT');
+    return { code: 0, data: { message_id: accepted.get(payload.data.uuid!) } };
+  });
+  const input = message('om_report_root', '请按附件整理范围 <file key="good_pdf"/><file key="bad_file"/>', [
+    { type: 'file', fileKey: 'good_pdf', fileName: 'good.pdf' },
+    { type: 'file', fileKey: 'bad_file', fileName: 'bad.bin' },
+  ]);
+  const first = await h.connect();
+  try {
+    await h.receive(input);
+    await first.drain();
+    assert.equal(downloads, 2);
+    assert.equal(h.parseCalls, 1);
+    assert.equal(attempts.length, 1);
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='attachment_reported'").get()!.n, 0);
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM source_ledger WHERE status IN ('ready','failed')").get()!.n, 2);
+    await first.disconnect();
+
+    const restarted = await h.connect();
+    try {
+      await restarted.drain();
+      assert.equal(downloads, 2);
+      assert.equal(h.parseCalls, 1);
+      assert.equal(attempts.length, 2);
+      assert.equal(attempts[0]!.root, 'om_report_root');
+      assert.equal(attempts[0]!.inThread, true);
+      assert.match(attempts[0]!.uuid ?? '', /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+      assert.deepEqual(attempts[1], attempts[0]);
+      assert.equal(accepted.size, 1);
+      assert.match(attempts[1]!.text, /good.pdf：已解析/);
+      assert.match(attempts[1]!.text, /bad.bin：未能解析/);
+      assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='attachment_reported'").get()!.n, 1);
+      await h.receive(input);
+      await restarted.drain();
+      assert.equal(attempts.length, 2);
+      assert.equal(downloads, 2);
+    } finally { await restarted.disconnect(); }
+  } finally { h.db.close(); }
 });
 
 test('root ACK commits every pending attachment before a simulated send crash; restart parses before resume', async () => {
