@@ -8,8 +8,10 @@ nodes:
     name: 收敛需求边界与识别风险前提
     role: coordinator
     skills: [scope-clarify-and-dispatch]
-    outputs: [scope_brief]
+    outputs: [scope_brief, clarify_questions]
     validators: [non_empty_outputs, max_three_clarify_questions]
+    validatorConfig:
+      max_three_clarify_questions: {artifactId: clarify_questions}
     next: gate_kickoff
 
   - id: gate_kickoff
@@ -36,8 +38,13 @@ nodes:
     role: fullstack-builder
     skills: [tdd-slice-implementation]
     dependsOnArtifacts: [scope_brief, system_spec]
-    outputs: []
+    outputs: [app_server, app_html, app_tests]
     validators: [sandbox_unit_tests_exit_zero, no_todo_or_mock_hardcode]
+    validatorConfig:
+      sandbox_unit_tests_exit_zero:
+        sourceArtifacts: [app_server, app_html, app_tests]
+        testCommand: [node, --test, tests/server.test.mjs]
+        minTests: 8
     next: independent_audit
 
   - id: independent_audit
@@ -45,9 +52,15 @@ nodes:
     name: 隔离会话对抗性测试与安全审计
     role: qa-security-auditor
     skills: [adversarial-verify-and-audit]
-    dependsOnArtifacts: [system_spec]
+    dependsOnArtifacts: [system_spec, app_server, app_html, app_tests]
     outputs: [audit_report]
     validators: [auditor_verified_real_files, audit_verdict_pass]
+    validatorConfig:
+      auditor_verified_real_files:
+        artifactId: audit_report
+        sourceNodeId: implement_app
+        sourceArtifacts: [app_server, app_html, app_tests]
+      audit_verdict_pass: {artifactId: audit_report}
     onPass: compose_delivery_doc
     onFailRetry: implement_app
     maxAutoRetries: 2
@@ -57,9 +70,11 @@ nodes:
     name: 编制唯一飞书交付文档与高清画板图
     role: docs-growth-specialist
     skills: [feishu-doc-and-diagram-delivery]
-    dependsOnArtifacts: [scope_brief, system_spec, audit_report]
+    dependsOnArtifacts: [scope_brief, system_spec, app_server, app_html, app_tests, audit_report]
     outputs: [delivery_handbook]
     validators: [non_empty_outputs, valid_source_ledger_refs, contains_mermaid_block]
+    validatorConfig:
+      valid_source_ledger_refs: {artifactId: delivery_handbook}
     idempotentHooks: [sync_unique_feishu_doc]
     next: gate_release_accept
 
@@ -71,6 +86,12 @@ nodes:
     idempotentHooks: [launch_leased_preview_container]
     next: done
     rejectTarget: compose_delivery_doc
+    releaseEvidence:
+      sourceNodeId: implement_app
+      sourceArtifacts: [app_server, app_html, app_tests]
+      auditNodeId: independent_audit
+      auditArtifactId: audit_report
+      documentArtifactId: delivery_handbook
 
   - id: done
     type: done

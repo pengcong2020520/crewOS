@@ -1,7 +1,8 @@
 schemaVersion: 1
 id: fullstack-product-crew
 name: 筑域全栈产品研发战队
-version: 1.0.0
+version: 1.0.1
+executionMode: reference-only  # 原始蓝图本体；OpenClaw/ACP 宿主未接线前不得作为可运行包安装
 description: 从业务需求与参考草图出发，完成可执行架构契约、TDD 全栈实现、独立对抗安全审计与唯一飞书文档交付
 
 # 跨环境 100% 复现能力契约（不绑定私有供应商名称，供 npx crewpack doctor 零消耗体检对齐）
@@ -67,7 +68,7 @@ roles:
     runtime: acp:hermes              # 挂载 Hermes Profile 兼具深度行业对标与技能自沉淀能力
     visionAccess: false
     skills: [feishu-doc-and-diagram-delivery]
-    readDirs: [inputs, context, brief, specs, app, audit]
+    readDirs: [inputs, context, brief, specs, app, tests, audit]
     writeDirs: [docs]
 
 artifacts:
@@ -87,3 +88,15 @@ artifacts:
     name: 产品交付方案与架构运维手册
     path: docs/delivery-handbook.md
     syncFeishuDoc: true              # 终身绑定唯一飞书云文档，支持块级乐观锁更新与画板架构图渲染
+  - id: clarify_questions
+    name: 负责人澄清题
+    path: brief/questions.json
+  - id: app_server
+    name: 应用服务源码
+    path: app/server.mjs
+  - id: app_html
+    name: 应用页面源码
+    path: app/public/index.html
+  - id: app_tests
+    name: 应用自动测试
+    path: tests/server.test.mjs

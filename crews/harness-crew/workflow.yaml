@@ -7,6 +7,7 @@ nodes:
     role: coordinator
     outputs: [scope_brief]
     validators: [non_empty_outputs]
+    instructions: 只生成本地离线验收范围书；不调用模型、飞书或外部工具。
     next: gate_kickoff
   - id: gate_kickoff
     type: human_gate

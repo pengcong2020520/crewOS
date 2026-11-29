@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
-import { cp, mkdtemp, mkdir, readFile } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import YAML from 'yaml';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { WorkflowRunner, type DeliveryDocSink, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
 import type { NodeSandbox } from '../apps/server/src/sandbox/docker-node.js';
-import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { loadCrewPack, type CrewManifest, type WorkflowDefinition } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 
 const scope = '# 范围确认书\n## 核心目标\n报名页。\n## 输入清单\n自然语言需求。\n## 默认假设\n本地持久化。\n## 明确不做\n不发短信。\n## 验收标准\n重复提交不重复保存。';
@@ -30,12 +31,15 @@ async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false
     budgetLimitUsd: 2.5, stepLimitUsd: .45 });
   const calls: string[] = [];
   let audits = 0;
+  const auditNode = pack.workflow.nodes.find((item) => item.type === 'review')!;
+  const auditedPaths = auditNode.validatorConfig?.auditor_verified_real_files?.sourceArtifacts
+    ?.map((id) => pack.manifest.artifacts.find((item) => item.id === id)!.path).join('、') ?? '';
   const executor: RoleExecutor = { execute: async ({ node }) => {
     calls.push(node.id);
     const artifacts: Record<string, string> = node.id === 'clarify_scope' ? { scope_brief: scope, clarify_questions: questions }
       : node.id === 'design_contract' ? { system_spec: spec }
       : node.id === 'implement_app' ? { app_server: server, app_html: html, app_tests: tests }
-      : node.id === 'independent_audit' ? { audit_report: `VERDICT: ${alwaysBlock || (blockFirstAudit && audits++ === 0) ? 'BLOCK' : 'PASS'}\n已读取 app/server.mjs 与 tests/server.test.mjs；沙箱退出码 0。` }
+      : node.id === 'independent_audit' ? { audit_report: `VERDICT: ${alwaysBlock || (blockFirstAudit && audits++ === 0) ? 'BLOCK' : 'PASS'}\n已读取 ${auditedPaths}；沙箱退出码 0。` }
       : { delivery_handbook: doc };
     db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, tool: 'load_skill', status: 'succeeded' });
     for (const [id, content] of Object.entries(artifacts)) db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, artifactId: id,
@@ -114,4 +118,92 @@ test('audit exhaustion stops automatic repair until the owner explicitly retries
   assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'failed');
   assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='audit_blocked'").get(ctx.project.id)!.n, 4);
   ctx.db.close();
+});
+
+test('renamed YAML nodes, artifact IDs and paths still pass sandbox, audit and release gates', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-declarative-'));
+  const packDir = path.join(root, 'crews/renamed-crew');
+  await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), packDir, { recursive: true });
+  const manifest = YAML.parse(await readFile(path.join(packDir, 'crew.yaml'), 'utf8')) as CrewManifest;
+  const workflow = YAML.parse(await readFile(path.join(packDir, 'workflow.yaml'), 'utf8')) as WorkflowDefinition;
+  manifest.id = 'renamed-crew';
+  const artifactIds: Record<string, string> = {
+    scope_brief: 'scope_note', clarify_questions: 'decisions', system_spec: 'architecture',
+    app_server: 'backend', app_html: 'frontend', app_tests: 'checks',
+    audit_report: 'findings', delivery_handbook: 'guide',
+  };
+  const nodeIds: Record<string, string> = {
+    clarify_scope: 'intake', gate_kickoff: 'scope_gate', design_contract: 'design',
+    implement_app: 'build', independent_audit: 'review', compose_delivery_doc: 'document',
+    gate_release_accept: 'release_gate', done: 'archived',
+  };
+  const paths: Record<string, string> = {
+    scope_brief: 'brief/renamed-scope.md', clarify_questions: 'brief/renamed-decisions.json',
+    system_spec: 'specs/renamed-architecture.md', app_server: 'app/renamed-server.mjs',
+    app_html: 'app/public/renamed-home.html', app_tests: 'tests/renamed-checks.mjs',
+    audit_report: 'audit/renamed-findings.md', delivery_handbook: 'docs/renamed-guide.md',
+  };
+  for (const item of manifest.artifacts) {
+    const old = item.id;
+    item.id = artifactIds[old]!;
+    item.path = paths[old]!;
+  }
+  const mapArtifact = (id: string) => artifactIds[id]!;
+  workflow.entry = nodeIds[workflow.entry]!;
+  for (const node of workflow.nodes) {
+    node.id = nodeIds[node.id]!;
+    node.outputs = node.outputs?.map(mapArtifact);
+    node.dependsOnArtifacts = node.dependsOnArtifacts?.map(mapArtifact);
+    for (const key of ['next', 'onPass', 'onFailRetry', 'rejectTarget'] as const) if (node[key]) node[key] = nodeIds[node[key]!]!;
+    for (const config of Object.values(node.validatorConfig ?? {})) {
+      if (config.artifactId) config.artifactId = mapArtifact(config.artifactId);
+      if (config.sourceNodeId) config.sourceNodeId = nodeIds[config.sourceNodeId]!;
+      if (config.sourceArtifacts) config.sourceArtifacts = config.sourceArtifacts.map(mapArtifact);
+      if (config.testCommand) config.testCommand = ['node', '--test', paths.app_tests!];
+    }
+    if (node.releaseEvidence) {
+      node.releaseEvidence.sourceNodeId = nodeIds[node.releaseEvidence.sourceNodeId]!;
+      node.releaseEvidence.auditNodeId = nodeIds[node.releaseEvidence.auditNodeId]!;
+      node.releaseEvidence.sourceArtifacts = node.releaseEvidence.sourceArtifacts.map(mapArtifact);
+      node.releaseEvidence.auditArtifactId = mapArtifact(node.releaseEvidence.auditArtifactId);
+      node.releaseEvidence.documentArtifactId = mapArtifact(node.releaseEvidence.documentArtifactId);
+    }
+  }
+  await writeFile(path.join(packDir, 'crew.yaml'), YAML.stringify(manifest));
+  await writeFile(path.join(packDir, 'workflow.yaml'), YAML.stringify(workflow));
+  const pack = await loadCrewPack(packDir);
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const project = db.createProject({ title: '通用链路', demand: '交付一个示例工具', chatId: 'chat', rootId: 'root', ownerId: 'owner',
+    packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir), entryNodeId: pack.workflow.entry,
+    budgetLimitUsd: 2.5, stepLimitUsd: .45 });
+  const contents: Record<string, string> = { scope_brief: scope, clarify_questions: questions, system_spec: spec,
+    app_server: server, app_html: html, app_tests: tests, audit_report: `VERDICT: PASS\n已读取 ${paths.app_server}、${paths.app_html}、${paths.app_tests}。`,
+    delivery_handbook: doc };
+  const executor: RoleExecutor = { execute: async ({ node }) => {
+    const artifacts = Object.fromEntries((node.outputs ?? []).map((id) => {
+      const original = Object.keys(artifactIds).find((key) => artifactIds[key] === id)!;
+      return [id, contents[original]!];
+    }));
+    for (const [id, content] of Object.entries(artifacts)) db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id,
+      artifactId: id, sha256: createHash('sha256').update(content).digest('hex') });
+    return { artifacts, costUsd: .001 };
+  } };
+  const commands: Array<readonly string[] | undefined> = [];
+  const sandbox: NodeSandbox = { runTests: async (_dir, command) => { commands.push(command); return {
+    exitCode: 0, output: 'ℹ tests 8\nℹ pass 8\nℹ fail 0', durationMs: 1, image: 'test', timedOut: false,
+  }; } };
+  const docSink: DeliveryDocSink = { sync: async (target, id) => {
+    db.raw.prepare('INSERT INTO feishu_doc_bindings(project_id,artifact_id,feishu_doc_id,last_synced_ver,last_doc_rev_id) VALUES(?,?,?,?,?)')
+      .run(target.id, id, 'renamed-doc', 1, 2);
+    return { docId: 'renamed-doc', url: 'https://feishu.cn/docx/renamed-doc', revision: 2 };
+  } };
+  const runner = new WorkflowRunner(db, root, pack, executor, undefined, sandbox, docSink);
+  assert.equal((await runner.resume(project.id)).current_node_id, nodeIds.gate_kickoff);
+  runner.submitGate(project.id, 'owner', 'approve', { delivery: 'B' });
+  assert.equal((await runner.resume(project.id)).current_node_id, nodeIds.gate_release_accept);
+  assert.deepEqual(commands, [['node', '--test', paths.app_tests], ['node', '--test', paths.app_tests]]);
+  runner.submitGate(project.id, 'owner', 'approve');
+  assert.equal((await runner.resume(project.id)).status, 'done');
+  assert.match(await readFile(path.join(root, 'workspace', project.id, `artifacts/${paths.audit_report}`), 'utf8'), /VERDICT: PASS/);
+  db.close();
 });

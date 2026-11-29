@@ -9,6 +9,10 @@ nodes:
     skills: [scope-clarify-and-dispatch]
     outputs: [scope_brief, clarify_questions]
     validators: [non_empty_outputs, max_three_clarify_questions]
+    validatorConfig:
+      max_three_clarify_questions: {artifactId: clarify_questions}
+    instructions: >-
+      输出具体范围、边界和最多三道有选项的澄清题；不把讨论当作已批准的需求。
     next: gate_kickoff
   - id: gate_kickoff
     type: human_gate
@@ -22,6 +26,8 @@ nodes:
     dependsOnArtifacts: [scope_brief, clarify_questions]
     outputs: [system_spec]
     validators: [non_empty_outputs, contains_zod_or_json_schema, contains_mermaid_block]
+    instructions: >-
+      系统契约须包含可执行的 z.object(...) 或 JSON Schema 对象约束、闭合的 Mermaid 图和至少五条 Given/When/Then 验收用例；遵守负责人已确认的选项。
     next: implement_app
   - id: implement_app
     type: task
@@ -30,6 +36,13 @@ nodes:
     dependsOnArtifacts: [scope_brief, clarify_questions, system_spec]
     outputs: [app_server, app_html, app_tests]
     validators: [non_empty_outputs, no_todo_or_mock_hardcode, sandbox_unit_tests_exit_zero]
+    validatorConfig:
+      sandbox_unit_tests_exit_zero:
+        sourceArtifacts: [app_server, app_html, app_tests]
+        testCommand: [node, --test, tests/server.test.mjs]
+        minTests: 8
+    instructions: >-
+      依据本项目范围与架构契约实现真实可运行的 Node.js 24 Web 应用，只用内置模块与已声明的三个文件；数据持久化到磁盘。至少编写八个独立 node:test 用例，覆盖本项目正常路径、非法输入、权限、幂等、持久化与浏览器可用性。所有测试文件仅写入 CREWOS_TEST_TMP 指向的隔离目录，不依赖外网、密钥或 npm install。沙箱失败时针对真实回执修复，并保留未受影响的已通过行为。
     next: independent_audit
   - id: independent_audit
     type: review
@@ -38,6 +51,15 @@ nodes:
     dependsOnArtifacts: [system_spec, app_server, app_html, app_tests]
     outputs: [audit_report]
     validators: [non_empty_outputs, auditor_verified_real_files, audit_verdict_pass]
+    validatorConfig:
+      auditor_verified_real_files:
+        artifactId: audit_report
+        sourceNodeId: implement_app
+        sourceArtifacts: [app_server, app_html, app_tests]
+      audit_verdict_pass: {artifactId: audit_report}
+    maxAutoRetries: 2
+    instructions: >-
+      只读检查已发布源码、测试、架构契约与独立沙箱回执；审计报告首行必须是 VERDICT: PASS 或 VERDICT: BLOCK。发现虚假测试、越权或未满足契约时 BLOCK，并附路径、复现和修复建议，不得修改源码。
     onPass: compose_delivery_doc
     onFailRetry: implement_app
   - id: compose_delivery_doc
@@ -47,11 +69,21 @@ nodes:
     dependsOnArtifacts: [scope_brief, system_spec, app_server, app_html, app_tests, audit_report]
     outputs: [delivery_handbook]
     validators: [non_empty_outputs, valid_source_ledger_refs, contains_mermaid_block]
+    validatorConfig:
+      valid_source_ledger_refs: {artifactId: delivery_handbook}
+    instructions: >-
+      交付手册包含完成范围、闭合 Mermaid 架构图、运行方式、真实测试与审计结果、预算和验收清单。只引用已读取的产物及回执；飞书云文档同步状态由系统在写入后回执，正文不猜测。
     next: gate_release_accept
   - id: gate_release_accept
     type: human_gate
     role: coordinator
     next: done
     rejectTarget: compose_delivery_doc
+    releaseEvidence:
+      sourceNodeId: implement_app
+      sourceArtifacts: [app_server, app_html, app_tests]
+      auditNodeId: independent_audit
+      auditArtifactId: audit_report
+      documentArtifactId: delivery_handbook
   - id: done
     type: done
