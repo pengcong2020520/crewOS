@@ -1,0 +1,173 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { access, cp, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { ModelToolExecutor, ToolExecutionError } from '../apps/server/src/agents/model-tool-executor.js';
+import type { NodeSandbox, SandboxResult } from '../apps/server/src/sandbox/docker-node.js';
+import { CrewDb } from '../apps/server/src/store/db.js';
+import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
+import { hashPack } from '../packages/protocol/src/hash.js';
+import { loadCrewPack, validateCrewDefinition } from '../packages/protocol/src/crew.js';
+
+type ToolCall = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> };
+const use = (id: string, name: string, input: Record<string, unknown>): ToolCall => ({ type: 'tool_use', id, name, input });
+
+function reply(calls: ToolCall[], cost = .001): Response {
+  return new Response(JSON.stringify({ model: 'test-model', stop_reason: calls.length ? 'tool_use' : 'end_turn',
+    content: calls.length ? calls : [{ type: 'text', text: '完成' }],
+    usage: { input_tokens: 10, output_tokens: 20, cost } }), { status: 200 });
+}
+
+async function fixture(fetchImpl: typeof fetch, options: { withTest?: boolean; sandbox?: NodeSandbox } = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-agent-loop-'));
+  await mkdir(path.join(root, 'crews'));
+  await cp(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'), path.join(root, 'crews/mvp-brief-spec-crew'), { recursive: true });
+  const pack = await loadCrewPack(path.join(root, 'crews/mvp-brief-spec-crew'));
+  const node = pack.workflow.nodes.find((item) => item.id === 'clarify_scope')!;
+  if (options.withTest) {
+    node.validators = [...(node.validators ?? []), 'sandbox_unit_tests_exit_zero'];
+    node.validatorConfig = { ...node.validatorConfig, sandbox_unit_tests_exit_zero: {
+      sourceArtifacts: ['scope_brief'], minTests: 1, testCommand: ['node', '--test', 'brief/scope-brief.md'],
+    } };
+    validateCrewDefinition(pack.manifest, pack.workflow);
+  }
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const project = db.createProject({ title: '范围测试', demand: '编写范围与澄清问题', chatId: 'chat', rootId: 'root', ownerId: 'owner', packId: pack.manifest.id,
+    packVersion: pack.manifest.version, packHash: await hashPack(pack.dir), entryNodeId: node.id,
+    budgetLimitUsd: 2, stepLimitUsd: .5 });
+  const workspace = await prepareRoleWorkspace(root, pack.manifest.id, project.id, node.role!);
+  const executor = new ModelToolExecutor(db, { baseUrl: 'https://model.test', apiKey: 'test-only', model: 'test-model',
+    fetchImpl, sandbox: options.sandbox });
+  const controller = new AbortController();
+  const execute = () => executor.execute({ project, node, workspace, pack, idempotencyKey: 'test', signal: controller.signal });
+  return { root, db, pack, node, project, workspace, controller, execute };
+}
+
+test('multi-tool turn reads a draft, repairs a failing test by edit, and completes only after retest', async () => {
+  const steps = [
+    [use('a', 'load_skill', { skill: 'scope-clarify-and-dispatch' }), use('b', 'write_file', { scope: 'scratch', path: 'notes.txt', content: 'DRAFT' })],
+    [use('c', 'read_file', { scope: 'scratch', path: 'notes.txt' })],
+    [use('d', 'write_file', { scope: 'output', artifact_id: 'scope_brief', content: 'FAIL' })],
+    [use('e', 'test', {})],
+    [use('f', 'edit_file', { scope: 'output', artifact_id: 'scope_brief', before: 'FAIL', after: 'PASS' })],
+    [use('g', 'test', {})],
+    [use('h', 'submit_questions', { questions: [] })],
+    [],
+  ];
+  const requests: Array<{ messages: Array<{ role: string; content: unknown }>; tool_choice: unknown;
+    tools: Array<{ name: string; input_schema: { properties: { scope?: { enum: string[] } } } }> }> = [];
+  let index = 0;
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return reply(steps[index++]!);
+  }) as typeof fetch;
+  const commands: string[][] = [];
+  const sandbox: NodeSandbox = { async runTests(sourceDir, command, signal): Promise<SandboxResult> {
+    signal?.throwIfAborted();
+    commands.push([...(command ?? [])]);
+    const content = await readFile(path.join(sourceDir, 'brief/scope-brief.md'), 'utf8');
+    return { exitCode: content === 'PASS' ? 0 : 1, output: content === 'PASS' ? '1 test passed' : 'expected PASS',
+      durationMs: 1, image: 'harness-only', timedOut: false };
+  } };
+  const state = await fixture(fetchImpl, { withTest: true, sandbox });
+  try {
+    const result = await state.execute();
+    assert.equal(result.artifacts.scope_brief, 'PASS');
+    assert.equal(result.artifacts.clarify_questions, '[]');
+    assert.equal(result.costUsd, .008);
+    assert.deepEqual(commands, [['node', '--test', 'brief/scope-brief.md'], ['node', '--test', 'brief/scope-brief.md']]);
+    assert.deepEqual(requests[1]!.tool_choice, { type: 'auto' });
+    assert.deepEqual(requests[0]!.tools.find((item) => item.name === 'read_file')?.input_schema.properties.scope?.enum,
+      ['scratch', 'output']);
+    const firstResults = requests[1]!.messages.at(-1)!.content as Array<{ type: string; tool_use_id: string }>;
+    assert.deepEqual(firstResults.map((item) => item.tool_use_id), ['a', 'b']);
+    const readResult = (requests[2]!.messages.at(-1)!.content as Array<{ content: string }>)[0]!.content;
+    assert.equal(readResult, 'DRAFT');
+    const testFailure = (requests[4]!.messages.at(-1)!.content as Array<{ is_error: boolean; content: string }>)[0]!;
+    assert.equal(testFailure.is_error, true);
+    assert.match(testFailure.content, /expected PASS/);
+    assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_call'").get(state.project.id)!.n, 8);
+    await assert.rejects(access(path.join(state.workspace.artifactsDir, 'brief/scope-brief.md')));
+  } finally { state.db.close(); }
+});
+
+test('tool fence denies traversal, undeclared input, symlink, arbitrary test command and unknown tools', async () => {
+  const cases: Array<{ call: ToolCall; error: RegExp; withTest?: boolean }> = [
+    { call: use('a', 'read_file', { scope: 'scratch', path: '../secret.txt' }), error: /TOOL_SCRATCH_PATH_DENIED/ },
+    { call: use('a', 'read_file', { scope: 'input', artifact_id: 'system_spec' }), error: /TOOL_INPUT_NOT_DECLARED/ },
+    { call: use('a', 'read_file', { scope: 'scratch', path: 'leak/secret.txt' }), error: /SYMLINK_PATH/ },
+    { call: use('a', 'test', { command: 'rm -rf /' }), error: /TOOL_COMMAND_DENIED/, withTest: true },
+    { call: use('a', 'shell', { command: 'echo bad' }), error: /MODEL_TOOL_UNKNOWN/ },
+  ];
+  for (const item of cases) {
+    const fetchImpl = (async () => reply([item.call])) as typeof fetch;
+    const sandbox: NodeSandbox = { async runTests() { throw new Error('must not run'); } };
+    const state = await fixture(fetchImpl, { withTest: item.withTest, sandbox });
+    try {
+      await writeFile(path.join(state.root, 'secret.txt'), 'secret');
+      await symlink(state.root, path.join(state.workspace.scratchDir, 'leak'));
+      await assert.rejects(state.execute(), item.error);
+      await assert.rejects(access(path.join(state.workspace.artifactsDir, 'brief/scope-brief.md')));
+    } finally { state.db.close(); }
+  }
+});
+
+test('duplicate IDs and tool-call cap reject a whole batch before any tool executes', async () => {
+  for (const duplicate of [true, false]) {
+    const fetchImpl = (async () => reply([
+      use('a', 'write_file', { scope: 'scratch', path: 'first.txt', content: 'one' }),
+      use(duplicate ? 'a' : 'b', 'write_file', { scope: 'scratch', path: 'second.txt', content: 'two' }),
+    ])) as typeof fetch;
+    const state = await fixture(fetchImpl);
+    if (!duplicate) state.node.agentLimits = { maxToolCalls: 1 };
+    try {
+      await assert.rejects(state.execute(), duplicate ? /MODEL_TOOL_ID_DUPLICATE_OR_INVALID/ : /AGENT_TOOL_CALL_LIMIT/);
+      await assert.rejects(access(path.join(state.workspace.scratchDir, 'first.txt')));
+      assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_call'").get(state.project.id)!.n, 0);
+    } finally { state.db.close(); }
+  }
+});
+
+test('round and duration limits stop a model loop with incurred fees preserved', async () => {
+  let count = 0;
+  const repeated = (async () => reply([use(`id-${++count}`, 'load_skill', { skill: 'scope-clarify-and-dispatch' })])) as typeof fetch;
+  const rounds = await fixture(repeated);
+  rounds.node.agentLimits = { maxRounds: 2 };
+  try {
+    await assert.rejects(rounds.execute(), (error: unknown) => error instanceof ToolExecutionError
+      && error.message === 'AGENT_ROUND_LIMIT' && error.incurredCostUsd === .002);
+  } finally { rounds.db.close(); }
+
+  const waiting = ((_url: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+  })) as typeof fetch;
+  const duration = await fixture(waiting);
+  duration.node.agentLimits = { maxDurationMs: 20 };
+  try { await assert.rejects(duration.execute(), /AGENT_TIME_LIMIT/); }
+  finally { duration.db.close(); }
+});
+
+test('stop during an in-flight declared test aborts the tool and retains prior model fees', async () => {
+  let calls = 0;
+  const fetchImpl = (async () => reply(++calls === 1
+    ? [use('a', 'load_skill', { skill: 'scope-clarify-and-dispatch' }),
+      use('b', 'write_file', { scope: 'output', artifact_id: 'scope_brief', content: 'draft' }),
+      use('c', 'submit_questions', { questions: [] })]
+    : [use('d', 'test', {})])) as typeof fetch;
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const sandbox: NodeSandbox = { runTests(_source, _command, signal) {
+    entered();
+    return new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  } };
+  const state = await fixture(fetchImpl, { withTest: true, sandbox });
+  try {
+    const running = state.execute();
+    await started;
+    state.controller.abort(new Error('PROJECT_STOPPED'));
+    await assert.rejects(running, (error: unknown) => error instanceof ToolExecutionError
+      && error.message === 'MODEL_ABORTED' && error.incurredCostUsd === .002);
+    await assert.rejects(access(path.join(state.workspace.artifactsDir, 'brief/scope-brief.md')));
+  } finally { state.db.close(); }
+});

@@ -20,8 +20,18 @@
 
 项目急停使用项目级 `AbortController` 向模型请求传播信号；超时与用户 `/stop` 分别记录。取消后不得发布产物、覆盖 `stopped` 状态或悄悄丢弃已知的先前请求费用。
 
+PR06 开发期 Messages 适配器遵循 [Claude 官方工具往返协议](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls)：模型可自行选择 `load_skill`、`read_file`、`write_file`、`edit_file`、`submit_questions` 和 `test`，每轮所有 `tool_use` 逐个执行，再在同一条用户消息中回传匹配的 `tool_result`。内核只允许本节点技能、声明的输入及输出、当前角色 scratch；`test` 固定运行该节点声明的无网 Node 测试命令，不接受模型传入命令。全部技能已加载、输出已写入隔离草稿，且需要时测试通过后，`end_turn` 才算完成。默认上限为 24 轮、48 次工具、10 分钟；节点可用 `agentLimits` 收紧，费用还受项目单步和总预算限制。越权、未知工具、重复 ID、超限与取消立即中止；可修正的内容或测试错误最多反馈 4 次。模型及工具产生的已知费用在失败时仍入账，事件仅记录目标、摘要与哈希，不记录正文。此适配器不代表 OpenClaw 或 ACP 已验收。
+
 ## Harness 验收
 
 主端点 429 时切备用且请求幂等；双端都失败时明确阻断；管理员切换后新任务生效，旧任务版本可追踪。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
+
+PR06 定向 harness 覆盖多轮读、写、改、测，越权路径、未声明文件、未知工具、重复 ID、轮数与费用上限、取消传播，并运行完整 `npm test`。这些离线回执不能替代真实模型与飞书验收。
+
+2026-11-29 本地回归：`npm test` 85/85 通过；直接工具循环用模拟 Messages 响应和沙箱替身完成失败测试→局部编辑→复测通过，另覆盖遍历、未声明输入、符号链接、任意命令、重复 ID、调用/轮数/时长上限与测试中取消。
+
+真实模型预检运行 `npm run build` 后，使用现有 `MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_NAME` 执行 `node --env-file=/absolute/path/to/.env.local scripts/model-tool-live-preflight.mjs`。脚本在系统临时目录复制两角色包、建立独立 SQLite 与工作区，只跑 `clarify_scope` 到人工关口；要求真实服务商至少两轮调用 `load_skill`、`write_file`、`submit_questions`，账单大于零、双产物与 checkpoint 存在。终端只输出工具名、轮数、模型 ID、费用和产物哈希，删除临时工作区；任何配置缺失、费用未知、模型不调用工具、预算越线或产物/关口缺失均失败。此预检不连接飞书，不能证明飞书体验、ACP/OpenClaw 或 Docker 沙箱。
+
+预检首先暴露 `read_file` 的声明缺口：没有上游产物的 `clarify_scope` 仍向模型展示 `scope=input`，真实模型尝试读取后被守卫以 `TOOL_INPUT_NOT_DECLARED` 拒绝。现按 `dependsOnArtifacts` 生成可用 scope；节点无上游时不展示 input，同时保留执行时的越权拒绝。定向测试核对请求 Schema，真实复跑结果见[预检记录](../implementation/model-tool-loop-live-preflight-2026-11-29.md)。

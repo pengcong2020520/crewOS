@@ -1,16 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { RoleExecutor, ExecutionResult } from '../engine/workflow.js';
 import type { CrewDb } from '../store/db.js';
+import type { NodeSandbox } from '../sandbox/docker-node.js';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
 import { loadRoleProfile, roleTaskPrompt } from './role-profile.js';
 import { priceOpenCodeGoUsage, type TokenUsage } from './model-pricing.js';
+import { RoleToolWorkspace } from './role-tool-workspace.js';
 
 interface ToolBlock { type: 'tool_use'; id: string; name: string; input: unknown }
 interface ModelBody {
-  content?: Array<ToolBlock | { type: string; [key: string]: unknown }>;
+  content?: Array<Record<string, unknown>>;
   stop_reason?: string;
   model?: string;
   usage?: TokenUsage & { cost?: number; opencode?: { list_cost?: number } };
@@ -28,9 +30,37 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
+function stringField(input: Record<string, unknown>, name: string): string {
+  if (typeof input[name] !== 'string' || !input[name]) throw new Error(`TOOL_INPUT_INVALID: ${name}`);
+  return input[name];
+}
+
+function hardToolError(error: unknown): boolean {
+  const message = String(error);
+  return /(?:DENIED|NOT_DECLARED|UNSAFE_PATH|SYMLINK_|TOOL_READ_TOO_LARGE|TOOL_CONTENT_TOO_LARGE|DOCKER_UNAVAILABLE|SANDBOX_TEST_COMMAND_INVALID)/.test(message);
+}
+
+const questionSchema = {
+  type: 'object', additionalProperties: false,
+  properties: { questions: { type: 'array', maxItems: 3, items: {
+    type: 'object', additionalProperties: false,
+    properties: {
+      id: { type: 'string' }, question: { type: 'string' }, reason: { type: 'string' },
+      options: { type: 'array', minItems: 2, maxItems: 4, items: { type: 'object', additionalProperties: false,
+        properties: { key: { type: 'string', enum: ['A', 'B', 'C', 'D'] }, label: { type: 'string' } }, required: ['key', 'label'] } },
+      default_option: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+    }, required: ['id', 'question', 'reason', 'options', 'default_option'],
+  } } }, required: ['questions'],
+};
+
+function tool(name: string, description: string, input_schema: Record<string, unknown>) {
+  return { name, description, input_schema };
+}
+
 export class ModelToolExecutor implements RoleExecutor {
   constructor(readonly db: CrewDb, readonly options: {
     baseUrl: string; apiKey: string; model: string; roleModels?: Readonly<Record<string, string>>; fetchImpl?: typeof fetch;
+    sandbox?: NodeSandbox;
   }) {}
 
   async execute(input: Parameters<RoleExecutor['execute']>[0]): Promise<ExecutionResult> {
@@ -92,39 +122,92 @@ export class ModelToolExecutor implements RoleExecutor {
       node.instructions,
       '请按实际需求写出具体内容；没有读到的附件或外部系统不要声称已核实。',
     ].filter(Boolean).join('\n\n');
-    const system = roleTaskPrompt(profile, node.id);
+    const system = `${roleTaskPrompt(profile, node.id)}\n\n你可以自主使用本节点提供的工具。先加载全部声明技能，再按需要读取输入或草稿、写入或定点编辑隔离草稿；有测试工具时，最终修改后必须测试通过。所有声明产物写入后才能结束。不要自拟 shell 命令。工具失败时依据回执修正；不要声称未执行的测试或外部操作已完成。`;
     const messages: Message[] = [{ role: 'user', content: request }];
+    const toolWorkspace = new RoleToolWorkspace(workspace, pack, node);
+    await toolWorkspace.prepare();
+    const testCommand = node.validatorConfig?.sandbox_unit_tests_exit_zero?.testCommand;
+    const testSourceIds = node.validatorConfig?.sandbox_unit_tests_exit_zero?.sourceArtifacts ?? [];
+    const needsTest = node.validators?.includes('sandbox_unit_tests_exit_zero') ?? false;
+    if (needsTest && (!testCommand || !this.options.sandbox)) throw new Error('AGENT_TEST_SANDBOX_NOT_CONFIGURED');
+    const questionId = node.validatorConfig?.max_three_clarify_questions?.artifactId;
+    const tools = [
+      tool('load_skill', '加载当前节点声明的技能原文', { type: 'object', additionalProperties: false,
+        properties: { skill: { type: 'string', enum: node.skills } }, required: ['skill'] }),
+      tool('read_file', '读取当前角色 scratch、声明的上游输入或当前节点隔离输出。input/output 使用 artifact_id，scratch 使用相对路径 path。', {
+        type: 'object', additionalProperties: false, properties: {
+          scope: { type: 'string', enum: node.dependsOnArtifacts?.length ? ['scratch', 'input', 'output'] : ['scratch', 'output'] },
+          artifact_id: { type: 'string', enum: [...(node.dependsOnArtifacts ?? []), ...node.outputs] }, path: { type: 'string' },
+        }, required: ['scope'],
+      }),
+      tool('write_file', '写入当前角色 scratch 或当前节点声明的隔离输出。output 使用 artifact_id，scratch 使用相对路径 path。', {
+        type: 'object', additionalProperties: false, properties: {
+          scope: { type: 'string', enum: ['scratch', 'output'] }, artifact_id: { type: 'string', enum: node.outputs },
+          path: { type: 'string' }, content: { type: 'string', minLength: 1, maxLength: 60000 },
+        }, required: ['scope', 'content'],
+      }),
+      tool('edit_file', '以唯一原文锚点精确修改当前角色 scratch 或当前节点隔离输出。', {
+        type: 'object', additionalProperties: false, properties: {
+          scope: { type: 'string', enum: ['scratch', 'output'] }, artifact_id: { type: 'string', enum: node.outputs },
+          path: { type: 'string' }, before: { type: 'string' }, after: { type: 'string' },
+        }, required: ['scope', 'before', 'after'],
+      }),
+      ...(questionId ? [tool('submit_questions', '提交结构化澄清题，零题时提交空数组', questionSchema)] : []),
+      ...(testCommand && this.options.sandbox ? [tool('test', '运行本节点在 workflow.yaml 中固定声明的无网测试命令。无需参数，不接受 shell 命令。', {
+        type: 'object', additionalProperties: false, properties: {},
+      })] : []),
+    ];
+    const supported = new Set(tools.map((item) => item.name));
+    const seenIds = new Set<string>();
+    const loadedSkills = new Set<string>();
+    const limits = {
+      maxRounds: node.agentLimits?.maxRounds ?? 24,
+      maxToolCalls: node.agentLimits?.maxToolCalls ?? 48,
+      maxDurationMs: node.agentLimits?.maxDurationMs ?? 600_000,
+      maxCostUsd: Math.min(node.agentLimits?.maxCostUsd ?? Infinity, project.step_limit_usd),
+    };
+    const duration = AbortSignal.timeout(limits.maxDurationMs);
+    const runSignal = AbortSignal.any([input.signal, duration]);
     let costUsd = 0;
     let inputTokens = 0;
     let outputTokens = 0;
     let cacheReadTokens = 0;
+    let toolCalls = 0;
+    let recoverableFailures = 0;
+    let testPassed = false;
     const selectedModel = this.options.roleModels?.[node.role] ?? this.options.model;
     let modelUsed = selectedModel;
     const sessionId = `crewos-${randomUUID()}`;
     const failure = (message: string) => new ToolExecutionError(message, costUsd, inputTokens, outputTokens, cacheReadTokens, modelUsed);
-    const callModel = async (tool: 'load_skill' | 'write_artifact' | 'submit_questions', schema: Record<string, unknown>): Promise<ToolBlock> => {
+    const assertActive = () => {
       if (input.signal.aborted) throw failure('MODEL_ABORTED');
-      const timeout = AbortSignal.timeout(tool === 'load_skill' ? 90000 : 180000);
+      if (duration.aborted) throw failure('AGENT_TIME_LIMIT');
+    };
+    const callModel = async (): Promise<ModelBody> => {
+      assertActive();
+      const perRequestTimeout = AbortSignal.timeout(180_000);
       let body: ModelBody;
       try {
         const response = await (this.options.fetchImpl ?? fetch)(`${this.options.baseUrl.replace(/\/+$/, '')}/v1/messages`, {
-        method: 'POST', signal: AbortSignal.any([input.signal, timeout]),
-        headers: {
-          'content-type': 'application/json', 'anthropic-version': '2023-06-01',
-          authorization: `Bearer ${this.options.apiKey}`, 'x-api-key': this.options.apiKey,
-          ...(/^https:\/\/opencode\.ai\/(?:inference|zen)\/go(?:\/|$)/.test(this.options.baseUrl)
-            ? { 'user-agent': 'crewos/0.1', 'x-opencode-session': sessionId } : {}),
-        },
-        body: JSON.stringify({ model: selectedModel, max_tokens: tool === 'load_skill' ? 1200 : 16000,
-          system, messages, tools: [{ name: tool, description: tool === 'load_skill' ? '读取当前节点声明的技能原文' : tool === 'submit_questions' ? '提交有明确选项键和推荐键的澄清题' : '把当前节点声明的产物写入隔离工作区', input_schema: schema }],
-          tool_choice: { type: 'tool', name: tool } }),
+          method: 'POST', signal: AbortSignal.any([runSignal, perRequestTimeout]),
+          headers: {
+            'content-type': 'application/json', 'anthropic-version': '2023-06-01',
+            authorization: `Bearer ${this.options.apiKey}`, 'x-api-key': this.options.apiKey,
+            ...(/^https:\/\/opencode\.ai\/(?:inference|zen)\/go(?:\/|$)/.test(this.options.baseUrl)
+              ? { 'user-agent': 'crewos/0.1', 'x-opencode-session': sessionId } : {}),
+          },
+          body: JSON.stringify({ model: selectedModel, max_tokens: 16000, system, messages, tools, tool_choice: { type: 'auto' } }),
         });
         if (!response.ok) throw failure(`MODEL_HTTP_${response.status}`);
-        body = await response.json() as ModelBody;
+        const raw = await response.text();
+        if (Buffer.byteLength(raw, 'utf8') > 2_000_000) throw failure('MODEL_RESPONSE_TOO_LARGE');
+        body = JSON.parse(raw) as ModelBody;
       } catch (error) {
         if (error instanceof ToolExecutionError) throw error;
-        throw failure(input.signal.aborted ? 'MODEL_ABORTED' : timeout.aborted ? 'MODEL_TIMEOUT' : 'MODEL_REQUEST_FAILED');
+        throw failure(input.signal.aborted ? 'MODEL_ABORTED' : duration.aborted ? 'AGENT_TIME_LIMIT'
+          : perRequestTimeout.aborted ? 'MODEL_TIMEOUT' : 'MODEL_REQUEST_FAILED');
       }
+      if (body.model !== undefined && (typeof body.model !== 'string' || !body.model)) throw failure('MODEL_ID_INVALID');
       modelUsed = body.model ?? modelUsed;
       const reported = body.usage?.opencode?.list_cost ?? body.usage?.cost;
       if (reported !== undefined && (!Number.isFinite(reported) || reported < 0)) throw failure('MODEL_COST_INVALID');
@@ -139,85 +222,125 @@ export class ModelToolExecutor implements RoleExecutor {
         throw failure('MODEL_COST_UNKNOWN');
       }
       costUsd += price;
-      if (input.signal.aborted) throw failure('MODEL_ABORTED');
-      const blocks = (body.content ?? []).filter((item): item is ToolBlock => item.type === 'tool_use');
-      if (body.stop_reason !== 'tool_use' || blocks.length !== 1 || blocks[0]?.name !== tool || !blocks[0].id) {
-        throw failure(`MODEL_TOOL_REQUIRED: ${tool}:${body.stop_reason ?? 'unknown'}`);
+      assertActive();
+      if (costUsd > limits.maxCostUsd || project.spent_usd + costUsd >= project.budget_limit_usd) throw failure('BUDGET_CIRCUIT_OPEN');
+      return body;
+    };
+    const runTool = async (call: ToolBlock): Promise<string> => {
+      if (!isRecord(call.input)) throw new Error('TOOL_INPUT_INVALID');
+      const args = call.input;
+      const target = args.artifact_id ?? args.path ?? args.skill ?? null;
+      const inputHash = createHash('sha256').update(JSON.stringify(args)).digest('hex');
+      const success = (result: string, meta: Record<string, unknown> = {}) => {
+        this.db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, roleId: node.role, tool: call.name,
+          target, inputHash, status: 'succeeded', ...meta });
+        return result;
+      };
+      if (call.name === 'load_skill') {
+        const id = stringField(args, 'skill');
+        if (!node.skills?.includes(id)) throw new Error('SKILL_NOT_DECLARED');
+        const skill = profile.skills.find((item) => item.id === id);
+        if (!skill) throw new Error('SKILL_NOT_FOUND');
+        if (Buffer.byteLength(skill.content, 'utf8') > 60_000) throw new Error('TOOL_CONTENT_TOO_LARGE');
+        assertActive();
+        loadedSkills.add(id);
+        return success(skill.content, { sha256: createHash('sha256').update(skill.content).digest('hex') });
       }
-      return blocks[0];
+      if (call.name === 'read_file') {
+        const scope = stringField(args, 'scope');
+        const content = scope === 'scratch' ? await toolWorkspace.readScratch(stringField(args, 'path'))
+          : scope === 'input' ? await toolWorkspace.readInput(stringField(args, 'artifact_id'))
+          : scope === 'output' ? await toolWorkspace.readOutput(stringField(args, 'artifact_id'))
+          : (() => { throw new Error('TOOL_SCOPE_DENIED'); })();
+        assertActive();
+        return success(content, { sha256: createHash('sha256').update(content).digest('hex'), bytes: Buffer.byteLength(content, 'utf8') });
+      }
+      if (call.name === 'write_file' || call.name === 'edit_file') {
+        const scope = stringField(args, 'scope');
+        const result = call.name === 'write_file'
+          ? scope === 'scratch' ? await toolWorkspace.writeScratch(stringField(args, 'path'), args.content)
+            : scope === 'output' ? await toolWorkspace.writeOutput(stringField(args, 'artifact_id'), args.content)
+            : (() => { throw new Error('TOOL_SCOPE_DENIED'); })()
+          : scope === 'scratch' ? await toolWorkspace.editScratch(stringField(args, 'path'), args.before, args.after)
+            : scope === 'output' ? await toolWorkspace.editOutput(stringField(args, 'artifact_id'), args.before, args.after)
+            : (() => { throw new Error('TOOL_SCOPE_DENIED'); })();
+        assertActive();
+        if (scope === 'output' && testSourceIds.includes(String(args.artifact_id))) testPassed = false;
+        return success(`隔离草稿已${call.name === 'write_file' ? '写入' : '修改'}；sha256=${result.sha256}`,
+          { ...result, ...(scope === 'output' ? { artifactId: args.artifact_id } : {}) });
+      }
+      if (call.name === 'submit_questions') {
+        if (!questionId) throw new Error('TOOL_QUESTIONS_NOT_DECLARED');
+        const content = JSON.stringify(validateClarifyQuestions(args.questions), null, 2);
+        const result = await toolWorkspace.writeOutput(questionId, content);
+        assertActive();
+        if (testSourceIds.includes(questionId)) testPassed = false;
+        return success(`澄清题已写入隔离草稿；sha256=${result.sha256}`, { artifactId: questionId, ...result });
+      }
+      if (call.name === 'test') {
+        if (!testCommand || !this.options.sandbox) throw new Error('TOOL_TEST_NOT_DECLARED');
+        if (Object.keys(args).length) throw new Error('TOOL_COMMAND_DENIED');
+        const tested = await this.options.sandbox.runTests(toolWorkspace.stageDir, testCommand, runSignal);
+        assertActive();
+        testPassed = tested.exitCode === 0 && !tested.timedOut;
+        const summary = `exitCode=${tested.exitCode}; timedOut=${tested.timedOut}; output:\n${tested.output.slice(-8_000)}`;
+        this.db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, roleId: node.role, tool: call.name,
+          target: testCommand.join(' '), inputHash, status: testPassed ? 'succeeded' : 'failed',
+          exitCode: tested.exitCode, timedOut: tested.timedOut, outputHash: createHash('sha256').update(tested.output).digest('hex') });
+        if (!testPassed) throw new Error(`TOOL_TEST_FAILED: ${summary}`);
+        return summary;
+      }
+      throw new Error(`MODEL_TOOL_UNKNOWN: ${call.name}`);
     };
 
-    for (const skillId of node.skills) {
-      const call = await callModel('load_skill', {
-        type: 'object', additionalProperties: false,
-        properties: { skill: { type: 'string', enum: [skillId] } }, required: ['skill'],
-      });
-      if (!isRecord(call.input) || call.input.skill !== skillId) throw failure('SKILL_NOT_DECLARED');
-      const skill = profile.skills.find((item) => item.id === skillId);
-      if (!skill) throw failure('SKILL_NOT_FOUND');
-      this.db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, roleId: node.role, tool: 'load_skill', skillId, status: 'succeeded' });
-      messages.push({ role: 'assistant', content: [{ type: 'tool_use', id: call.id, name: call.name, input: call.input }] });
-      messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: call.id, content: skill.content }] });
-    }
-
-    const artifacts: Record<string, string> = {};
-    const toolDir = path.join(workspace.scratchDir, '.agent-tools', node.id);
-    await rm(toolDir, { recursive: true, force: true });
-    await mkdir(toolDir, { recursive: true });
-    for (const artifact of outputs) {
-      const questionsArtifact = artifact.id === node.validatorConfig?.max_three_clarify_questions?.artifactId;
-      const schema = questionsArtifact ? {
-        type: 'object', additionalProperties: false,
-        properties: { questions: { type: 'array', maxItems: 3, items: {
-          type: 'object', additionalProperties: false,
-          properties: {
-            id: { type: 'string' }, question: { type: 'string' }, reason: { type: 'string' },
-            options: { type: 'array', minItems: 2, maxItems: 4, items: { type: 'object', additionalProperties: false,
-              properties: { key: { type: 'string', enum: ['A', 'B', 'C', 'D'] }, label: { type: 'string' } }, required: ['key', 'label'] } },
-            default_option: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
-          }, required: ['id', 'question', 'reason', 'options', 'default_option'],
-        } } }, required: ['questions'],
-      } : {
-        type: 'object', additionalProperties: false,
-        properties: { artifact_id: { type: 'string', enum: [artifact.id] }, content: { type: 'string', minLength: 1, maxLength: 60000 } },
-        required: ['artifact_id', 'content'],
-      };
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const write = await callModel(questionsArtifact ? 'submit_questions' : 'write_artifact', schema);
-        let content: unknown;
-        let reason = '';
-        try {
-          content = questionsArtifact
-            ? JSON.stringify(validateClarifyQuestions(isRecord(write.input) ? write.input.questions : undefined), null, 2)
-            : isRecord(write.input) && write.input.artifact_id === artifact.id ? write.input.content : undefined;
-        } catch (error) { reason = String(error); }
-        if (!reason) {
-          if (!questionsArtifact && (!isRecord(write.input) || write.input.artifact_id !== artifact.id)) reason = 'WRONG_ARTIFACT_ID';
-          else if (typeof content !== 'string' || !content.trim()) reason = 'EMPTY_OR_NON_STRING_CONTENT';
-          else if (Buffer.byteLength(content, 'utf8') > 60000) reason = 'CONTENT_EXCEEDS_60000_BYTES';
+    for (let round = 0; round < limits.maxRounds; round++) {
+      const body = await callModel();
+      const blocks = Array.isArray(body.content) ? body.content : [];
+      if (body.stop_reason === 'end_turn') {
+        assertActive();
+        const artifacts = toolWorkspace.submittedOutputs();
+        const missing = node.outputs.filter((id) => typeof artifacts[id] !== 'string');
+        const unloaded = node.skills.filter((id) => !loadedSkills.has(id));
+        if (blocks.some((block) => block.type === 'tool_use') || missing.length || unloaded.length || (needsTest && !testPassed)) {
+          throw failure(`MODEL_TOOL_REQUIRED: missing=${missing.join(',')}; skills=${unloaded.join(',')}; test=${needsTest && !testPassed}`);
         }
-        messages.push({ role: 'assistant', content: [{ type: 'tool_use', id: write.id, name: write.name, input: write.input }] });
-        if (reason) {
-          this.db.emitEvent(project.id, 'agent_tool_rejected', { nodeId: node.id, tool: write.name, artifactId: artifact.id,
-            reason, receivedArtifactId: isRecord(write.input) ? write.input.artifact_id : undefined,
-            contentBytes: typeof content === 'string' ? Buffer.byteLength(content, 'utf8') : undefined, attempt: attempt + 1 });
-          messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: write.id, is_error: true,
-            content: `产物 ${artifact.id} 未写入：${reason}。请仅重交 ${artifact.id}，内容必须非空且不超过 60000 字节。` }] });
-          if (attempt === 1) throw failure(`ARTIFACT_CONTENT_INVALID: ${artifact.id}:${reason}`);
-          continue;
-        }
-        const validContent = content as string;
-        const file = await assertSafePath(toolDir, artifact.path);
-        await mkdir(path.dirname(file), { recursive: true });
-        await writeFile(file, validContent, { encoding: 'utf8', flag: 'wx' });
-        artifacts[artifact.id] = validContent;
-        this.db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, roleId: node.role, tool: write.name, artifactId: artifact.id,
-          path: artifact.path, sha256: createHash('sha256').update(validContent).digest('hex'), bytes: Buffer.byteLength(validContent, 'utf8'), status: 'succeeded' });
-        messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: write.id, content: `${artifact.id} 已写入本节点隔离草稿；继续提交剩余声明产物。` }] });
-        break;
+        this.db.emitEvent(project.id, 'agent_execution', { nodeId: node.id, roleId: node.role, model: modelUsed,
+          inputTokens, outputTokens, cacheReadTokens, costUsd, rounds: round + 1, toolCalls });
+        return { artifacts, costUsd, modelUsed, inputTokens, outputTokens, cacheReadTokens };
       }
+      if (body.stop_reason !== 'tool_use') throw failure(`MODEL_STOP_UNSUPPORTED: ${body.stop_reason ?? 'unknown'}`);
+      const calls = blocks.filter((block): block is Record<string, unknown> & ToolBlock => block.type === 'tool_use');
+      if (!calls.length) throw failure('MODEL_TOOL_REQUIRED: empty tool_use');
+      if (toolCalls + calls.length > limits.maxToolCalls) throw failure('AGENT_TOOL_CALL_LIMIT');
+      for (const call of calls) {
+        if (typeof call.id !== 'string' || !call.id || call.id.length > 200 || seenIds.has(call.id)) throw failure('MODEL_TOOL_ID_DUPLICATE_OR_INVALID');
+        if (typeof call.name !== 'string' || !supported.has(call.name)) throw failure(`MODEL_TOOL_UNKNOWN: ${String(call.name)}`);
+        seenIds.add(call.id);
+      }
+      toolCalls += calls.length;
+      messages.push({ role: 'assistant', content: blocks });
+      const results: Array<Record<string, unknown>> = [];
+      for (const call of calls) {
+        assertActive();
+        try {
+          const content = await runTool(call);
+          if (Buffer.byteLength(content, 'utf8') > 60_000) throw failure('AGENT_TOOL_RESULT_LIMIT');
+          results.push({ type: 'tool_result', tool_use_id: call.id, content });
+        } catch (error) {
+          if (error instanceof ToolExecutionError) throw error;
+          assertActive();
+          const reason = String(error).slice(0, 8_500);
+          const denied = hardToolError(error) || /(?:SKILL_NOT_DECLARED|TOOL_SCOPE_DENIED|TOOL_COMMAND_DENIED|TOOL_TEST_NOT_DECLARED|TOOL_QUESTIONS_NOT_DECLARED)/.test(reason);
+          this.db.emitEvent(project.id, 'agent_tool_rejected', { nodeId: node.id, roleId: node.role,
+            tool: call.name, target: isRecord(call.input) ? call.input.artifact_id ?? call.input.path ?? call.input.skill : undefined,
+            reason: reason.split(':')[0], status: denied ? 'denied' : 'failed' });
+          if (denied) throw failure(reason);
+          if (++recoverableFailures > 4) throw failure(`AGENT_TOOL_FAILURE_LIMIT: ${reason}`);
+          results.push({ type: 'tool_result', tool_use_id: call.id, is_error: true, content: reason });
+        }
+      }
+      messages.push({ role: 'user', content: results });
     }
-    this.db.emitEvent(project.id, 'agent_execution', { nodeId: node.id, roleId: node.role, model: modelUsed, inputTokens, outputTokens, cacheReadTokens, costUsd });
-    return { artifacts, costUsd, modelUsed, inputTokens, outputTokens, cacheReadTokens };
+    throw failure('AGENT_ROUND_LIMIT');
   }
 }

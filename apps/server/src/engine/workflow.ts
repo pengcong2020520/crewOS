@@ -156,12 +156,14 @@ export class WorkflowRunner {
       }), signal);
       if (!Number.isFinite(result.costUsd) || result.costUsd < 0) throw new Error('INVALID_COST');
     } catch (error) {
+      const budgetCircuit = String(error).includes('BUDGET_CIRCUIT_OPEN');
       this.db.transaction(() => {
         const billed = error && typeof error === 'object' && 'incurredCostUsd' in error ? Number(error.incurredCostUsd) : 0;
         if (Number.isFinite(billed) && billed > 0) this.db.addCost(project.id, billed);
         const cancelled = signal.aborted || this.db.getProject(project.id)?.status === 'stopped';
         if (error && typeof error === 'object' && 'inputTokens' in error && 'outputTokens' in error) {
-          this.db.emitEvent(project.id, cancelled ? 'agent_execution_cancelled' : 'agent_execution_failed', { nodeId: node.id, roleId: role.id,
+          this.db.emitEvent(project.id, cancelled ? 'agent_execution_cancelled'
+            : budgetCircuit ? 'agent_execution_budget_paused' : 'agent_execution_failed', { nodeId: node.id, roleId: role.id,
             inputTokens: Number(error.inputTokens) || 0, outputTokens: Number(error.outputTokens) || 0,
             cacheReadTokens: 'cacheReadTokens' in error ? Number(error.cacheReadTokens) || 0 : 0,
             model: 'modelUsed' in error ? error.modelUsed : undefined, costUsd: billed });
@@ -170,9 +172,15 @@ export class WorkflowRunner {
           this.db.emitEvent(project.id, 'step_cancelled', { nodeId: node.id, incurredCostUsd: billed });
           return;
         }
+        if (budgetCircuit) {
+          this.db.setProjectState(project.id, node.id, 'budget_paused', 'BUDGET_CIRCUIT_OPEN');
+          this.db.emitEvent(project.id, 'budget_paused', { nodeId: node.id, spentUsd: this.db.getProject(project.id)?.spent_usd });
+          return;
+        }
         this.db.setProjectState(project.id, node.id, 'failed', String(error));
         this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(error), incurredCostUsd: billed });
       });
+      if (budgetCircuit && !signal.aborted && this.db.getProject(project.id)?.status === 'budget_paused') return;
       throw error;
     }
     const paused = this.db.transaction(() => {
