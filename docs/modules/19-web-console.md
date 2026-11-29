@@ -22,6 +22,6 @@ PR12 的 :4870 数据、鉴权与 W-01～W-12 分片施工见[Web 指挥台计�
 
 断线用 Last-Event-ID 补齐无重复；静置不轮询；预览脚本不能读取控制台 Cookie；未经授权不可改预算。
 
-当前自动化证据：`test/web-console.test.ts` 使用真实 SQLite 验证准入群隔离、只读方法、Origin 拒绝、CSP、SSE 历史补齐与新事件推送；`npm test` 87/87（基于 PR05 合并前主线，待 rebase 后重跑）。尚未做浏览器视觉验收、真实多群项目联调和生产 SSO。
+当前自动化证据：`test/web-console.test.ts` 使用真实 SQLite 验证准入群隔离、只读方法、Origin 拒绝、CSP、SSE 历史补齐与新事件推送；基于 PR05 合并后主线的 `npm test` 115/115。本机真实数据库 HTTP 预检见[验收记录](../archive/acceptance/2026-11-30-web-console-local-readonly.md)。尚未做浏览器视觉验收、真实多群项目联调和生产 SSO。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
