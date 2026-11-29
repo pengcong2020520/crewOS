@@ -19,6 +19,7 @@ type FactoryInput = { cwd: string; agentDir: string; systemPrompt: string; tools
   providerId: string; modelId: string; apiKey: string; signal: AbortSignal };
 const maxPromptBytes = 100_000;
 const maxRecoverableToolFailures = 4;
+const maxRecoverableTestFailures = 8;
 const maxTestDiagnosticChars = 4_000;
 
 export async function createPrivateSession(options: FactoryInput): Promise<AgentSession> {
@@ -98,6 +99,7 @@ export class PiAgentExecutor implements RoleExecutor {
     let rounds = 0;
     let toolCalls = 0;
     let recoverableFailures = 0;
+    let testFailures = 0;
     let testPassed = false;
     let costUsd = 0;
     let inputTokens = 0;
@@ -140,7 +142,11 @@ export class PiAgentExecutor implements RoleExecutor {
           abortWith(code);
           throw error;
         }
-        if (++recoverableFailures > maxRecoverableToolFailures) abortWith('PI_TOOL_REJECTION_LIMIT');
+        if (name === 'test' && code === 'TOOL_TEST_FAILED') {
+          if (++testFailures > maxRecoverableTestFailures) abortWith('PI_TEST_REPAIR_LIMIT');
+        } else if (++recoverableFailures > maxRecoverableToolFailures) {
+          abortWith('PI_TOOL_REJECTION_LIMIT');
+        }
         throw error;
       }
     };

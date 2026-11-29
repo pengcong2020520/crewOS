@@ -61,6 +61,19 @@ class FakePiSession {
         content: "import { test } from 'node:test';\ntest('status', () => {});\n" });
       try { await this.call('test', 'builder-failed-test', {}); }
       catch (error) { this.lastTestError = String(error); }
+      if (this.scenario === 'builder_many_retests' || this.scenario === 'builder_repair_exhaustion') {
+        const failures = this.scenario === 'builder_many_retests' ? 5 : 9;
+        for (let n = 2; n <= failures; n++) {
+          await assert.rejects(this.call('test', `builder-failed-test-${n}`, {}), /TOOL_TEST_FAILED/);
+        }
+        assert.equal(this.aborted, this.scenario === 'builder_repair_exhaustion');
+        if (this.scenario === 'builder_repair_exhaustion') { this.charge(); return; }
+        await this.call('edit_file', 'builder-after-retries-fix', { scope: 'output', artifact_id: 'app_server',
+          before: 'return 503', after: 'return 200' });
+        await this.call('test', 'builder-after-retries-pass', {});
+        this.charge();
+        return;
+      }
       if (['builder_infra', 'builder_invalid_exit', 'builder_docker_cli_exit', 'builder_timeout']
         .includes(this.scenario)) {
         assert.match(this.lastTestError, this.scenario === 'builder_timeout'
@@ -158,7 +171,8 @@ async function setup(scenario = 'success', nodeId = 'clarify_scope') {
   return { root, db, pack, project, node, workspace, sessions, controller, executor, execute };
 }
 
-async function setupFullstack(scenario: 'builder_fix' | 'builder_no_retest' | 'builder_infra'
+async function setupFullstack(scenario: 'builder_fix' | 'builder_no_retest' | 'builder_many_retests'
+  | 'builder_repair_exhaustion' | 'builder_infra'
   | 'builder_invalid_exit' | 'builder_docker_cli_exit' | 'builder_timeout' | 'audit_receipt') {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-fullstack-test-'));
   const packDir = path.join(root, 'crews/mvp-fullstack-crew');
@@ -210,8 +224,10 @@ async function setupFullstack(scenario: 'builder_fix' | 'builder_no_retest' | 'b
         output: failureOutput, durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64),
         timedOut: scenario === 'builder_timeout' };
     }
-    return { exitCode: sandboxCalls === 1 ? 1 : 0,
-      output: sandboxCalls === 1 ? failureOutput : passOutput,
+    const failingTests = scenario === 'builder_many_retests' ? 5
+      : scenario === 'builder_repair_exhaustion' ? 9 : 1;
+    return { exitCode: sandboxCalls <= failingTests ? 1 : 0,
+      output: sandboxCalls <= failingTests ? failureOutput : passOutput,
       durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64), timedOut: false };
   } };
   const sessions: FakePiSession[] = [];
@@ -312,6 +328,31 @@ test('Pi repairs a failed Docker test from a bounded redacted receipt, retests a
     const checkpoint = state.db.raw.prepare("SELECT COUNT(*) AS n FROM step_checkpoints WHERE project_id=? AND node_id='implement_app'")
       .get(state.project.id) as { n: number };
     assert.equal(checkpoint.n, 1);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi allows repeated failing Docker tests within the separate repair limit', async () => {
+  const state = await setupFullstack('builder_many_retests');
+  try {
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
+      state.executor.options.sandbox);
+    assert.equal((await runner.resume(state.project.id)).status, 'done');
+    assert.equal(state.sandboxCalls(), 7); // five failed, one repaired, one independent workflow check
+    assert.equal((state.db.raw.prepare("SELECT COUNT(*) AS n FROM step_checkpoints WHERE project_id=? AND node_id='implement_app'")
+      .get(state.project.id) as { n: number }).n, 1);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi stops after the ninth failing Docker test without publishing source', async () => {
+  const state = await setupFullstack('builder_repair_exhaustion');
+  try {
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
+      state.executor.options.sandbox);
+    await assert.rejects(runner.resume(state.project.id), /PI_TEST_REPAIR_LIMIT/);
+    assert.equal(state.sandboxCalls(), 9);
+    assert.equal(state.sessions[0]?.aborted, true);
+    assert.equal((state.db.raw.prepare("SELECT COUNT(*) AS n FROM step_checkpoints WHERE project_id=?")
+      .get(state.project.id) as { n: number }).n, 0);
   } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });
 
