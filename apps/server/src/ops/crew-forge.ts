@@ -1,13 +1,13 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { lstat, mkdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { assertOntologyOnlyMutation } from '../../../../packages/core-guard/src/ontology-fence.js';
 import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
 import { doctorCheckExecution, validatePackAssets } from '../../../../packages/cli/src/doctor.js';
 import { evaluationScope } from '../../../../packages/cli/src/eval.js';
-import { collectPackFiles, packContentHash } from '../../../../packages/cli/src/pack.js';
-import { initCrewPackLocal } from '../../../../packages/cli/src/release.js';
+import { collectPackFiles, packContentHash, type PackFile } from '../../../../packages/cli/src/pack.js';
+import { initCrewPackLocal, starterPackFiles } from '../../../../packages/cli/src/release.js';
 import type { CrewDb } from '../store/db.js';
 
 export type ForgeStage = 'deconstruct' | 'scaffold' | 'trial' | 'review' | 'publishing' | 'published' | 'publish_failed';
@@ -36,6 +36,19 @@ export interface ForgeAssetReceipt {
 export interface ForgeReviewEvidence {
   label: string; packId: string; packHash: string; environmentContract: Record<string, unknown>;
   initialFiles: string[]; changes: ForgeAssetReceipt[]; evaluation: VerifiedEval;
+}
+interface MutationIntentRow {
+  idempotency_key: string; session_id: string; actor_union_id: string; chat_id: string;
+  kind: 'init' | 'asset'; payload_json: string; created_at: string;
+}
+interface InitIntentPayload { files: Record<string, string>; packHash: string; commitId: string }
+interface AssetIntentPayload {
+  requestHash: string; change: ForgeAssetChange; beforeContent: string | null;
+  previousPackHash: string; nextPackHash: string; commitId: string;
+}
+interface ForgeAuditRow {
+  commit_id: string; pack_id: string; source_channel: string; operator_id: string;
+  touched_files_json: string; prev_pack_hash: string; next_pack_hash: string; smoke_eval_passed: number;
 }
 export interface ForgeAdapters {
   // The evaluator must verify the signed PR09 report, not accept values from chat.
@@ -67,6 +80,28 @@ function changeDiff(relativePath: string, before: string, after: string): string
 }
 async function releaseContentHash(packDir: string): Promise<string> {
   return packContentHash(await collectPackFiles(packDir));
+}
+function contentHashWithChange(files: PackFile[], change: ForgeAssetChange): string {
+  const next = files.filter((file) => file.path !== change.relativePath);
+  if (change.content !== null) {
+    next.push({ path: change.relativePath, bytes: Buffer.from(change.content), sha256: hash(change.content) });
+  }
+  next.sort((a, b) => a.path.localeCompare(b.path, 'en'));
+  return packContentHash(next);
+}
+async function existingPackFiles(packDir: string): Promise<string[]> {
+  const files: string[] = [];
+  async function visit(dir: string): Promise<void> {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
+      if (entry.isDirectory()) await visit(file);
+      else if (entry.isFile()) files.push(path.relative(packDir, file).split(path.sep).join('/'));
+      else throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
+    }
+  }
+  await visit(packDir);
+  return files;
 }
 export function forgeLabel(session: Pick<ForgeSession, 'display_no'>): string { return `F-${String(session.display_no).padStart(4, '0')}`; }
 function equalHash(left: string, right: string): boolean {
@@ -172,30 +207,104 @@ export class CrewForge {
       throw new Error('FORGE_GITHUB_SOURCE_UNVERIFIED');
     }
     const packDir = path.join(this.repoRoot, 'crews', row.pack_id);
-    // The platform's starter is always local; a GitHub source is evidence, never an executable template.
-    await initCrewPackLocal(row.pack_id, path.join(this.repoRoot, 'crews'));
+    const pending = this.intentForSession(id);
+    if (pending) {
+      if (pending.kind !== 'init' || pending.actor_union_id !== actor.unionId || pending.chat_id !== actor.chatId) {
+        throw new Error('FORGE_MUTATION_PENDING');
+      }
+      return this.finishInitIntent(pending, actor);
+    }
+    try { await lstat(packDir); throw new Error('CREWPACK_ALREADY_EXISTS'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    const files = starterPackFiles(row.pack_id);
+    const contents = Object.entries(files).map(([name, body]) =>
+      ({ path: name, bytes: Buffer.from(body), sha256: hash(body) }));
+    contents.sort((a, b) => a.path.localeCompare(b.path, 'en'));
+    const payload: InitIntentPayload = { files, packHash: packContentHash(contents), commitId: randomUUID() };
+    const intent: MutationIntentRow = { idempotency_key: `forge:init:${id}`, session_id: id,
+      actor_union_id: actor.unionId, chat_id: actor.chatId, kind: 'init',
+      payload_json: JSON.stringify(payload), created_at: this.now().toISOString() };
+    this.reserveIntent(intent);
+    return this.finishInitIntent(intent, actor);
+  }
+
+  private intentForSession(id: string): MutationIntentRow | undefined {
+    return this.db.raw.prepare('SELECT * FROM forge_mutation_intents WHERE session_id=?')
+      .get(id) as unknown as MutationIntentRow | undefined;
+  }
+
+  private reserveIntent(intent: MutationIntentRow): void {
     try {
-      const files = await collectPackFiles(packDir);
-      for (const file of files) await assertOntologyOnlyMutation(this.repoRoot, row.pack_id, file.path);
-      const at = this.now().toISOString();
-      const packHash = packContentHash(files);
-      this.db.transaction(() => {
-        if (this.get(id, actor).stage !== 'scaffold') throw new Error('FORGE_STAGE_CONFLICT');
-        this.db.raw.prepare(`INSERT INTO admin_action_receipts
-          (idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at) VALUES(?,?,?,?,?,?)`)
-          .run(`forge:init:${id}`, actor.unionId, actor.chatId, 'forge_init',
-            JSON.stringify({ sessionId: id, files: files.map((file) => file.path), packHash }), at);
-        this.db.raw.prepare(`INSERT INTO ontology_tuning_commits
-          (commit_id,pack_id,source_channel,operator_id,touched_files_json,prev_pack_hash,next_pack_hash,smoke_eval_passed,created_at)
-          VALUES(?,?,?,?,?,?,?,?,?)`).run(randomUUID(), row.pack_id, 'admin_bot_online', actor.unionId,
-            JSON.stringify(files.map((file) => file.path)), '', packHash, 0, at);
-      });
+      this.db.raw.prepare(`INSERT INTO forge_mutation_intents
+        (idempotency_key,session_id,actor_union_id,chat_id,kind,payload_json,created_at)
+        VALUES(?,?,?,?,?,?,?)`).run(intent.idempotency_key, intent.session_id, intent.actor_union_id,
+          intent.chat_id, intent.kind, intent.payload_json, intent.created_at);
     } catch (error) {
-      // Only the directory created above is removed; an existing pack is never adopted or removed.
-      await rm(packDir, { recursive: true, force: true });
+      if (this.intentForSession(intent.session_id)) throw new Error('FORGE_MUTATION_PENDING');
       throw error;
     }
-    return this.get(id, actor);
+  }
+
+  protected async pruneAssetDirectory(directory: string): Promise<void> {
+    try { await rmdir(directory); }
+    catch (error) {
+      if (!['ENOTEMPTY', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    }
+  }
+
+  private async finishInitIntent(intent: MutationIntentRow, actor: ForgeActor): Promise<ForgeSession> {
+    const row = this.get(intent.session_id, actor);
+    if (intent.kind !== 'init' || row.stage !== 'scaffold' || intent.actor_union_id !== actor.unionId ||
+      intent.chat_id !== actor.chatId) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
+    const payload = JSON.parse(intent.payload_json) as InitIntentPayload;
+    const expected = Object.entries(payload.files).map(([name, body]) =>
+      ({ path: name, bytes: Buffer.from(body), sha256: hash(body) }));
+    expected.sort((a, b) => a.path.localeCompare(b.path, 'en'));
+    if (!equalHash(packContentHash(expected), payload.packHash)) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
+    const packDir = path.join(this.repoRoot, 'crews', row.pack_id);
+    try { await lstat(packDir); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      // The creation intent was committed before mkdir. Retrying after a crash
+      // can therefore create the same starter without adopting another pack.
+      await initCrewPackLocal(row.pack_id, path.join(this.repoRoot, 'crews'));
+    }
+    const info = await lstat(packDir);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
+    const existing = await existingPackFiles(packDir);
+    if (existing.some((name) => !(name in payload.files))) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
+    for (const name of existing) {
+      const file = await assertOntologyOnlyMutation(this.repoRoot, row.pack_id, name);
+      if (await readFile(file, 'utf8') !== payload.files[name]) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
+    }
+    for (const [name, body] of Object.entries(payload.files)) {
+      if (existing.includes(name)) continue;
+      const file = await assertOntologyOnlyMutation(this.repoRoot, row.pack_id, name);
+      await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+      await writeFile(file, body, { flag: 'wx', mode: 0o600 });
+    }
+    const files = await collectPackFiles(packDir);
+    if (!equalHash(packContentHash(files), payload.packHash) || files.length !== Object.keys(payload.files).length) {
+      throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
+    }
+    this.db.transaction(() => {
+      const active = this.intentForSession(row.id);
+      if (!active || active.idempotency_key !== intent.idempotency_key || active.payload_json !== intent.payload_json) {
+        throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
+      }
+      if (this.get(row.id, actor).stage !== 'scaffold') throw new Error('FORGE_STAGE_CONFLICT');
+      this.db.raw.prepare(`INSERT INTO ontology_tuning_commits
+        (commit_id,pack_id,source_channel,operator_id,touched_files_json,prev_pack_hash,next_pack_hash,smoke_eval_passed,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?)`).run(payload.commitId, row.pack_id, 'admin_bot_online', actor.unionId,
+          JSON.stringify(files.map((file) => file.path)), '', payload.packHash, 0, intent.created_at);
+      this.db.raw.prepare(`INSERT INTO admin_action_receipts
+        (idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at) VALUES(?,?,?,?,?,?)`)
+        .run(intent.idempotency_key, actor.unionId, actor.chatId, 'forge_init',
+          JSON.stringify({ sessionId: row.id, files: files.map((file) => file.path), packHash: payload.packHash,
+            commitId: payload.commitId }), intent.created_at);
+      this.db.raw.prepare('DELETE FROM forge_mutation_intents WHERE idempotency_key=?').run(intent.idempotency_key);
+    });
+    return this.get(row.id, actor);
   }
 
   async applyAssetChange(id: string, actor: ForgeActor, change: ForgeAssetChange,
@@ -220,6 +329,15 @@ export class CrewForge {
         existing.action_kind !== 'forge_asset_write' || saved.requestHash !== requestHash) throw new Error('FORGE_REPLAY_CONFLICT');
       return saved.receipt;
     }
+    const pending = this.intentForSession(id);
+    if (pending) {
+      if (pending.idempotency_key !== idempotencyKey || pending.kind !== 'asset' ||
+        pending.actor_union_id !== actor.unionId || pending.chat_id !== actor.chatId ||
+        (JSON.parse(pending.payload_json) as AssetIntentPayload).requestHash !== requestHash) {
+        throw new Error('FORGE_MUTATION_PENDING');
+      }
+      return this.finishAssetIntent(pending, actor, false);
+    }
     if (!/\.(?:md|ya?ml)$/.test(change.relativePath) || change.relativePath.includes('\\')) {
       throw new Error('FORGE_CHANGE_INVALID');
     }
@@ -236,57 +354,163 @@ export class CrewForge {
     if ((before === null ? null : hash(before)) !== change.beforeSha256) throw new Error('FORGE_PREIMAGE_CHANGED');
     if (before === change.content) throw new Error('FORGE_CHANGE_NOOP');
     const packDir = path.join(this.repoRoot, 'crews', row.pack_id);
-    const previousPackHash = await releaseContentHash(packDir);
-    const at = this.now().toISOString();
-    if (change.content !== null) await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-    const temp = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.pending`);
-    let replaced = false;
+    const packFiles = await collectPackFiles(packDir);
+    const payload: AssetIntentPayload = { requestHash, change, beforeContent: before,
+      previousPackHash: packContentHash(packFiles), nextPackHash: contentHashWithChange(packFiles, change),
+      commitId: randomUUID() };
+    const intent: MutationIntentRow = { idempotency_key: idempotencyKey, session_id: id,
+      actor_union_id: actor.unionId, chat_id: actor.chatId, kind: 'asset',
+      payload_json: JSON.stringify(payload), created_at: this.now().toISOString() };
+    this.reserveIntent(intent);
+    return this.finishAssetIntent(intent, actor, true);
+  }
+
+  private async finishAssetIntent(intent: MutationIntentRow, actor: ForgeActor,
+    rollbackOnError: boolean): Promise<ForgeAssetReceipt> {
+    const row = this.get(intent.session_id, actor);
+    if (intent.kind !== 'asset' || row.stage !== 'scaffold' || intent.actor_union_id !== actor.unionId ||
+      intent.chat_id !== actor.chatId) throw new Error('FORGE_MUTATION_RECOVERY_CONFLICT');
+    const payload = JSON.parse(intent.payload_json) as AssetIntentPayload;
+    const { change, beforeContent } = payload;
+    const file = await assertOntologyOnlyMutation(this.repoRoot, row.pack_id, change.relativePath);
+    const packDir = path.join(this.repoRoot, 'crews', row.pack_id);
+    const currentHash = await releaseContentHash(packDir);
+    let currentContent: string | null;
+    try { currentContent = await readFile(file, 'utf8'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      currentContent = null;
+    }
+    const beforeState = currentHash === payload.previousPackHash && currentContent === beforeContent;
+    const afterState = currentHash === payload.nextPackHash && currentContent === change.content;
+    if (!beforeState && !afterState) throw new Error('FORGE_MUTATION_RECOVERY_CONFLICT');
+    const temp = path.join(path.dirname(file), `.${path.basename(file)}.${payload.commitId}.pending`);
+    let mutated = false;
     try {
-      if (change.content === null) {
-        await rm(file);
-        if (change.relativePath.includes('/')) {
-          try { await rmdir(path.dirname(file)); }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY') throw error; }
+      if (beforeState) {
+        if (change.content === null) {
+          await rm(file);
+          mutated = true;
+          if (change.relativePath.includes('/')) await this.pruneAssetDirectory(path.dirname(file));
+        } else {
+          await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+          // A crash may leave this intent's ignored temporary file behind.
+          try {
+            const stat = await lstat(temp);
+            if (!stat.isFile()) throw new Error('FORGE_MUTATION_RECOVERY_CONFLICT');
+            await rm(temp);
+          } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+          await writeFile(temp, change.content, { flag: 'wx', mode: 0o600 });
+          await rename(temp, file);
+          mutated = true;
         }
       }
-      else {
-        await writeFile(temp, change.content, { flag: 'wx', mode: 0o600 });
-        await rename(temp, file);
+      if (afterState && change.content === null && change.relativePath.includes('/')) {
+        await this.pruneAssetDirectory(path.dirname(file));
       }
-      replaced = true;
-      const nextPackHash = await releaseContentHash(packDir);
-      const receipt: ForgeAssetReceipt = { sessionId: id, relativePath: change.relativePath,
+      if (!equalHash(await releaseContentHash(packDir), payload.nextPackHash)) {
+        throw new Error('FORGE_MUTATION_RECOVERY_CONFLICT');
+      }
+      const receipt: ForgeAssetReceipt = { sessionId: row.id, relativePath: change.relativePath,
         beforeSha256: change.beforeSha256, afterSha256: change.afterSha256,
-        previousPackHash, nextPackHash, diff: changeDiff(change.relativePath, before ?? '', change.content ?? '') };
+        previousPackHash: payload.previousPackHash, nextPackHash: payload.nextPackHash,
+        diff: changeDiff(change.relativePath, beforeContent ?? '', change.content ?? '') };
       this.db.transaction(() => {
-        if (this.get(id, actor).stage !== 'scaffold') throw new Error('FORGE_STAGE_CONFLICT');
+        const active = this.intentForSession(row.id);
+        if (!active || active.idempotency_key !== intent.idempotency_key || active.payload_json !== intent.payload_json) {
+          throw new Error('FORGE_MUTATION_RECOVERY_CONFLICT');
+        }
+        if (this.get(row.id, actor).stage !== 'scaffold') throw new Error('FORGE_STAGE_CONFLICT');
         this.db.raw.prepare(`INSERT INTO ontology_tuning_commits
           (commit_id,pack_id,source_channel,operator_id,touched_files_json,prev_pack_hash,next_pack_hash,smoke_eval_passed,created_at)
-          VALUES(?,?,?,?,?,?,?,?,?)`).run(randomUUID(), row.pack_id, 'admin_bot_online', actor.unionId,
-            JSON.stringify([change.relativePath]), previousPackHash, nextPackHash, 0, at);
+          VALUES(?,?,?,?,?,?,?,?,?)`).run(payload.commitId, row.pack_id, 'admin_bot_online', actor.unionId,
+            JSON.stringify([change.relativePath]), payload.previousPackHash, payload.nextPackHash, 0, intent.created_at);
         this.db.raw.prepare(`INSERT INTO admin_action_receipts
           (idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at) VALUES(?,?,?,?,?,?)`)
-          .run(idempotencyKey, actor.unionId, actor.chatId, 'forge_asset_write',
-            JSON.stringify({ requestHash, receipt }), at);
+          .run(intent.idempotency_key, actor.unionId, actor.chatId, 'forge_asset_write',
+            JSON.stringify({ requestHash: payload.requestHash, receipt, commitId: payload.commitId }), intent.created_at);
+        this.db.raw.prepare('DELETE FROM forge_mutation_intents WHERE idempotency_key=?').run(intent.idempotency_key);
       });
       return receipt;
     } catch (error) {
-      if (replaced) {
-        if (before === null) await rm(file, { force: true });
-        else {
-          const rollback = `${temp}.rollback`;
-          await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-          await writeFile(rollback, before, { flag: 'wx', mode: 0o600 });
-          await rename(rollback, file);
+      if (rollbackOnError) {
+        if (mutated) {
+          if (beforeContent === null) await rm(file, { force: true });
+          else {
+            const rollback = `${temp}.rollback`;
+            await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+            await rm(rollback, { force: true });
+            await writeFile(rollback, beforeContent, { flag: 'wx', mode: 0o600 });
+            await rename(rollback, file);
+          }
+        }
+        if (equalHash(await releaseContentHash(packDir), payload.previousPackHash)) {
+          this.db.raw.prepare('DELETE FROM forge_mutation_intents WHERE idempotency_key=?').run(intent.idempotency_key);
         }
       }
       throw error;
     } finally { await rm(temp, { force: true }); }
   }
 
+  async recoverMutationIntents(): Promise<{ recovered: number; failed: number }> {
+    const rows = this.db.raw.prepare('SELECT * FROM forge_mutation_intents ORDER BY created_at LIMIT 100')
+      .all() as unknown as MutationIntentRow[];
+    let recovered = 0;
+    let failed = 0;
+    for (const intent of rows) {
+      try {
+        const actor = { unionId: intent.actor_union_id, chatId: intent.chat_id };
+        if (intent.kind === 'init') await this.finishInitIntent(intent, actor);
+        else await this.finishAssetIntent(intent, actor, false);
+        recovered++;
+      } catch { failed++; }
+    }
+    return { recovered, failed };
+  }
+
+  private auditedPackHash(id: string, actor: ForgeActor): string {
+    if (this.intentForSession(id)) throw new Error('FORGE_MUTATION_PENDING');
+    const row = this.get(id, actor);
+    const initial = this.db.raw.prepare("SELECT result_json FROM admin_action_receipts WHERE idempotency_key=? AND action_kind='forge_init'")
+      .get(`forge:init:${id}`) as { result_json: string } | undefined;
+    if (!initial) throw new Error('FORGE_DRAFT_NOT_INITIALIZED');
+    const init = JSON.parse(initial.result_json) as { sessionId: string; files: string[]; packHash: string; commitId?: string };
+    if (init.sessionId !== id || !init.commitId || !shaPattern.test(init.packHash)) {
+      throw new Error('FORGE_AUDIT_CHAIN_MISMATCH');
+    }
+    const receipts = this.db.raw.prepare("SELECT result_json FROM admin_action_receipts WHERE action_kind='forge_asset_write' AND actor_union_id=? AND chat_id=? ORDER BY rowid")
+      .all(actor.unionId, actor.chatId) as Array<{ result_json: string }>;
+    const changes = receipts.map((item) => JSON.parse(item.result_json) as {
+      receipt: ForgeAssetReceipt; commitId?: string;
+    }).filter((item) => item.receipt.sessionId === id);
+    const audits = this.db.raw.prepare("SELECT * FROM ontology_tuning_commits WHERE pack_id=? AND source_channel='admin_bot_online' AND operator_id=? ORDER BY rowid")
+      .all(row.pack_id, actor.unionId) as unknown as ForgeAuditRow[];
+    if (audits.length !== changes.length + 1) throw new Error('FORGE_AUDIT_CHAIN_MISMATCH');
+    const [origin, ...edits] = audits;
+    if (!origin || origin.commit_id !== init.commitId || origin.prev_pack_hash !== '' ||
+      !equalHash(origin.next_pack_hash, init.packHash) || origin.smoke_eval_passed !== 0 ||
+      !isDeepStrictEqual(JSON.parse(origin.touched_files_json), init.files)) throw new Error('FORGE_AUDIT_CHAIN_MISMATCH');
+    let current = init.packHash;
+    for (let index = 0; index < changes.length; index++) {
+      const item = changes[index]!;
+      const audit = edits[index];
+      if (!audit || !item.commitId || audit.commit_id !== item.commitId ||
+        !equalHash(item.receipt.previousPackHash, current) ||
+        !equalHash(audit.prev_pack_hash, current) ||
+        !equalHash(item.receipt.nextPackHash, audit.next_pack_hash) ||
+        audit.smoke_eval_passed !== 0 ||
+        !isDeepStrictEqual(JSON.parse(audit.touched_files_json), [item.receipt.relativePath])) {
+        throw new Error('FORGE_AUDIT_CHAIN_MISMATCH');
+      }
+      current = item.receipt.nextPackHash;
+    }
+    return current;
+  }
+
   async recordScaffold(id: string, actor: ForgeActor): Promise<ForgeSession> {
     const row = this.get(id, actor);
     if (row.stage !== 'scaffold' || !row.proposal_json) throw new Error('FORGE_STAGE_CONFLICT');
+    if (this.intentForSession(id)) throw new Error('FORGE_MUTATION_PENDING');
     const packDir = path.join(this.repoRoot, 'crews', row.pack_id);
     const pack = await loadCrewPack(packDir);
     if (pack.manifest.id !== row.pack_id || pack.dir !== path.resolve(packDir)) throw new Error('FORGE_PACK_MISMATCH');
@@ -295,7 +519,10 @@ export class CrewForge {
     // Manual packs have no per-file fence/audit trail. The resident admin service
     // always uses the default false; old test fixtures may opt in explicitly.
     if (!initialized && !this.allowPreexistingPackFixture) throw new Error('FORGE_DRAFT_NOT_INITIALIZED');
+    let auditedHash: string | undefined;
     if (initialized) {
+      auditedHash = this.auditedPackHash(id, actor);
+      if (!equalHash(await releaseContentHash(packDir), auditedHash)) throw new Error('FORGE_AUDIT_CHAIN_MISMATCH');
       const proposal = JSON.parse(row.proposal_json) as ForgeProposal;
       const actualRoles = new Map(pack.manifest.roles.map((role) => [role.id, role]));
       const expectedNodes = new Set(proposal.workflow.nodes);
@@ -314,6 +541,9 @@ export class CrewForge {
     const [assets, execution] = await Promise.all([validatePackAssets(pack), Promise.resolve(doctorCheckExecution(pack))]);
     if (!assets.ok || !execution.ok) throw new Error(`FORGE_STATIC_GATE_FAILED: ${[...assets.issues, ...execution.issues].join('; ')}`);
     const packHash = await releaseContentHash(packDir);
+    if (auditedHash && (!equalHash(packHash, auditedHash) || this.intentForSession(id))) {
+      throw new Error('FORGE_AUDIT_CHAIN_MISMATCH');
+    }
     const updated = this.db.raw.prepare("UPDATE crewforge_sessions SET stage='trial',pack_hash=?,updated_at=? WHERE id=? AND stage='scaffold'")
       .run(packHash, this.now().toISOString(), id);
     if (!updated.changes) throw new Error('FORGE_STAGE_CONFLICT');

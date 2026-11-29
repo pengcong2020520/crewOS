@@ -30,7 +30,7 @@ async function writeStage(stage: string, relative: string, bytes: Uint8Array | s
   await writeFile(destination, bytes, { flag: 'wx', mode: 0o600 });
 }
 
-function starterFiles(id: string): Record<string, string> {
+export function starterPackFiles(id: string): Record<string, string> {
   const manifest: CrewManifest = {
     schemaVersion: 1, id, name: `${id} 草稿`, version: '0.1.0', executionMode: 'reference-only',
     environmentContract: { crewosCompat: '>=0.2.0', requiredModelCapabilities: { default: ['tool_use'] },
@@ -78,7 +78,7 @@ export async function initCrewPack(id: string, crewsRoot: string, templateDir?: 
       files = Object.fromEntries((await collectPackFiles(template.dir)).map((file) => [file.path, file.bytes]));
       const manifest = { ...template.manifest, id, name: `${id} 草稿`, executionMode: 'reference-only' as const };
       files['crew.yaml'] = YAML.stringify(manifest);
-    } else files = starterFiles(id);
+    } else files = starterPackFiles(id);
     for (const [relative, body] of Object.entries(files)) await writeStage(stage, relative, body);
     await loadCrewPack(stage);
     if (await exists(destination)) throw new Error('CREWPACK_ALREADY_EXISTS');
@@ -100,7 +100,7 @@ export async function initCrewPackLocal(id: string, crewsRoot: string): Promise<
     throw error;
   }
   try {
-    for (const [relative, body] of Object.entries(starterFiles(id))) await writeStage(destination, relative, body);
+    for (const [relative, body] of Object.entries(starterPackFiles(id))) await writeStage(destination, relative, body);
     await loadCrewPack(destination);
     return { packDir: destination, ready: false };
   } catch (error) {

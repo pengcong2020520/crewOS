@@ -17,6 +17,10 @@ PR15 离线候选补齐四步的本地可调用路径：拆解提议通过结构
 
 PR15 兼容路径审查：当前管理员消息入口只调用 `start/get/reviewEvidence`，不能由飞书消息直接调用 `recordScaffold`；但原公共方法曾允许调用方把手工放入的现存 Pack 直接推进到试跑，缺少此会话的逐文件围栏与审计。现将默认服务实例改为必须存在同一会话的 `forge_init` 回执，因而后续即使接入搭建按钮也不能沿该路径绕过审计。旧包的离线单元夹具可显式开启兼容选项，生产 `admin-dev` 不传此选项。维护者手工包发布继续使用独立的 `crewpack doctor/eval/pack` CLI 门禁，不经过 CrewForge 会话。
 
+PR15 崩溃一致性修复：`forge_mutation_intents` 先于本体文件写入，记录预像、目标内容和前后包哈希。初始化中断后仅补齐与意图吻合的 starter；资产写入中断后仅在文件与整包处于意图的前态或后态时继续；冲突保留待处理。完成事务同时写入 `ontology_tuning_commits`、动作回执并删除意图。`recordScaffold` 逐条检查审计哈希链和实际包哈希，未决意图不得进入试跑。管理员服务启动时先恢复未决本体操作，再恢复正式发布。
+
+聚合告警卡在远端调用前持久保留发送意图，启动和计时器调用共用单飞执行；原位更新按同一内容重试。首次发送使用固定 UUID 和飞书官方 `im.v1.message.create`，依据[发送消息接口的一小时 UUID 去重约束](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US)在 55 分钟内只重试同一请求。超过窗口的未知结果保持待核对并阻止创建第二张卡。维护调用可给出消息 ID，由[获取指定消息接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/get)只读核对应用、群与完整卡片内容后补记回执；目前没有在线维护按钮，第二应用权限与真实卡片返回格式仍待验收。
+
 ## IncidentHealer 热修
 
 相同指纹十分钟内更新一张告警卡。诊断代理只读脱敏黑匣子，在隔离草稿内提出限定 `crews/<packId>/` 的补丁；审批卡展示完整 diff、影响项目、回滚版本、失败原因与新增回归题。`Approve` 回调校验管理员 `union_id`、卡片 token、租户/群、版本与一次性状态，随后执行围栏检查、全套评测、原子发布新 Pack 哈希，再显式将受阻项目重绑定并续跑。任何一关失败保留旧 Pack 和项目状态、记录原因，不进行半热修。故障属于平台内核时只告警/建维修任务，不允许管家改平台源码。

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { createLarkChannel, Domain, type CardActionEvent, type LarkChannel, type NormalizedMessage } from '@larksuiteoapi/node-sdk';
 import type { CrewDb } from '../store/db.js';
 import { authorizeAdminCard, authorizeAdminMessage, type AdminPolicy } from './admin-policy.js';
@@ -76,28 +78,128 @@ export function renderForgeReviewCard(evidence: ForgeReviewEvidence): object {
 }
 
 export class AdminIncidentPump {
+  private inFlight?: Promise<number>;
   constructor(private readonly db: CrewDb, private readonly channel: Pick<LarkChannel, 'send' | 'updateCard'>,
-    private readonly notifyChatId: string) {}
+    private readonly notifyChatId: string,
+    private readonly sendWithUuid?: (chatId: string, card: object, uuid: string) => Promise<{ messageId: string }>,
+    private readonly now: () => Date = () => new Date(),
+    private readonly verifyRemoteCard?: (messageId: string, card: object) => Promise<boolean>) {}
 
   async tick(): Promise<number> {
+    if (this.inFlight) return this.inFlight;
+    const run = this.deliver();
+    this.inFlight = run;
+    try { return await run; }
+    finally { if (this.inFlight === run) this.inFlight = undefined; }
+  }
+
+  unresolvedSends(): number {
+    return (this.db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='incident_send_pending'")
+      .get() as { n: number }).n;
+  }
+
+  async reconcilePendingSend(idempotencyKey: string, messageId: string): Promise<void> {
+    const receipt = this.db.raw.prepare('SELECT action_kind,result_json,chat_id FROM admin_action_receipts WHERE idempotency_key=?')
+      .get(idempotencyKey) as { action_kind: string; result_json: string; chat_id: string } | undefined;
+    if (!receipt || receipt.action_kind !== 'incident_send_pending' || receipt.chat_id !== this.notifyChatId ||
+      !messageId || !this.verifyRemoteCard) throw new Error('ADMIN_INCIDENT_RECONCILIATION_UNAVAILABLE');
+    const pending = JSON.parse(receipt.result_json) as { fingerprint: string; windowStartAt: string; card: object };
+    if (!await this.verifyRemoteCard(messageId, pending.card)) throw new Error('ADMIN_INCIDENT_REMOTE_MISMATCH');
+    this.db.transaction(() => {
+      const current = this.db.raw.prepare('SELECT action_kind FROM admin_action_receipts WHERE idempotency_key=?')
+        .get(idempotencyKey) as { action_kind: string } | undefined;
+      if (current?.action_kind !== 'incident_send_pending') throw new Error('ADMIN_INCIDENT_OUTBOX_CONFLICT');
+      const alert = this.db.raw.prepare('SELECT notify_card_id FROM incident_alerts WHERE fingerprint=? AND window_start_at=?')
+        .get(pending.fingerprint, pending.windowStartAt) as { notify_card_id: string | null } | undefined;
+      if (!alert || (alert.notify_card_id && !alert.notify_card_id.startsWith('local:') &&
+        alert.notify_card_id !== messageId)) throw new Error('ADMIN_INCIDENT_OUTBOX_CONFLICT');
+      this.db.raw.prepare('UPDATE incident_alerts SET notify_card_id=? WHERE fingerprint=? AND window_start_at=?')
+        .run(messageId, pending.fingerprint, pending.windowStartAt);
+      this.db.raw.prepare("UPDATE admin_action_receipts SET action_kind='incident_notice',result_json=? WHERE idempotency_key=?")
+        .run(JSON.stringify({ messageId }), idempotencyKey);
+    });
+  }
+
+  private async recoverPendingSends(): Promise<number> {
+    if (!this.sendWithUuid) return 0;
+    const rows = this.db.raw.prepare("SELECT idempotency_key,result_json,created_at FROM admin_action_receipts WHERE action_kind='incident_send_pending' ORDER BY created_at LIMIT 50")
+      .all() as Array<{ idempotency_key: string; result_json: string; created_at: string }>;
+    let delivered = 0;
+    for (const row of rows) {
+      const age = this.now().getTime() - Date.parse(row.created_at);
+      if (!Number.isFinite(age) || age < 0 || age > 55 * 60_000) continue;
+      const pending = JSON.parse(row.result_json) as { fingerprint: string; windowStartAt: string; cardId: null;
+        card: object; uuid: string };
+      if (pending.cardId !== null || !pending.card || !pending.uuid) throw new Error('ADMIN_INCIDENT_OUTBOX_CONFLICT');
+      const messageId = (await this.sendWithUuid(this.notifyChatId, pending.card, pending.uuid)).messageId;
+      this.db.transaction(() => {
+        const receipt = this.db.raw.prepare('SELECT action_kind FROM admin_action_receipts WHERE idempotency_key=?')
+          .get(row.idempotency_key) as { action_kind: string } | undefined;
+        if (receipt?.action_kind !== 'incident_send_pending') throw new Error('ADMIN_INCIDENT_OUTBOX_CONFLICT');
+        const alert = this.db.raw.prepare('UPDATE incident_alerts SET notify_card_id=? WHERE fingerprint=? AND window_start_at=?')
+          .run(messageId, pending.fingerprint, pending.windowStartAt);
+        if (!alert.changes) throw new Error('ADMIN_INCIDENT_ALERT_MISSING');
+        this.db.raw.prepare("UPDATE admin_action_receipts SET action_kind='incident_notice',result_json=? WHERE idempotency_key=?")
+          .run(JSON.stringify({ messageId }), row.idempotency_key);
+      });
+      delivered++;
+    }
+    return delivered;
+  }
+
+  private async deliver(): Promise<number> {
+    let delivered = await this.recoverPendingSends();
     const rows = this.db.raw.prepare(`SELECT fingerprint,severity,pack_id,sample_project_id,failed_node_id,
       occurrence_count,window_start_at,notify_card_id,heal_status,proposed_patch_json
       FROM incident_alerts WHERE heal_status IN ('open','patch_ready','approved_pending_release')
       ORDER BY updated_at LIMIT 50`).all() as unknown as AlertRow[];
-    let delivered = 0;
     for (const row of rows) {
       const dedupKey = `admin-incident:${row.fingerprint}:${row.window_start_at}:${row.occurrence_count}:${row.heal_status}`;
-      if (this.db.raw.prepare('SELECT 1 FROM admin_action_receipts WHERE idempotency_key=?').get(dedupKey)) continue;
       const cardId = row.notify_card_id?.startsWith('local:') ? undefined : row.notify_card_id ?? undefined;
-      const card = renderIncidentCard(row);
-      const messageId = cardId ? (await this.channel.updateCard(cardId, card), cardId)
-        : (await this.channel.send(this.notifyChatId, { card })).messageId;
+      const receipt = this.db.raw.prepare('SELECT action_kind,result_json FROM admin_action_receipts WHERE idempotency_key=?')
+        .get(dedupKey) as { action_kind: string; result_json: string } | undefined;
+      if (receipt?.action_kind === 'incident_notice') continue;
+      // Feishu's create UUID deduplicates within one hour. A lost first-send
+      // response is retried only inside a conservative 55-minute window.
+      if (receipt?.action_kind === 'incident_send_pending') continue;
+      if (receipt && receipt.action_kind !== 'incident_update_pending') {
+        throw new Error('ADMIN_INCIDENT_OUTBOX_CONFLICT');
+      }
+      const pending = receipt ? JSON.parse(receipt.result_json) as { cardId: string | null; card: object; uuid: string }
+        : { fingerprint: row.fingerprint, windowStartAt: row.window_start_at,
+          cardId: cardId ?? null, occurrenceCount: row.occurrence_count, healStatus: row.heal_status,
+          card: renderIncidentCard(row), uuid: createHash('sha256').update(dedupKey).digest('hex') };
+      if (!receipt) {
+        const reserved = this.db.transaction(() => {
+          const current = this.db.raw.prepare('SELECT occurrence_count,heal_status,notify_card_id FROM incident_alerts WHERE fingerprint=? AND window_start_at=?')
+            .get(row.fingerprint, row.window_start_at) as { occurrence_count: number; heal_status: string; notify_card_id: string | null } | undefined;
+          const currentCardId = current?.notify_card_id?.startsWith('local:') ? undefined : current?.notify_card_id ?? undefined;
+          if (!current || current.occurrence_count !== row.occurrence_count || current.heal_status !== row.heal_status ||
+            currentCardId !== cardId) return false;
+          // Keep newer aggregate versions from creating a second card while
+          // an older first send is unresolved, even across two DB connections.
+          if (!cardId && this.db.raw.prepare(`SELECT 1 FROM admin_action_receipts
+            WHERE action_kind='incident_send_pending' AND json_extract(result_json,'$.fingerprint')=?
+              AND json_extract(result_json,'$.windowStartAt')=? LIMIT 1`)
+            .get(row.fingerprint, row.window_start_at)) return false;
+          return this.db.raw.prepare(`INSERT OR IGNORE INTO admin_action_receipts
+            (idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at) VALUES(?,?,?,?,?,?)`)
+            .run(dedupKey, 'crewos', this.notifyChatId, cardId ? 'incident_update_pending' : 'incident_send_pending',
+              JSON.stringify(pending), this.now().toISOString()).changes > 0;
+        });
+        if (!reserved) continue;
+      }
+      if ((pending.cardId ?? undefined) !== cardId || !pending.card || !pending.uuid) throw new Error('ADMIN_INCIDENT_OUTBOX_CONFLICT');
+      const messageId = cardId ? (await this.channel.updateCard(cardId, pending.card), cardId)
+        : this.sendWithUuid ? (await this.sendWithUuid(this.notifyChatId, pending.card, pending.uuid)).messageId
+          : (await this.channel.send(this.notifyChatId, { card: pending.card })).messageId;
       this.db.transaction(() => {
         this.db.raw.prepare('UPDATE incident_alerts SET notify_card_id=? WHERE fingerprint=? AND window_start_at=?')
           .run(messageId, row.fingerprint, row.window_start_at);
-        this.db.raw.prepare(`INSERT OR IGNORE INTO admin_action_receipts
-          (idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at) VALUES(?,?,?,?,?,?)`)
-          .run(dedupKey, 'crewos', this.notifyChatId, 'incident_notice', JSON.stringify({ messageId }), new Date().toISOString());
+        const changed = this.db.raw.prepare(`UPDATE admin_action_receipts SET action_kind='incident_notice',result_json=?
+          WHERE idempotency_key=? AND action_kind=?`).run(JSON.stringify({ messageId }), dedupKey,
+            cardId ? 'incident_update_pending' : 'incident_send_pending');
+        if (!changed.changes) throw new Error('ADMIN_INCIDENT_OUTBOX_CONFLICT');
       });
       delivered++;
     }
@@ -116,7 +218,24 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
     includeRawEvent: true,
     policy: { groupAllowlist: [...options.policy.opsChatIds], dmMode: 'open', requireMention: false, respondToMentionAll: false },
   });
-  const pump = new AdminIncidentPump(options.db, channel, options.notifyChatId);
+  const pump = new AdminIncidentPump(options.db, channel, options.notifyChatId, async (chatId, card, uuid) => {
+    const result = await channel.rawClient.im.v1.message.create({
+      params: { receive_id_type: 'chat_id' },
+      data: { receive_id: chatId, msg_type: 'interactive', content: JSON.stringify(card), uuid },
+    });
+    if ((result.code ?? 0) !== 0 || !result.data?.message_id) throw new Error('ADMIN_INCIDENT_SEND_UNCONFIRMED');
+    return { messageId: result.data.message_id };
+  }, undefined, async (messageId, card) => {
+    const result = await channel.rawClient.im.v1.message.get({
+      path: { message_id: messageId }, params: { card_msg_content_type: 'user_card_content' },
+    });
+    if ((result.code ?? 0) !== 0) return false;
+    const item = result.data?.items?.find((entry) => entry.message_id === messageId);
+    if (!item || item.chat_id !== options.notifyChatId || item.msg_type !== 'interactive' || item.deleted ||
+      item.sender?.id !== options.appId || item.sender.sender_type !== 'app' || !item.body?.content) return false;
+    try { return isDeepStrictEqual(JSON.parse(item.body.content), card); }
+    catch { return false; }
+  });
   let stopping = false;
   channel.on('message', async (message: NormalizedMessage) => {
     if (stopping) return;
@@ -158,6 +277,7 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
   await channel.connect();
   try { await pump.tick(); }
   catch (error) { console.error('CrewOS admin incident delivery failed:', error instanceof Error ? error.message : String(error)); }
+  if (pump.unresolvedSends()) console.error(`CrewOS admin incident send requires remote reconciliation: ${pump.unresolvedSends()} notice(s).`);
   const timer = setInterval(() => { if (!stopping) void pump.tick().catch((error) => {
     console.error('CrewOS admin incident delivery failed:', error instanceof Error ? error.message : String(error));
   }); }, 5000);

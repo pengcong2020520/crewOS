@@ -288,6 +288,18 @@ CREATE TABLE IF NOT EXISTS admin_action_receipts (
   created_at         TEXT NOT NULL
 );
 
+-- A durable write-ahead intent closes the filesystem/SQLite crash window.
+-- A session may have only one unresolved pack mutation at a time.
+CREATE TABLE IF NOT EXISTS forge_mutation_intents (
+  idempotency_key TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL UNIQUE REFERENCES crewforge_sessions(id),
+  actor_union_id TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('init','asset')),
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS incident_hotfix_approvals (
   fingerprint        TEXT NOT NULL,
   window_start_at    TEXT NOT NULL,

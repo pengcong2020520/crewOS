@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import YAML from 'yaml';
 import type { CardActionEvent, NormalizedMessage } from '@larksuiteoapi/node-sdk';
 import { CrewDb } from '../apps/server/src/store/db.js';
@@ -214,6 +216,107 @@ test('offline guided CrewForge builds a new fenced pack, records each diff, and 
   } finally { db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+test('CrewForge resumes a persisted init intent after audit failure and partial starter creation', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-init-recover-'));
+  const dbPath = path.join(root, 'data/crewos.sqlite');
+  const db = new CrewDb(dbPath);
+  const goal = '恢复未完成的新团队草稿';
+  const forge = new CrewForge(db, root, {}, new Set([actor.unionId]));
+  const session = forge.start(actor, 'recover-team', goal, 'recover-start');
+  forge.recordDeconstruction(session.id, actor, proposal(goal));
+  db.raw.exec("CREATE TRIGGER fail_init_audit BEFORE INSERT ON ontology_tuning_commits BEGIN SELECT RAISE(ABORT,'INIT_AUDIT_FAULT'); END;");
+  await assert.rejects(forge.initScaffold(session.id, actor), /INIT_AUDIT_FAULT/);
+  const packDir = path.join(root, 'crews/recover-team');
+  assert.equal((db.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get() as { n: number }).n, 1);
+  assert.equal((db.raw.prepare('SELECT count(*) AS n FROM ontology_tuning_commits').get() as { n: number }).n, 0);
+  await rm(path.join(packDir, 'roles/coordinator/wiki/index.md'));
+  const soulPath = path.join(packDir, 'roles/coordinator/SOUL.md');
+  const soul = await readFile(soulPath, 'utf8');
+  await writeFile(soulPath, 'conflicting external change');
+  db.close();
+  const reopened = new CrewDb(dbPath);
+  try {
+    reopened.raw.exec('DROP TRIGGER fail_init_audit');
+    const resumed = new CrewForge(reopened, root, {}, new Set([actor.unionId]));
+    assert.deepEqual(await resumed.recoverMutationIntents(), { recovered: 0, failed: 1 });
+    assert.equal((reopened.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get() as { n: number }).n, 1);
+    await writeFile(soulPath, soul);
+    assert.deepEqual(await resumed.recoverMutationIntents(), { recovered: 1, failed: 0 });
+    assert.match(await readFile(path.join(packDir, 'roles/coordinator/wiki/index.md'), 'utf8'), /索引/);
+    assert.equal((reopened.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get() as { n: number }).n, 0);
+    assert.equal((reopened.raw.prepare('SELECT count(*) AS n FROM ontology_tuning_commits').get() as { n: number }).n, 1);
+    await assert.rejects(resumed.initScaffold(session.id, actor), /CREWPACK_ALREADY_EXISTS/);
+  } finally { reopened.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('CrewForge recovers a process exit after asset rename and rejects gaps in the audit chain', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-asset-crash-'));
+  const dbPath = path.join(root, 'data/crewos.sqlite');
+  const db = new CrewDb(dbPath);
+  const goal = '验证崩溃后文件与审计一致';
+  const forge = new CrewForge(db, root, {}, new Set([actor.unionId]));
+  const session = forge.start(actor, 'crash-team', goal, 'crash-start');
+  forge.recordDeconstruction(session.id, actor, proposal(goal));
+  await forge.initScaffold(session.id, actor);
+  const relativePath = 'roles/coordinator/IDENTITY.md';
+  const file = path.join(root, 'crews/crash-team', relativePath);
+  const before = await readFile(file, 'utf8');
+  const after = `${before}\n故障注入后的角色身份。\n`;
+  const change = { relativePath, beforeSha256: hashText(before), afterSha256: hashText(after), content: after };
+  db.close();
+  const script = path.join(root, 'crash-after-rename.mjs');
+  const dbModule = pathToFileURL(path.resolve('dist/apps/server/src/store/db.js')).href;
+  const forgeModule = pathToFileURL(path.resolve('dist/apps/server/src/ops/crew-forge.js')).href;
+  await writeFile(script, `import { CrewDb } from ${JSON.stringify(dbModule)};\nimport { CrewForge } from ${JSON.stringify(forgeModule)};\n` +
+    `const db = new CrewDb(process.argv[2]);\nconst forge = new CrewForge(db, process.argv[3], {}, new Set(['admin-union']));\n` +
+    `db.transaction = () => process.exit(77);\nawait forge.applyAssetChange(process.argv[4], { unionId: 'admin-union', chatId: 'ops-chat' }, JSON.parse(process.argv[5]), 'crash-asset');\n`);
+  const child = spawnSync(process.execPath, [script, dbPath, root, session.id, JSON.stringify(change)], { encoding: 'utf8' });
+  assert.equal(child.status, 77, child.stderr);
+  const reopened = new CrewDb(dbPath);
+  try {
+    assert.equal(await readFile(file, 'utf8'), after);
+    assert.equal((reopened.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get() as { n: number }).n, 1);
+    assert.equal((reopened.raw.prepare('SELECT count(*) AS n FROM ontology_tuning_commits').get() as { n: number }).n, 1);
+    const resumed = new CrewForge(reopened, root, {}, new Set([actor.unionId]));
+    await assert.rejects(resumed.recordScaffold(session.id, actor), /FORGE_MUTATION_PENDING/);
+    await assert.rejects(resumed.applyAssetChange(session.id, actor,
+      { ...change, content: `${after}other`, afterSha256: hashText(`${after}other`) }, 'other-key'), /FORGE_MUTATION_PENDING/);
+    assert.deepEqual(await resumed.recoverMutationIntents(), { recovered: 1, failed: 0 });
+    assert.equal((reopened.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get() as { n: number }).n, 0);
+    assert.equal((reopened.raw.prepare('SELECT count(*) AS n FROM ontology_tuning_commits').get() as { n: number }).n, 2);
+    await assert.rejects(resumed.recordScaffold(session.id, actor), /FORGE_PROPOSAL_PACK_MISMATCH/);
+    reopened.raw.exec('SAVEPOINT missing_asset_audit');
+    reopened.raw.prepare("DELETE FROM ontology_tuning_commits WHERE prev_pack_hash<>''").run();
+    await assert.rejects(resumed.recordScaffold(session.id, actor), /FORGE_AUDIT_CHAIN_MISMATCH/);
+    reopened.raw.exec('ROLLBACK TO missing_asset_audit; RELEASE missing_asset_audit');
+    await writeFile(file, `${after}\n外部未审计修改`);
+    await assert.rejects(resumed.recordScaffold(session.id, actor), /FORGE_AUDIT_CHAIN_MISMATCH/);
+  } finally { reopened.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('CrewForge restores a deleted asset when directory pruning fails', async () => {
+  class PruneFaultForge extends CrewForge {
+    protected override async pruneAssetDirectory(): Promise<void> { throw new Error('PRUNE_FAULT'); }
+  }
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-delete-fault-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const goal = '验证删除后的回滚';
+  const forge = new PruneFaultForge(db, root, {}, new Set([actor.unionId]));
+  try {
+    const session = forge.start(actor, 'delete-team', goal, 'delete-start');
+    forge.recordDeconstruction(session.id, actor, proposal(goal));
+    await forge.initScaffold(session.id, actor);
+    const relativePath = 'roles/coordinator/skills/scope-clarify/SKILL.md';
+    const file = path.join(root, 'crews/delete-team', relativePath);
+    const before = await readFile(file, 'utf8');
+    await assert.rejects(forge.applyAssetChange(session.id, actor,
+      { relativePath, beforeSha256: hashText(before), afterSha256: null, content: null }, 'delete-fault'), /PRUNE_FAULT/);
+    assert.equal(await readFile(file, 'utf8'), before);
+    assert.equal((db.raw.prepare('SELECT count(*) AS n FROM forge_mutation_intents').get() as { n: number }).n, 0);
+    assert.equal((db.raw.prepare('SELECT count(*) AS n FROM ontology_tuning_commits').get() as { n: number }).n, 1);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test('CrewForge accepts a PR09 signed report and emits a formal archive through the production adapter', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-formal-'));
   const packDir = path.join(root, 'crews/mvp-fullstack-crew');
@@ -319,6 +422,86 @@ test('admin incident pump sends one card then edits it for the ten-minute aggreg
   assert.equal(sent.length, 1);
   assert.equal(edited.length, 1);
   db.close();
+});
+
+test('admin incident pump is single-flight and reserves one UUID-backed send', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-admin-singleflight-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const healer = new IncidentHealer(db, root, { upsert: async (notice) => notice.cardId ?? `local:${notice.idempotencyKey}` });
+  await healer.report({ severity: 'P1', module: 'workflow', packId: 'pack', projectId: 'p1', nodeId: 'n1',
+    errorCode: 'SYNTHETIC', errorDetail: 'one incident' });
+  let sends = 0; let release!: (value: { messageId: string }) => void;
+  const uuids: string[] = [];
+  const pump = new AdminIncidentPump(db, { send: async () => { throw new Error('UUID_PATH_REQUIRED'); },
+    updateCard: async () => {} }, 'ops-chat', async (_chat, _card, uuid) => {
+    sends++; uuids.push(uuid);
+    return new Promise<{ messageId: string }>((resolve) => { release = resolve; });
+  });
+  try {
+    const first = pump.tick();
+    const second = pump.tick();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(sends, 1);
+    assert.match(uuids[0]!, /^[0-9a-f]{64}$/);
+    release({ messageId: 'admin-card-one' });
+    assert.deepEqual(await Promise.all([first, second]), [1, 1]);
+    assert.equal(pump.unresolvedSends(), 0);
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='incident_notice'").get() as { n: number }).n, 1);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('admin incident outbox reuses the UUID after lost acknowledgement and holds sends beyond the dedupe window', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-admin-outbox-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const healer = new IncidentHealer(db, root, { upsert: async (notice) => notice.cardId ?? `local:${notice.idempotencyKey}` });
+  const input = { severity: 'P1' as const, module: 'workflow', packId: 'pack', projectId: 'p1', nodeId: 'n1',
+    errorCode: 'SYNTHETIC', errorDetail: 'one incident' };
+  await healer.report(input);
+  const sentUuids: string[] = []; const edited: object[] = [];
+  const remoteByUuid = new Map<string, string>();
+  const now = new Date('2026-11-30T12:00:00.000Z');
+  const channel = { send: async () => { throw new Error('UUID_PATH_REQUIRED'); },
+    updateCard: async (_id: string, card: object) => { edited.push(card); } };
+  const sendWithUuid = async (_chat: string, _card: object, uuid: string) => {
+    sentUuids.push(uuid);
+    if (!remoteByUuid.has(uuid)) remoteByUuid.set(uuid, `remote-card-${remoteByUuid.size + 1}`);
+    return { messageId: remoteByUuid.get(uuid)! };
+  };
+  const pump = new AdminIncidentPump(db, channel, 'ops-chat', sendWithUuid, () => now);
+  try {
+    db.raw.exec("CREATE TRIGGER fail_incident_ack BEFORE UPDATE ON admin_action_receipts WHEN NEW.action_kind='incident_notice' BEGIN SELECT RAISE(ABORT,'OUTBOX_ACK_FAULT'); END;");
+    await assert.rejects(pump.tick(), /OUTBOX_ACK_FAULT/);
+    assert.equal(pump.unresolvedSends(), 1);
+    assert.equal(sentUuids.length, 1);
+    await healer.report(input);
+    db.raw.exec('DROP TRIGGER fail_incident_ack');
+    const reopened = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+    try {
+      const restartedPump = new AdminIncidentPump(reopened, channel, 'ops-chat', sendWithUuid, () => now);
+      assert.equal(await restartedPump.tick(), 2, 'recover the first send then update the newer aggregate in place');
+    } finally { reopened.close(); }
+    assert.deepEqual(sentUuids, [sentUuids[0], sentUuids[0]]);
+    assert.equal(edited.length, 1);
+    assert.equal(pump.unresolvedSends(), 0);
+    const second = await healer.report({ ...input, errorCode: 'SECOND_INCIDENT' });
+    db.raw.exec("CREATE TRIGGER fail_incident_ack BEFORE UPDATE ON admin_action_receipts WHEN NEW.action_kind='incident_notice' BEGIN SELECT RAISE(ABORT,'OUTBOX_ACK_FAULT'); END;");
+    await assert.rejects(pump.tick(), /OUTBOX_ACK_FAULT/);
+    db.raw.exec('DROP TRIGGER fail_incident_ack');
+    const sendCount = sentUuids.length;
+    db.raw.prepare("UPDATE admin_action_receipts SET created_at=? WHERE action_kind='incident_send_pending'")
+      .run('2026-11-30T11:04:00.000Z');
+    assert.equal(await pump.tick(), 0);
+    assert.equal(sentUuids.length, sendCount);
+    assert.equal(pump.unresolvedSends(), 1);
+    const pendingKey = (db.raw.prepare("SELECT idempotency_key FROM admin_action_receipts WHERE action_kind='incident_send_pending'")
+      .get() as { idempotency_key: string }).idempotency_key;
+    const reconciler = new AdminIncidentPump(db, { send: async () => { throw new Error('UNEXPECTED_SEND'); },
+      updateCard: async () => {} }, 'ops-chat', undefined, () => now,
+    async (messageId, card) => messageId === 'remote-card-2' && JSON.stringify(card).includes(second.fingerprint));
+    await assert.rejects(reconciler.reconcilePendingSend(pendingKey, 'wrong-card'), /ADMIN_INCIDENT_REMOTE_MISMATCH/);
+    await reconciler.reconcilePendingSend(pendingKey, 'remote-card-2');
+    assert.equal(reconciler.unresolvedSends(), 0);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 test('hotfix approval checks fenced preimages, actor, card, token, and keeps pinned projects unchanged', async () => {
