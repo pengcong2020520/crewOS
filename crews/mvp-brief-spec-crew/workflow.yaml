@@ -27,7 +27,7 @@ nodes:
     outputs: [system_spec]
     validators: [non_empty_outputs, contains_zod_or_json_schema, contains_mermaid_block]
     instructions: >-
-      系统契约须包含可执行的对象约束、闭合 Mermaid 图和可验收用例；遵守负责人确认的选项。
+      系统契约须包含 z.object(...) 或 JSON Schema {"type":"object"} 对象约束、闭合 Mermaid 图和可验收用例；仅有 TypeScript Interface 不满足校验，须遵守负责人确认的选项。
     next: done
   - id: done
     type: done

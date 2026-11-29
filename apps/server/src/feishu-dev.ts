@@ -16,6 +16,8 @@ import { PackRuntimeRegistry } from './engine/pack-runtime-registry.js';
 import { GracefulLifecycle } from './ops/graceful-lifecycle.js';
 import { IncidentHealer } from './ops/incident-healer.js';
 import { DailyMaintenanceScheduler, ServiceWorkGate } from './ops/service-work-gate.js';
+import { RoleDiscussion } from './agents/role-discussion.js';
+import { consoleEnabled, startConsoleServer, type ConsoleHandle } from './web/console-server.js';
 
 async function main(): Promise<void> {
   const appId = process.env.FEISHU_APP_ID;
@@ -60,6 +62,7 @@ async function main(): Promise<void> {
     sandbox,
   }) : undefined;
   const executor = new RuntimeExecutorRouter({ messages, acpCodex, openclaw, pi });
+  const roleDiscussion = new RoleDiscussion(db, { baseUrl, apiKey, model, repoRoot });
   const docSink = new FeishuDocSink(db, appId, appSecret, domain);
   const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, executor, lanes, sandbox, docSink));
   if (!/^[a-z][a-z0-9-]*$/.test(defaultPackId)) throw new Error('CREWOS_DEFAULT_PACK_ID_INVALID');
@@ -83,6 +86,7 @@ async function main(): Promise<void> {
     return notice.cardId ?? `local:${notice.idempotencyKey}`;
   } });
   let channel!: BusinessChannelConnection;
+  let consoleHandle: ConsoleHandle | undefined;
   let storageClosed = false;
   const closeStorage = () => {
     if (storageClosed) return;
@@ -93,7 +97,7 @@ async function main(): Promise<void> {
   let maintenance!: DailyMaintenanceScheduler;
   const lifecycle = new GracefulLifecycle({
     stopAccepting: () => { maintenance.stop(); channel.stopAccepting(); },
-    releaseLeases: async () => { await Promise.all([channel.closeTransport(), gateway?.close()]); },
+    releaseLeases: async () => { await Promise.all([channel.closeTransport(), gateway?.close(), consoleHandle?.close()]); },
     flushStorage: (drained) => {
       if (drained) closeStorage();
       else {
@@ -105,6 +109,7 @@ async function main(): Promise<void> {
   maintenance = new DailyMaintenanceScheduler(db, repoRoot, workGate, lifecycle);
   channel = await connectBusinessChannel({
     appId, appSecret, domain, db, lanes, runner: initial.runner, runtimes, lifecycle, workGate,
+    gateCardsEnabled: true, roleDiscussion,
     ingress: { allowedGroupChats: new Set(chatIds), pack: initial.pack, packHash: initial.packHash, runner: initial.runner },
     onIngressTrace: process.env.CREWOS_INGRESS_TRACE === '1'
       ? (event) => console.info('CrewOS ingress trace:', JSON.stringify(event)) : undefined,
@@ -117,6 +122,14 @@ async function main(): Promise<void> {
         nodeId: project.current_node_id, errorCode: code, errorDetail: detail });
     },
   });
+  if (consoleEnabled(process.env.CREWOS_CONSOLE_ENABLED)) {
+    try {
+      consoleHandle = await startConsoleServer({ db, repoRoot, lanes, allowedChatIds: new Set(chatIds) });
+      console.log(`CrewOS console listening at ${consoleHandle.address}`);
+    } catch (error) {
+      console.error('CrewOS console unavailable:', error instanceof Error ? error.message : String(error));
+    }
+  }
   maintenance.start();
   console.log(`CrewOS ${domain} workflow connected for ${chatIds.length} allowlisted group(s); default packs come from channels.`);
   lifecycle.registerSignals(({ drained, pending }) => {

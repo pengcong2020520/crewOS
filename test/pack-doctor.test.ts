@@ -16,6 +16,24 @@ test('the source sample passes anti-hollow asset checks', async () => {
   assert.deepEqual(doctorCheckExecution(mvp), { ok: true, issues: [] });
 });
 
+test('active packs reject ACP ids without a router while reference packs retain design declarations', async () => {
+  const reference = await loadCrewPack(path.join(process.cwd(), 'crews/fullstack-product-crew'));
+  assert.equal(reference.manifest.executionMode, 'reference-only');
+  assert.match(doctorCheckExecution(reference).issues.join(' '), /acp:hermes 尚未实现/);
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-runtime-contract-'));
+  const dir = path.join(root, 'mvp-fullstack-crew');
+  await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), dir, { recursive: true });
+  const file = path.join(dir, 'crew.yaml');
+  const manifest = YAML.parse(await readFile(file, 'utf8')) as { roles: Array<{ runtime: string }> };
+  manifest.roles[0]!.runtime = 'acp:hermes';
+  await writeFile(file, YAML.stringify(manifest));
+  await assert.rejects(loadCrewPack(dir), /runtime acp:hermes is not implemented for active role/);
+  manifest.roles[0]!.runtime = 'acp:codex';
+  await writeFile(file, YAML.stringify(manifest));
+  const candidate = await loadCrewPack(dir);
+  assert.match(doctorCheckExecution(candidate).issues.join(' '), /acp:codex 已有候选适配器.*外部验收尚未完成/);
+});
+
 test('pack parser rejects missing validator outputs and invalid release evidence before execution', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-contract-'));
   const dir = path.join(root, 'mvp-fullstack-crew');

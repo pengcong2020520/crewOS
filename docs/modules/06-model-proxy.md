@@ -35,3 +35,5 @@ PR06 定向 harness 覆盖多轮读、写、改、测，越权路径、未声明
 真实模型预检运行 `npm run build` 后，使用现有 `MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_NAME` 执行 `node --env-file=/absolute/path/to/.env.local scripts/model-tool-live-preflight.mjs`。脚本在系统临时目录复制两角色包、建立独立 SQLite 与工作区，只跑 `clarify_scope` 到人工关口；要求真实服务商至少两轮调用 `load_skill`、`write_file`、`submit_questions`，账单大于零、双产物与 checkpoint 存在。终端只输出工具名、轮数、模型 ID、费用和产物哈希，删除临时工作区；任何配置缺失、费用未知、模型不调用工具、预算越线或产物/关口缺失均失败。此预检不连接飞书，不能证明飞书体验、ACP/OpenClaw 或 Docker 沙箱。
 
 预检首先暴露 `read_file` 的声明缺口：没有上游产物的 `clarify_scope` 仍向模型展示 `scope=input`，真实模型尝试读取后被守卫以 `TOOL_INPUT_NOT_DECLARED` 拒绝。现按 `dependsOnArtifacts` 生成可用 scope；节点无上游时不展示 input，同时保留执行时的越权拒绝。定向测试核对请求 Schema，真实复跑结果见[预检记录](../implementation/model-tool-loop-live-preflight-2026-11-29.md)。
+
+PR08 现场又发现架构师把当前输出 `system_spec` 作为 `read_file(scope=input)` 读取：工具的 `artifact_id` 枚举同时列出输入与输出，执行守卫拒绝正确，但它被当作不可恢复越权，节点立即失败。已声明的本节点 output 错用 input scope 时应返回可修正的 `TOOL_SCOPE_MISMATCH`，指出先 `write_file(scope=output)` 后才能读；真正未声明的 artifact 仍立即拒绝。已声明 output 在隔离草稿尚未写入时也要返回可修正的缺文件指引。模型最多得到既有 4 次纠错机会，权限边界保持不变。

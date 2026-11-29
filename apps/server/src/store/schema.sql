@@ -60,6 +60,13 @@ CREATE TABLE IF NOT EXISTS projects (
   UNIQUE (feishu_chat_id, feishu_root_id)
 );
 
+-- Stable, human-readable project numbers. Existing projects are backfilled once
+-- on startup; full UUIDs remain the internal key and command compatibility path.
+CREATE TABLE IF NOT EXISTS project_refs (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL UNIQUE REFERENCES projects(id)
+);
+
 -- 4. 持久化步骤书签与 Span 计量表
 CREATE TABLE IF NOT EXISTS step_checkpoints (
   project_id          TEXT NOT NULL REFERENCES projects(id),
@@ -101,6 +108,42 @@ CREATE TABLE IF NOT EXISTS project_events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_project_seq ON project_events(project_id, seq);
 
+-- Authenticated message events bind an app-local open_id to the union_id used by projects.
+CREATE TABLE IF NOT EXISTS feishu_user_identities (
+  app_id TEXT NOT NULL,
+  open_id TEXT NOT NULL,
+  union_id TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  PRIMARY KEY (app_id, open_id)
+);
+
+-- A card is reserved before sending. An ambiguous send remains in `sending` and
+-- is reconciled manually, preventing a duplicate approval card after a crash.
+CREATE TABLE IF NOT EXISTS feishu_gate_cards (
+  card_token TEXT PRIMARY KEY,
+  message_id TEXT UNIQUE,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  chat_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  pack_hash TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('sending','open','used','failed')),
+  issued_at TEXT NOT NULL,
+  decided_at TEXT,
+  close_state TEXT NOT NULL DEFAULT 'none' CHECK(close_state IN ('none','pending','applied','failed')),
+  close_decision TEXT CHECK(close_decision IN ('approve','reject','stop')),
+  close_attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_gate_cards_project ON feishu_gate_cards(project_id, issued_at DESC);
+
+CREATE TABLE IF NOT EXISTS feishu_role_images (
+  app_id TEXT NOT NULL,
+  feishu_domain TEXT NOT NULL,
+  asset_sha256 TEXT NOT NULL,
+  image_key TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (app_id, feishu_domain, asset_sha256)
+);
+
 -- 7. 产物修订快照与上游血缘表
 CREATE TABLE IF NOT EXISTS artifact_revisions (
   project_id          TEXT NOT NULL REFERENCES projects(id),
@@ -126,6 +169,32 @@ CREATE TABLE IF NOT EXISTS feishu_doc_bindings (
   section_map_json    TEXT NOT NULL DEFAULT '[]',
   diagram_hashes_json TEXT NOT NULL DEFAULT '{}',
   PRIMARY KEY (project_id, artifact_id)
+);
+
+-- Durable intent for Docx delivery. Created with the local publication commit;
+-- acknowledged only after the remote adapter has verified the target revision.
+CREATE TABLE IF NOT EXISTS doc_delivery_outbox (
+  publication_id      TEXT NOT NULL,
+  project_id          TEXT NOT NULL REFERENCES projects(id),
+  node_id             TEXT NOT NULL,
+  artifact_id         TEXT NOT NULL,
+  content_sha256      TEXT NOT NULL,
+  markdown            TEXT NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','delivered')),
+  attempts            INTEGER NOT NULL DEFAULT 0,
+  last_error_code     TEXT,
+  created_at          TEXT NOT NULL,
+  delivered_at        TEXT,
+  PRIMARY KEY (publication_id, artifact_id)
+);
+CREATE INDEX IF NOT EXISTS idx_doc_delivery_pending ON doc_delivery_outbox(project_id,status,created_at);
+
+-- Serializes a project's model execution, local publication, and Docx outbox
+-- replay across briefly overlapping service processes. A crashed owner expires.
+CREATE TABLE IF NOT EXISTS project_execution_leases (
+  project_id          TEXT PRIMARY KEY REFERENCES projects(id),
+  owner_token         TEXT NOT NULL,
+  expires_at_ms       INTEGER NOT NULL
 );
 
 -- 9. 多模态 SHA256 解析缓存与外部事实溯源账本

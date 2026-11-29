@@ -51,6 +51,8 @@ export interface WorkflowDefinition { entry: string; coordinator: string; maxSte
 export interface CrewPack { dir: string; manifest: CrewManifest; workflow: WorkflowDefinition }
 
 const idPattern = /^[a-z][a-z0-9-]*$/;
+const knownRuntimeIds = new Set(['harness', 'messages-tool-use', 'openclaw', 'pi', 'acp:codex']);
+export function isKnownRuntimeId(runtime: string): boolean { return knownRuntimeIds.has(runtime); }
 const validatorNames = new Set([
   'non_empty_outputs', 'max_three_clarify_questions', 'contains_zod_or_json_schema',
   'contains_mermaid_block', 'no_todo_or_mock_hardcode', 'sandbox_unit_tests_exit_zero',
@@ -96,6 +98,8 @@ export function validateCrewDefinition(manifest: CrewManifest, workflow: Workflo
     required(idPattern.test(role.id) && !roles.has(role.id), `invalid/duplicate role ${role.id}`);
     required(Array.isArray(role.readDirs) && Array.isArray(role.writeDirs), `missing directory contract for ${role.id}`);
     required(typeof role.runtime === 'string' && /^(?:harness|messages-tool-use|openclaw|pi|acp:[a-z][a-z0-9-]*)$/.test(role.runtime), `invalid runtime for ${role.id}`);
+    required(manifest.executionMode === 'reference-only' || isKnownRuntimeId(role.runtime),
+      `runtime ${role.runtime} is not implemented for active role ${role.id}`);
     roles.add(role.id);
   }
   required(roles.has(workflow.coordinator), 'coordinator is not a role');

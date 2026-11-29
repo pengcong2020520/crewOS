@@ -98,6 +98,10 @@ test('main group requires explicit project creation and only thread replies appe
     const crossed = ingestBusinessMessage(db, lanes, config, { ...base, messageId: 'cross', rootId: 'm1', text: `/budget ${second.project.id}` });
     assert.equal(crossed.kind, 'slash');
     if (crossed.kind === 'slash') assert.match(crossed.text, /本话题只处理所属项目/);
+    const crossedShort = ingestBusinessMessage(db, lanes, config, { ...base, messageId: 'cross-short', rootId: 'm1',
+      text: `/budget ${db.projectCode(second.project.id)}` });
+    assert.equal(crossedShort.kind, 'slash');
+    if (crossedShort.kind === 'slash') assert.match(crossedShort.text, /本话题只处理所属项目/);
     const switched = ingestBusinessMessage(db, lanes, config, { ...base, messageId: 'm3', rootId: 'm1', text: '/role spec-architect' });
     assert.equal(switched.kind, 'slash');
     assert.equal(db.selectedRole(first.project.id, 'coordinator'), 'spec-architect');

@@ -39,23 +39,51 @@ export interface CreateProject {
 
 export class CrewDb {
   readonly raw: DatabaseSync;
+  private transactionDepth = 0;
+  private readonly eventListeners = new Set<() => void>();
   constructor(file: string) {
     mkdirSync(dirname(file), { recursive: true });
     this.raw = new DatabaseSync(file);
+    this.raw.exec('PRAGMA busy_timeout = 5000');
     const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
     this.raw.exec(schema);
+    const columns = this.raw.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === 'active_card_token')) {
+      this.raw.exec('ALTER TABLE projects ADD COLUMN active_card_token TEXT');
+    }
+    const cardColumns = this.raw.prepare('PRAGMA table_info(feishu_gate_cards)').all() as Array<{ name: string }>;
+    if (!cardColumns.some((column) => column.name === 'close_state')) {
+      this.raw.exec("ALTER TABLE feishu_gate_cards ADD COLUMN close_state TEXT NOT NULL DEFAULT 'none' CHECK(close_state IN ('none','pending','applied','failed'))");
+    }
+    if (!cardColumns.some((column) => column.name === 'close_decision')) {
+      this.raw.exec("ALTER TABLE feishu_gate_cards ADD COLUMN close_decision TEXT CHECK(close_decision IN ('approve','reject','stop'))");
+    }
+    if (!cardColumns.some((column) => column.name === 'close_attempts')) {
+      this.raw.exec('ALTER TABLE feishu_gate_cards ADD COLUMN close_attempts INTEGER NOT NULL DEFAULT 0');
+    }
+    this.raw.exec(`INSERT INTO project_refs(project_id)
+      SELECT p.id FROM projects p
+      WHERE NOT EXISTS (SELECT 1 FROM project_refs r WHERE r.project_id=p.id)
+      ORDER BY p.created_at,p.id`);
   }
   close(): void { this.raw.close(); }
+  subscribeEvents(listener: () => void): () => void {
+    this.eventListeners.add(listener);
+    return () => { this.eventListeners.delete(listener); };
+  }
   transaction<T>(fn: () => T): T {
-    this.raw.exec('BEGIN IMMEDIATE');
+    const nested = this.transactionDepth > 0;
+    const savepoint = `crewos_nested_${this.transactionDepth}`;
+    this.raw.exec(nested ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
+    this.transactionDepth++;
     try {
       const result = fn();
-      this.raw.exec('COMMIT');
+      this.raw.exec(nested ? `RELEASE SAVEPOINT ${savepoint}` : 'COMMIT');
       return result;
     } catch (error) {
-      this.raw.exec('ROLLBACK');
+      this.raw.exec(nested ? `ROLLBACK TO SAVEPOINT ${savepoint}; RELEASE SAVEPOINT ${savepoint}` : 'ROLLBACK');
       throw error;
-    }
+    } finally { this.transactionDepth--; }
   }
   createProject(input: CreateProject): ProjectRow {
     if (!input.chatId || !input.rootId || !input.ownerId || !input.demand.trim()) throw new Error('INVALID_PROJECT_INPUT');
@@ -70,6 +98,8 @@ export class CrewDb {
         input.packId, input.packVersion, input.packHash, input.entryNodeId, 'queued', input.budgetLimitUsd, input.stepLimitUsd, now, now,
       );
       const project = this.getProjectByThread(input.chatId, input.rootId)!;
+      this.raw.prepare(`INSERT INTO project_refs(project_id) SELECT ?
+        WHERE NOT EXISTS (SELECT 1 FROM project_refs WHERE project_id=?)`).run(project.id, project.id);
       if (project.id === id) this.emitEvent(id, 'project_created', { title: input.title }, `project:${id}`);
       return project;
     });
@@ -79,6 +109,22 @@ export class CrewDb {
   }
   getProjectByThread(chatId: string, rootId: string): ProjectRow | undefined {
     return this.raw.prepare('SELECT * FROM projects WHERE feishu_chat_id=? AND feishu_root_id=?').get(chatId, rootId) as unknown as ProjectRow | undefined;
+  }
+  projectCode(projectId: string): string {
+    const row = this.raw.prepare('SELECT seq FROM project_refs WHERE project_id=?').get(projectId) as { seq: number } | undefined;
+    if (!row) throw new Error('PROJECT_CODE_MISSING');
+    return `P-${String(row.seq).padStart(4, '0')}`;
+  }
+  projectLabel(project: ProjectRow): string {
+    const title = project.title.replace(/\s+/g, ' ').trim();
+    return `${this.projectCode(project.id)}｜${title.length > 24 ? `${title.slice(0, 24)}…` : title}`;
+  }
+  resolveProjectRef(ref: string): ProjectRow | undefined {
+    if (/^[a-f0-9-]{36}$/i.test(ref)) return this.getProject(ref);
+    const match = ref.match(/^P-(\d{1,12})$/i);
+    if (!match) return undefined;
+    const row = this.raw.prepare('SELECT project_id FROM project_refs WHERE seq=?').get(Number(match[1])) as { project_id: string } | undefined;
+    return row ? this.getProject(row.project_id) : undefined;
   }
   listActiveProjects(chatId: string): ProjectRow[] {
     return this.raw.prepare("SELECT * FROM projects WHERE feishu_chat_id=? AND status NOT IN ('done','stopped') ORDER BY created_at DESC").all(chatId) as unknown as ProjectRow[];
@@ -112,7 +158,7 @@ export class CrewDb {
     return row ? (JSON.parse(row.payload_json) as { roleId: string }).roleId : fallback;
   }
   modelUsage(id: string): { inputTokens: number; outputTokens: number; replies: number } {
-    const rows = this.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind IN ('agent_reply','agent_execution','agent_execution_failed','agent_execution_budget_paused','agent_execution_cancelled')").all(id) as Array<{ payload_json: string }>;
+    const rows = this.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind IN ('agent_reply','agent_execution','agent_execution_failed','agent_execution_budget_paused','agent_execution_cancelled','role_chat_usage')").all(id) as Array<{ payload_json: string }>;
     return rows.reduce((usage, row) => {
       const payload = JSON.parse(row.payload_json) as { inputTokens?: number; outputTokens?: number };
       usage.inputTokens += payload.inputTokens ?? 0;
@@ -129,6 +175,12 @@ export class CrewDb {
     const result = this.raw.prepare(`INSERT OR IGNORE INTO project_events
       (project_id,dedup_key,kind,actor_name,payload_json,created_at) VALUES (?,?,?,?,?,?)`)
       .run(projectId, dedupKey ?? null, kind, 'crewos', JSON.stringify(payload), new Date().toISOString());
+    // Event listeners query SQLite after the surrounding synchronous transaction commits.
+    if (result.changes > 0) queueMicrotask(() => {
+      for (const listener of this.eventListeners) {
+        try { listener(); } catch (error) { console.error('CrewOS event listener failed:', error); }
+      }
+    });
     return result.changes > 0;
   }
   hasCheckpoint(projectId: string, nodeId: string, lineage: string): boolean {

@@ -1,7 +1,7 @@
 import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import semver from 'semver';
-import type { CrewPack } from '../../protocol/src/crew.js';
+import { isKnownRuntimeId, type CrewPack } from '../../protocol/src/crew.js';
 
 export interface HostEnvironment {
   crewosVersion: string;
@@ -11,11 +11,24 @@ export interface HostEnvironment {
 }
 export interface DoctorResult { ok: boolean; issues: string[] }
 
+export function skillContentIssues(body: string, rel: string): string[] {
+  const issues: string[] = [];
+  if (body.length < 500) issues.push(`${rel} 少于 500 字符`);
+  for (const heading of ['## 触发条件', '## 执行步骤', '## 正反例对照', '## 交付验收清单']) {
+    if (!body.includes(heading)) issues.push(`${rel} 缺少 ${heading}`);
+  }
+  if (/\bTODO\s*[:：]|待补充/.test(body)) issues.push(`${rel} 含未完成占位`);
+  return issues;
+}
+
 export function doctorCheckExecution(pack: CrewPack): DoctorResult {
   const issues: string[] = [];
   if (pack.manifest.executionMode === 'reference-only') issues.push('reference-only 标杆包不可作为运行时或正式安装包');
   for (const role of pack.manifest.roles) {
-    if (!['harness', 'messages-tool-use'].includes(role.runtime)) issues.push(`${role.id} 运行时 ${role.runtime} 尚未接入当前 CrewOS`);
+    if (!isKnownRuntimeId(role.runtime)) issues.push(`${role.id} 运行时 ${role.runtime} 尚未实现`);
+    else if (!['harness', 'messages-tool-use'].includes(role.runtime)) {
+      issues.push(`${role.id} 运行时 ${role.runtime} 已有候选适配器，但外部验收尚未完成，不能发布正式包`);
+    }
   }
   return { ok: issues.length === 0, issues };
 }
@@ -60,11 +73,7 @@ export async function validatePackAssets(pack: CrewPack): Promise<DoctorResult> 
       const rel = `roles/${role.id}/skills/${skill}/SKILL.md`;
       try {
         const body = await readFile(path.join(pack.dir, rel), 'utf8');
-        if (body.length < 500) issues.push(`${rel} 少于 500 字符`);
-        for (const heading of ['## 触发条件', '## 执行步骤', '## 正反例对照', '## 交付验收清单']) {
-          if (!body.includes(heading)) issues.push(`${rel} 缺少 ${heading}`);
-        }
-        if (/\bTODO\s*[:：]|待补充/.test(body)) issues.push(`${rel} 含未完成占位`);
+        issues.push(...skillContentIssues(body, rel));
       } catch { issues.push(`${rel} 缺失`); }
     }
     try {

@@ -1,0 +1,49 @@
+# CrewPack 本地发布与安装
+
+`crewpack` 管理团队包的草稿、静态体检、团队包感知评测、正式压缩包与本机安装。命令操作 `crews/<packId>/`；安装不会自动切换飞书群已选团队，也不会改变运行中项目锁定的包哈希。先阅读[模块 20 规格](../modules/20-crewpack-forge.md)和[环境能力文件样例](host-environment.example.json)。
+
+若只想检查模型端点连通性，并且仓库根目录已有 `.env.local` 模型配置，可运行 `npm run crewpack:preflight`。它运行五道网络模型题，打印 `crewpack_connectivity_preflight_passed`，**不生成签名报告，也不能解锁正式打包**。`npm run crewpack:acceptance` 则在临时目录复制现有五角色团队，以每个执行节点的真实本体、技能、Wiki 和工作流约定运行五题，再完成打包、体检与安装；不会修改常驻团队或连接飞书。两者的[实测范围](../archive/acceptance/2026-11-30-crewpack-pack-aware-eval.md)不同。
+
+## 唯一上手路径
+
+在仓库根目录安装依赖，创建团队草稿：
+
+```bash
+npm ci
+npm run crewpack -- init my-team
+```
+
+草稿含可解析的 `crew.yaml`、`workflow.yaml`、角色本体文件、固定的团队包评测 prompt 和三道待完善题目。编辑角色的 `IDENTITY.md`、`SOUL.md`、`AGENTS.md`、技能与 Wiki；将 `executionMode` 改为 `active`。在 `evals/promptfooconfig.yaml` 写满至少五道具体场景，`metadata.nodeId` 必须覆盖每个可达的 `task` / `review` 节点，并覆盖 `normal`、`format`、`refusal`、`unauthorized` 四类；每题添加确定性断言。保留 `init` 生成的固定 prompt，不要在题目中写模板语法。完成前 `doctor` 会明确报告未就绪：
+
+```bash
+npm run crewpack -- doctor crews/my-team docs/reference/host-environment.example.json
+```
+
+用实际宿主能力替换样例 JSON。正式评测需要可调用的网络模型及本地凭据文件。现有 Anthropic Messages 兼容配置可直接使用 `MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_NAME`；也支持 `ANTHROPIC_API_KEY` 与受支持的官方端点。不要把密钥写进团队包或报告。
+
+```bash
+npm run build
+node --env-file=.env.local dist/packages/cli/src/cli.js eval crews/my-team \
+  --host ./host-environment.json --report ./my-team.eval.json
+npm run crewpack -- pack crews/my-team --report ./my-team.eval.json --out ./my-team.crew.zip
+npm run crewpack -- doctor ./my-team.crew.zip ./host-environment.json
+npm run crewpack -- install ./my-team.crew.zip --host ./host-environment.json --into ./crews
+```
+
+`eval` 先离线加载每个角色身份、立场、工作约定、声明技能与 Wiki，遍历工作流可达节点和成功路径；再把每题绑定到对应节点的上下文，使用固定的 `promptfoo@0.126.0` 请求白名单内的真实网络 provider。任一节点缺题、题目失败、跳过或超时都不生成报告。签名报告记录节点上下文摘要、工作流路径、包与配置哈希、逐题类别和结果。`pack` 重新计算这些证据，只接受 24 小时内本机 `eval` 签发的全绿报告；`doctor` 和 `install` 校验压缩包、签名、文件哈希、资产与宿主能力。已存在的 `crews/<packId>` 不会被覆盖。签名密钥保存在本机 `~/.crewos/eval-signing-key`（文件权限 600）；在另一台机器安装时须重新评测和打包。
+
+团队的 Promptfoo 配置必须在 `evals/promptfooconfig.yaml`。正式评测只接受 `init` 生成的固定 prompt、单个 `anthropic:messages:<model>` 或 `openai:chat:<model>` provider、五到五十道具名题，以及 `contains`、`not-contains`、`equals`、`regex`、`is-json` 断言；`is-json` 只检查语法，不接受外部 schema 值。每题的 `vars.question` 至少 20 字符，`metadata.nodeId` 指向当前工作流节点；系统注入 `packContext`，不能由题目覆盖。配置与角色资料中的 Nunjucks 模板语法被拒绝；Promptfoo 子进程仅获得必要运行环境和选定模型凭据，并禁用环境变量模板。配置任意字段中的 `file://` 或脚本引用（包括 `vars` 和断言）、`providerOutput`、跳题和手工 `evalPassed` 不进入正式门禁。旧 `fullstack-product-crew` 的 `automated-mock` 文件是原始参考材料，不能直接评测发布。
+
+可用 `npm run pack:draft -- crews/my-team ./my-team-draft.crew.zip` 备份草稿；它始终标为 `evalPassed:false`，不可安装。正式报告和 CLI 返回的 `evaluationScope` 为 `pack-declared-model-cases-and-offline-ontology-workflow-graph`。`evalPassed:true` 仅表示团队包**自行声明的模型场景题**通过，且本体加载和工作流图离线检查通过；不证明模型实际遵循所有技能规则，也不代表在飞书、Docker、ACP 或完整工作流中端到端验收。这些外部能力仍需独立 harness。
+
+## 故障定位
+
+- `EVAL_DOCTOR_FAILED`：补齐角色本体、技能、可运行模式和宿主能力。
+- `EVAL_PROVIDER_CREDENTIAL_MISSING` / `EVAL_PROVIDER_URL_INVALID`：检查本机模型配置与白名单端点；不要粘贴密钥到 Issue 或聊天。
+- `EVAL_NOT_ALL_PASS`：至少一题未通过；修改题目或团队后重跑评测，旧报告会因包哈希变化失效。
+- `EVAL_PACK_NODE_COVERAGE_MISSING` / `PACK_HARNESS_*`：补齐每个执行节点的题目或修复本体、技能、Wiki 与工作流图。
+- `EVAL_TEMPLATE_FORBIDDEN`：删除配置中的 Nunjucks 表达式；正式评测使用固定 prompt 和系统注入的 `packContext`。
+- `PACK_EVAL_REPORT_MISMATCH`：评测后包或评测配置发生变化；重新运行 `eval`。
+- `EVAL_SIGNING_KEY_MISSING`：当前机器没有签发此报告的本地密钥；在此机重新评测和打包。
+
+Promptfoo 契约参见[CLI 文档](https://www.promptfoo.dev/docs/usage/command-line/)、[Anthropic provider](https://www.promptfoo.dev/docs/providers/anthropic/)和[OpenAI provider](https://www.promptfoo.dev/docs/providers/openai/)。
