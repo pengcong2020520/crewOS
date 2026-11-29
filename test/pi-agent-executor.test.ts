@@ -60,7 +60,7 @@ class FakePiSession {
     }
     if (this.scenario === 'malformed_question_write_then_fix') {
       await assert.rejects(this.call('write_file', 'bad-question-write', { scope: 'output',
-        artifact_id: 'clarify_questions', content: '{"not":"an array"}' }), /PI_QUESTIONS_INVALID/);
+        artifact_id: 'clarify_questions', content: '{"not":"an array"}' }), /PI_QUESTIONS_USE_SUBMIT_TOOL/);
     }
     await this.call('submit_questions', 'questions-1', { questions: [] });
     this.charge();

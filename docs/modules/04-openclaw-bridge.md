@@ -48,7 +48,7 @@ PR07 分段施工：先 ACP 进程与通用运行时路由，再 Gateway 连接/
 
 PR07 还须证明未知运行时不回退；Gateway 重连后远端运行不重复；session 文件越权、跨角色工具和缺失费用均阻断；Pi 不复用 OpenClaw 连接。离线 fake server 只证明契约，不证明外部系统已验收。
 
-2026-11-30 证据：[独立运行时验收记录](../implementation/runtime-adapters-acceptance-2026-11-30.md)。Gateway 假服务验证请求/会话/文件/费用/取消及重启账本；Pi 固定 SDK 在私有目录无网络初始化并完成 OpenCode Go 真实模型首节点 7 轮预检，`npm test` 103/103。真实 Gateway 未具备，不能据此关闭本模块。
+2026-11-30 证据：[独立运行时验收记录](../implementation/runtime-adapters-acceptance-2026-11-30.md)。Gateway 假服务验证请求/会话/文件/费用/取消及重启账本；Pi 固定 SDK 在私有目录无网络初始化并完成 OpenCode Go 真实模型首节点两次预检，合入最新主分支后 `npm test` 131/131。真实 Gateway 未具备，不能据此关闭本模块。
 
 PR06 先在直接 Messages 适配器内实现可选工具、多轮回执和有界循环，作为 PR07 OpenClaw/ACP 适配器的本地安全基线。该回归只证明内核工具围栏，不计入 Gateway 握手验收。
 

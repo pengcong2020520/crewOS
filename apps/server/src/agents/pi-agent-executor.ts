@@ -143,15 +143,14 @@ export class PiAgentExecutor implements RoleExecutor {
           if (scope === 'scratch' && typeof relative === 'string') return toolWorkspace.readScratch(relative);
           throw new Error('PI_READ_SCOPE_DENIED');
         }) },
-      { name: 'write_file', label: 'write_file', description: 'Write declared output or current role scratch.',
+      { name: 'write_file', label: 'write_file',
+        description: questionId
+          ? `Write declared output other than ${questionId}, or current role scratch. Use submit_questions for ${questionId}.`
+          : 'Write declared output or current role scratch.',
         parameters: Type.Object({ scope: Type.String(), artifact_id: Type.Optional(Type.String()),
           path: Type.Optional(Type.String()), content: Type.String() }, { additionalProperties: false }),
         execute: guarded('write_file', async ({ scope, artifact_id, path: relative, content }) => {
-          if (scope === 'output' && artifact_id === questionId) {
-            if (typeof content !== 'string') throw new Error('PI_QUESTIONS_INVALID');
-            try { validateClarifyQuestions(JSON.parse(content)); }
-            catch { throw new Error('PI_QUESTIONS_INVALID'); }
-          }
+          if (scope === 'output' && artifact_id === questionId) throw new Error('PI_QUESTIONS_USE_SUBMIT_TOOL');
           const proof = scope === 'output' && typeof artifact_id === 'string'
             ? await toolWorkspace.writeOutput(artifact_id, content)
             : scope === 'scratch' && typeof relative === 'string'
@@ -200,7 +199,7 @@ export class PiAgentExecutor implements RoleExecutor {
         node.instructions ?? '',
         `仅有这些上游输入：\n${inputs.join('\n\n') || '无'}`,
         `必须先 load_skill 加载这些技能：${(node.skills ?? []).join(', ') || '无'}。`,
-        `只写声明输出：${node.outputs.join(', ')}。如需代码测试，调用 test；不要请求 shell 或网络。`,
+        `只写声明输出：${node.outputs.join(', ')}。${questionId ? `${questionId} 必须用 submit_questions 提交，不能用 write_file。` : ''}如需代码测试，调用 test；不要请求 shell 或网络。`,
       ].filter(Boolean).join('\n\n');
       if (Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) throw new Error('PI_PROMPT_TOO_LARGE');
       session = await (this.options.createSession ?? createPrivateSession)({ cwd: stage, agentDir,

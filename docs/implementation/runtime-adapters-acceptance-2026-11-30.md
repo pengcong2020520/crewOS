@@ -12,10 +12,10 @@
 
 运行 `npm run build` 后，以已有 `MODEL_*` 环境执行 `node --env-file=/absolute/path/to/.env.local scripts/pi-agent-live-preflight.mjs`。脚本只接受 OpenCode Go 端点，创建合成的会议室预约需求，复制两角色团队包到系统临时目录，将首角色运行时改为 `pi`，结束后删除临时文件。终端只打印工具名、轮数、模型 ID、费用、checkpoint 数和产物哈希；不打印密钥、模型原始响应或需求正文。
 
-真实 `opencode-go/gpt-6-luna` 在 7 轮中调用 `load_skill`、`write_file`、`submit_questions`，最终进入 `waiting_gate`；费用为 `$0.00215576`，`step_checkpoints=1`，`scope_brief` 和 `clarify_questions` 均有非空 SHA256 证据，问题数组满足最多三题的约束。该费用在模型未回传实收账单时使用 [已核实单价兜底](../modules/06-model-proxy.md)，服务商账单仍是最终口径。
+真实 `opencode-go/gpt-6-luna` 两次独立通过，分别在 7 轮和 6 轮中调用 `load_skill`、`write_file`、`submit_questions`，最终进入 `waiting_gate`；费用分别为 `$0.00215576` 和 `$0.00151921`，每次 `step_checkpoints=1`，`scope_brief` 和 `clarify_questions` 均有非空 SHA256 证据，问题数组满足最多三题的约束。该费用在模型未回传实收账单时使用 [已核实单价兜底](../modules/06-model-proxy.md)，服务商账单仍是最终口径。
 
-首次预检暴露三项真实模型差异：澄清题格式错误需要作为可修正工具回执；通用 `write_file` 不得绕过题目校验；无上游产物的节点不能向模型展示 `read_file(input)`。三项均已修复并纳入定向回归，复跑通过。
+首次预检暴露三项真实模型差异：澄清题格式错误需要作为可修正工具回执；通用 `write_file` 不得绕过题目校验；无上游产物的节点不能向模型展示 `read_file(input)`。主分支重放采样进一步表明，模型会直接写出合法题目文件而不调用专用工具；现在该产物只接受 `submit_questions`，误用通用写入时回传可修正错误。四项均已修复并纳入定向回归，复跑通过。
 
 ## 回归与边界
 
-`npm test`：103/103 通过。ACP 和 Gateway 的协议夹具测试不证明已连接真实代理/服务；Pi 首节点预检不证明飞书体验、全角色链、OS 级隔离或服务端 Gateway 沙箱。上述外部条件未满足前，三个模块都保持“部分”状态。
+合并最新主分支基线后 `npm test`：131/131 通过。ACP 和 Gateway 的协议夹具测试不证明已连接真实代理/服务；Pi 首节点预检不证明飞书体验、全角色链、OS 级隔离或服务端 Gateway 沙箱。上述外部条件未满足前，三个模块都保持“部分”状态。
