@@ -12,6 +12,7 @@ import { GracefulLifecycle } from './ops/graceful-lifecycle.js';
 import { IncidentHealer } from './ops/incident-healer.js';
 import { DailyMaintenanceScheduler, ServiceWorkGate } from './ops/service-work-gate.js';
 import { RoleDiscussion } from './agents/role-discussion.js';
+import { startConsoleServer, type ConsoleHandle } from './web/console-server.js';
 
 async function main(): Promise<void> {
   const appId = process.env.FEISHU_APP_ID;
@@ -54,6 +55,7 @@ async function main(): Promise<void> {
     return notice.cardId ?? `local:${notice.idempotencyKey}`;
   } });
   let channel!: BusinessChannelConnection;
+  let consoleHandle: ConsoleHandle | undefined;
   let storageClosed = false;
   const closeStorage = () => {
     if (storageClosed) return;
@@ -64,7 +66,7 @@ async function main(): Promise<void> {
   let maintenance!: DailyMaintenanceScheduler;
   const lifecycle = new GracefulLifecycle({
     stopAccepting: () => { maintenance.stop(); channel.stopAccepting(); },
-    releaseLeases: () => channel.closeTransport(),
+    releaseLeases: async () => { await channel.closeTransport(); await consoleHandle?.close(); },
     flushStorage: (drained) => {
       if (drained) closeStorage();
       else {
@@ -89,6 +91,14 @@ async function main(): Promise<void> {
         nodeId: project.current_node_id, errorCode: code, errorDetail: detail });
     },
   });
+  if (process.env.CREWOS_CONSOLE_ENABLED !== '0') {
+    try {
+      consoleHandle = await startConsoleServer({ db, repoRoot, lanes, allowedChatIds: new Set(chatIds) });
+      console.log(`CrewOS console listening at ${consoleHandle.address}`);
+    } catch (error) {
+      console.error('CrewOS console unavailable:', error instanceof Error ? error.message : String(error));
+    }
+  }
   maintenance.start();
   console.log(`CrewOS ${domain} workflow connected for ${chatIds.length} allowlisted group(s); default packs come from channels.`);
   lifecycle.registerSignals(({ drained, pending }) => {
