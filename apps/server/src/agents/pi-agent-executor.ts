@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { Type } from 'typebox';
@@ -12,6 +12,7 @@ import { loadRoleProfile } from './role-profile.js';
 import { priceOpenCodeGoUsage } from './model-pricing.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { RuntimeExecutionError } from './runtime-error.js';
+import { inspectBudgetRestartDraft } from './budget-restart-draft.js';
 
 type ExecuteInput = Parameters<RoleExecutor['execute']>[0];
 type PiSession = Pick<AgentSession, 'prompt' | 'abort' | 'subscribe' | 'dispose' | 'state'>;
@@ -58,7 +59,7 @@ function safeTestDiagnostic(output: string, apiKey: string): string {
 }
 
 function testCounts(output: string): string {
-  const count = (name: string) => output.match(new RegExp(`(?:^|\\n)ℹ ${name} (\\d+)`))?.[1];
+  const count = (name: string) => output.match(new RegExp(`(?:^|\\n)(?:ℹ|#) ${name} (\\d+)`))?.[1];
   const total = count('tests');
   const passed = count('pass');
   const failed = count('fail');
@@ -67,6 +68,7 @@ function testCounts(output: string): string {
 
 /** Independent Pi SDK loop. Its only filesystem tools are CrewOS RoleToolWorkspace operations. */
 export class PiAgentExecutor implements RoleExecutor {
+  readonly budgetRestartMode = 'new-attempt-with-draft' as const;
   constructor(readonly db: CrewDb, readonly options: {
     providerId: string; modelId: string; apiKey: string; sandbox?: NodeSandbox;
     /** Protocol harness only. Production always uses the pinned Pi SDK. */
@@ -230,7 +232,7 @@ export class PiAgentExecutor implements RoleExecutor {
           }
           testPassed = tested.exitCode === 0;
           if (!testPassed) throw new Error(`TOOL_TEST_FAILED: ${safeTestDiagnostic(tested.output, this.options.apiKey)}`);
-          return `exitCode=${tested.exitCode}; outputHash=${digest(tested.output)}`;
+          return `exitCode=${tested.exitCode}; ${testCounts(tested.output)}; outputHash=${digest(tested.output)}。测试已通过；若全部声明输出齐备，请结束当前节点。之后修改源码会使本次通过失效，必须重新调用 test。`;
         }) } satisfies ToolDefinition] : []),
     ];
     const toolNames = new Set(tools.map((tool) => tool.name));
@@ -240,6 +242,20 @@ export class PiAgentExecutor implements RoleExecutor {
         .get(project.id) as { payload_json: string } | undefined;
       const approvedAnswers = gateRow ? (JSON.parse(gateRow.payload_json) as { answers?: Record<string, string> }).answers : undefined;
       if (approvedAnswers && Buffer.byteLength(JSON.stringify(approvedAnswers), 'utf8') > 2_000) throw new Error('PI_GATE_ANSWERS_TOO_LARGE');
+      const restartRow = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
+        AND kind='budget_attempt_restarted' AND json_extract(payload_json,'$.nodeId')=?
+        AND seq > coalesce((SELECT max(seq) FROM project_events WHERE project_id=?
+          AND kind IN ('step_completed','project_retry_requested')
+          AND json_extract(payload_json,'$.nodeId')=?),0) ORDER BY seq DESC LIMIT 1`)
+        .get(project.id, node.id, project.id, node.id) as { payload_json: string } | undefined;
+      const restart = restartRow ? JSON.parse(restartRow.payload_json) as {
+        draftSha256: string; draftBytes: number; priorAttemptCostUsd: number;
+      } : undefined;
+      const pausedDraft = restart ? inspectBudgetRestartDraft(path.resolve(workspace.scratchDir, '../../../../..'),
+        project.id, node, pack) : undefined;
+      if (restart && (!pausedDraft || pausedDraft.sha256 !== restart.draftSha256 || pausedDraft.bytes !== restart.draftBytes)) {
+        throw new Error('BUDGET_RESTART_DRAFT_CHANGED');
+      }
       let auditSummary: string | undefined;
       const auditConfig = node.validatorConfig?.auditor_verified_real_files;
       if (auditConfig) {
@@ -265,10 +281,11 @@ export class PiAgentExecutor implements RoleExecutor {
         node.instructions ?? '',
         `仅有这些上游输入：\n${inputs.join('\n\n') || '无'}`,
         approvedAnswers && `负责人已批准的关口选项：${JSON.stringify(approvedAnswers)}。后续产物必须遵守。`,
+        restart && `负责人已提高预算并要求重新执行本节点。前一次尝试已计费 $${restart.priorAttemptCostUsd.toFixed(4)}；以下是未发布的隔离草稿，仅供参考，必须重新提交全部声明输出，最后一次源码修改后重新测试：\n${pausedDraft!.files.map((file) => `### ${file.artifactId}\n${file.content}`).join('\n\n') || '上次没有可读取的隔离输出。'}`,
         auditSummary,
         `read_file 的 input 仅接受当前节点声明的 artifact_id：${node.dependsOnArtifacts?.join(', ') || '无'}；output 仅接受：${node.outputs.join(', ')}。scratch 初始为空，Wiki 已在上文给出，不支持 wiki scope。越权或未声明读取会被拒绝；请按工具错误纠正 ID，不要重复猜测。`,
         `必须先 load_skill 加载这些技能：${(node.skills ?? []).join(', ') || '无'}。`,
-        `只写声明输出：${node.outputs.join(', ')}。${questionId ? `${questionId} 必须用 submit_questions 提交，不能用 write_file。` : ''}如需代码测试，调用 test；不要请求 shell 或网络。`,
+        `只写声明输出：${node.outputs.join(', ')}。${questionId ? `${questionId} 必须用 submit_questions 提交，不能用 write_file。` : ''}如需代码测试，调用 test；测试成功且全部声明输出齐备时结束节点。没有具体失败证据，不继续修改已通过的源码；修改后必须重新测试。不要请求 shell 或网络。`,
       ].filter(Boolean).join('\n\n');
       if (Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) throw new Error('PI_PROMPT_TOO_LARGE');
       session = await (this.options.createSession ?? createPrivateSession)({ cwd: stage, agentDir,
@@ -321,6 +338,13 @@ export class PiAgentExecutor implements RoleExecutor {
       runSignal.addEventListener('abort', rejectOnAbort, { once: true });
       try {
         assertActive();
+        const attemptId = randomUUID();
+        const attemptNo = (this.db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=?
+          AND kind='agent_attempt_started' AND json_extract(payload_json,'$.nodeId')=?
+          AND json_extract(payload_json,'$.idempotencyKey')=?`)
+          .get(project.id, node.id, input.idempotencyKey) as { n: number }).n + 1;
+        this.db.emitEvent(project.id, 'agent_attempt_started', { attemptId, attemptNo,
+          nodeId: node.id, roleId: role.id, runtime: 'pi', idempotencyKey: input.idempotencyKey });
         await Promise.race([session.prompt(prompt, { expandPromptTemplates: false }), aborted]);
       } finally {
         runSignal.removeEventListener('abort', onAbort);

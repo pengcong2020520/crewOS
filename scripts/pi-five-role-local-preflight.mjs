@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { cp, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CrewDb } from '../dist/apps/server/src/store/db.js';
@@ -19,9 +18,13 @@ if (!process.env.MODEL_API_KEY || !model || !/^https:\/\/opencode\.ai\/inference
   console.error('PI_FIVE_ROLE_CONFIG_UNSUPPORTED');
   process.exitCode = 2;
 } else {
-  const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-five-role-'));
+  await mkdir(path.join(repoRoot, 'data'), { recursive: true, mode: 0o700 });
+  // Colima shares the checkout, but not necessarily the macOS system temp dir.
+  // Keep this ignored run under data/ so Docker sees the exact test files.
+  const root = await mkdtemp(path.join(repoRoot, 'data/pi-five-role-local-'));
   let db;
   let projectId;
+  const sandboxRuns = [];
   try {
     const packDir = path.join(root, 'crews/mvp-fullstack-crew');
     await cp(path.join(repoRoot, 'crews/mvp-fullstack-crew'), packDir, { recursive: true });
@@ -32,15 +35,36 @@ if (!process.env.MODEL_API_KEY || !model || !/^https:\/\/opencode\.ai\/inference
     const pack = await loadCrewPack(packDir);
     db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
     const project = db.createProject({
-      title: '会议室预约登记本地预检',
-      demand: '为单个团队的一间会议室制作 Node.js 24 网页预约登记应用。用户可按日期、起止时间和姓名新增预约、查看列表、取消自己的预约；同一时段不得冲突；数据写入本地 JSON 文件并在重启后保留。无需登录、外网、短信和真实人员数据。请做可运行源码和至少八项独立测试。',
+      title: '待办清单本地预检',
+      demand: '为单个团队制作本地待办清单网页。使用 Node.js 24 内置模块，实现新增、列出、标记完成和删除；新增时返回条目 ID 与随机编辑口令，修改或删除须携带该条目的口令；同一客户端请求 ID 重放不能重复创建。数据写入 CREWOS_TEST_TMP 指向的隔离目录中的 JSON，服务重建后仍可读取。无需账号、外网或真实用户信息。请实现至少八项独立 node:test，覆盖正常路径、非法输入、权限、幂等、持久化与网页加载。',
       chatId: 'offline-pi-five-role', rootId: 'offline-pi-five-role', ownerId: 'offline-owner',
       packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir),
       entryNodeId: pack.workflow.entry, budgetLimitUsd: pack.manifest.budget.defaultProjectLimitUsd,
-      stepLimitUsd: pack.manifest.budget.defaultStepLimitUsd,
+      stepLimitUsd: 0.8, // Isolated test allowance; canonical pack still defaults to $0.45.
     });
     projectId = project.id;
-    const sandbox = new DockerNodeSandbox();
+    const docker = new DockerNodeSandbox();
+    const mountCheck = path.join(root, 'docker-mount-check');
+    await mkdir(path.join(mountCheck, 'tests'), { recursive: true });
+    await writeFile(path.join(mountCheck, 'tests/server.test.mjs'),
+      "import { test } from 'node:test'; test('mount-visible', () => {});\n");
+    const mounted = await docker.runTests(mountCheck, ['node', '--test', 'tests/server.test.mjs']);
+    await rm(mountCheck, { recursive: true, force: true });
+    if (mounted.exitCode !== 0 || mounted.timedOut || !/(?:ℹ|#) tests 1(?:\n|$)/.test(mounted.output)) {
+      throw new Error('PI_DOCKER_MOUNT_UNAVAILABLE');
+    }
+    const sandbox = { runTests: async (sourceDir, command, signal) => {
+      const result = await docker.runTests(sourceDir, command, signal);
+      const count = (label) => Number(result.output.match(new RegExp(`(?:^|\\n)(?:ℹ|#) ${label} (\\d+)`))?.[1] ?? 0);
+      const classes = ['ERR_MODULE_NOT_FOUND', 'EACCES', 'ENOENT', 'SyntaxError',
+        'ReferenceError', 'TypeError', 'AssertionError', 'ERR_ASSERTION', 'ERR_TEST_FAILURE',
+        'testCodeFailure', 'Could not find']
+        .filter((name) => result.output.includes(name));
+      sandboxRuns.push({ exitCode: result.exitCode, timedOut: result.timedOut,
+        tests: count('tests'), pass: count('pass'), fail: count('fail'),
+        failedCaseCount: [...result.output.matchAll(/(?:^|\n)(?:✖ |not ok \d+ - )/g)].length, classes });
+      return result;
+    } };
     let docCalls = 0;
     // This local stand-in exercises the committed outbox and release gate. It
     // makes no Feishu API request and is never counted as cloud document proof.
@@ -64,7 +88,7 @@ if (!process.env.MODEL_API_KEY || !model || !/^https:\/\/opencode\.ai\/inference
       question.options.some((option) => option.key === question.default_option)
         ? question.default_option : question.options[0].key]));
     console.log(JSON.stringify({ stage: 'kickoff', status: kickoff.status,
-      questionCount: questions.length, costUsd: kickoff.spent_usd }));
+      questionCount: questions.length, costUsd: kickoff.spent_usd, stepLimitUsd: kickoff.step_limit_usd }));
     runner.submitGate(project.id, 'offline-owner', 'approve', answers);
     const release = await runner.resume(project.id);
     assert.equal(release.status, 'waiting_gate', 'PI_FIVE_ROLE_RELEASE_MISSING');
@@ -91,7 +115,7 @@ if (!process.env.MODEL_API_KEY || !model || !/^https:\/\/opencode\.ai\/inference
     assert.equal(Object.keys(hashes).length, 8, 'PI_FIVE_ROLE_ARTIFACT_COUNT');
     console.log(JSON.stringify({ outcome: 'pass', status: release.status,
       node: release.current_node_id, model, costUsd: release.spent_usd,
-      checkpoints, sandboxRuns: evidence.length, documentSink: 'local_stub', artifactHashes: hashes }));
+      checkpoints, sandboxRuns, documentSink: 'local_stub', artifactHashes: hashes }));
   } catch (error) {
     const code = error instanceof Error ? error.message.match(/^([A-Z][A-Z0-9_]{3,})(?::|$)/)?.[1] : undefined;
     const project = db && projectId ? db.getProject(projectId) : undefined;
@@ -100,6 +124,7 @@ if (!process.env.MODEL_API_KEY || !model || !/^https:\/\/opencode\.ai\/inference
     console.error(JSON.stringify({ outcome: 'fail', code: code ?? 'PI_FIVE_ROLE_PREFLIGHT_FAILED',
       errorType: error instanceof Error ? error.name : 'unknown', node: project?.current_node_id ?? 'unknown',
       status: project?.status ?? 'unknown', costUsd: project?.spent_usd ?? 0,
+      sandboxRuns,
       eventKinds: events.map((row) => row.kind),
       toolCalls: events.filter((row) => row.kind === 'agent_tool_call').map((row) => JSON.parse(row.payload_json).tool),
       toolFailures: events.filter((row) => row.kind === 'agent_tool_call')

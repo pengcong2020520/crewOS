@@ -70,6 +70,8 @@ PR04 群配置：白名单群在 `channels` 落库，保留现有 `default_pack_
 主屏命令回归另断言：`/status`、`/budget 编号`、`/ask 编号 角色 问题` 只产生一条 `replyTo=命令 messageId, replyInThread=false` 的可见答复；相同命令在项目话题内仍以项目根消息为锚点且 `replyInThread=true`。该断言还需唯一消费者真实飞书 UI 复核。
 
 故障回归：把绝对路径、UUID 与高长度内容嵌入 `error_message` 和同步异常，飞书回执只见固定错误码、简短人话与 `/retry 编号`，不见原始路径或 UUID；内部状态仍保留可诊断原文。
+
+Pi 模型尝试在崩溃后结果不明，或处理异常后仍有未闭合尝试时，失败回执须提示等待运维核对账单，不显示可直接执行的 `/retry`。运维显式调和后项目仍保持失败，负责人再发 `/retry` 才启动新的计费尝试；调和达到总预算时改走 `/budget raise ... restart`。
 审查回归：卡片远端更新失败后 DB 留 `failed` 与审计事件，负责人收到一次可见提示；重启后从 `failed/pending` 精确重试原卡消息，成功才标 `applied`，不重新提交 gate。重复点击不产生第二个决策。角色讨论在 P-0004 已完成后仍能读出批准的 `include_roster_export=B` 和角色授权的已发布 brief 与自身 system_spec，无法读到其他角色的私有产物或 scratch。
 
 急停回归另断言：模型请求取消后，话题中只有 `/stop` 的一条停机确认，没有 `MODEL_ABORTED` 失败回执或重复停机回执；真实失败仍发送一次可操作错误摘要。

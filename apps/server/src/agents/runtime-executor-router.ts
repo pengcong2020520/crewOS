@@ -12,6 +12,12 @@ export class RuntimeExecutorRouter implements RoleExecutor {
     return ids;
   }
 
+  supportsBudgetRestart(runtime: string): boolean {
+    const executor = runtime === 'messages-tool-use' ? this.runtimes.messages
+      : runtime === 'pi' ? this.runtimes.pi : undefined;
+    return executor?.budgetRestartMode === 'new-attempt-with-draft';
+  }
+
   execute(input: Parameters<RoleExecutor['execute']>[0]): ReturnType<RoleExecutor['execute']> {
     const runtime = input.pack.manifest.roles.find((role) => role.id === input.node.role)?.runtime;
     const executor = runtime === 'messages-tool-use' ? this.runtimes.messages

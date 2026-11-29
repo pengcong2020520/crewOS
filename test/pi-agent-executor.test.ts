@@ -7,6 +7,7 @@ import path from 'node:path';
 import type { AgentSession, AgentSessionEvent, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { createPrivateSession, PiAgentExecutor } from '../apps/server/src/agents/pi-agent-executor.js';
+import { RuntimeExecutorRouter } from '../apps/server/src/agents/runtime-executor-router.js';
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
 import type { NodeSandbox, SandboxResult } from '../apps/server/src/sandbox/docker-node.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
@@ -49,6 +50,25 @@ class FakePiSession {
     }
     if (this.scenario === 'unknown_cost') { this.charge(.002, 'unknown-model', false); return; }
     if (this.scenario === 'budget') { this.charge(1); return; }
+    if (this.scenario === 'budget_pause') {
+      await this.call('load_skill', 'budget-skill', { skill: 'scope-clarify-and-dispatch' });
+      await this.call('write_file', 'budget-draft', { scope: 'output', artifact_id: 'scope_brief',
+        content: 'Pi 范围说明' });
+      await this.call('submit_questions', 'budget-questions', { questions: [] });
+      this.charge(.46);
+      return;
+    }
+    if (this.scenario === 'budget_restart_success') {
+      assert.match(prompt, /负责人已提高预算并要求重新执行本节点/);
+      assert.match(prompt, /Pi 范围说明/);
+      await this.call('load_skill', 'restart-skill', { skill: 'scope-clarify-and-dispatch' });
+      await this.call('write_file', 'restart-output', { scope: 'output', artifact_id: 'scope_brief',
+        content: 'Pi 范围说明（重启后重新提交）' });
+      await this.call('submit_questions', 'restart-questions', { questions: [] });
+      this.charge();
+      return;
+    }
+    if (this.scenario === 'uncertain_provider') throw new Error('PROVIDER_OUTCOME_UNCERTAIN');
     if (this.scenario === 'round_limit') { for (let n = 0; n < 25; n++) this.charge(.000001); return; }
     this.charge();
     if (this.scenario.startsWith('builder_')) {
@@ -84,7 +104,11 @@ class FakePiSession {
       assert.match(this.lastTestError, /TOOL_TEST_FAILED:.*expected 200 got 503/s);
       await this.call('edit_file', 'builder-fix', { scope: 'output', artifact_id: 'app_server',
         before: 'return 503', after: 'return 200' });
-      if (this.scenario === 'builder_fix') await this.call('test', 'builder-passed-test', {});
+      if (this.scenario === 'builder_fix') {
+        const passed = await this.call('test', 'builder-passed-test', {});
+        assert.match(JSON.stringify(passed), /tests=8, pass=8, fail=0/);
+        assert.match(JSON.stringify(passed), /测试已通过/);
+      }
       this.charge();
       return;
     }
@@ -136,7 +160,7 @@ class FakePiSession {
   }
 }
 
-async function setup(scenario = 'success', nodeId = 'clarify_scope') {
+async function setup(scenario: string | string[] = 'success', nodeId = 'clarify_scope') {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-test-'));
   const packDir = path.join(root, 'crews/mvp-brief-spec-crew');
   await cp(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'), packDir, { recursive: true });
@@ -161,7 +185,7 @@ async function setup(scenario = 'success', nodeId = 'clarify_scope') {
       const read = tools.find((tool) => tool.name === 'read_file');
       if (nodeId === 'clarify_scope') assert.doesNotMatch(JSON.stringify(read?.parameters), /"const":"input"/);
       else assert.match(read?.description ?? '', /scope_brief, clarify_questions/);
-      const session = new FakePiSession(tools, scenario);
+      const session = new FakePiSession(tools, Array.isArray(scenario) ? scenario[sessions.length]! : scenario);
       sessions.push(session);
       return session as unknown as AgentSession;
     } });
@@ -269,6 +293,10 @@ test('Pi loop reads, edits, writes and submits declared outputs through the work
     const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor);
     assert.equal((await runner.resume(state.project.id)).status, 'waiting_gate');
     assert.equal(state.db.getProject(state.project.id)?.spent_usd, .004);
+    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_attempt_started'")
+      .get(state.project.id) as { n: number }).n, 1);
+    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_attempt_closed'")
+      .get(state.project.id) as { n: number }).n, 1);
     assert.equal(state.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?')
       .get(state.project.id)!.n, 1);
     assert.equal(await readFile(path.join(state.workspace.artifactsDir, 'brief/scope-brief.md'), 'utf8'), 'Pi 范围说明');
@@ -285,6 +313,124 @@ test('Pi returns a recoverable clarification schema error to the same session', 
       assert.ok(state.sessions[0]?.called.includes('submit_questions'));
     } finally { state.db.close(); }
   }
+});
+
+test('Pi budget restart uses the routed adapter, verified old draft and a newly billed attempt', async () => {
+  const state = await setup(['budget_pause', 'budget_restart_success']);
+  try {
+    const router = new RuntimeExecutorRouter({ messages: { execute: async () => { throw new Error('WRONG_RUNTIME'); },
+      budgetRestartMode: 'new-attempt-with-draft' }, pi: state.executor });
+    assert.equal(router.supportsBudgetRestart('pi'), true);
+    assert.equal(router.supportsBudgetRestart('acp:codex'), false);
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, router);
+    assert.equal((await runner.resume(state.project.id)).status, 'budget_paused');
+    assert.ok(Math.abs(state.db.getProject(state.project.id)!.spent_usd - .46) < 1e-9);
+    const restarted = runner.restartBudgetPaused(state.project.id, 'owner', 80, 250, 'owner-budget-command');
+    assert.equal(restarted.duplicate, false);
+    assert.equal(restarted.project.step_limit_usd, .8);
+    assert.equal((await runner.resume(state.project.id)).status, 'waiting_gate');
+    assert.match(await readFile(path.join(state.workspace.artifactsDir, 'brief/scope-brief.md'), 'utf8'), /重启后重新提交/);
+    assert.ok(Math.abs(state.db.getProject(state.project.id)!.spent_usd - .462) < 1e-9);
+    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_attempt_started'")
+      .get(state.project.id) as { n: number }).n, 2);
+    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_attempt_closed'")
+      .get(state.project.id) as { n: number }).n, 2);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi budget restart rejects a changed draft before another remote attempt', async () => {
+  const state = await setup(['budget_pause', 'budget_restart_success']);
+  try {
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor);
+    assert.equal((await runner.resume(state.project.id)).status, 'budget_paused');
+    runner.restartBudgetPaused(state.project.id, 'owner', 80, 250, 'owner-budget-command');
+    const draft = path.join(state.workspace.scratchDir, '.agent-tools/clarify_scope/brief/scope-brief.md');
+    await writeFile(draft, 'tampered draft');
+    await assert.rejects(runner.resume(state.project.id), /BUDGET_RESTART_DRAFT_CHANGED/);
+    assert.equal(state.sessions.length, 1);
+    assert.ok(Math.abs(state.db.getProject(state.project.id)!.spent_usd - .46) < 1e-9);
+    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_attempt_started'")
+      .get(state.project.id) as { n: number }).n, 1);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi remote attempt left open after a crash blocks replay until explicit cost reconciliation', async () => {
+  const state = await setup('uncertain_provider');
+  let restartedDb: CrewDb | undefined;
+  try {
+    await assert.rejects(state.execute(), /PROVIDER_OUTCOME_UNCERTAIN/);
+    const started = state.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_attempt_started'")
+      .get(state.project.id) as { payload_json: string };
+    const attemptId = (JSON.parse(started.payload_json) as { attemptId: string }).attemptId;
+    assert.ok(attemptId);
+    let replayCalls = 0;
+    const replay = { execute: async () => { replayCalls++; throw new Error('MUST_NOT_REPLAY'); } };
+    restartedDb = new CrewDb(path.join(state.root, 'data/crewos.sqlite'));
+    const recovered = new WorkflowRunner(restartedDb, state.root, state.pack, replay);
+    assert.equal((await recovered.resume(state.project.id)).status, 'failed');
+    assert.equal(state.db.getProject(state.project.id)?.error_message, 'MODEL_ATTEMPT_UNKNOWN_OUTCOME');
+    assert.equal(replayCalls, 0);
+    assert.equal((state.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?')
+      .get(state.project.id) as { n: number }).n, 0);
+    assert.throws(() => recovered.retryFailed(state.project.id, 'owner'), /RETRY_UNKNOWN_OUTCOME_REQUIRES_RECONCILIATION/);
+    assert.throws(() => recovered.reconcileUnknownAttempt(state.project.id, 'intruder', attemptId, .002, 'invoice-test-1'),
+      /ATTEMPT_RECONCILIATION_FORBIDDEN/);
+    const reconciled = recovered.reconcileUnknownAttempt(state.project.id, 'owner', attemptId, .002, 'invoice-test-1');
+    assert.equal(reconciled.status, 'failed');
+    assert.equal(reconciled.error_message, 'MODEL_ATTEMPT_RECONCILED_RETRY_REQUIRED');
+    assert.equal(reconciled.spent_usd, .002);
+    assert.equal(recovered.reconcileUnknownAttempt(state.project.id, 'owner', attemptId, .002, 'invoice-test-1').spent_usd, .002);
+    assert.throws(() => recovered.reconcileUnknownAttempt(state.project.id, 'owner', attemptId, .003, 'invoice-test-1'),
+      /ATTEMPT_RECONCILIATION_CONFLICT/);
+    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_attempt_closed'")
+      .get(state.project.id) as { n: number }).n, 1);
+    assert.equal(replayCalls, 0);
+    assert.equal(recovered.retryFailed(state.project.id, 'owner').status, 'queued');
+  } finally { restartedDb?.close(); state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi result and charged usage without a committed checkpoint remain unknown after restart', async () => {
+  const state = await setup();
+  let restartedDb: CrewDb | undefined;
+  try {
+    const attemptId = '11111111-2222-4333-8444-555555555555';
+    state.db.emitEvent(state.project.id, 'agent_attempt_started', { attemptId, attemptNo: 1,
+      nodeId: 'clarify_scope', runtime: 'pi', idempotencyKey: 'synthetic-lineage' });
+    state.db.addCost(state.project.id, .03);
+    state.db.emitEvent(state.project.id, 'telemetry_span', { nodeId: 'clarify_scope', costUsd: .03 });
+    restartedDb = new CrewDb(path.join(state.root, 'data/crewos.sqlite'));
+    let calls = 0;
+    const recovered = new WorkflowRunner(restartedDb, state.root, state.pack, { execute: async () => {
+      calls++; throw new Error('MUST_NOT_REPLAY');
+    } });
+    assert.equal((await recovered.resume(state.project.id)).status, 'failed');
+    assert.equal(calls, 0);
+    assert.equal(restartedDb.getProject(state.project.id)?.spent_usd, .03);
+    assert.equal((restartedDb.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?')
+      .get(state.project.id) as { n: number }).n, 0);
+    assert.throws(() => recovered.retryFailed(state.project.id, 'owner'), /RETRY_UNKNOWN_OUTCOME_REQUIRES_RECONCILIATION/);
+  } finally { restartedDb?.close(); state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('reconciling an unknown Pi charge at the project limit pauses before another attempt', async () => {
+  const state = await setup();
+  try {
+    const attemptId = '22222222-3333-4444-8555-666666666666';
+    state.db.emitEvent(state.project.id, 'agent_attempt_started', { attemptId, attemptNo: 1,
+      nodeId: 'clarify_scope', runtime: 'pi', idempotencyKey: 'synthetic-lineage' });
+    state.db.addCost(state.project.id, 2.49);
+    let calls = 0;
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, { execute: async () => {
+      calls++; throw new Error('MUST_NOT_REPLAY');
+    } });
+    assert.equal((await runner.resume(state.project.id)).status, 'failed');
+    const reconciled = runner.reconcileUnknownAttempt(state.project.id, 'owner', attemptId, .02, 'invoice-test-2');
+    assert.equal(reconciled.status, 'budget_paused');
+    assert.ok(Math.abs(reconciled.spent_usd - 2.51) < 1e-9);
+    assert.equal(calls, 0);
+    assert.equal((await runner.resume(state.project.id)).status, 'budget_paused');
+    assert.equal(calls, 0);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });
 
 test('Pi sends blocked undeclared input back for correction and publishes only declared design output', async () => {
