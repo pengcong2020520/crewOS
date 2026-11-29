@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CrewDb } from '../dist/apps/server/src/store/db.js';
 import { WorkflowRunner } from '../dist/apps/server/src/engine/workflow.js';
-import { PiAgentExecutor } from '../dist/apps/server/src/agents/pi-agent-executor.js';
+import { createPrivateSession, PiAgentExecutor } from '../dist/apps/server/src/agents/pi-agent-executor.js';
 import { DockerNodeSandbox } from '../dist/apps/server/src/sandbox/docker-node.js';
 import { loadCrewPack } from '../dist/packages/protocol/src/crew.js';
 import { hashPack } from '../dist/packages/protocol/src/hash.js';
@@ -26,6 +26,7 @@ if (!process.env.MODEL_API_KEY || !model || !/^https:\/\/opencode\.ai\/inference
   let db;
   let projectId;
   const sandboxRuns = [];
+  let auditFeedbackPrompts = 0;
   try {
     const packDir = path.join(root, 'crews/mvp-fullstack-crew');
     await cp(path.join(repoRoot, 'crews/mvp-fullstack-crew'), packDir, { recursive: true });
@@ -71,7 +72,18 @@ if (!process.env.MODEL_API_KEY || !model || !/^https:\/\/opencode\.ai\/inference
       return { docId: 'offline-stub-doc', url: 'https://example.invalid/offline-doc', revision: docCalls };
     } };
     const executor = new PiAgentExecutor(db, { providerId: 'opencode-go', modelId: model,
-      apiKey: process.env.MODEL_API_KEY, sandbox });
+      apiKey: process.env.MODEL_API_KEY, sandbox,
+      createSession: async (input) => {
+        const sdk = await createPrivateSession(input);
+        return { get state() { return sdk.state; },
+          subscribe: sdk.subscribe.bind(sdk), abort: sdk.abort.bind(sdk), dispose: sdk.dispose.bind(sdk),
+          prompt: async (text, ...args) => {
+            if (text.includes('本项目上次独立审计的已发布 BLOCK 报告') && text.includes('VERDICT: BLOCK')) {
+              auditFeedbackPrompts++;
+            }
+            return sdk.prompt(text, ...args);
+          } };
+      } });
     const runner = new WorkflowRunner(db, root, pack, executor, undefined, sandbox, docSink);
     const kickoff = await runner.resume(project.id);
     assert.equal(kickoff.status, 'waiting_gate', 'PI_FIVE_ROLE_KICKOFF_MISSING');
@@ -109,7 +121,8 @@ if (!process.env.MODEL_API_KEY || !model || !/^https:\/\/opencode\.ai\/inference
     assert.equal(Object.keys(hashes).length, 8, 'PI_FIVE_ROLE_ARTIFACT_COUNT');
     console.log(JSON.stringify({ outcome: 'pass', status: release.status,
       node: release.current_node_id, model, costUsd: release.spent_usd,
-      checkpoints, sandboxRuns, documentSink: 'local_stub', artifactHashes: hashes }));
+      checkpoints, sandboxRuns, auditFeedbackPrompts,
+      documentSink: 'local_stub', artifactHashes: hashes }));
   } catch (error) {
     const code = error instanceof Error ? error.message.match(/^([A-Z][A-Z0-9_]{3,})(?::|$)/)?.[1] : undefined;
     const project = db && projectId ? db.getProject(projectId) : undefined;
@@ -118,7 +131,7 @@ if (!process.env.MODEL_API_KEY || !model || !/^https:\/\/opencode\.ai\/inference
     console.error(JSON.stringify({ outcome: 'fail', code: code ?? 'PI_FIVE_ROLE_PREFLIGHT_FAILED',
       errorType: error instanceof Error ? error.name : 'unknown', node: project?.current_node_id ?? 'unknown',
       status: project?.status ?? 'unknown', costUsd: project?.spent_usd ?? 0,
-      sandboxRuns,
+      sandboxRuns, auditFeedbackPrompts,
       eventKinds: events.map((row) => row.kind),
       toolCalls: events.filter((row) => row.kind === 'agent_tool_call').map((row) => JSON.parse(row.payload_json).tool),
       toolFailures: events.filter((row) => row.kind === 'agent_tool_call')

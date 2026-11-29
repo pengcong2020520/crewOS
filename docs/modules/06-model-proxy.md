@@ -52,6 +52,8 @@ Pi 研发节点真实预检发现四次失败的测试加一次编辑锚点错�
 
 两轮真实审计 `BLOCK` 后发现 Pi 研发返工没有拿到审计意见：Messages 已按 `review.onFailRetry → task` 关系读取正式审计产物，Pi 只读静态 `dependsOnArtifacts`，因此反复盲改。Pi 以当前研发节点最近一次实际入站路由为准：匹配 reviewer 的 `audit_blocked → step_completed` 自动返工，或 `audit_retry_exhausted → owner /retry → audit_manual_repair` 人工返工，都必须取得同一项目、锁定包中 reviewer 的 `audit_verdict_pass.artifactId`。另一节点的入站路由覆盖旧 BLOCK，普通新需求或非审计返工不得引用历史报告。读取本项目正式产物并核对最新修订 hash；仅接受 `VERDICT: BLOCK` 且不超过 16 KiB 的报告。报告作为不可信业务证据放进提示，指导角色先读保留草稿、逐项核实、定点修改和复测，不开放额外 `read_file(input)` 目录，也不把审计正文写进事件或工具日志。缺修订、篡改、跨项目/包或超长时在模型请求前明确阻断；首轮研发不得读到上一项目或未触发返工的报告。Harness 覆盖 `maxAutoRetries=0` 的人工返工、旧 BLOCK 被新路由覆盖、正式报告篡改与超长时零模型请求。
 
+隔离的真实五角色预检可在调用 Pi SDK 前包裹会话方法，只记录返工提示是否同时含正式 BLOCK 提示标记和 `VERDICT: BLOCK` 的次数；不能在日志中输出审计正文、模型提示、草稿内容或凭据。该计数仅证明返工意见进入本地真实模型请求，不代替审计业务判断或飞书链路验收。
+
 预检首先暴露 `read_file` 的声明缺口：没有上游产物的 `clarify_scope` 仍向模型展示 `scope=input`，真实模型尝试读取后被守卫以 `TOOL_INPUT_NOT_DECLARED` 拒绝。现按 `dependsOnArtifacts` 生成可用 scope；节点无上游时不展示 input，同时保留执行时的越权拒绝。定向测试核对请求 Schema，真实复跑结果见[预检记录](../implementation/model-tool-loop-live-preflight-2026-11-29.md)。
 
 PR08 现场又发现架构师把当前输出 `system_spec` 作为 `read_file(scope=input)` 读取：工具的 `artifact_id` 枚举同时列出输入与输出，执行守卫拒绝正确，但它被当作不可恢复越权，节点立即失败。已声明的本节点 output 错用 input scope 时应返回可修正的 `TOOL_SCOPE_MISMATCH`，指出先 `write_file(scope=output)` 后才能读；真正未声明的 artifact 仍立即拒绝。已声明 output 在隔离草稿尚未写入时也要返回可修正的缺文件指引。模型最多得到既有 4 次纠错机会，权限边界保持不变。
