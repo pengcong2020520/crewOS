@@ -137,7 +137,7 @@ export class ModelToolExecutor implements RoleExecutor {
       approvedAnswers && `负责人在飞书关口确认的选项：${JSON.stringify(approvedAnswers)}。必须遵守这些选择，不得采用其他默认项。`,
       `本节点只能提交以下产物：${outputs.map((item) => `${item.id} → ${item.path}${item.syncFeishuDoc ? '（发布后由系统投递飞书文档，正文不得断言投递状态）' : ''}`).join('；')}。`,
       node.validators?.includes('declared_client_assets_only')
-        && 'HTML 客户端只引用本节点或上游已声明的静态产物；单页脚本与样式可直接内联 HTML。不要引用未声明的额外 JS/CSS 文件或网络资源。',
+        && 'HTML 的显式 <script src> 和 stylesheet/modulepreload <link href> 只引用本节点或上游已声明的静态产物；<base href>、协议相对地址及 URL scheme 会被拒绝。单页脚本与样式可直接内联 HTML；也不要通过内联 import 或 CSS @import 依赖网络。',
       node.validatorConfig?.max_three_clarify_questions?.artifactId
         && `澄清题产物 ${node.validatorConfig.max_three_clarify_questions.artifactId} 请调用 submit_questions 提交结构化题目；无需澄清时提交空数组。`,
       node.instructions,

@@ -48,7 +48,7 @@ Pi 研发节点真实预检发现四次失败的测试加一次编辑锚点错�
 
 真实小待办预检的研发测试连续缺少 `app/server.js`，而声明输出实际是 `app/server.mjs`。Pi 角色提示此前只列 `app_server` 等 artifact ID，没有像 Messages 适配器一样列出 `ID → 声明路径`，模型使用错误扩展名。Pi 必须逐项提供上游输入与本节点输出的声明路径，并提示测试中的相对 import 应指向这些路径；路径只来自锁定 CrewPack，不新增可写目录或修改 Docker 命令。回归用真实包断言 `app_server → app/server.mjs` 和 `app_tests → tests/server.test.mjs` 出现在研发提示，零模型 Docker 证明正确 import 可通过、错误 `.js` 被定位。
 
-下一轮小待办预检已能运行 10 项测试，但 HTML、服务端和测试共同引用未声明的客户端 `/app.js`，唯一相关测试最终失败。对声明 `declared_client_assets_only` 的节点，角色提示明确只引用本节点及上游声明产物；单页脚本和样式可直接内联 HTML。Pi 在写入或编辑 HTML 的工具回合，用锁定包的 artifact 路径检查 `<script src>` 与样式表 `<link href>`，未声明引用以稳定错误码反馈同一会话；Messages 在草稿结束时按同一规则返修，工作流正式发布前也用同一纯函数兜底。此规则仅对显式声明该验证器的节点生效，不绑定特定页面、文件名或 URL；新增外部静态文件须先在团队包声明为输出。
+下一轮小待办预检已能运行 10 项测试，但 HTML、服务端和测试共同引用未声明的客户端 `/app.js`，唯一相关测试最终失败。对声明 `declared_client_assets_only` 的节点，角色提示明确只引用本节点及上游声明产物；单页脚本和样式可直接内联 HTML。Pi 在写入或编辑 HTML 的工具回合，用锁定包的 artifact 路径检查显式 `<script src>` 与 `rel=stylesheet/modulepreload` 的 `<link href>`，未声明引用以稳定错误码反馈同一会话；Messages 在草稿结束时按同一规则返修，工作流正式发布前也用同一纯函数兜底。协议相对地址（`//host/path`）、URL scheme 及任何 `<base href>` 均拒绝，避免把外部主机或改写后的相对地址误认为包内文件。此规则仅对显式声明该验证器的节点生效，不绑定特定页面、文件名或 URL；新增外部静态文件须先在团队包声明为输出。它目前不解析内联 module import、CSS `@import`、图片/媒体引用，不能作为“所有网络资源已被静态检测”的保证；无网 Docker 与浏览器行为仍需单独验收。
 
 预检首先暴露 `read_file` 的声明缺口：没有上游产物的 `clarify_scope` 仍向模型展示 `scope=input`，真实模型尝试读取后被守卫以 `TOOL_INPUT_NOT_DECLARED` 拒绝。现按 `dependsOnArtifacts` 生成可用 scope；节点无上游时不展示 input，同时保留执行时的越权拒绝。定向测试核对请求 Schema，真实复跑结果见[预检记录](../implementation/model-tool-loop-live-preflight-2026-11-29.md)。
 

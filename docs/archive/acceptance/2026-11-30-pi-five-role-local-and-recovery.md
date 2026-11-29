@@ -21,7 +21,7 @@
 
 上述路径提示修复已在下一轮真实模型中验证：测试可运行 10 项，未再出现缺失 `server.js`。最后一次失败留在本机忽略提交的 `data/pi-five-role-local-hwMn08`；零模型重测当前草稿仍为 9/10。三个隔离草稿的 SHA-256 分别为 `app/server.mjs` `f6d17e1ef1d9e38fb5f3316039a6c70f1bec79ef6d1a16f8436545790c9415b4`、`app/public/index.html` `c7f5a1ce9e8f0132e3d996bb5aa958f75d153089ac21c79eaa8ec6fec0d6d045`、`tests/server.test.mjs` `d055d34bfc4e6ed06d3309d653302e89102e9bf866274c92402847764d29d0f3`。本轮未覆盖审计、交付文档或第二关口；要么把页面脚本写在已声明的 HTML 内，要么经包规格变更正式声明新静态资源，不能把缺文件测试算通过。
 
-该失败后，五角色包的研发节点显式声明 `declared_client_assets_only`，通用规则按锁定的 HTML/产物路径检查脚本与样式表引用。Pi 写入或编辑隔离 HTML 时就收到 `STATIC_ASSET_UNDECLARED` 并可同会话内联修复；Messages 在结束草稿时也能返修，工作流发布前复核。零模型回归覆盖未声明引用、已声明静态文件、内联脚本、路径无关性、绕过执行器后仍不能发布，以及 Pi 工具回合修复；`npm test` **230/230**。这项修复尚未经过新一轮真实 Kimi 或飞书链路验收。
+该失败后，五角色包的研发节点显式声明 `declared_client_assets_only`，通用规则按锁定的 HTML/产物路径检查显式脚本与样式表引用，并拒绝协议相对地址、URL scheme 和 `<base href>`。Pi 写入或编辑隔离 HTML 时就收到 `STATIC_ASSET_UNDECLARED` 并可同会话内联修复；Messages 在结束草稿时也能返修，工作流发布前复核。零模型回归覆盖未声明引用、已声明静态文件、内联脚本、路径无关性、绕过执行器后仍不能发布，以及 Pi 工具回合修复；`npm test` 新增协议相对地址和 `<base href>` 的回归。该规则不解析内联 module import、CSS `@import` 或图片/媒体引用；此项修复尚未经过新一轮真实 Kimi 或飞书链路验收。
 
 ## 付费尝试恢复门禁
 

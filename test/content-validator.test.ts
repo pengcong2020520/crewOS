@@ -18,6 +18,14 @@ test('declared client asset validator rejects unknown script and stylesheet path
   assert.equal(check('<script src="/app.js"></script>'), 'STATIC_ASSET_UNDECLARED: app_html');
   assert.equal(check('<link href="styles.css" rel="stylesheet">'), 'STATIC_ASSET_UNDECLARED: app_html');
   assert.equal(check('<script src="/app.js?v=2"></script>', [...available, 'app/public/app.js']), undefined);
+  assert.equal(check('<script src="//index.html"></script>'), 'STATIC_ASSET_UNDECLARED: app_html');
+  assert.equal(check('<script src="  //index.html"></script>'), 'STATIC_ASSET_UNDECLARED: app_html');
+  assert.equal(check('<base href="/app/public/"><script src="/app.js"></script>',
+    [...available, 'app/public/app.js']), 'STATIC_ASSET_UNDECLARED: app_html');
+  assert.equal(check('<base href="">'), 'STATIC_ASSET_UNDECLARED: app_html');
+  assert.equal(check('<script src="data:text/javascript,alert(1)"></script>'),
+    'STATIC_ASSET_UNDECLARED: app_html');
+  assert.equal(check('<script src=""></script>'), 'STATIC_ASSET_UNDECLARED: app_html');
   assert.equal(check('<link rel="stylesheet" href="https://bad.example/key?token=secret">'),
     'STATIC_ASSET_UNDECLARED: app_html');
   assert.equal(check('<a href="/api/todos">API</a>'), undefined);
