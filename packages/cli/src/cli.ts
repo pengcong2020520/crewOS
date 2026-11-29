@@ -38,8 +38,9 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'eval' && packArg && positional.length === 1) {
-    requireFlags(flags, ['--host', '--report'], ['--host', '--report']);
-    console.log(JSON.stringify(await evalCrewPack(path.resolve(packArg), await hostEnvironment(flags.get('--host')!), flags.get('--report')!), null, 2));
+    requireFlags(flags, ['--host', '--report', '--diagnostics'], ['--host', '--report']);
+    console.log(JSON.stringify(await evalCrewPack(path.resolve(packArg), await hostEnvironment(flags.get('--host')!),
+      flags.get('--report')!, flags.get('--diagnostics')), null, 2));
     return;
   }
   if (command === 'pack' && packArg && positional.length === 1) {

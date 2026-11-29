@@ -37,6 +37,8 @@ PR15 第 2 步消息入口已按[模块 20 规范](../modules/20-crewpack-forge.
 
 正式包签发前后用同一份报告**原始字节**：已审批报告的 SHA 传入发布适配器和 `packRelease`，ZIP 内原样保存报告，出包后再校验嵌入报告 SHA。业务运行时若发现 Pack ID 有 CrewForge 会话，只接受 `published` 且评测、发布记录齐全的会话；校验固定 ZIP 的 SHA、签名报告、审批报告 SHA、lock 和宿主能力，从该 ZIP 字节原子建立固定运行快照。`packContentHash` 约束评测源码，`hashPack` 单独锁定含报告和 lock 的运行目录，不能把两种哈希直接互比。草稿源目录的新改动或附加文件不得带入运行；正式快照登记 `eval_passed=1`，旧 canary 无 Forge 会话的路由仍按既有规则。群切包须另行操作，运行中项目继续锁定自己的快照。
 
+真实评测失败时允许维护者显式给出 `--diagnostics` 本地路径。失败文件只保留题号、断言匹配、输出结构/哈希、受控短语线索和围栏外发尝试数，不保存完整 Promptfoo 结果、模型回答或密钥；它不签名，不能导入管家试跑或用来批准发布。若旧命令未提供该路径，临时结果清理后不得猜测实际请求数。
+
 聚合告警卡在远端调用前持久保留发送意图，启动和计时器调用共用单飞执行；原位更新按同一内容重试。首次发送使用固定 UUID 和飞书官方 `im.v1.message.create`，依据[发送消息接口的一小时 UUID 去重约束](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US)在 55 分钟内只重试同一请求。超过窗口的未知结果保持待核对并阻止创建第二张卡。维护调用可给出消息 ID，由[获取指定消息接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/get)只读核对应用、群与完整卡片内容后补记回执；目前没有在线维护按钮，第二应用权限与真实卡片返回格式仍待验收。
 
 ## IncidentHealer 热修

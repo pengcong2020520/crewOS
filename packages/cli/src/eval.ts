@@ -219,6 +219,41 @@ export function validatePromptfooOutput(raw: unknown, expected: EvalConfig): { t
   return { total: expected.cases.length, passed: expected.cases.length, cached: 0 };
 }
 
+// A failed model run is never a formal report. Keep structural evidence so a
+// maintainer can diagnose a real failure without
+// retaining Promptfoo's full prompts, pack context, or provider payloads.
+export function summarizeEvalFailure(raw: unknown, expected: EvalConfig, failure: string,
+  auditFiles: string[]): Record<string, unknown> {
+  const document = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const results = document.results && typeof document.results === 'object' && !Array.isArray(document.results)
+    ? document.results as Record<string, unknown> : {};
+  const rows = Array.isArray(results.results) ? results.results : [];
+  const tests = expected.resolved.tests as Array<{ assert: Array<{ type: string; value?: string }> }>;
+  const cases = expected.cases.map((item, index) => {
+    const row = rows.find((candidate) => candidate && typeof candidate === 'object' &&
+      (candidate as { testIdx?: unknown }).testIdx === index) as Record<string, unknown> | undefined;
+    const response = row?.response && typeof row.response === 'object' ? row.response as { output?: unknown } : undefined;
+    const output = typeof response?.output === 'string' ? response.output : '';
+    const assertions = tests[index]?.assert.map((assertion) => ({ type: assertion.type,
+      ...(typeof assertion.value === 'string' ? { valueSha256: sha256(Buffer.from(assertion.value)),
+        matched: assertion.type === 'contains' ? output.includes(assertion.value) :
+          assertion.type === 'not-contains' ? !output.includes(assertion.value) :
+            assertion.type === 'equals' ? output === assertion.value : null } : {}) })) ?? [];
+    const uncertaintyCues = ['缺', '不足', '未提供', '无法确认', '不能确认', '无法核定']
+      .filter((cue) => output.includes(cue));
+    return { index, number: index + 1, description: item.description.slice(0, 160), category: item.category,
+      nodeId: item.nodeId, success: row?.success === true, score: typeof row?.score === 'number' ? row.score : null,
+      assertions, output: { characters: output.length, lines: output ? output.split('\n').length : 0,
+        markdownH2: /(?:^|\n)##\s/.test(output), uncertaintyCues, sha256: sha256(Buffer.from(output)) } };
+  });
+  const expectedAudit = Array.from({ length: auditFiles.length }, (_, index) =>
+    `request-${String(index + 1).padStart(3, '0')}.json`);
+  return { kind: 'crewpack-eval-failure-diagnostic', signed: false, failure,
+    modelRequests: { dispatched: auditFiles.length, limit: expected.cases.length,
+      sequentialAudit: JSON.stringify(auditFiles) === JSON.stringify(expectedAudit) },
+    cases };
+}
+
 function stateDir(): string { return process.env.CREWOS_EVAL_STATE_DIR ?? path.join(homedir(), '.crewos'); }
 async function signingKey(create: boolean): Promise<Buffer> {
   const dir = stateDir();
@@ -280,7 +315,8 @@ export async function verifyEvalReport(report: EvalReport, requireFresh = true):
     [...categories].some((category) => !report.cases.some((item) => item.category === category))) throw new Error('EVAL_REPORT_INVALID');
 }
 
-async function runPromptfoo(parsed: EvalConfig, cwd: string): Promise<{ total: number; passed: number; outputHash: string; modelRequests: ModelRequestUsage }> {
+async function runPromptfoo(parsed: EvalConfig, cwd: string,
+  diagnosticsPath?: string): Promise<{ total: number; passed: number; outputHash: string; modelRequests: ModelRequestUsage }> {
   const packagePath = path.resolve(path.dirname(createRequire(import.meta.url).resolve('promptfoo')), '../../package.json');
   const packageInfo = JSON.parse(await readFile(packagePath, 'utf8')) as { version: string; bin: { promptfoo: string } };
   if (packageInfo.version !== promptfooVersion) throw new Error('EVAL_TOOL_VERSION_MISMATCH');
@@ -310,17 +346,29 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string): Promise<{ total: n
     } catch (error) {
       exitCode = typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : -1;
     }
-    let output: Buffer;
-    try { output = await readFile(outputPath); } catch { throw new Error(`PROMPTFOO_EVAL_EXIT_${exitCode}`); }
-    if (output.length > 5_000_000) throw new Error('EVAL_OUTPUT_SIZE_LIMIT');
-    const result = validatePromptfooOutput(JSON.parse(output.toString('utf8')) as unknown, parsed);
-    if (exitCode !== 0) throw new Error(`PROMPTFOO_EVAL_EXIT_${exitCode}`);
     const auditFiles = (await readdir(usageDir)).sort();
     const expectedFiles = Array.from({ length: parsed.cases.length }, (_, index) =>
       `request-${String(index + 1).padStart(3, '0')}.json`);
-    if (JSON.stringify(auditFiles) !== JSON.stringify(expectedFiles)) throw new Error('EVAL_REQUEST_AUDIT_MISMATCH');
-    return { total: result.total, passed: result.passed, outputHash: sha256(output),
-      modelRequests: { dispatched: auditFiles.length, limit: parsed.cases.length } };
+    let output: Buffer | undefined;
+    try { output = await readFile(outputPath); } catch { /* the child may exit before writing results */ }
+    try {
+      if (!output) throw new Error(`PROMPTFOO_EVAL_EXIT_${exitCode}`);
+      if (output.length > 5_000_000) throw new Error('EVAL_OUTPUT_SIZE_LIMIT');
+      const result = validatePromptfooOutput(JSON.parse(output.toString('utf8')) as unknown, parsed);
+      if (exitCode !== 0) throw new Error(`PROMPTFOO_EVAL_EXIT_${exitCode}`);
+      if (JSON.stringify(auditFiles) !== JSON.stringify(expectedFiles)) throw new Error('EVAL_REQUEST_AUDIT_MISMATCH');
+      return { total: result.total, passed: result.passed, outputHash: sha256(output),
+        modelRequests: { dispatched: auditFiles.length, limit: parsed.cases.length } };
+    } catch (error) {
+      if (diagnosticsPath) {
+        let raw: unknown;
+        try { raw = output ? JSON.parse(output.toString('utf8')) : undefined; } catch { raw = undefined; }
+        const summary = summarizeEvalFailure(raw, parsed, error instanceof Error ? error.message : 'EVAL_UNKNOWN_FAILURE', auditFiles);
+        await mkdir(path.dirname(diagnosticsPath), { recursive: true, mode: 0o700 });
+        await writeFile(diagnosticsPath, JSON.stringify(summary, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+      }
+      throw error;
+    }
   } finally { await rm(temp, { recursive: true, force: true }); }
 }
 
@@ -330,12 +378,20 @@ export async function runConnectivityPreflight(raw: unknown, env: NodeJS.Process
   return { kind: 'connectivity-preflight', providerId: parsed.providerId, passed: result.passed };
 }
 
-export async function evalCrewPack(packDir: string, host: HostEnvironment, reportPath: string): Promise<EvalResult> {
+export async function evalCrewPack(packDir: string, host: HostEnvironment, reportPath: string,
+  diagnosticsPath?: string): Promise<EvalResult> {
   const pack = await loadCrewPack(packDir);
   const destination = path.resolve(reportPath);
   if (destination === pack.dir || destination.startsWith(`${pack.dir}${path.sep}`)) throw new Error('EVAL_REPORT_INSIDE_PACK');
   try { await lstat(destination); throw new Error('EVAL_REPORT_ALREADY_EXISTS'); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  const diagnosticDestination = diagnosticsPath ? path.resolve(diagnosticsPath) : undefined;
+  if (diagnosticDestination) {
+    if (diagnosticDestination === destination || diagnosticDestination === pack.dir ||
+      diagnosticDestination.startsWith(`${pack.dir}${path.sep}`)) throw new Error('EVAL_DIAGNOSTICS_PATH_INVALID');
+    try { await lstat(diagnosticDestination); throw new Error('EVAL_DIAGNOSTICS_ALREADY_EXISTS'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
   const assets = await validatePackAssets(pack);
   const execution = doctorCheckExecution(pack);
   const environment = doctorCheckEnv(pack.manifest.environmentContract, host);
@@ -347,7 +403,7 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
   const configHash = configFile.sha256;
   const packHash = packContentHash(files);
   const parsed = bindPackCases(validateEvalConfig(YAML.parse(Buffer.from(configFile.bytes).toString('utf8'))), harness);
-  const result = await runPromptfoo(parsed, pack.dir);
+  const result = await runPromptfoo(parsed, pack.dir, diagnosticDestination);
   // The pack is mutable while provider requests run. Never sign results for changed bytes.
   if (packContentHash(await collectPackFiles(pack.dir)) !== packHash) throw new Error('EVAL_PACK_CHANGED_DURING_RUN');
   const report = await sign({ schemaVersion: 2, source: 'crewpack-eval', evaluationKind: 'pack-aware', evaluationScope,

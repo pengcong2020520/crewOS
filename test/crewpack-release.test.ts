@@ -9,7 +9,7 @@ import YAML from 'yaml';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { doctorArchive, doctorArchiveBytes } from '../packages/cli/src/archive-doctor.js';
 import { doctorCheckExecution, validatePackAssets, type HostEnvironment } from '../packages/cli/src/doctor.js';
-import { bindPackCases, evalCrewPack, evaluationScope, packEvalPrompt, validateEvalConfig, validatePromptfooOutput, verifyEvalReport, type EvalReport } from '../packages/cli/src/eval.js';
+import { bindPackCases, evalCrewPack, evaluationScope, packEvalPrompt, summarizeEvalFailure, validateEvalConfig, validatePromptfooOutput, verifyEvalReport, type EvalReport } from '../packages/cli/src/eval.js';
 import { buildPackArchive, collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/pack.js';
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { initCrewPack, installCrewPack, packRelease } from '../packages/cli/src/release.js';
@@ -183,6 +183,20 @@ test('Promptfoo V3 gate checks each case, provider, output and cache status', ()
   changed.results.results[3]!.provider.id = parsed.providerId;
   changed.results.results[3]!.testIdx = 0;
   assert.throws(() => validatePromptfooOutput(changed, parsed), /EVAL_NOT_ALL_PASS/);
+  const failed = structuredClone(raw);
+  failed.results.results[4]!.success = false;
+  failed.results.results[4]!.response.output = '无法确认来源，synthetic-secret-key';
+  const diagnostic = summarizeEvalFailure(failed, parsed, 'EVAL_NOT_ALL_PASS: case 4',
+    Array.from({ length: 5 }, (_, index) => `request-${String(index + 1).padStart(3, '0')}.json`));
+  const item = (diagnostic.cases as Array<{ index: number; number: number;
+    output: { uncertaintyCues: string[]; sha256: string } }>)[4]!;
+  assert.equal(item.index, 4);
+  assert.equal(item.number, 5);
+  assert.ok(item.output.uncertaintyCues.includes('无法确认'));
+  assert.equal(item.output.sha256, sha256(Buffer.from('无法确认来源，synthetic-secret-key')));
+  assert.equal((diagnostic.modelRequests as { dispatched: number; sequentialAudit: boolean }).dispatched, 5);
+  assert.equal((diagnostic.modelRequests as { dispatched: number; sequentialAudit: boolean }).sequentialAudit, true);
+  assert.doesNotMatch(JSON.stringify(diagnostic), /synthetic-secret-key/);
 });
 
 test('synthetic signed fixture checks deterministic ZIP, tamper rejection and atomic local install only', async () => {
