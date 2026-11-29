@@ -1,6 +1,6 @@
 # 20-crewpack-forge · 团队包与造队生态
 
-状态：部分：`environmentContract` 静态 doctor 和反空壳检查已实现并有测试；init/pack/eval/install、跨环境真实验证与 CrewForge 尚未做。
+状态：部分：`environmentContract` 静态 doctor、压缩包大小/路径/hash 预检、反空壳检查和白名单确定性草稿打包已实现并有测试；init/eval/install、正式发版门禁、跨环境真实验证与 CrewForge 尚未做。
 
 ## Spec
 

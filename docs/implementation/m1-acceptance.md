@@ -5,8 +5,9 @@
 ## 执行
 
 ```text
-npm test    → 21 个测试通过，0 失败
+npm test    → 26 个测试通过，0 失败
 npm run demo → waiting_gate → queued → done
+npm run pack:draft -- crews/fullstack-product-crew ./fullstack-product-crew.crew.zip → 38 个白名单文件，evalPassed=false
 ```
 
 ## 已证明的行为
@@ -21,6 +22,7 @@ npm run demo → waiting_gate → queued → done
 - 80% 预算提醒只记一次；无效产物被拦截但已发生费用仍入账。
 - 团队本体路径白名单及公共抓取的内网地址过滤通过独立单元测试；团队包静态反空壳与环境能力差异检查通过。
 - 故障指纹十分钟聚合和去敏黑匣子经过独立测试，尚未连接真实通知渠道。
+- 草稿包在相同输入下输出同一哈希；附加 `.env`、`.sqlite`、`scratch/` 和未声明技能不会通过打包；压缩包预检拒绝越界路径和文件篡改。
 
 ## 尚未满足的 M1 验收
 

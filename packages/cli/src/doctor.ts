@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import semver from 'semver';
 import type { CrewPack } from '../../protocol/src/crew.js';
@@ -57,6 +57,13 @@ export async function validatePackAssets(pack: CrewPack): Promise<DoctorResult> 
         }
         if (/\bTODO\s*[:：]|待补充/.test(body)) issues.push(`${rel} 含未完成占位`);
       } catch { issues.push(`${rel} 缺失`); }
+    }
+    try {
+      for (const entry of await readdir(path.join(root, 'skills'), { withFileTypes: true })) {
+        if (entry.isDirectory() && !(role.skills ?? []).includes(entry.name)) issues.push(`${role.id} 存在未声明技能 ${entry.name}`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
   }
   return { ok: issues.length === 0, issues };

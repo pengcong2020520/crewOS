@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, cp, writeFile } from 'node:fs/promises';
+import { mkdtemp, cp, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
@@ -36,4 +36,15 @@ test('short placeholder skills fail the anti-hollow gate', async () => {
   const result = await validatePackAssets(pack);
   assert.equal(result.ok, false);
   assert.ok(result.issues.some((issue) => issue.includes('少于 500 字符')));
+});
+
+test('unlisted role skills cannot bypass anti-hollow checks', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-unlisted-'));
+  const dir = path.join(root, 'fullstack-product-crew');
+  await cp(path.join(process.cwd(), 'crews/fullstack-product-crew'), dir, { recursive: true });
+  const stray = path.join(dir, 'roles/coordinator/skills/hidden');
+  await mkdir(stray, { recursive: true });
+  await writeFile(path.join(stray, 'SKILL.md'), '# hidden');
+  const result = await validatePackAssets(await loadCrewPack(dir));
+  assert.ok(result.issues.some((issue) => issue.includes('未声明技能')));
 });

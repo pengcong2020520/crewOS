@@ -4,7 +4,7 @@
 
 | 模块 | 层级 | 批次 | 状态 |
 | --- | --- | --- | --- |
-| [01-sqlite-store · SQLite WAL 与持久账本](01-sqlite-store.md) | L5 | M1 | 部分：13 表 DDL、事务与唯一键已测，归档未做。 |
+| [01-sqlite-store · SQLite WAL 与持久账本](01-sqlite-store.md) | L5 | M1 | 部分：13 表 DDL、事务、复合唯一键、30 天已完成事件压缩归档、45 天媒体缓存淘汰与 WAL 回收已测；迁移版本和多实例维护锁未做。 |
 | [02-graceful-lifecycle · 优雅启停](02-graceful-lifecycle.md) | L5 | M1 | 部分：停收、在途任务排空、25 秒超时、租约释放与刷盘顺序已实现并有单元测试；尚未接真实服务、容器和信号验收。 |
 | [03-ontology-fence · 只改团队本体围栏](03-ontology-fence.md) | L5 | M1 | 部分：已实现本体文件路径白名单与符号链接、越界拦截，并有单元验收；补丁事务、审计和回滚未做。 |
 | [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | 未开始；LocalHarnessExecutor 仅离线替身。 |
@@ -23,4 +23,4 @@
 | [17-incident-healer · 线上故障聚合与热修](17-incident-healer.md) | L2 | M2 | 部分：故障指纹、十分钟滑窗聚合、去敏黑匣子与通知幂等键已实现并测试；只读诊断、补丁审批、续跑和真实 Bot 通知未做。 |
 | [18-agent-wiki · 角色专属知识库](18-agent-wiki.md) | L4 | M3 | 未开始。 |
 | [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 未开始。 |
-| [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：`environmentContract` 静态 doctor 和反空壳检查已实现并有测试；init/pack/eval/install、跨环境真实验证与 CrewForge 尚未做。 |
+| [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：`environmentContract` 静态 doctor、压缩包大小/路径/hash 预检、反空壳检查和白名单确定性草稿打包已实现并有测试；init/eval/install、正式发版门禁、跨环境真实验证与 CrewForge 尚未做。 |

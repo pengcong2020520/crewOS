@@ -30,7 +30,9 @@ npm run demo
 
 `npm run demo` 创建一个离线话题项目，执行范围确认节点，经过负责人批准关口后完成归档；项目状态、事件和产物保存在被 Git 忽略的 `data/`、`workspace/`。规范中的 `fullstack-product-crew` 原样落在 `crews/`，与供离线验证的 `harness-crew` 分开。
 
-`npm run doctor -- crews/fullstack-product-crew [host-environment.json]` 可离线检查五角色本体资产与目标环境的抽象能力。未提供真实宿主能力文件时会报告“尚未核验”，不会误报可投产。当前 CLI 仅支持目录预检，`.crew.zip` 打包与安装仍属 M4 任务。
+`npm run doctor -- crews/fullstack-product-crew [host-environment.json]` 可离线检查五角色本体资产与目标环境的抽象能力，也可将第一个参数换成 `.crew.zip` 对压缩包做大小、路径、文件哈希与反空壳检查。未提供真实宿主能力文件时会报告“尚未核验”；草稿包仍会被标为不可安装。
+
+`npm run pack:draft -- crews/fullstack-product-crew ./fullstack-product-crew.crew.zip` 可导出带文件哈希清单的白名单**草稿包**。它确定性地排除 `.env`、会话数据库和草稿，锁文件标记 `evalPassed: false`；正式安装与发版门禁仍待 M4 完成。
 
 ## 项目结构
 
@@ -50,3 +52,5 @@ npm run demo
 每个模块按 `spec → plan → tasks → 实现 → harness 报告 → 全量回归` 推进。`docs/source/` 是产品与架构需求来源，不直接将其中的代码片段视为已经验证的 SDK 接口。平台内核与团队本体的更改分别管理；任何生产发布都需要对应外部系统的真实验收证据。
 
 参考仓库的历史与方法映射见[OryxOS 调研](docs/implementation/oryxos-study.md)，当前工程与依赖核查见[项目分析](docs/implementation/source-analysis.md)。
+
+模块实施以仓库根目录的[工程协作约定](AGENTS.md)为准；GitHub 上的[20 模块施工总账](https://github.com/pengcong2020520/crewOS/issues/1)用于跟踪进度。
