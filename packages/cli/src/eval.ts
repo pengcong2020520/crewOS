@@ -151,7 +151,7 @@ export function validateEvalConfig(raw: unknown, env: NodeJS.ProcessEnv = proces
       const assertion = object(item, 'EVAL_ASSERTION_INVALID');
       onlyKeys(assertion, ['type', 'value'], 'EVAL_ASSERTION_UNSAFE_FIELD');
       if (typeof assertion.type !== 'string' || !assertionTypes.has(assertion.type) ||
-        (assertion.type !== 'is-json' && typeof assertion.value !== 'string')) throw new Error('EVAL_ASSERTION_INVALID');
+        (assertion.type === 'is-json' ? assertion.value !== undefined : typeof assertion.value !== 'string')) throw new Error('EVAL_ASSERTION_INVALID');
     }
     cases.push({ description: test.description, category: metadata.crewosCase, ...(metadata.nodeId ? { nodeId: metadata.nodeId } : {}) });
   }

@@ -97,6 +97,7 @@ test('formal eval configuration admits only real network provider, complete case
   assert.throws(() => validateEvalConfig(mutate((config) => { config.tests = (config.tests as unknown[]).slice(0, 4); }), safeEnv), /EVAL_CASE_COUNT_INVALID/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<Record<string, unknown>>)[0]!.providerOutput = 'PASS'; }), safeEnv), /EVAL_CASE_UNSAFE_FIELD/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ assert: unknown[] }>)[0]!.assert = [{ type: 'javascript', value: 'true' }]; }), safeEnv), /EVAL_ASSERTION_INVALID/);
+  assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ assert: unknown[] }>)[0]!.assert = [{ type: 'is-json', value: { $ref: 'local-schema.json' } }]; }), safeEnv), /EVAL_ASSERTION_INVALID/);
   assert.throws(() => validateEvalConfig(validEvalConfig(), { ...safeEnv, MODEL_BASE_URL: 'https://example.com/v1' }), /EVAL_PROVIDER_URL_INVALID/);
   assert.throws(() => validateEvalConfig(mutate((config) => { config.prompts = ['{{ env.FEISHU_APP_SECRET }} {{question}}']; }),
     { ...safeEnv, FEISHU_APP_SECRET: 'synthetic-canary' }), /EVAL_ENV_TEMPLATE_FORBIDDEN/);
