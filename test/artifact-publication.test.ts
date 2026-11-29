@@ -81,6 +81,11 @@ test('failed document delivery keeps the local commit and retries without rerunn
     assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='pending'").get()!.n, 1);
     assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM artifact_revisions').get()!.n, 2);
     assert.equal((await readArtifactRevision(ctx.db, ctx.root, ctx.project.id, 'scope_brief', 1))?.content, '# 新版本');
+    const revision = ctx.db.raw.prepare("SELECT content_sha256 FROM artifact_revisions WHERE project_id=? AND artifact_id='scope_brief'")
+      .get(ctx.project.id) as { content_sha256: string };
+    const delivery = ctx.db.raw.prepare("SELECT content_sha256 FROM doc_delivery_outbox WHERE project_id=? AND artifact_id='scope_brief'")
+      .get(ctx.project.id) as { content_sha256: string };
+    assert.equal(revision.content_sha256, delivery.content_sha256);
     assert.equal((await runner.resume(ctx.project.id)).status, 'waiting_gate');
     assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='delivered'").get()!.n, 1);
     assert.equal(calls, 2);
@@ -112,6 +117,7 @@ test('stop during the first document delivery preserves committed work but start
     assert.equal(await readFile(ctx.oldFile, 'utf8'), '# 新版本');
     assert.equal(await readFile(ctx.newFile, 'utf8'), '# 第二份新文件');
     assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 1);
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM artifact_revisions').get()!.n, 2);
     assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='delivered'").get()!.n, 1);
     assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='pending'").get()!.n, 1);
     assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='feishu_doc_synced'").get()!.n, 1);
@@ -173,6 +179,28 @@ test('SQLite publication failure rolls back files and outbox before any remote d
     await assert.rejects(access(ctx.newFile));
     assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 0);
     assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM doc_delivery_outbox').get()!.n, 0);
+  } finally { ctx.db.close(); }
+});
+
+test('revision row failure rolls back snapshots and outbox before any remote document call', async () => {
+  const ctx = await setup();
+  ctx.pack.manifest.artifacts[0]!.syncFeishuDoc = true;
+  let remoteCalls = 0;
+  const sink: DeliveryDocSink = { sync: async () => { remoteCalls++; return { docId: 'doc', url: 'https://feishu.cn/docx/doc', revision: 1 }; } };
+  const runner = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, ctx.executor, undefined, undefined, sink);
+  ctx.db.raw.exec(`CREATE TEMP TRIGGER reject_revision BEFORE INSERT ON artifact_revisions
+    BEGIN SELECT RAISE(ABORT, 'forced_revision_failure'); END`);
+  try {
+    await assert.rejects(runner.resume(ctx.project.id), /forced_revision_failure/);
+    assert.equal(remoteCalls, 0);
+    assert.equal(await readFile(ctx.oldFile, 'utf8'), '# 旧版本');
+    await assert.rejects(access(ctx.newFile));
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM artifact_revisions').get()!.n, 0);
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM doc_delivery_outbox').get()!.n, 0);
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 0);
+    for (const id of ['scope_brief', 'second_brief']) {
+      assert.deepEqual(await readdir(path.join(ctx.root, 'workspace', ctx.project.id, '.revisions', id)), []);
+    }
   } finally { ctx.db.close(); }
 });
 
