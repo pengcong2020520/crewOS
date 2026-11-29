@@ -87,7 +87,7 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
     if (current.owner_union_id !== input.actorId) return { handled: true, text: '只有项目负责人可切换角色。' };
     db.emitEvent(current.id, 'role_selected', { actorId: input.actorId, roleId });
     db.touchProject(current.id);
-    return { handled: true, text: `项目 ${current.id} 已切换到 ${roleId}。下一条消息由该角色回复。` };
+    return { handled: true, text: `${db.projectLabel(current)} 已切换到 ${roleId}。下一条消息由该角色回复。` };
   }
   const target = match[2] ? db.resolveProjectRef(match[2]) : current;
   if (!target || target.feishu_chat_id !== input.chatId) return { handled: true, text: '未找到可停止的项目。' };

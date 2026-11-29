@@ -427,7 +427,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       }
       try {
         await channel.send(inbound.chatId, { text: project
-          ? `项目 ${project.id} 的团队包或消息处理暂不可用，请联系管理员排查。`
+          ? `${options.db.projectLabel(project)} 的团队包或消息处理暂不可用，请联系管理员排查。`
           : '当前群的团队包或消息处理暂不可用，请联系管理员排查。' },
         project ? projectReplyOptions(options.db, inbound.chatId, project.id) : { replyTo: inbound.messageId, replyInThread: true });
       } catch (sendError) { console.error('CrewOS inbound failure reply failed:', sendError); }
