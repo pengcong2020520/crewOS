@@ -1,23 +1,16 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import net from 'node:net';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const sandboxExec = '/usr/bin/sandbox-exec';
-const shaPattern = /^[a-f0-9]{64}$/;
-
-export interface AcpSandboxProfile {
-  path: string;
-  sha256: string;
-}
-
 export interface AcpSandboxLaunch {
   command: string;
   args: string[];
-  profileKind: 'offline-preflight' | 'pinned-external';
+  profileKind: 'offline-preflight';
 }
 
 function sbString(value: string): string {
@@ -62,37 +55,6 @@ export function offlineMacAcpProfile(stage: string, nodePath: string, agentPath:
   return `(version 1) (deny default) (allow process*) (allow mach-lookup) (allow sysctl-read)\n`
     + `(allow file-read* ${[...reads].join(' ')})\n`
     + `(allow file-write* (subpath ${sbString(stage)}))`;
-}
-
-function assertPinnedProfileShape(value: string): void {
-  if (!/\(version\s+1\)/.test(value) || !/\(deny\s+default\)/.test(value)
-    || /\(allow\s+default\)/.test(value)
-    || /\(allow\s+file-(?:read|write)[^\s)]*\s*\)/.test(value)
-    || /\(subpath\s+"\/"\)/.test(value)
-    || /\(allow\s+network-(?:outbound|inbound)\s*\)/.test(value)) {
-    throw new Error('ACP_SANDBOX_PROFILE_UNSAFE');
-  }
-}
-
-async function pinnedProfile(config: AcpSandboxProfile, stage: string, nodePath: string,
-  agentPath: string, modulesPath: string): Promise<string> {
-  if (!path.isAbsolute(config.path) || !shaPattern.test(config.sha256)) throw new Error('ACP_SANDBOX_PROFILE_INVALID');
-  const info = await lstat(config.path);
-  if (!info.isFile() || info.isSymbolicLink() || info.size > 32_000 || (info.mode & 0o077)
-    || (typeof process.getuid === 'function' && info.uid !== process.getuid())) {
-    throw new Error('ACP_SANDBOX_PROFILE_INVALID');
-  }
-  const bytes = await readFile(config.path);
-  if (createHash('sha256').update(bytes).digest('hex') !== config.sha256) throw new Error('ACP_SANDBOX_PROFILE_CHANGED');
-  let value = bytes.toString('utf8');
-  const values: Record<string, string> = {
-    STAGE: sbString(stage), NODE: sbString(nodePath), AGENT: sbString(agentPath),
-    NODE_MODULES: sbString(modulesPath),
-  };
-  for (const [key, replacement] of Object.entries(values)) value = value.replaceAll(`{{${key}}}`, replacement);
-  if (/{{[A-Z_]+}}/.test(value)) throw new Error('ACP_SANDBOX_PROFILE_INVALID');
-  assertPinnedProfileShape(value);
-  return value;
 }
 
 const probeScript = String.raw`
@@ -169,7 +131,10 @@ setTimeout(()=>s.destroy(),1000);`;
 }
 
 export async function prepareMacAcpSandbox(options: { stage: string; agentPath: string;
-  repoRoot: string; profile?: AcpSandboxProfile; offlinePreflight?: boolean }): Promise<AcpSandboxLaunch> {
+  repoRoot: string; offlinePreflight?: boolean }): Promise<AcpSandboxLaunch> {
+  // A model-capable profile needs a reviewed static allowlist and controlled
+  // egress. An arbitrary SBPL file can pass finite probes yet read other files.
+  if (!options.offlinePreflight) throw new Error('ACP_ONLINE_SANDBOX_UNVERIFIED');
   if (process.platform !== 'darwin') throw new Error('ACP_OS_SANDBOX_UNAVAILABLE');
   const stage = await realpath(options.stage);
   const nodePath = await realpath(process.execPath);
@@ -178,14 +143,9 @@ export async function prepareMacAcpSandbox(options: { stage: string; agentPath: 
     ? nodeModulesPath(agentPath) : path.join(process.cwd(), 'node_modules'));
   const repoRoot = await realpath(options.repoRoot);
   if (!stage.startsWith(`${repoRoot}${path.sep}`)) throw new Error('ACP_SANDBOX_STAGE_INVALID');
-  if (options.offlinePreflight && options.profile) throw new Error('ACP_SANDBOX_PROFILE_CONFLICT');
-  const profile = options.offlinePreflight
-    ? offlineMacAcpProfile(stage, nodePath, agentPath, modulesPath)
-    : options.profile ? await pinnedProfile(options.profile, stage, nodePath, agentPath, modulesPath)
-      : undefined;
-  if (!profile) throw new Error('ACP_OS_SANDBOX_PROFILE_REQUIRED');
+  const profile = offlineMacAcpProfile(stage, nodePath, agentPath, modulesPath);
   await probeMacAcpProfile(profile, stage, nodePath, repoRoot);
-  if (options.offlinePreflight) await probeOfflineNetwork(profile, stage, nodePath);
+  await probeOfflineNetwork(profile, stage, nodePath);
   return { command: sandboxExec, args: ['-p', profile, nodePath, agentPath],
-    profileKind: options.offlinePreflight ? 'offline-preflight' : 'pinned-external' };
+    profileKind: 'offline-preflight' };
 }

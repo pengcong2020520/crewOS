@@ -13,10 +13,8 @@
 | `MODEL_API_KEY` | 无 | 是 | 模型服务密钥。 |
 | `MODEL_NAME` | 无 | 是 | 默认工具调用模型名称。 |
 | `MODEL_BUILDER_NAME` | `MODEL_NAME` | 否 | 仅覆盖 `fullstack-builder` 角色的模型。 |
-| `CREWOS_ACP_CODEX_ENABLED` | 关闭 | 否 | 设为 `1` 时允许 `acp:codex` 节点使用固定安装的 Codex ACP 代理；本地开发路径仍待目标主机 OS 级读写隔离验收。 |
-| `CREWOS_ACP_CODEX_API_KEY` | 无 | 启用 Codex ACP 时必填 | 只传入该代理子进程的模型凭据；不复用业务 Bot 或直接 Messages 模型密钥。 |
-| `CREWOS_ACP_SANDBOX_PROFILE` | 无 | 启用 Codex ACP 时必填 | macOS `sandbox-exec` 的绝对 profile 路径；须为当前用户独占的普通文件，使用 `deny default` 与精确目录权限。 |
-| `CREWOS_ACP_SANDBOX_PROFILE_SHA256` | 无 | 启用 Codex ACP 时必填 | 上述 profile 原始字节的 SHA-256；每次节点尝试校验并对实际启动使用已读取文本，防止检查后换文件。缺失或宿主越权探针失败时不启动 ACP。 |
+| `CREWOS_ACP_CODEX_ENABLED` | 关闭 | 否 | 预留开关；当前设为 `1` 时服务明确返回 `ACP_ONLINE_SANDBOX_UNVERIFIED`，不启动真实 ACP。离线无凭据 OS 围栏可运行 `npm run acp:offline-fixture`。 |
+| `CREWOS_ACP_CODEX_API_KEY` | 无 | 后续正式验收时必填 | 只传入该代理子进程的专用模型凭据；不复用业务 Bot、直接 Messages 密钥或本机 ChatGPT 登录会话。当前不会使用。 |
 | `CREWOS_OPENCLAW_GATEWAY_URL` | 无 | 启用 OpenClaw 时必填 | Gateway WebSocket 地址；设置后加载独立的 `openclaw` 运行时。 |
 | `CREWOS_OPENCLAW_GATEWAY_TOKEN` | 无 | 启用 OpenClaw 时必填 | Gateway 配对引导 token；不会进入角色提示或项目事件。 |
 | `CREWOS_OPENCLAW_IDENTITY_FILE` | 无 | 启用 OpenClaw 时必填 | 主机持有的设备身份 JSON 绝对路径，文件权限须为 600；包含 deviceId 与 Ed25519 公私钥。 |

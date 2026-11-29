@@ -3,7 +3,6 @@ import { CrewDb } from './store/db.js';
 import { Lanes } from './engine/lanes.js';
 import { WorkflowRunner } from './engine/workflow.js';
 import { ModelToolExecutor } from './agents/model-tool-executor.js';
-import { AcpCodexExecutor } from './agents/acp-codex-executor.js';
 import { RuntimeExecutorRouter } from './agents/runtime-executor-router.js';
 import { OpenClawGatewayTransport } from './agents/openclaw-gateway-transport.js';
 import { OpenClawGatewayExecutor } from './agents/openclaw-gateway-executor.js';
@@ -44,13 +43,7 @@ async function main(): Promise<void> {
   const roleModels = process.env.MODEL_BUILDER_NAME ? { 'fullstack-builder': process.env.MODEL_BUILDER_NAME } : undefined;
   const messages = new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels, sandbox });
   const acpEnabled = process.env.CREWOS_ACP_CODEX_ENABLED === '1';
-  if (acpEnabled && !process.env.CREWOS_ACP_CODEX_API_KEY) throw new Error('ACP_CODEX_API_KEY_REQUIRED');
-  const acpProfilePath = process.env.CREWOS_ACP_SANDBOX_PROFILE;
-  const acpProfileSha = process.env.CREWOS_ACP_SANDBOX_PROFILE_SHA256;
-  if (acpEnabled && (!acpProfilePath || !acpProfileSha)) throw new Error('ACP_OS_SANDBOX_PROFILE_REQUIRED');
-  const acpCodex = acpEnabled
-    ? new AcpCodexExecutor(db, { credential: process.env.CREWOS_ACP_CODEX_API_KEY,
-      sandboxProfile: { path: acpProfilePath!, sha256: acpProfileSha! } }) : undefined;
+  if (acpEnabled) throw new Error('ACP_ONLINE_SANDBOX_UNVERIFIED');
   let gateway: OpenClawGatewayTransport | undefined;
   let openclaw: OpenClawGatewayExecutor | undefined;
   if (gatewayUrl) {
@@ -72,7 +65,7 @@ async function main(): Promise<void> {
     apiKey: process.env.CREWOS_PI_API_KEY ?? apiKey,
     sandbox,
   }) : undefined;
-  const executor = new RuntimeExecutorRouter({ messages, acpCodex, openclaw, pi });
+  const executor = new RuntimeExecutorRouter({ messages, openclaw, pi });
   const runtimeTestPolicy = plannedTestPolicy
     ? { ...plannedTestPolicy, availableRuntimes: executor.availableRuntimeIds() } : undefined;
   const roleDiscussion = new RoleDiscussion(db, { baseUrl, apiKey, model, repoRoot });

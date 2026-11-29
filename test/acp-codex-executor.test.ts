@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { access, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { AcpCodexExecutor } from '../apps/server/src/agents/acp-codex-executor.js';
-import { prepareMacAcpSandbox } from '../apps/server/src/agents/acp-os-sandbox.js';
 import { RuntimeExecutorRouter } from '../apps/server/src/agents/runtime-executor-router.js';
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
@@ -38,15 +36,27 @@ async function setup(scenario: string, offlineSandbox = false) {
   return { root, db, pack, project, node, workspace, executor, controller, execute };
 }
 
-test('ACP refuses a real child without a verified OS sandbox profile', async () => {
+test('ACP refuses a real child until the online OS sandbox and egress are verified', async () => {
   const state = await setup('success', true);
+  const previousProfile = process.env.CREWOS_ACP_SANDBOX_PROFILE;
+  const previousSha = process.env.CREWOS_ACP_SANDBOX_PROFILE_SHA256;
   try {
-    const executor = new AcpCodexExecutor(state.db, { agentScript: fakeAgent });
+    process.env.CREWOS_ACP_SANDBOX_PROFILE = '/tmp/synthetic-test-only.sb';
+    process.env.CREWOS_ACP_SANDBOX_PROFILE_SHA256 = '0'.repeat(64);
+    // Even a configured credential cannot turn the online path on before its OS boundary is verified.
+    const executor = new AcpCodexExecutor(state.db, { credential: 'synthetic-test-only' });
     await assert.rejects(executor.execute({ project: state.project, node: state.node,
       workspace: state.workspace, pack: state.pack, idempotencyKey: 'sandbox-required',
       signal: state.controller.signal }),
-    process.platform === 'darwin' ? /ACP_OS_SANDBOX_PROFILE_REQUIRED/ : /ACP_OS_SANDBOX_UNAVAILABLE/);
-  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+    /ACP_ONLINE_SANDBOX_UNVERIFIED/);
+  } finally {
+    if (previousProfile === undefined) delete process.env.CREWOS_ACP_SANDBOX_PROFILE;
+    else process.env.CREWOS_ACP_SANDBOX_PROFILE = previousProfile;
+    if (previousSha === undefined) delete process.env.CREWOS_ACP_SANDBOX_PROFILE_SHA256;
+    else process.env.CREWOS_ACP_SANDBOX_PROFILE_SHA256 = previousSha;
+    state.db.close();
+    await rm(state.root, { recursive: true, force: true });
+  }
 });
 
 test('macOS offline ACP fixture completes a handshake behind real host and child-process file denials',
@@ -58,24 +68,6 @@ test('macOS offline ACP fixture completes a handshake behind real host and child
       assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='acp_sandbox_started'")
         .get(state.project.id)!.n, 1);
     } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
-  });
-
-test('macOS rejects permissive or changed ACP profiles before starting an agent',
-  { skip: process.platform !== 'darwin' }, async () => {
-    await mkdir(path.join(process.cwd(), 'data'), { recursive: true });
-    const root = await mkdtemp(path.join(process.cwd(), 'data/crewos-acp-profile-'));
-    const stage = path.join(root, 'stage');
-    const profile = path.join(root, 'acp.sb');
-    await mkdir(stage);
-    try {
-      const body = '(version 1) (allow default)';
-      await writeFile(profile, body, { mode: 0o600 });
-      const agentPath = path.join(process.cwd(), 'node_modules/@agentclientprotocol/codex-acp/dist/index.js');
-      const run = (sha256: string) => prepareMacAcpSandbox({ stage, agentPath, repoRoot: process.cwd(),
-        profile: { path: profile, sha256 } });
-      await assert.rejects(run('0'.repeat(64)), /ACP_SANDBOX_PROFILE_CHANGED/);
-      await assert.rejects(run(createHash('sha256').update(body).digest('hex')), /ACP_SANDBOX_PROFILE_UNSAFE/);
-    } finally { await rm(root, { recursive: true, force: true }); }
   });
 
 test('ACP stdio agent reads its declared skill and returns only declared outputs with a USD cost', async () => {

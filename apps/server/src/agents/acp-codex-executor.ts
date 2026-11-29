@@ -10,7 +10,7 @@ import type { CrewDb } from '../store/db.js';
 import { loadRoleProfile } from './role-profile.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { RuntimeExecutionError } from './runtime-error.js';
-import { prepareMacAcpSandbox, type AcpSandboxProfile } from './acp-os-sandbox.js';
+import { prepareMacAcpSandbox } from './acp-os-sandbox.js';
 
 const require = createRequire(import.meta.url);
 const pinnedCodexAcp = require.resolve('@agentclientprotocol/codex-acp');
@@ -51,7 +51,6 @@ function ensureContent(value: string, code: string): string {
 export class AcpCodexExecutor implements RoleExecutor {
   constructor(readonly db: CrewDb, readonly options: {
     credential?: string;
-    sandboxProfile?: AcpSandboxProfile;
     /** Only protocol harnesses inject a fake agent path; production uses the pinned dependency. */
     agentScript?: string;
     agentArgs?: string[];
@@ -130,7 +129,7 @@ export class AcpCodexExecutor implements RoleExecutor {
       const launch = this.options.testOnlyUnconfinedAgent
         ? { command: process.execPath, args: [agentPath], profileKind: 'unconfined-fixture' }
         : await prepareMacAcpSandbox({ stage, agentPath, repoRoot: process.cwd(),
-          profile: this.options.sandboxProfile, offlinePreflight: this.options.offlineSandboxPreflight });
+          offlinePreflight: this.options.offlineSandboxPreflight });
       child = spawn(launch.command, [...launch.args, ...(this.options.agentArgs ?? [])], {
         cwd: stage, env: childEnvironment(stage, this.options.credential),
         stdio: ['pipe', 'pipe', 'ignore'], detached: process.platform !== 'win32',
