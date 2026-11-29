@@ -9,7 +9,7 @@ import { FeishuDocSink } from '../dist/apps/server/src/gateway/feishu-doc-sink.j
 
 const [mode, databasePath] = process.argv.slice(2);
 if (!['prepare', 'verify-conflict'].includes(mode)) {
-  throw new Error('Usage: node --env-file=.env.local scripts/feishu-doc-preflight.mjs prepare | verify-conflict <database-path>');
+  throw new Error('Usage: node --env-file=.env.local scripts/feishu-doc-preflight.mjs prepare [database-path] | verify-conflict <database-path>');
 }
 const appId = process.env.FEISHU_APP_ID;
 const appSecret = process.env.FEISHU_APP_SECRET;
@@ -22,7 +22,7 @@ const second = first.replace('版本一。', '版本二：局部修订。');
 const third = first.replace('版本一。', '版本三：断点恢复。');
 const fourth = first.replace('版本一。', '版本四：删除断点恢复。');
 const conflictTarget = first.replace('版本一。', '版本五：人工编辑冲突检查。');
-const file = mode === 'prepare' ? path.join(await mkdtemp(path.join(tmpdir(), 'crewos-doc-preflight-')), 'state.sqlite') : databasePath;
+const file = mode === 'prepare' ? (databasePath || path.join(await mkdtemp(path.join(tmpdir(), 'crewos-doc-preflight-')), 'state.sqlite')) : databasePath;
 if (!file) throw new Error('verify-conflict requires the database path printed by prepare');
 const db = new CrewDb(file);
 const sink = new FeishuDocSink(db, appId, appSecret, domain);
@@ -31,9 +31,17 @@ const map = () => JSON.parse(row().section_map_json);
 const sync = (project, markdown) => sink.sync(project, 'delivery_handbook', markdown, sha(markdown));
 try {
   if (mode === 'prepare') {
-    const project = db.createProject({ title: `文档局部修订预检 ${new Date().toISOString()}`, demand: 'CrewOS 文档测试', domain,
+    const existing = db.raw.prepare('SELECT * FROM projects LIMIT 1').get();
+    const resumeState = row() ? map() : null;
+    if (existing && (existing.feishu_chat_id !== chatId || existing.feishu_domain !== domain ||
+      (resumeState && ((resumeState.lastHash && resumeState.lastHash !== sha(first)) ||
+        (resumeState.pending?.targetHash && resumeState.pending.targetHash !== sha(first)))))) {
+      throw new Error('PREFLIGHT_RESUME_UNSUPPORTED_STAGE');
+    }
+    const project = existing ?? db.createProject({ title: `文档局部修订预检 ${new Date().toISOString()}`, demand: 'CrewOS 文档测试', domain,
       chatId, rootId: `preflight-${randomUUID()}`, ownerId: 'preflight', packId: 'preflight', packVersion: '1.0.0',
       packHash: 'preflight', entryNodeId: 'preflight', budgetLimitUsd: 1, stepLimitUsd: 1 });
+    console.log(JSON.stringify({ status: existing ? 'prepare_resumed' : 'prepare_started', databasePath: file }));
     const created = await sync(project, first);
     const before = map();
     assert.equal(before.sections.length, 3);

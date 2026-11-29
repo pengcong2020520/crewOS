@@ -38,6 +38,28 @@ async function safeCall<T extends { code?: number; msg?: string }>(operation: st
     throw new Error(`FEISHU_DOC_${operation}_${typeof code === 'number' ? code : 'UNKNOWN'}`);
   }
 }
+function imageUploadError(error: unknown): Error {
+  if (!error || typeof error !== 'object') return new Error('FEISHU_DOC_IMAGE_UPLOAD_UNKNOWN');
+  const failure = error as { response?: unknown; code?: unknown };
+  const response = failure.response && typeof failure.response === 'object'
+    ? failure.response as { status?: unknown; data?: unknown } : undefined;
+  let responseBody = response?.data;
+  if (typeof responseBody === 'string' && responseBody.length <= 8192) {
+    try { responseBody = JSON.parse(responseBody) as unknown; } catch { responseBody = undefined; }
+  }
+  const body = responseBody && typeof responseBody === 'object' ? responseBody as { code?: unknown } : undefined;
+  const code = body?.code ?? failure.code;
+  const apiCode = typeof code === 'number' && Number.isSafeInteger(code) && code >= 0 ? code : undefined;
+  const status = typeof response?.status === 'number' && Number.isInteger(response.status) &&
+    response.status >= 100 && response.status <= 599 ? response.status : undefined;
+  if (status !== undefined) return new Error(`FEISHU_DOC_IMAGE_UPLOAD_HTTP_${status}${apiCode === undefined ? '' : `_CODE_${apiCode}`}`);
+  if (apiCode !== undefined) return new Error(`FEISHU_DOC_IMAGE_UPLOAD_CODE_${apiCode}`);
+  const transportCode = failure.code;
+  if (typeof transportCode === 'string' && /^(?:ERR_[A-Z_]{1,28}|E[A-Z]{2,28})$/.test(transportCode)) {
+    return new Error(`FEISHU_DOC_IMAGE_UPLOAD_TRANSPORT_${transportCode}`);
+  }
+  return new Error('FEISHU_DOC_IMAGE_UPLOAD_UNKNOWN');
+}
 function hash(value: string): string { return createHash('sha256').update(value).digest('hex'); }
 function stableToken(...parts: string[]): string {
   const bytes = createHash('sha256').update(parts.join(':')).digest().subarray(0, 16);
@@ -629,7 +651,7 @@ export class FeishuDocSink implements DeliveryDocSink {
         const uploaded = await this.client.drive.v1.media.uploadAll({ data: { file_name: `crewos-mermaid-${pending.diagramHash.slice(0, 16)}.png`,
           parent_type: 'docx_image', parent_node: pending.blockId, size: png.length, file: png } });
         fileToken = uploaded?.file_token;
-      } catch { if (signal?.aborted) signal.throwIfAborted(); throw new Error('FEISHU_DOC_IMAGE_UPLOAD_UNKNOWN'); }
+      } catch (error) { if (signal?.aborted) signal.throwIfAborted(); throw imageUploadError(error); }
       if (!fileToken) throw new Error('FEISHU_DOC_IMAGE_UPLOAD_TOKEN_MISSING');
       if (await this.revision(docId, signal) !== pending.baseRevision) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
       state = { ...state, pending: { kind: 'image_patch', targetHash: pending.targetHash, baseRevision: pending.baseRevision,

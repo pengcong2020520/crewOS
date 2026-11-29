@@ -457,6 +457,49 @@ test('Mermaid upload lost response may reupload media but never duplicates visib
   db.close();
 });
 
+test('media upload exposes only numeric Feishu error codes and keeps the image pending for retry', async () => {
+  const { db, fake, project, state } = await setup();
+  const sink = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, { render: async () => tinyPng });
+  const endpoint = fake.client.drive.v1.media;
+  const upload = endpoint.uploadAll.bind(endpoint);
+  endpoint.uploadAll = async () => {
+    throw { code: 'ERR_BAD_REQUEST', message: 'Request failed with secret body',
+      config: { headers: { Authorization: 'Bearer must-not-log' }, data: 'sensitive upload bytes' },
+      response: { status: 403, data: { code: 99991672, msg: 'permission details must-not-log' } } };
+  };
+  try {
+    await assert.rejects(sink.sync(project, 'delivery_handbook', withMermaid, sha(withMermaid)), (error: unknown) => {
+      assert.equal((error as Error).message, 'FEISHU_DOC_IMAGE_UPLOAD_HTTP_403_CODE_99991672');
+      return true;
+    });
+    assert.equal((state().map.pending as { kind: string }).kind, 'image_upload');
+    assert.equal(fake.imageCreates, 1);
+    assert.equal(fake.imagePatches, 0);
+    endpoint.uploadAll = async () => {
+      throw { response: { status: 400, data: '{"code":1061044,"msg":"must-not-log"}' } };
+    };
+    await assert.rejects(sink.sync(project, 'delivery_handbook', withMermaid, sha(withMermaid)),
+      /FEISHU_DOC_IMAGE_UPLOAD_HTTP_400_CODE_1061044/);
+    assert.equal(fake.imageCreates, 1);
+    endpoint.uploadAll = upload;
+    await sink.sync(project, 'delivery_handbook', withMermaid, sha(withMermaid));
+    assert.equal(fake.imageCreates, 1);
+    assert.equal(fake.imagePatches, 1);
+  } finally { endpoint.uploadAll = upload; db.close(); }
+});
+
+test('media upload transport errors expose allowlisted codes without raw error text', async () => {
+  const { db, fake, project } = await setup();
+  const sink = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, { render: async () => tinyPng });
+  fake.client.drive.v1.media.uploadAll = async () => {
+    throw { code: 'ECONNRESET', message: 'Bearer must-not-log', config: { data: 'sensitive data' } };
+  };
+  try {
+    await assert.rejects(sink.sync(project, 'delivery_handbook', withMermaid, sha(withMermaid)),
+      /FEISHU_DOC_IMAGE_UPLOAD_TRANSPORT_ECONNRESET/);
+  } finally { db.close(); }
+});
+
 test('code-only fallback can add a Mermaid image later without rewriting text sections', async () => {
   const { db, fake, project, sync, state } = await setup();
   await sync(withMermaid);

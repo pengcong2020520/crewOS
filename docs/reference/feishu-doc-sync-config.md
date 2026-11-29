@@ -9,4 +9,4 @@
 | `FEISHU_TEST_CHAT_ID` | 无 | 运行文档预检脚本时 | 预检新建文档分享的测试群 ID。 |
 | `FEISHU_DOMAIN` | `feishu` | 海外 Lark 租户时 | 设为 `lark`，使用 Lark API 域名。 |
 
-图片路径需要应用具有 Docx 创建与编辑权限，以及[飞书上传素材接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/drive-v1/media/upload_all)权限。`CREWOS_MERMAID_CLI_PATH` 对应的可执行文件与浏览器应部署在隔离的运行环境；仅设置变量不足以证明飞书图片已经显示。真实验收步骤见[文档预检](../implementation/feishu-doc-preflight.md)。
+图片路径需要应用具有 Docx 创建与编辑权限，以及[上传图片和文件到文档 `docs:document.media:upload`](https://open.larkoffice.com/document/ukTMukTMukTM/uYTM5UjL2ETO14iNxkTN/scope-list)或[上传素材接口](https://open.feishu.cn/document/server-docs/docs/drive-v1/media/upload_all?lang=en-US)列出的等效权限。文档本身也要允许应用编辑。`CREWOS_MERMAID_CLI_PATH` 对应的可执行文件与浏览器应部署在隔离的运行环境；仅设置变量不足以证明飞书图片已经显示。真实验收步骤见[文档预检](../implementation/feishu-doc-preflight.md)。
