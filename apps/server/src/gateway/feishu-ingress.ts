@@ -27,7 +27,9 @@ export interface IngressConfig {
   allowedGroupChats: ReadonlySet<string>;
   pack: CrewPack;
   packHash: string;
-  runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'>;
+  projectBudgetUsd?: number;
+  stepBudgetUsd?: number;
+  runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> & Partial<Pick<WorkflowRunner, 'abort'>>;
 }
 
 // Persist the request before a separate worker resumes the workflow. The event
@@ -49,7 +51,8 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
   }
   const slash = (message.mentionedBusinessBot || text.startsWith('/') || Boolean(inThread && current))
     ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: inThread ? threadRoot : undefined,
-      actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id), runner: config.runner })
+      actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id),
+      releaseGateIds: new Set(config.pack.workflow.nodes.filter((node) => node.releaseEvidence).map((node) => node.id)), runner: config.runner })
     : { handled: false as const };
   if (slash.handled) return { kind: 'slash', text: slash.text ?? '', ...(slash.resumeProjectId ? { resumeProjectId: slash.resumeProjectId } : {}) };
   if (!text) return { kind: 'ignored', reason: 'EMPTY_DEMAND' };
@@ -73,8 +76,8 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
     title: demand.slice(0, 80), demand,
     domain: message.domain, chatId: message.chatId, rootId: threadRoot, ownerId: message.senderUnionId,
     packId: pack.id, packVersion: pack.version, packHash: config.packHash,
-    entryNodeId: config.pack.workflow.entry, budgetLimitUsd: pack.budget.defaultProjectLimitUsd,
-    stepLimitUsd: pack.budget.defaultStepLimitUsd,
+    entryNodeId: config.pack.workflow.entry, budgetLimitUsd: config.projectBudgetUsd ?? pack.budget.defaultProjectLimitUsd,
+    stepLimitUsd: config.stepBudgetUsd ?? pack.budget.defaultStepLimitUsd,
   });
   db.emitEvent(project.id, 'project_message', { messageId: message.messageId, actorUnionId: message.senderUnionId, text: demand }, `message:${message.messageId}`);
   return { kind: 'project', project, isRoot: true, inThread: false, shouldReply: !existing };

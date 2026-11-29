@@ -16,8 +16,14 @@
 
 常驻服务增量：macOS LaunchAgent 使用当前 Node 24 的绝对路径、仓库工作目录、忽略的本地凭据及 SQLite 文件；提供安装、启动、停止、状态命令，退出时停止入站、排空在途步骤后关闭数据库。与旧服务共用测试应用时先可逆禁用旧 LaunchAgent，保证只有一个长连接。
 
+PR04 接线约定：服务入口仅注册一次 SIGINT/SIGTERM；先拒绝新入站，随后等待已登记的项目任务在 25 秒内完成，最后停止定时维护并关闭 SQLite。若超时仍有任务，不能把数据库当作已安全排空；留下可恢复书签与明确日志，进程退出由 LaunchAgent 重启。每个清理动作幂等，第二次信号不并发关闭同一数据库。
+
 ## Harness 验收
 
 注入长任务后发 SIGTERM：无新项目进入；已提交步不丢；超时后状态可重启恢复；WAL 可 checkpoint。
+
+PR04 另验：真实服务入口用 `GracefulLifecycle` 管理连接与任务，而不是另写独立信号函数；维护计时器在退出时取消；退出流程只在活跃任务排空后关闭数据库。
+
+当前 harness：`test/graceful-lifecycle.test.ts` 覆盖停收、超时与排空中产生的后续任务；`test/dynamic-feishu-pack-routing.test.ts` 以假 SDK 通道验证停收后拒绝新根消息、旧工作流完成后才关闭传输；`test/service-work-gate.test.ts` 验证维护与活跃任务互斥。`npm test` 共 77 项通过。[真实飞书记录](../implementation/service-guard-pack-routing-acceptance.md)证明候选进程重启后旧项目预算命令仍有回执；此项不等于在途节点续跑或正式 LaunchAgent 的本次版本部署验收。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。

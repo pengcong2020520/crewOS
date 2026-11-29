@@ -3,6 +3,7 @@ import type { Lanes } from '../engine/lanes.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
 
 export interface SlashInput { text: string; chatId: string; rootId?: string; actorId: string; currentProject?: ProjectRow; roles?: string[];
+  releaseGateIds?: ReadonlySet<string>;
   runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> & Partial<Pick<WorkflowRunner, 'abort'>> }
 export interface SlashResponse { handled: boolean; text?: string; resumeProjectId?: string }
 
@@ -52,7 +53,7 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
           return [choice[1]!, choice[2]!];
         }) : []);
       const updated = input.runner.submitGate(target.id, input.actorId, cmd === 'approve' ? 'approve' : 'reject', answers);
-      const releaseGate = target.current_node_id === 'gate_release_accept';
+      const releaseGate = input.releaseGateIds?.has(target.current_node_id) ?? false;
       return { handled: true, text: cmd === 'approve'
         ? releaseGate ? `项目 ${updated.id} 的交付已由负责人批准，正在归档。` : `项目 ${updated.id} 的范围已由负责人批准，开始下一步真实执行。`
         : releaseGate ? `项目 ${updated.id} 的交付文档已打回。当前版本不支持覆盖已同步云文档，自动重试会停在 FEISHU_DOC_UPDATE_UNSUPPORTED；原文档会保留。` : `项目 ${updated.id} 已打回；请在群里 @Bot 补充修改要求后重新执行范围节点。`,

@@ -30,7 +30,7 @@ npm run demo
 
 `npm run demo` 创建一个离线话题项目，执行范围确认节点，经过负责人批准关口后完成归档；项目状态、事件和产物保存在被 Git 忽略的 `data/`、`workspace/`。规范中的 `fullstack-product-crew` 原样落在 `crews/`，与供离线验证的 `harness-crew` 分开。
 
-飞书测试应用可在本地复制 `.env.local.example` 为 `.env.local`，填入应用 ID、密钥、单个测试群 ID 和**已验证支持工具调用且返回费用**的模型配置，再运行 `npm run feishu:dev`。默认使用 `mvp-fullstack-crew`；应用须订阅 `im.message.receive_v1`、加入该群，并有消息收发、`union_id`、`docx:document` 和 `docs:permission.member:create` 权限。在群主输入框结构化 @Bot，或发送 `/new 需求`，可创建独立话题项目；后续普通补充请在该项目话题内发送。`/approve`、`/reject`、`/retry`、`/budget`、`/status`、`/stop` 可在对应话题发送；在群主输入框操作具体项目时请带项目 ID。两道关口分别批准范围与最终交付。密钥文件由 Git 忽略，切勿提交。
+飞书测试应用可在本地复制 `.env.local.example` 为 `.env.local`，填入应用 ID、密钥、测试群 ID 和支持工具调用的模型配置，再运行 `npm run feishu:dev`。默认使用 `mvp-fullstack-crew`；应用须订阅 `im.message.receive_v1`、加入该群，并有消息收发、`union_id`、`docx:document` 和 `docs:permission.member:create` 权限。在群主输入框结构化 @Bot，或发送 `/new 需求`，可创建独立话题项目；后续普通补充请在该项目话题内发送。`/approve`、`/reject`、`/retry`、`/budget`、`/status`、`/stop` 可在对应话题发送；在群主输入框操作具体项目时请带项目 ID。两道关口分别批准范围与最终交付。[配置参考](docs/reference/configuration.md)列出当前环境变量；密钥文件由 Git 忽略。
 
 macOS 常驻部署使用 `npm run service:install`；用 `npm run service:status` 检查状态，用 `npm run service:stop` 暂停。安装前须具备 Node.js 24、Docker 和权限为 `600` 的 `.env.local`，并确保同一飞书应用没有另一个长连接消费者。服务脚本只把密钥文件路径放入 LaunchAgent 配置，不将密钥写入 plist。
 逐步验证方式和预期证据见[飞书测试应用联调手册](docs/implementation/feishu-test-runbook.md)。
