@@ -1,6 +1,6 @@
 # 10-feishu-channel · 飞书双 Bot 入站
 
-状态：部分：官方 SDK 长连接、五角色真实交付与两道关口已有历史实测；本次话题隔离路由修复通过本地运输回归，仍待真实飞书多项目回帖验收。管理员 Bot 与卡片回调未做。
+状态：部分：官方 SDK 长连接、五角色交付与两道关口已有历史实测；本次同群双项目立项、首回/范围书归拢、普通主屏消息忽略、话题补充、预算回帖及服务重启后的命令路由通过真实飞书复测。排队工作流续跑、失败与最终回执尚待新路由实测；管理员 Bot 与卡片回调未做。
 
 ## Spec
 
@@ -36,7 +36,7 @@
 - `npm run feishu:dev` 通过官方 `@larksuiteoapi/node-sdk@1.77.0` 长连接仅接一个测试群；本地 `.env.local` 提供飞书和模型配置。
 - 默认开发命令运行五角色真实模型工具工作流；旧版角色**讨论会话**的结果只作为历史记录。管理员 Bot 与卡片审批仍未实现。
 - 2026-11-29 真实群联调发现：用户在已绑定话题的补充消息没有结构化 @Bot；根消息仍要求 @，已知项目的话题补充改为不要求重复 @，并对其他群消息维持拒绝。
-- [首轮真实联调](../implementation/feishu-live-acceptance-2026-11-29.md)证明同群两根消息、Bot 同话题回执及无 @ 的项目话题补充；[历史讨论会话续测](../implementation/feishu-role-chat-live-2026-11-29.md)证明群内对话与手动角色讨论；[五角色工具工作流联调](../implementation/full-mvp-live-acceptance-2026-11-29.md)证明真实交付链。上述记录发生在本次话题路由修复之前，不能替代本次真实多项目回帖验收。当前正式工作流不接受手动 `/role`；卡片仍缺真实验收。
+- [首轮真实联调](../implementation/feishu-live-acceptance-2026-11-29.md)证明同群两根消息、Bot 同话题回执及无 @ 的项目话题补充；[历史讨论会话续测](../implementation/feishu-role-chat-live-2026-11-29.md)证明群内对话与手动角色讨论；[五角色工具工作流联调](../implementation/full-mvp-live-acceptance-2026-11-29.md)证明真实交付链。[本次话题路由复测](../implementation/feishu-thread-routing-pr2-acceptance.md)证明同群 A/B 双项目的真实首回、补充及预算回帖归属。当前正式工作流不接受手动 `/role`；卡片仍缺真实验收。
 
 ## Harness 验收
 
