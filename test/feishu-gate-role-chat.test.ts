@@ -284,7 +284,8 @@ test('channel sends the gate card in the project thread and routes an authentica
     db.setProjectState(id, 'gate_kickoff', 'waiting_gate');
     return db.getProject(id)!;
   }, submitGate: (id: string, actor: string, decision: string, answers: Record<string, string>) => {
-    assert.equal(actor, 'on_owner'); assert.equal(decision, 'approve'); assert.deepEqual(answers, { Q1: 'A' });
+    assert.equal(actor, 'on_owner'); assert.equal(decision, 'approve');
+    if (answers.Q1 !== 'A') throw new Error('GATE_ANSWERS_REQUIRED:Q1=A');
     db.setProjectState(id, 'design_contract', 'queued'); return db.getProject(id)!;
   } } as unknown as WorkflowRunner;
   const connection = await connectBusinessChannel({ appId: 'cli_test', appSecret: 'secret', domain: 'feishu', db, lanes: new Lanes(), runner,
@@ -303,6 +304,11 @@ test('channel sends the gate card in the project thread and routes an authentica
     assert.ok(cardMessage);
     assert.deepEqual(cardMessage.reply, { replyTo: 'om_root', replyInThread: true });
     const row = db.raw.prepare('SELECT card_token FROM feishu_gate_cards WHERE project_id=?').get(project.id) as { card_token: string };
+    await handlers.get('cardAction')!(action(cardMessage.messageId, row.card_token, project.id,
+      { raw: { action: { form_value: { Q1: 'B' } } } }) as never);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.match(sent.at(-1)!.input.text!, /\/approve P-0001 Q1=A/);
+    assert.equal(db.getProject(project.id)?.status, 'waiting_gate');
     await handlers.get('cardAction')!(action(cardMessage.messageId, row.card_token, project.id) as never);
     assert.equal(db.getProject(project.id)?.current_node_id, 'design_contract');
     assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='gate_card_decision'").get(project.id)!.n, 1);

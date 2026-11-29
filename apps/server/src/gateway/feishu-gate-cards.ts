@@ -242,9 +242,9 @@ export class FeishuGateCards {
         }
         const active = this.db.raw.prepare('SELECT active_card_token FROM projects WHERE id=?').get(project.id) as { active_card_token: string | null };
         if (active.active_card_token !== row.card_token) return 'CARD_NOT_ACTIVE';
+        if (actor !== project.owner_union_id) return 'CARD_FORBIDDEN';
         const issued = Date.parse(row.issued_at);
         if (!Number.isFinite(issued) || issued > Date.now() || Date.now() - issued > 14 * 24 * 60 * 60 * 1000) return 'CARD_EXPIRED';
-        if (actor !== project.owner_union_id) return 'CARD_FORBIDDEN';
         const claimed = this.db.raw.prepare("UPDATE feishu_gate_cards SET state='used',decided_at=? WHERE card_token=? AND state='open'")
           .run(new Date().toISOString(), row.card_token);
         if (claimed.changes !== 1) return 'CARD_STALE_OR_MISMATCH';

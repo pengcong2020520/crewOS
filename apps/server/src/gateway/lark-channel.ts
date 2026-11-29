@@ -369,7 +369,22 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     const task = (async () => {
       const runner = options.runtimes ? (await options.runtimes.forProject(project.id)).runner : options.runner;
       const outcome = gateCards.handle(event, runner, channel);
-      if (!outcome.accepted) return;
+      if (!outcome.accepted) {
+        const token = event.action.value && typeof event.action.value === 'object' && 'token' in event.action.value
+          ? (event.action.value as { token?: unknown }).token : undefined;
+        const card = typeof token === 'string' ? options.db.raw.prepare('SELECT message_id,chat_id FROM feishu_gate_cards WHERE card_token=?')
+          .get(token) as { message_id: string; chat_id: string } | undefined : undefined;
+        if (card?.message_id === event.messageId && card.chat_id === event.chatId
+          && (outcome.reason === 'CARD_EXPIRED' || outcome.reason.startsWith('GATE_ANSWERS_REQUIRED:'))
+          && options.db.emitEvent(project.id, 'gate_card_rejected', { reason: outcome.reason, messageId: event.messageId },
+            `gate-card-rejected:${token}:${outcome.reason}`)) {
+          const fallback = outcome.reason.startsWith('GATE_ANSWERS_REQUIRED:')
+            ? `卡片未收到完整选项；请重新选择，或发送 /approve ${options.db.projectCode(project.id)} ${outcome.reason.split(':')[1]}。`
+            : `卡片已过期；请在话题发送 /approve ${options.db.projectCode(project.id)} 或 /reject ${options.db.projectCode(project.id)}。`;
+          await channel.send(project.feishu_chat_id, { text: fallback }, projectReplyOptions(options.db, project.feishu_chat_id, project.id));
+        }
+        return;
+      }
       const label = options.db.projectLabel(project);
       await channel.send(project.feishu_chat_id,
         { text: outcome.resume ? `${label}：已确认，开始下一步。` : `${label}：已打回，等待修订。` },
