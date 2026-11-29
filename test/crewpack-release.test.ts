@@ -87,6 +87,7 @@ test('formal eval configuration admits only real network provider, complete case
   assert.equal(parsed.providerId, 'anthropic:messages:gpt-6-luna');
   assert.equal(parsed.childEnv.ANTHROPIC_API_KEY, safeEnv.MODEL_API_KEY);
   assert.equal(parsed.childEnv.PROMPTFOO_DISABLE_TEMPLATE_ENV_VARS, '1');
+  assert.equal((parsed.resolved.providers as Array<{ config: { maxRetries: number } }>)[0]!.config.maxRetries, 0);
   const canary = validateEvalConfig(validEvalConfig(), { ...safeEnv, FEISHU_APP_SECRET: 'synthetic-canary' });
   assert.equal(canary.childEnv.FEISHU_APP_SECRET, undefined);
   assert.equal((parsed.resolved.providers as Array<{ config: { headers: Record<string, string> } }>)[0]!.config.headers['user-agent'], 'crewos/0.1');

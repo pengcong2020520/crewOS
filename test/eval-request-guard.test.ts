@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { test } from 'node:test';
+import path from 'node:path';
+import { boundedEvalFetch } from '../packages/cli/src/eval-request-guard.js';
+
+test('formal eval counts SDK retries and denies extra or oversized model requests', async () => {
+  let sent = 0;
+  const fetcher = boundedEvalFetch(async () => { sent++; return new Response('{}'); }, {
+    baseUrl: 'https://opencode.ai/inference/go/v1', maxRequests: 2,
+    maxOutputTokens: 512, maxBodyBytes: 100,
+  });
+  const endpoint = 'https://opencode.ai/inference/go/v1/messages';
+  const options = { method: 'POST', body: JSON.stringify({ max_tokens: 512, messages: [] }) };
+  await assert.rejects(fetcher('https://other.example/v1/messages', options), /EVAL_REQUEST_TARGET_DENIED/);
+  await assert.rejects(fetcher(endpoint, { ...options, method: 'GET' }), /EVAL_REQUEST_METHOD_DENIED/);
+  await assert.rejects(fetcher(endpoint, { ...options, body: JSON.stringify({ max_tokens: 513 }) }), /EVAL_REQUEST_OUTPUT_LIMIT/);
+  await assert.rejects(fetcher(endpoint, { ...options, body: JSON.stringify({ max_tokens: 1, prompt: 'x'.repeat(150) }) }),
+    /EVAL_REQUEST_BODY_LIMIT/);
+  await fetcher(endpoint, options);
+  await fetcher(endpoint, options);
+  await assert.rejects(fetcher(endpoint, options), /EVAL_MODEL_REQUEST_LIMIT/);
+  assert.equal(sent, 2);
+});
+
+test('Promptfoo child preload installs the network fence before its entrypoint', () => {
+  const guard = path.resolve('dist/packages/cli/src/eval-request-guard.js');
+  const child = spawnSync(process.execPath, ['--import', guard, '--input-type=module', '-e',
+    `try { await fetch('https://other.example/v1/messages', { method: 'POST', body: '{}' }); process.exit(2); }
+     catch (error) { if (error.message !== 'EVAL_REQUEST_TARGET_DENIED') process.exit(3); }`], {
+    env: { ...process.env, CREWOS_EVAL_GUARD_BASE_URL: 'https://opencode.ai/inference/go/v1',
+      CREWOS_EVAL_GUARD_MAX_REQUESTS: '1', CREWOS_EVAL_GUARD_MAX_OUTPUT_TOKENS: '512' },
+    timeout: 10_000, encoding: 'utf8',
+  });
+  assert.equal(child.status, 0, child.stderr);
+});

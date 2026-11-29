@@ -4,6 +4,7 @@ import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import YAML from 'yaml';
 import { loadCrewPack } from '../../protocol/src/crew.js';
@@ -116,7 +117,9 @@ export function validateEvalConfig(raw: unknown, env: NodeJS.ProcessEnv = proces
   childEnv.FORCE_COLOR = '0';
   childEnv.PROMPTFOO_DISABLE_TELEMETRY = '1';
   childEnv.DO_NOT_TRACK = '1';
-  let resolvedProviderConfig = { ...configOptions };
+  // Promptfoo's evaluator retry layer is disabled. The pinned Anthropic SDK
+  // still has its own retries, so the child process also enforces a request cap.
+  let resolvedProviderConfig: Record<string, unknown> = { ...configOptions, maxRetries: 0 };
   if (providerType === 'anthropic-messages') {
     childEnv.ANTHROPIC_API_KEY = key;
     if (baseUrl) {
@@ -270,6 +273,14 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string): Promise<{ total: n
   const packagePath = path.resolve(path.dirname(createRequire(import.meta.url).resolve('promptfoo')), '../../package.json');
   const packageInfo = JSON.parse(await readFile(packagePath, 'utf8')) as { version: string; bin: { promptfoo: string } };
   if (packageInfo.version !== promptfooVersion) throw new Error('EVAL_TOOL_VERSION_MISMATCH');
+  const providerConfig = (parsed.resolved.providers as Array<{ config: Record<string, unknown> }>)[0]?.config;
+  const maxOutputTokens = providerConfig?.max_tokens ?? providerConfig?.max_completion_tokens;
+  if (!Number.isSafeInteger(maxOutputTokens) || (maxOutputTokens as number) < 1 ||
+    (maxOutputTokens as number) > 4096) throw new Error('EVAL_OUTPUT_LIMIT_MISSING');
+  const baseUrl = parsed.providerType === 'anthropic-messages'
+    ? parsed.childEnv.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com/v1'
+    : parsed.childEnv.OPENAI_API_BASE_URL ?? 'https://api.openai.com/v1';
+  const guard = fileURLToPath(new URL('./eval-request-guard.js', import.meta.url));
   const temp = await mkdtemp(path.join(tmpdir(), 'crewos-promptfoo-'));
   try {
     const resolvedPath = path.join(temp, 'config.yaml');
@@ -277,9 +288,11 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string): Promise<{ total: n
     await writeFile(resolvedPath, YAML.stringify(parsed.resolved), { mode: 0o600 });
     let exitCode = 0;
     try {
-      await run(process.execPath, [path.join(path.dirname(packagePath), packageInfo.bin.promptfoo), 'eval', '-c', resolvedPath,
+      await run(process.execPath, ['--import', guard, path.join(path.dirname(packagePath), packageInfo.bin.promptfoo), 'eval', '-c', resolvedPath,
         '-o', outputPath, '--no-cache', '--no-share', '--safe-mode', '--no-progress-bar', '--no-table', '--max-concurrency', '1'],
-      { cwd, env: { ...parsed.childEnv, PROMPTFOO_CONFIG_DIR: path.join(temp, 'state') }, timeout: 300_000, maxBuffer: 1_000_000 });
+      { cwd, env: { ...parsed.childEnv, PROMPTFOO_CONFIG_DIR: path.join(temp, 'state'),
+        CREWOS_EVAL_GUARD_BASE_URL: baseUrl, CREWOS_EVAL_GUARD_MAX_REQUESTS: String(parsed.cases.length),
+        CREWOS_EVAL_GUARD_MAX_OUTPUT_TOKENS: String(maxOutputTokens) }, timeout: 300_000, maxBuffer: 1_000_000 });
     } catch (error) {
       exitCode = typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : -1;
     }
