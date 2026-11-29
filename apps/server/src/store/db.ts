@@ -176,7 +176,7 @@ export class CrewDb {
     const rows = this.raw.prepare(`SELECT l.source_id,l.original_name,l.detected_mime,c.parsed_markdown
       FROM source_ledger l JOIN media_parse_cache c ON c.cache_key=l.cache_key
       WHERE l.project_id=? AND l.status='ready' AND (?=1 OR l.detected_mime NOT LIKE 'image/%')
-      ORDER BY l.fetched_at DESC LIMIT 8`)
+      ORDER BY l.fetched_at DESC,l.rowid DESC LIMIT 8`)
       .all(id, includeImages ? 1 : 0) as Array<{ source_id: string; original_name: string | null; detected_mime: string | null; parsed_markdown: string }>;
     let remaining = maxChars;
     const parts: string[] = [];
