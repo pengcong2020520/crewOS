@@ -14,6 +14,8 @@
 2. 实现 W-01～W-12 逐组件分批；先事件流和项目详情，后知识库/评测工坊。
 3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
 
+PR12 的 :4870 数据、鉴权与 W-01～W-12 分片施工见[Web 指挥台计划](../implementation/web-command-console-plan.md)。若 PR11/13 的来源账本或预览服务尚未接通，相关组件须明示未配置，不得以假数据宣称完整。SSE 以 `project_events.seq` 补齐和去重，写 API 在身份验证完成前关闭。
+
 ## Harness 验收
 
 断线用 Last-Event-ID 补齐无重复；静置不轮询；预览脚本不能读取控制台 Cookie；未经授权不可改预算。
