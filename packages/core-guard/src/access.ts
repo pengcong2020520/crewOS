@@ -50,15 +50,18 @@ async function assertNoSymlinkAncestors(root: string, relative: string): Promise
     }
   }
 }
-export async function prepareRoleWorkspace(root: string, packId: string, projectId: string, roleId: string): Promise<RoleWorkspace> {
+export async function prepareRoleWorkspace(root: string, packId: string, projectId: string, roleId: string, packDir?: string): Promise<RoleWorkspace> {
   [packId, projectId, roleId].forEach(assertId);
   const rootReal = await realpath(root);
   const templateRel = path.join('crews', packId, 'roles', roleId);
   const homeRel = path.join('data', 'agent-homes', packId, roleId);
   const scratchRel = path.join('workspace', projectId, 'roles', roleId, 'scratch');
   const artifactsRel = path.join('workspace', projectId, 'artifacts');
-  await Promise.all([templateRel, homeRel, scratchRel, artifactsRel].map((rel) => assertNoSymlinkAncestors(rootReal, rel)));
-  const templateDir = path.join(rootReal, templateRel);
+  await Promise.all([homeRel, scratchRel, artifactsRel].map((rel) => assertNoSymlinkAncestors(rootReal, rel)));
+  if (!packDir) await assertNoSymlinkAncestors(rootReal, templateRel);
+  const templateDir = packDir
+    ? await assertSafePath(packDir, path.join('roles', roleId))
+    : path.join(rootReal, templateRel);
   const homeDir = path.join(rootReal, homeRel);
   const scratchDir = path.join(rootReal, scratchRel);
   const artifactsDir = path.join(rootReal, artifactsRel);

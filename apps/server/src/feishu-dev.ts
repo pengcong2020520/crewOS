@@ -5,37 +5,84 @@ import { WorkflowRunner } from './engine/workflow.js';
 import { ModelToolExecutor } from './agents/model-tool-executor.js';
 import { DockerNodeSandbox } from './sandbox/docker-node.js';
 import { FeishuDocSink } from './gateway/feishu-doc-sink.js';
-import { connectBusinessChannel } from './gateway/lark-channel.js';
+import { connectBusinessChannel, type BusinessChannelConnection } from './gateway/lark-channel.js';
 import { loadCrewPack } from '../../../packages/protocol/src/crew.js';
-import { hashPack } from '../../../packages/protocol/src/hash.js';
+import { PackRuntimeRegistry } from './engine/pack-runtime-registry.js';
+import { GracefulLifecycle } from './ops/graceful-lifecycle.js';
+import { IncidentHealer } from './ops/incident-healer.js';
+import { DailyMaintenanceScheduler, ServiceWorkGate } from './ops/service-work-gate.js';
 
 async function main(): Promise<void> {
   const appId = process.env.FEISHU_APP_ID;
   const appSecret = process.env.FEISHU_APP_SECRET;
-  const testChatId = process.env.FEISHU_TEST_CHAT_ID;
+  const chatIds = (process.env.FEISHU_TEST_CHAT_IDS ?? process.env.FEISHU_TEST_CHAT_ID ?? '').split(',').map((id) => id.trim()).filter(Boolean);
   const domain = process.env.FEISHU_DOMAIN === 'lark' ? 'lark' : 'feishu';
-  if (!appId || !appSecret || !testChatId) throw new Error('FEISHU_APP_ID, FEISHU_APP_SECRET and FEISHU_TEST_CHAT_ID are required');
+  if (!appId || !appSecret || !chatIds.length) throw new Error('FEISHU_APP_ID, FEISHU_APP_SECRET and FEISHU_TEST_CHAT_ID(S) are required');
   const baseUrl = process.env.MODEL_BASE_URL;
   const apiKey = process.env.MODEL_API_KEY;
   const model = process.env.MODEL_NAME;
   if (!baseUrl || !apiKey || !model) throw new Error('MODEL_BASE_URL, MODEL_API_KEY and MODEL_NAME are required for the real workflow');
   const repoRoot = process.cwd();
-  const pack = await loadCrewPack(path.resolve(process.env.CREWOS_PACK_DIR ?? 'crews/mvp-fullstack-crew'));
+  const defaultPackId = process.env.CREWOS_DEFAULT_PACK_ID ?? path.basename(process.env.CREWOS_PACK_DIR ?? 'crews/mvp-fullstack-crew');
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
   const lanes = new Lanes();
   const roleModels = process.env.MODEL_BUILDER_NAME ? { 'fullstack-builder': process.env.MODEL_BUILDER_NAME } : undefined;
-  const runner = new WorkflowRunner(db, repoRoot, pack, new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels }), lanes,
-    new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE), new FeishuDocSink(db, appId, appSecret, domain));
-  await runner.recoverPendingPublications();
-  const packHash = await hashPack(pack.dir);
-  const channel = await connectBusinessChannel({
-    appId, appSecret, domain, db, lanes, runner,
-    ingress: { allowedGroupChats: new Set([testChatId]), pack, packHash, runner },
+  const executor = new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels });
+  const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
+  const docSink = new FeishuDocSink(db, appId, appSecret, domain);
+  const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, executor, lanes, sandbox, docSink));
+  const seedPack = await loadCrewPack(path.resolve(repoRoot, 'crews', defaultPackId));
+  for (const chatId of chatIds) {
+    runtimes.seedChannel(chatId, domain, chatId, defaultPackId,
+      seedPack.manifest.budget.defaultProjectLimitUsd, seedPack.manifest.budget.defaultStepLimitUsd);
+    if (runtimes.getChannel(chatId).feishu_domain !== domain) throw new Error(`CHANNEL_DOMAIN_MISMATCH: ${chatId}`);
+  }
+  const initial = await runtimes.forChat(chatIds[0]!);
+  for (const chatId of chatIds.slice(1)) await runtimes.forChat(chatId);
+  await initial.runner.recoverPendingPublications();
+  const workGate = new ServiceWorkGate();
+  const healer = new IncidentHealer(db, repoRoot, { upsert: async (notice) => {
+    console.error('CrewOS local incident:', JSON.stringify(notice));
+    return notice.cardId ?? `local:${notice.idempotencyKey}`;
+  } });
+  let channel!: BusinessChannelConnection;
+  let storageClosed = false;
+  const closeStorage = () => {
+    if (storageClosed) return;
+    db.raw.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    db.close();
+    storageClosed = true;
+  };
+  let maintenance!: DailyMaintenanceScheduler;
+  const lifecycle = new GracefulLifecycle({
+    stopAccepting: () => { maintenance.stop(); channel.stopAccepting(); },
+    releaseLeases: () => channel.closeTransport(),
+    flushStorage: (drained) => {
+      if (drained) closeStorage();
+      else {
+        console.error(`CrewOS shutdown timed out with ${lifecycle.activeCount} task(s); waiting to close SQLite safely.`);
+        void lifecycle.whenIdle().then(closeStorage).catch((error) => console.error('CrewOS delayed storage close failed:', error));
+      }
+    },
   });
-  console.log(`CrewOS ${domain} test workflow connected with pack ${pack.manifest.id}; only the allowlisted group is accepted.`);
-  const shutdown = async () => { await channel.disconnect(); db.close(); };
-  process.once('SIGINT', () => { void shutdown().catch((error) => { console.error(error); process.exitCode = 1; }); });
-  process.once('SIGTERM', () => { void shutdown().catch((error) => { console.error(error); process.exitCode = 1; }); });
+  maintenance = new DailyMaintenanceScheduler(db, repoRoot, workGate, lifecycle);
+  channel = await connectBusinessChannel({
+    appId, appSecret, domain, db, lanes, runner: initial.runner, runtimes, lifecycle, workGate,
+    ingress: { allowedGroupChats: new Set(chatIds), pack: initial.pack, packHash: initial.packHash, runner: initial.runner },
+    onWorkflowFailure: async (project, error) => {
+      const detail = error instanceof Error ? error.stack ?? error.message : String(error);
+      const message = error instanceof Error ? error.message : String(error);
+      const code = message.match(/^([A-Z][A-Z0-9_]+)/)?.[1] ?? (error instanceof Error ? error.name : 'UNKNOWN');
+      await healer.report({ severity: 'P1', module: 'workflow', packId: project.pack_id, projectId: project.id,
+        nodeId: project.current_node_id, errorCode: code, errorDetail: detail });
+    },
+  });
+  maintenance.start();
+  console.log(`CrewOS ${domain} workflow connected for ${chatIds.length} allowlisted group(s); default packs come from channels.`);
+  lifecycle.registerSignals(({ drained, pending }) => {
+    console.log(`CrewOS shutdown: drained=${drained}, pending=${pending}`);
+    if (!drained) process.exitCode = 1;
+  });
 }
 
 main().catch((error) => { console.error(error); process.exitCode = 1; });

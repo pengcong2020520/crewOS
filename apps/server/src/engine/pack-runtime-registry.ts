@@ -4,6 +4,7 @@ import type { CrewDb, ProjectRow } from '../store/db.js';
 import { loadCrewPack, type CrewPack } from '../../../../packages/protocol/src/crew.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { doctorCheckExecution, validatePackAssets } from '../../../../packages/cli/src/doctor.js';
+import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 
 export interface ChannelSettings {
   chat_id: string;
@@ -59,7 +60,7 @@ export class PackRuntimeRegistry<T> {
       return cached;
     }
     let registered = this.db.raw.prepare(`SELECT storage_dir FROM crew_packs
-      WHERE pack_id=? AND version=? AND pack_hash=? AND status IN ('canary','active')`)
+      WHERE pack_id=? AND version=? AND pack_hash=?`)
       .get(project.pack_id, project.pack_version, project.pack_hash) as { storage_dir: string } | undefined;
     // Projects created before the registry existed have no snapshot yet. They
     // may migrate only if the current canonical directory still matches exactly.
@@ -73,12 +74,14 @@ export class PackRuntimeRegistry<T> {
     const snapshotRoot = path.resolve(this.repoRoot, 'data', 'pack-snapshots');
     const storageDir = path.resolve(registered.storage_dir);
     if (!storageDir.startsWith(`${snapshotRoot}${path.sep}`)) throw new Error('PACK_STORAGE_PATH_INVALID');
+    await assertSafePath(this.repoRoot, path.relative(this.repoRoot, storageDir));
     const pack = await loadCrewPack(storageDir).catch(() => { throw new Error('PACK_SNAPSHOT_MISSING'); });
     await this.verifyPinned(pack, project);
     return this.runtime(pack, project.pack_hash);
   }
 
   private async verifyPinned(pack: CrewPack, project: ProjectRow): Promise<void> {
+    await assertSafePath(this.repoRoot, path.relative(this.repoRoot, pack.dir));
     if (pack.manifest.id !== project.pack_id || pack.manifest.version !== project.pack_version
       || await hashPack(pack.dir) !== project.pack_hash) throw new Error('PACK_PIN_MISMATCH');
     this.requireRunnable(pack);
@@ -103,7 +106,7 @@ export class PackRuntimeRegistry<T> {
 
   private async installCanonical(packId: string): Promise<PackRuntime<T>> {
     if (!packIdPattern.test(packId)) throw new Error('PACK_ID_INVALID');
-    const sourceDir = path.resolve(this.repoRoot, 'crews', packId);
+    const sourceDir = await assertSafePath(this.repoRoot, path.join('crews', packId));
     if ((await lstat(sourceDir)).isSymbolicLink()) throw new Error('PACK_SYMLINK_FORBIDDEN');
     const source = await loadCrewPack(sourceDir);
     if (source.manifest.id !== packId) throw new Error('PACK_ID_MISMATCH');
@@ -116,7 +119,13 @@ export class PackRuntimeRegistry<T> {
     const snapshotDir = path.join(base, packHash);
     await mkdir(base, { recursive: true, mode: 0o700 });
     let existing = false;
-    try { existing = (await lstat(snapshotDir)).isDirectory(); } catch { /* not installed */ }
+    try {
+      const stat = await lstat(snapshotDir);
+      if (stat.isSymbolicLink()) throw new Error('PACK_SYMLINK_FORBIDDEN');
+      existing = stat.isDirectory();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
     if (!existing) {
       const temp = await mkdtemp(path.join(base, '.staging-'));
       try {

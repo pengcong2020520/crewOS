@@ -30,3 +30,21 @@ test('shutdown timeout returns a recoverable pending count', async () => {
   release();
   await running;
 });
+
+test('shutdown drains work spawned by an accepted task while stopping', async () => {
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  const first = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const second = new Promise<void>((resolve) => { releaseSecond = resolve; });
+  const lifecycle = new GracefulLifecycle({ stopAccepting() {}, releaseLeases() {}, flushStorage() {} }, 100);
+  const running = lifecycle.run(async () => {
+    await first;
+    lifecycle.track(second);
+  });
+  const shutdown = lifecycle.shutdown();
+  releaseFirst();
+  await running;
+  assert.equal(lifecycle.activeCount, 1);
+  releaseSecond();
+  assert.deepEqual(await shutdown, { drained: true, pending: 0 });
+});

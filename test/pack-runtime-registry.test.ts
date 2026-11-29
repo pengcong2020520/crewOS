@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cp, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { PackRuntimeRegistry } from '../apps/server/src/engine/pack-runtime-registry.js';
+import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
 
 const briefId = 'mvp-brief-spec-crew';
 const fullId = 'mvp-fullstack-crew';
@@ -53,6 +54,16 @@ test('different chats select declared packs and changing default leaves pinned p
     assert.equal(row.status, 'canary');
     assert.equal(row.eval_passed, 0);
     assert.equal(row.storage_dir, brief.pack.dir);
+    const oldIdentity = await readFile(path.join(brief.pack.dir, 'roles', 'coordinator', 'IDENTITY.md'), 'utf8');
+    await writeFile(path.join(root, 'crews', briefId, 'roles', 'coordinator', 'IDENTITY.md'), 'New identity');
+    let capturedTemplate = '';
+    const runner = new WorkflowRunner(db, root, pinned.pack, { execute: async ({ workspace }) => {
+      capturedTemplate = workspace.templateDir;
+      throw new Error('CAPTURED_TEMPLATE');
+    } });
+    await assert.rejects(runner.resume(project.id), /CAPTURED_TEMPLATE/);
+    assert.equal(capturedTemplate, await realpath(path.join(brief.pack.dir, 'roles', 'coordinator')));
+    assert.equal(await readFile(path.join(capturedTemplate, 'IDENTITY.md'), 'utf8'), oldIdentity);
   } finally { db.close(); }
 });
 

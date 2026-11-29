@@ -27,6 +27,8 @@ export interface IngressConfig {
   allowedGroupChats: ReadonlySet<string>;
   pack: CrewPack;
   packHash: string;
+  projectBudgetUsd?: number;
+  stepBudgetUsd?: number;
   runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'>;
 }
 
@@ -73,8 +75,8 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
     title: demand.slice(0, 80), demand,
     domain: message.domain, chatId: message.chatId, rootId: threadRoot, ownerId: message.senderUnionId,
     packId: pack.id, packVersion: pack.version, packHash: config.packHash,
-    entryNodeId: config.pack.workflow.entry, budgetLimitUsd: pack.budget.defaultProjectLimitUsd,
-    stepLimitUsd: pack.budget.defaultStepLimitUsd,
+    entryNodeId: config.pack.workflow.entry, budgetLimitUsd: config.projectBudgetUsd ?? pack.budget.defaultProjectLimitUsd,
+    stepLimitUsd: config.stepBudgetUsd ?? pack.budget.defaultStepLimitUsd,
   });
   db.emitEvent(project.id, 'project_message', { messageId: message.messageId, actorUnionId: message.senderUnionId, text: demand }, `message:${message.messageId}`);
   return { kind: 'project', project, isRoot: true, inThread: false, shouldReply: !existing };

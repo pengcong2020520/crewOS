@@ -104,7 +104,7 @@ export class WorkflowRunner {
     signal.throwIfAborted();
     const role = this.pack.manifest.roles.find((item) => item.id === node.role);
     if (!role) throw new Error(`ROLE_NOT_FOUND: ${node.role}`);
-    const workspace = await prepareRoleWorkspace(this.repoRoot, project.pack_id, project.id, role.id);
+    const workspace = await prepareRoleWorkspace(this.repoRoot, project.pack_id, project.id, role.id, this.pack.dir);
     signal.throwIfAborted();
     const upstreamHasher = createHash('sha256');
     for (const id of node.dependsOnArtifacts ?? []) {
