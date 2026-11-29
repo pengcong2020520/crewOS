@@ -259,7 +259,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         ? path.posix.basename(resource.fileName.replaceAll('\\', '/'))
         : resource.type === 'image' ? 'image' : 'unnamed.bin';
       const result = await options.intake.ingest({ projectId, messageId, resourceKey: resource.fileKey,
-        resourceType: resource.type as 'image' | 'file', fileName,
+        resourceType: resource.type as 'image' | 'file', resourceIndex: index, fileName,
         signal, loadBytes: index < MAX_MESSAGE_ATTACHMENTS
           ? (currentSignal) => loadResource(messageId, resource, currentSignal ?? signal)
           : async () => { throw new IntakeError('INTAKE_RESOURCE_COUNT_LIMIT'); } });
@@ -599,27 +599,27 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     const placeholders = chats.map(() => '?').join(',');
     let cursor = '';
     while (!stopping) {
-      const rows = options.db.raw.prepare(`SELECT l.source_id,l.project_id,l.message_id,l.resource_key,l.resource_type,l.original_name,
-        p.feishu_chat_id FROM source_ledger l JOIN projects p ON p.id=l.project_id
+      const rows = options.db.raw.prepare(`SELECT l.project_id,l.message_id,p.feishu_chat_id,
+        (l.project_id || ':' || l.message_id) AS group_key
+        FROM source_ledger l JOIN projects p ON p.id=l.project_id
         WHERE l.status='pending' AND p.status!='stopped' AND p.feishu_chat_id IN (${placeholders})
-          AND l.source_id>? ORDER BY l.source_id LIMIT 100`).all(...chats, cursor) as Array<{
-        source_id: string; project_id: string; message_id: string | null; resource_key: string | null;
-        resource_type: string | null; original_name: string | null; feishu_chat_id: string;
+          AND l.message_id IS NOT NULL AND (l.project_id || ':' || l.message_id)>?
+        GROUP BY l.project_id,l.message_id,p.feishu_chat_id ORDER BY group_key LIMIT 100`).all(...chats, cursor) as Array<{
+        project_id: string; message_id: string; feishu_chat_id: string; group_key: string;
       }>;
       if (!rows.length) return;
-      const groups = new Map<string, { projectId: string; chatId: string; messageId: string; resources: ResourceDescriptor[] }>();
-      for (const row of rows) {
-        if (!row.message_id || !row.resource_key) continue;
-        const key = `${row.project_id}:${row.message_id}`;
-        const group = groups.get(key) ?? { projectId: row.project_id, chatId: row.feishu_chat_id,
-          messageId: row.message_id, resources: [] };
-        group.resources.push({ type: row.resource_type === 'image' || (!row.resource_type && row.original_name === 'image') ? 'image' : 'file',
-          fileKey: row.resource_key, ...(row.original_name ? { fileName: row.original_name } : {}) });
-        groups.set(key, group);
-      }
-      await Promise.allSettled([...groups.values()].map((group) =>
-        queueIntake(group.projectId, group.chatId, group.messageId, group.resources)));
-      cursor = rows.at(-1)!.source_id;
+      await Promise.allSettled(rows.map((row) => {
+        const attachments = options.db.raw.prepare(`SELECT resource_key,resource_type,original_name FROM source_ledger
+          WHERE project_id=? AND message_id=? ORDER BY coalesce(resource_index,1000000),fetched_at,source_id`)
+          .all(row.project_id, row.message_id) as Array<{ resource_key: string | null;
+            resource_type: string | null; original_name: string | null }>;
+        const resources = attachments.filter((item) => Boolean(item.resource_key)).map((item): ResourceDescriptor => ({
+          type: item.resource_type === 'image' || (!item.resource_type && item.original_name === 'image') ? 'image' : 'file',
+          fileKey: item.resource_key!, ...(item.original_name ? { fileName: item.original_name } : {}),
+        }));
+        return resources.length ? queueIntake(row.project_id, row.feishu_chat_id, row.message_id, resources) : Promise.resolve();
+      }));
+      cursor = rows.at(-1)!.group_key;
       if (rows.length < 100) return;
     }
   })().catch(() => { console.error('CrewOS attachment recovery failed: INTAKE_RECOVERY_FAILED'); }) : undefined;

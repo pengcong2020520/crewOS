@@ -74,7 +74,8 @@ export class CrewDb {
       ORDER BY p.created_at,p.id`);
     const ledgerColumns = new Set((this.raw.prepare('PRAGMA table_info(source_ledger)').all() as Array<{ name: string }>).map((column) => column.name));
     const additions: Record<string, string> = {
-      message_id: 'TEXT', resource_key: 'TEXT', resource_type: 'TEXT', original_name: 'TEXT', declared_mime: 'TEXT',
+      message_id: 'TEXT', resource_key: 'TEXT', resource_type: 'TEXT', resource_index: 'INTEGER',
+      original_name: 'TEXT', declared_mime: 'TEXT',
       detected_mime: 'TEXT', cache_key: 'TEXT', status: "TEXT NOT NULL DEFAULT 'ready'",
       locator_json: "TEXT NOT NULL DEFAULT '[]'", error_code: 'TEXT', updated_at: 'TEXT',
     };

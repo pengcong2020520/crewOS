@@ -42,5 +42,5 @@
 ## 当前证据与未完成项（2026-11-30）
 
 - 固定版本：PDF.js 6.5.438、Mammoth 1.13.0、xmldom 0.9.12、node-html-parser 9.0.7；`npm audit --omit=dev` 记录为 0 漏洞。
-- 本地离线样本验证了 PDF 两页、DOCX 标题和表格、XLSX 表头与行列、图片缺视觉能力、缓存失效与来源隔离、恶意 ZIP/宏/外链/损坏、取消与超时。新增[消息主链假通道 harness](../../test/feishu-attachment-mainline.test.ts)验证 ACK 顺序、纯附件路由、四类资源、停止、重投递、启动恢复、角色来源引用与 checkpoint 血缘；完整 `npm test` 结果以 PR 门禁为准。这些样本不等同于飞书真实附件验收。
+- 本地离线样本验证了 PDF 两页、DOCX 标题和表格、XLSX 表头与行列、图片缺视觉能力、缓存失效与来源隔离、恶意 ZIP/宏/外链/损坏、取消与超时。新增[消息主链假通道 harness](../../test/feishu-attachment-mainline.test.ts)验证 ACK 顺序、纯附件路由、四类资源、停止、重投递、启动恢复、角色来源引用与 checkpoint 血缘；完整结果见[离线验收记录](../implementation/multimodal-intake-offline-acceptance-2026-11-30.md)。这些样本不等同于飞书真实附件验收。
 - 单例消息入口已接资源下载、版本化解析和项目来源提示；图片若无视觉 provider 只入 `needs_vision`，不会编造内容。真实飞书 PDF、DOCX、XLSX、图片上传及下载权限仍由唯一消费者现场验收。Node 子进程使用文件权限与内存/时间限制；该权限机制不阻断网络，生产无网容器隔离仍需单独验收。

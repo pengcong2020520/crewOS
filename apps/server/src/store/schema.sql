@@ -197,6 +197,7 @@ CREATE TABLE IF NOT EXISTS source_ledger (
   message_id          TEXT,
   resource_key        TEXT,
   resource_type       TEXT,
+  resource_index      INTEGER,
   original_name       TEXT,
   declared_mime       TEXT,
   detected_mime       TEXT,

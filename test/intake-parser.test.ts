@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -103,10 +103,21 @@ test('real PDF pages, Word heading/table and Excel sheet/header/row survive isol
   assert.match(three.parsed!.markdown, /B\(Amount\)=6/);
   const row = db.raw.prepare('SELECT snapshot_path,locator_json FROM source_ledger WHERE source_id=?').get(three.sourceId) as
     { snapshot_path: string; locator_json: string };
-  assert.ok(row.snapshot_path.startsWith(path.join(root, 'data/intake', projectId)));
+  assert.ok(row.snapshot_path.startsWith(path.join(await realpath(root), 'data/intake', projectId)));
   assert.equal(createHash('sha256').update(await readFile(row.snapshot_path)).digest('hex'), three.fileSha256);
   assert.match(row.locator_json, /Budget/);
   assert.match(db.projectSourceContext(projectId), new RegExp(`\\[ref:${three.sourceId}\\]`));
+  db.close();
+});
+
+test('intake rejects a symlinked snapshot root without writing outside the project store', async () => {
+  const { root, db, create, intake } = await setup();
+  const outside = await mkdtemp(path.join(tmpdir(), 'crewos-intake-outside-'));
+  await symlink(outside, path.join(root, 'data/intake'));
+  const result = await intake.ingest(input(create('symlink'), 'm-link', 'k-link', 'brief.pdf', pdf()));
+  assert.equal(result.status, 'failed');
+  assert.equal(db.raw.prepare('SELECT count(*) AS n FROM media_parse_cache').get()!.n, 0);
+  assert.deepEqual(await readdir(outside), []);
   db.close();
 });
 
