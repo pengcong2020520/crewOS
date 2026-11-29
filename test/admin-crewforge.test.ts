@@ -1053,6 +1053,10 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     await assert.rejects(registry.forChat('formal-business-chat'), /PACK_RELEASE_SNAPSHOT_MISMATCH/);
     await assert.rejects(registry.forProject(project.id), /PACK_PIN_MISMATCH/);
     await writeFile(snapshotIdentity, approvedIdentity);
+    const extraDirectory = path.join(snapshotDir, 'unapproved-empty');
+    await mkdir(extraDirectory);
+    await assert.rejects(registry.forChat('formal-business-chat'), /PACK_RELEASE_SNAPSHOT_MISMATCH/);
+    await rm(extraDirectory, { recursive: true });
     db.raw.prepare('DELETE FROM crew_packs WHERE pack_id=? AND pack_hash=?').run(pack.manifest.id, approved.packHash);
     const recovered = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host);
     assert.equal((await recovered.forChat('formal-business-chat')).packHash, approved.packHash,

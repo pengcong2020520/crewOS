@@ -255,12 +255,21 @@ export class PackRuntimeRegistry<T> {
 
   private async verifyArchiveSnapshot(snapshotDir: string, entries: Record<string, Uint8Array>): Promise<void> {
     const expected = new Map(Object.entries(entries));
+    const expectedDirectories = new Set<string>();
+    for (const name of expected.keys()) {
+      const parts = name.split('/');
+      for (let index = 1; index < parts.length; index++) expectedDirectories.add(parts.slice(0, index).join('/'));
+    }
     const actual = new Map<string, Buffer>();
     const visit = async (directory: string): Promise<void> => {
       for (const entry of await readdir(directory, { withFileTypes: true })) {
         const full = path.join(directory, entry.name);
         if (entry.isSymbolicLink()) throw new Error('PACK_RELEASE_SNAPSHOT_MISMATCH');
-        if (entry.isDirectory()) await visit(full);
+        if (entry.isDirectory()) {
+          if (!expectedDirectories.has(path.relative(snapshotDir, full).split(path.sep).join('/')))
+            throw new Error('PACK_RELEASE_SNAPSHOT_MISMATCH');
+          await visit(full);
+        }
         else if (entry.isFile()) actual.set(path.relative(snapshotDir, full).split(path.sep).join('/'), await readFile(full));
         else throw new Error('PACK_RELEASE_SNAPSHOT_MISMATCH');
       }
