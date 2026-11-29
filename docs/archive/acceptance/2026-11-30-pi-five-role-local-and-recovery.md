@@ -16,12 +16,15 @@
 | Kimi，Pi 草稿反馈后，单步 $0.80 | 前两角色完成；研发 7 次无网 Docker 测试均为单个 `ERR_MODULE_NOT_FOUND`，最后 `PI_ROUND_LIMIT`；累计 $0.0294294 | 草稿反馈修通架构节点，研发仍未通过 |
 | Kimi，受限诊断复跑一次，单步 $0.80 | 前两角色完成；研发 8 次无网 Docker 测试中第 1 次 `ReferenceError`，后 7 次缺少模块，最后 `PI_ROUND_LIMIT`；累计 $0.02636983 | 保留的隔离草稿显示测试文件从 `tests/server.test.mjs` 用 `createRequire` 加载 `../app/server.js`，实际声明并写入的是 `app/server.mjs`；复跑同一草稿确认缺失 `/work/app/server.js`，引用者 `/work/tests/server.test.mjs` |
 | Kimi，声明路径提示修复后，单步 $0.80 | 前两角色与第一关口通过；研发 5 次无网 Docker 测试依次通过 8/10、9/10、9/10、9/10、9/10 项，最终 `PI_ROUND_LIMIT`；累计 $0.03027415 | 路径错误已消失；当前草稿的唯一失败用例要求 `/app.js`，但模型生成的服务端从不存在的 `app/public/app.js` 读取。锁定包仅声明 `app/server.mjs`、`app/public/index.html`、`tests/server.test.mjs`，未声明第四个静态文件；研发、审计和交付书签均未产生 |
+| Kimi，静态引用反馈后，单步 $0.80 | 前两角色与第一关口通过；研发首次真实无网 Docker **12/12** 通过，但正式 `no_todo_or_mock_hardcode` 把待办业务的合法小写 `todo` 词误判为 `PLACEHOLDER_CODE: app_server`，累计 $0.01794002；无研发书签 | 保留现场的 `app/server.mjs` 有 42 处 `todo` 业务词、0 处大写 `TODO`、0 个占位注释、0 个恒真断言。沙箱和模型生成文件本身均不是失败原因 |
 
 脚本现于模型调用前先在同一隔离目录、同一无网镜像执行一项挂载可见性测试；失败直接返回 `PI_DOCKER_MOUNT_UNAVAILABLE`。零模型 `node scripts/pi-docker-diagnostic-check.mjs` 另证实 `.agent-tools/implement_app` 挂载到 `/work` 后正确的 `../app/server.mjs` 可通过 1/1，故意写错的 ESM 和 `createRequire` 相对 import 都能定位为受限容器内路径，主机绝对路径会脱敏。Docker 的 stdout/stderr 均进入测试失败工具回执；此次根因是 Pi 提示只给产物 ID、没有给声明路径，模型猜了 `.js`。现已把上游和输出的 `ID → path` 放进 Pi 提示并加回归；该修复尚未再做真实模型复测。实际研发测试仍保留八次可修正失败、四次其他工具拒绝、24 轮、48 次工具、10 分钟和费用上限，且最后一次源码修改后必须再次绿测。后续预检仍要求五角色、至少八项独立测试和原工作流验证器；会议室需求尚未通过。
 
 上述路径提示修复已在下一轮真实模型中验证：测试可运行 10 项，未再出现缺失 `server.js`。最后一次失败留在本机忽略提交的 `data/pi-five-role-local-hwMn08`；零模型重测当前草稿仍为 9/10。三个隔离草稿的 SHA-256 分别为 `app/server.mjs` `f6d17e1ef1d9e38fb5f3316039a6c70f1bec79ef6d1a16f8436545790c9415b4`、`app/public/index.html` `c7f5a1ce9e8f0132e3d996bb5aa958f75d153089ac21c79eaa8ec6fec0d6d045`、`tests/server.test.mjs` `d055d34bfc4e6ed06d3309d653302e89102e9bf866274c92402847764d29d0f3`。本轮未覆盖审计、交付文档或第二关口；要么把页面脚本写在已声明的 HTML 内，要么经包规格变更正式声明新静态资源，不能把缺文件测试算通过。
 
 该失败后，五角色包的研发节点显式声明 `declared_client_assets_only`，通用规则按锁定的 HTML/产物路径检查显式脚本与样式表引用，并拒绝协议相对地址、URL scheme 和 `<base href>`。Pi 写入或编辑隔离 HTML 时就收到 `STATIC_ASSET_UNDECLARED` 并可同会话内联修复；Messages 在结束草稿时也能返修，工作流发布前复核。零模型回归覆盖未声明引用、已声明静态文件、内联脚本、路径无关性、绕过执行器后仍不能发布，以及 Pi 工具回合修复；`npm test` 新增协议相对地址和 `<base href>` 的回归。该规则不解析内联 module import、CSS `@import` 或图片/媒体引用；此项修复尚未经过新一轮真实 Kimi 或飞书链路验收。
+
+最新 12/12 的草稿证明静态引用返修已进入真实模型回合，随后暴露原占位校验误报。现将 `no_todo_or_mock_hardcode` 收窄为引号外的明确占位注释与恒真断言，并以保留的同一草稿运行 `node scripts/pi-retained-builder-validation.mjs data/pi-five-role-local-VWAMBc`：**模型调用 0、固定无网 Docker 12/12、研发完成书签 1、正式发布文件与原草稿哈希相同**。三份草稿 SHA-256：`app_server` `ba9c817c840b6d17c7b0648ece339d42bb3b1253b203ab3731addad82fdc8249`、`app_html` `337ff67ada49af0c44cae1653387445884aa259a97333183938048c622e2864b`、`app_tests` `71eb4c921d8378abdc30ba80202d8239bc609bc1896275b10c2bc122da9e266a`。此零模型验收只覆盖研发发布前校验；审计、文档、第二关口仍未完成。
 
 ## 付费尝试恢复门禁
 

@@ -6,7 +6,8 @@ import { CrewDb, type ProjectRow } from '../store/db.js';
 import { assertSafePath, prepareRoleWorkspace, roleAllowsArtifact, type RoleWorkspace } from '../../../../packages/core-guard/src/access.js';
 import { nodeById, type CrewPack, type WorkflowNode } from '../../../../packages/protocol/src/crew.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
-import { contentValidationFailure, declaredClientAssetFailure, docDeliveryClaimFailure } from '../../../../packages/protocol/src/content-validator.js';
+import { contentValidationFailure, declaredClientAssetFailure, docDeliveryClaimFailure,
+  placeholderCodeFailure } from '../../../../packages/protocol/src/content-validator.js';
 import { hashPack, hashPackSync } from '../../../../packages/protocol/src/hash.js';
 import { Lanes } from './lanes.js';
 import { Publication, publicationCommitKey, recoverProjectPublications } from './artifact-publication.js';
@@ -439,7 +440,8 @@ export class WorkflowRunner {
         for (const id of node.outputs ?? []) {
           const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
           const file = await readFile(await assertSafePath(stageDir, artifact.path), 'utf8');
-          if (/\b(?:TODO|FIXME)\b|expect\(true\)\.toBe\(true\)|assert\.ok\(true\)/i.test(file)) throw new Error(`PLACEHOLDER_CODE: ${id}`);
+          const failure = placeholderCodeFailure(id, file);
+          if (failure) throw new Error(failure);
         }
       } else if (name === 'declared_client_assets_only') {
         const id = node.validatorConfig?.[name]?.artifactId;

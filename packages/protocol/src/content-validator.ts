@@ -35,6 +35,48 @@ export function declaredClientAssetFailure(artifactId: string, htmlPath: string,
   return undefined;
 }
 
+/** Ignore quoted text when checking for explicit placeholder comments or empty assertions. */
+export function placeholderCodeFailure(artifactId: string, content: string): string | undefined {
+  const comments: string[] = [];
+  let code = '';
+  for (let i = 0; i < content.length;) {
+    const ch = content[i]!;
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      code += ' ';
+      i++;
+      while (i < content.length) {
+        const current = content[i]!;
+        code += current === '\n' ? '\n' : ' ';
+        i++;
+        if (current === '\\' && i < content.length) { code += ' '; i++; continue; }
+        if (current === quote) break;
+      }
+      continue;
+    }
+    const lineComment = content.startsWith('//', i);
+    const blockComment = content.startsWith('/*', i);
+    const htmlComment = content.startsWith('<!--', i);
+    if (lineComment || blockComment || htmlComment) {
+      const end = lineComment ? content.indexOf('\n', i + 2)
+        : content.indexOf(blockComment ? '*/' : '-->', i + (blockComment ? 2 : 4));
+      const stop = end < 0 ? content.length : end + (lineComment ? 0 : blockComment ? 2 : 3);
+      const comment = content.slice(i, stop);
+      comments.push(comment);
+      code += comment.replace(/[^\n]/g, ' ');
+      i = stop;
+      continue;
+    }
+    code += ch;
+    i++;
+  }
+  if (comments.some((comment) => /\b(?:TODO|FIXME)\s*:/i.test(comment))
+    || /\bexpect\s*\(\s*true\s*\)\s*\.toBe\s*\(\s*true\s*\)|\bassert\s*\.\s*ok\s*\(\s*true\s*\)/.test(code)) {
+    return `PLACEHOLDER_CODE: ${artifactId}`;
+  }
+  return undefined;
+}
+
 function hasClosedMermaidBlock(content: string): boolean {
   let fenceLength = 0;
   let mermaid = false;
