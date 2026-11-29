@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { LarkChannel, NormalizedMessage, SendOptions } from '@larksuiteoapi/node-sdk';
+import { CrewDb } from '../apps/server/src/store/db.js';
+import { Lanes } from '../apps/server/src/engine/lanes.js';
+import type { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
+import { connectBusinessChannel, fromLarkMessage } from '../apps/server/src/gateway/lark-channel.js';
+import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { hashPack } from '../packages/protocol/src/hash.js';
+
+test('new projects, progress, commands and thread followups reply under their own root', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-thread-route-'));
+  const db = new CrewDb(path.join(root, 'db.sqlite'));
+  const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
+  const sent: Array<{ chatId: string; text: string; options?: SendOptions }> = [];
+  let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
+  const fakeChannel = {
+    on: (_name: string, handler: typeof onMessage) => { onMessage = handler; return () => {}; },
+    connect: async () => {}, disconnect: async () => {},
+    send: async (chatId: string, input: { text: string }, options?: SendOptions) => {
+      sent.push({ chatId, text: input.text, options });
+      return { messageId: `bot-${sent.length}` };
+    },
+  } as unknown as LarkChannel;
+  const runner = { repoRoot: root, resume: async (id: string) => {
+    db.emitEvent(id, 'step_completed', { nodeId: 'design_contract', next: 'implement_app' });
+    db.setProjectState(id, 'implement_app', 'running');
+  } } as unknown as WorkflowRunner;
+  const packHash = await hashPack(pack.dir);
+  const connect = () => connectBusinessChannel({ appId: 'app', appSecret: 'secret', domain: 'feishu', db, lanes: new Lanes(), runner,
+    ingress: { allowedGroupChats: new Set(['chat']), pack, packHash },
+    channelFactory: (() => fakeChannel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+  const connection = await connect();
+  let restarted: Awaited<ReturnType<typeof connect>> | undefined;
+  const message = (messageId: string, content: string, mentionedBot: boolean, rootId?: string): NormalizedMessage => ({
+    messageId, chatId: 'chat', chatType: 'group', senderId: 'open-owner', content, rawContentType: 'text',
+    resources: [], mentions: [], mentionAll: false, mentionedBot, rootId, createTime: Date.now(),
+    raw: { sender: { sender_id: { union_id: 'owner' } } },
+  });
+  const waitFor = async (count: number) => {
+    for (let index = 0; index < 100 && sent.length < count; index++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(sent.length >= count, `expected ${count} replies; saw ${sent.length}`);
+  };
+  try {
+    assert.ok(onMessage);
+    await onMessage(message('root-1', '第一个需求', true));
+    await waitFor(3);
+    assert.ok(sent.slice(0, 3).every((reply) => reply.options?.replyTo === 'root-1' && reply.options.replyInThread));
+
+    await onMessage(message('unrelated', '群主屏闲聊', false));
+    assert.equal(sent.length, 3);
+    await onMessage(message('root-2', '第二个需求', true));
+    await waitFor(6);
+    assert.ok(sent.slice(3, 6).every((reply) => reply.options?.replyTo === 'root-2' && reply.options.replyInThread));
+
+    await onMessage(message('reply-1', '补充第一个项目', false, 'root-1'));
+    assert.equal(sent.at(-1)?.options?.replyTo, 'root-1');
+    const first = db.getProjectByThread('chat', 'root-1')!;
+    await onMessage(message('budget', `/budget ${first.id}`, false));
+    assert.equal(sent.at(-1)?.options?.replyTo, 'root-1');
+    assert.equal(sent.at(-1)?.options?.replyInThread, true);
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM projects').get()!.n, 2);
+    await connection.disconnect();
+    db.setProjectState(first.id, 'clarify_scope', 'queued');
+    const beforeRestart = sent.length;
+    restarted = await connect();
+    await waitFor(beforeRestart + 2);
+    assert.ok(sent.slice(beforeRestart).every((reply) => reply.options?.replyTo === 'root-1' && reply.options.replyInThread));
+  } finally { await restarted?.disconnect(); await connection.disconnect(); db.close(); }
+});
+
+test('normalized direct replies preserve their parent ID for deterministic routing', () => {
+  const event = {
+    messageId: 'reply', chatId: 'chat', chatType: 'group', senderId: 'open-owner', content: '补充', rawContentType: 'text',
+    resources: [], mentions: [], mentionAll: false, mentionedBot: false, replyToMessageId: 'root', createTime: Date.now(),
+    raw: { sender: { sender_id: { union_id: 'owner' } } },
+  } as NormalizedMessage;
+  assert.equal(fromLarkMessage(event, 'feishu')?.replyToMessageId, 'root');
+});

@@ -1,4 +1,4 @@
-import { createLarkChannel, Domain, type NormalizedMessage } from '@larksuiteoapi/node-sdk';
+import { createLarkChannel, Domain, type NormalizedMessage, type SendOptions } from '@larksuiteoapi/node-sdk';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { CrewDb } from '../store/db.js';
@@ -20,6 +20,7 @@ export function fromLarkMessage(message: NormalizedMessage, domain: 'feishu' | '
     chatType: message.chatType,
     messageId: message.messageId,
     rootId: message.rootId,
+    replyToMessageId: message.replyToMessageId,
     senderUnionId: ids.union_id,
     mentionedBusinessBot: message.mentionedBot,
     text: message.content,
@@ -34,6 +35,7 @@ export interface BusinessChannelOptions {
   lanes: Lanes;
   ingress: IngressConfig;
   runner: WorkflowRunner;
+  channelFactory?: typeof createLarkChannel;
 }
 export interface BusinessChannelConnection { disconnect(): Promise<void> }
 
@@ -50,6 +52,21 @@ export function workflowProgressText(projectId: string, kind: string, payload: {
   if (payload.nodeId === 'implement_app') return `项目 ${projectId}：研发源码和自动测试已通过无网沙箱，独立审计开始。`;
   if (payload.nodeId === 'independent_audit' && payload.next !== 'implement_app') return `项目 ${projectId}：独立审计通过，正在编写并同步飞书交付文档。`;
   return undefined;
+}
+
+export function projectReplyOptions(db: CrewDb, chatId: string, projectId: string): SendOptions {
+  const project = db.getProject(projectId);
+  if (!project || project.feishu_chat_id !== chatId || !project.feishu_root_id) throw new Error('PROJECT_THREAD_MISSING');
+  return { replyTo: project.feishu_root_id, replyInThread: true };
+}
+
+export function commandReplyOptions(db: CrewDb, inbound: InboundGroupMessage): SendOptions | undefined {
+  const threadRoot = inbound.rootId || inbound.replyToMessageId;
+  if (threadRoot && db.getProjectByThread(inbound.chatId, threadRoot)) return { replyTo: threadRoot, replyInThread: true };
+  const id = inbound.text.trim().match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36})(?:\s|$)/i)?.[1];
+  if (!id) return undefined;
+  const project = db.getProject(id);
+  return project?.feishu_chat_id === inbound.chatId ? { replyTo: project.feishu_root_id, replyInThread: true } : undefined;
 }
 
 // The official SDK owns WS handshake, event verification, normalization and
@@ -105,7 +122,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     if (project.status === 'stopped') return `项目 ${projectId} 已停止。`;
     return `项目 ${projectId} 当前状态 ${project.status}，节点 ${project.current_node_id}。`;
   };
-  const channel = createLarkChannel({
+  const channel = (options.channelFactory ?? createLarkChannel)({
     appId: options.appId,
     appSecret: options.appSecret,
     domain: options.domain === 'feishu' ? Domain.Feishu : Domain.Lark,
@@ -117,7 +134,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       respondToMentionAll: false,
     },
   });
-  const schedule = (projectId: string, chatId: string, replyTo?: string) => {
+  const schedule = (projectId: string, chatId: string) => {
+    const reply = projectReplyOptions(options.db, chatId, projectId);
     const prior = active.get(projectId) ?? Promise.resolve();
     const task = prior.catch(() => {}).then(async () => {
       let cursor = (options.db.raw.prepare('SELECT coalesce(max(seq),0) AS seq FROM project_events WHERE project_id=?').get(projectId) as { seq: number }).seq;
@@ -128,7 +146,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
             .all(projectId, cursor) as Array<{ seq: number; kind: string; payload_json: string }>;
           for (const row of rows) {
             const message = workflowProgressText(projectId, row.kind, JSON.parse(row.payload_json) as { nodeId?: string; next?: string; attempt?: number });
-            if (message) await channel.send(chatId, { text: message }, replyTo ? { replyTo, replyInThread: true } : undefined);
+            if (message) await channel.send(chatId, { text: message }, reply);
             cursor = row.seq;
           }
         }).catch((error: unknown) => { console.error('CrewOS progress reply failed:', error instanceof Error ? error.message : String(error)); });
@@ -138,12 +156,12 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       timer.unref();
       try { await options.runner.resume(projectId); }
       finally { clearInterval(timer); await sendProgress(); }
-      await channel.send(chatId, { text: await projectStatusText(projectId) }, replyTo ? { replyTo, replyInThread: true } : undefined);
+      await channel.send(chatId, { text: await projectStatusText(projectId) }, reply);
     }).catch(async (error: unknown) => {
       console.error('CrewOS workflow failed:', error instanceof Error ? error.message : String(error));
       const project = options.db.getProject(projectId);
       const text = project?.status === 'failed' ? await projectStatusText(projectId) : `项目 ${projectId} 的工作流未能继续：${error instanceof Error ? error.message : String(error)}`;
-      try { await channel.send(chatId, { text }, replyTo ? { replyTo, replyInThread: true } : undefined); }
+      try { await channel.send(chatId, { text }, reply); }
       catch (sendError) { console.error('CrewOS failure reply failed:', sendError); }
     }).finally(() => { if (active.get(projectId) === task) active.delete(projectId); });
     active.set(projectId, task);
@@ -157,17 +175,17 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     }
     const result = ingestBusinessMessage(options.db, options.lanes, options.ingress, inbound);
     if (result.kind === 'slash') {
-      await channel.send(message.chatId, { text: result.text }, message.rootId ? { replyTo: message.messageId, replyInThread: true } : undefined);
-      if (result.resumeProjectId) schedule(result.resumeProjectId, message.chatId, message.rootId ? message.messageId : undefined);
+      await channel.send(message.chatId, { text: result.text }, commandReplyOptions(options.db, inbound));
+      if (result.resumeProjectId) schedule(result.resumeProjectId, message.chatId);
     } else if (result.kind === 'project' && result.shouldReply) {
       if (result.isRoot) {
-        await channel.send(message.chatId, { text: `项目 ${result.project.id} 已接收，协调官正在按声明 Skill 收敛范围并写出真实产物。请稍候，期间可用 /status 或 /budget ${result.project.id} 查询。` });
+        await channel.send(message.chatId, { text: `项目 ${result.project.id} 已接收，协调官正在按声明 Skill 收敛范围并写出真实产物。请稍候，期间可用 /status 或 /budget ${result.project.id} 查询。` },
+          projectReplyOptions(options.db, message.chatId, result.project.id));
         schedule(result.project.id, message.chatId);
       } else {
-        const replyTo = result.inThread ? message.messageId : undefined;
         await channel.send(message.chatId, { text: `消息已记入项目 ${result.project.id}。${await projectStatusText(result.project.id)}` },
-          replyTo ? { replyTo, replyInThread: true } : undefined);
-        if (!active.has(result.project.id) && result.project.status === 'queued') schedule(result.project.id, message.chatId, replyTo);
+          projectReplyOptions(options.db, message.chatId, result.project.id));
+        if (!active.has(result.project.id) && result.project.status === 'queued') schedule(result.project.id, message.chatId);
       }
     }
   });
