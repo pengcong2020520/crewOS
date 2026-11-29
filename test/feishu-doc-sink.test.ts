@@ -10,8 +10,8 @@ import { FeishuDocSink } from '../apps/server/src/gateway/feishu-doc-sink.js';
 
 function sha(value: string): string { return createHash('sha256').update(value).digest('hex'); }
 interface FakeBlock { block_id: string; block_type: number; text: { elements: Array<{ text_run: { content: string } }> }; heading1?: { elements: Array<{ text_run: { content: string } }> }; image?: { token?: string } }
-function block(id: string, content: string): FakeBlock {
-  const heading = /^# ([^#].*)$/.exec(content);
+function block(id: string, content: string, parseHeading = true): FakeBlock {
+  const heading = parseHeading ? /^# ([^#].*)$/.exec(content) : null;
   const text = { elements: [{ text_run: { content: heading?.[1] ?? content } }] };
   return { block_id: id, block_type: heading ? 3 : 2, text, ...(heading ? { heading1: text } : {}) };
 }
@@ -42,7 +42,16 @@ class FakeDocx {
       get: async () => { this.gets++; return { code: 0, data: { document: { revision_id: this.revision } } }; },
       rawContent: async () => ({ code: 0, data: { content: this.rootBlocks.map((item) => item.text.elements[0]!.text_run.content).join('\n') } }),
       convert: async ({ data }: { data: { content: string } }) => {
-        const blocks = data.content.split('\n').filter((line) => line.trim()).map((line) => block(`temp-${this.nextTempId++}`, line));
+        let fence: string | undefined;
+        const blocks = data.content.split('\n').filter((line) => line.trim()).map((line) => {
+          const opener = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+          const parseHeading = !fence && !opener;
+          if (opener) {
+            if (!fence) fence = opener[0];
+            else if (opener[0] === fence && line.slice(line.indexOf(opener) + opener.length).trim() === '') fence = undefined;
+          }
+          return block(`temp-${this.nextTempId++}`, line, parseHeading);
+        });
         return { code: 0, data: { blocks, first_level_block_ids: blocks.map((item) => item.block_id) } };
       },
     }, documentBlockDescendant: {
@@ -134,7 +143,7 @@ async function setup() {
       section_map_json: string; last_synced_ver: number; last_doc_rev_id: number;
     };
     return { ...row, map: JSON.parse(row.section_map_json) as { sections: Array<{ anchorKey: string; sha256: string; blockIds: string[];
-      diagrams?: Array<{ sha256: string; blockId: string }> }>; pending?: unknown; lastHash?: string } };
+      diagrams?: Array<{ sha256: string; blockId: string }> }>; pending?: unknown; lastHash?: string; markerless?: boolean } };
   };
   return { db, project, fake, sink, sync, state };
 }
@@ -142,6 +151,22 @@ const first = '# 第一节\n\n说明一\n\n# 第二节\n\n说明二\n\n# 第三�
 const changed = '# 第一节\n\n说明一\n\n# 第二节\n\n说明二已改\n\n# 第三节\n\n说明三';
 const withMermaid = '# 第一节\n\n说明一\n\n# 第二节\n\n```mermaid\ngraph TD\nA-->B\n```\n\n# 第三节\n\n说明三';
 const tinyPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WnRmpQAAAAASUVORK5CYII=', 'base64');
+function visibleText(fake: FakeDocx): string[] {
+  return fake.rootBlocks.map((item) => item.text.elements[0]!.text_run.content);
+}
+function seedOldSectionMarkers(db: CrewDb, fake: FakeDocx, projectId: string,
+  map: { sections: Array<{ anchorKey: string; sha256: string; blockIds: string[] }> }, markdown = first): void {
+  map.sections.forEach((section, index) => {
+    const id = `old-marker-${index}`;
+    const text = `CrewOS-Section:${projectId}:delivery_handbook:${section.anchorKey}:${section.sha256}`;
+    const position = fake.rootBlocks.findIndex((item) => item.block_id === section.blockIds.at(-1)) + 1;
+    assert.ok(position > 0);
+    fake.rootBlocks.splice(position, 0, block(id, text));
+    section.blockIds.push(id);
+  });
+  db.raw.prepare('UPDATE feishu_doc_bindings SET section_map_json=?,last_doc_rev_id=? WHERE project_id=?')
+    .run(JSON.stringify({ version: 2, shared: true, lastHash: sha(markdown), sections: map.sections }), fake.revision, projectId);
+}
 
 test('one document, one changed section, unchanged block ids and hashes, idempotent retry', async () => {
   const { db, fake, sync, state } = await setup();
@@ -166,6 +191,54 @@ test('one document, one changed section, unchanged block ids and hashes, idempot
   db.close();
 });
 
+test('new document contains only readable content and keeps its markerless map after restart', async () => {
+  const { db, fake, project, sync, state } = await setup();
+  try {
+    await sync(first);
+    assert.equal(state().map.markerless, true);
+    assert.equal(visibleText(fake).some((text) => text.includes('CrewOS-Section:')), false);
+    const before = fake.ids();
+    const restarted = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client);
+    await restarted.sync(project, 'delivery_handbook', first, sha(first));
+    assert.deepEqual(fake.ids(), before);
+    assert.equal(fake.inserts, 1);
+  } finally { db.close(); }
+});
+
+test('initial write with a lost response recovers by block content after restart', async () => {
+  const { db, fake, project, sync, state } = await setup();
+  try {
+    fake.afterInsert = () => { fake.afterInsert = undefined; throw new Error('lost response'); };
+    await assert.rejects(sync(first), /FEISHU_DOC_INSERT_UNKNOWN/);
+    assert.equal((state().map.pending as { kind: string }).kind, 'initial');
+    const restarted = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client);
+    await restarted.sync(project, 'delivery_handbook', first, sha(first));
+    assert.equal(fake.inserts, 1);
+    assert.equal(state().map.pending, undefined);
+    assert.equal(visibleText(fake).some((text) => text.includes('CrewOS-Section:')), false);
+  } finally { db.close(); }
+});
+
+for (const corruption of ['text', 'type'] as const) {
+  test(`lost insert response with altered ${corruption} fails closed before deleting old blocks`, async () => {
+    const { db, fake, sync, state } = await setup();
+    try {
+      await sync(first);
+      fake.afterInsert = () => {
+        fake.afterInsert = undefined;
+        const written = fake.rootBlocks.find((item) => item.text.elements[0]!.text_run.content === '说明二已改')!;
+        if (corruption === 'text') written.text.elements[0]!.text_run.content = '被篡改的正文';
+        else written.block_type = 5;
+        throw new Error('lost response');
+      };
+      await assert.rejects(sync(changed), /FEISHU_DOC_INSERT_UNKNOWN/);
+      await assert.rejects(sync(changed), /FEISHU_DOC_WRITE_NOT_VERIFIED/);
+      assert.equal(fake.deletes, 0);
+      assert.equal((state().map.pending as { kind: string }).kind, 'insert');
+    } finally { db.close(); }
+  });
+}
+
 test('inserted new section and removed old section stay in the one document', async () => {
   const { db, fake, sync, state } = await setup();
   await sync(first);
@@ -181,7 +254,7 @@ test('inserted new section and removed old section stay in the one document', as
   db.close();
 });
 
-test('crash after remote insert recovers by marker and revision without duplicate blocks', async () => {
+test('crash after remote insert recovers by block signatures and revision without duplicate blocks', async () => {
   const { db, fake, sync, state } = await setup();
   await sync(first);
   fake.afterInsert = () => { fake.afterInsert = undefined; throw new Error('connection dropped after write'); };
@@ -192,6 +265,7 @@ test('crash after remote insert recovers by marker and revision without duplicat
   assert.equal(fake.inserts, 2);
   assert.equal(fake.deletes, 1);
   assert.equal(state().map.pending, undefined);
+  assert.equal(visibleText(fake).some((text) => text.includes('CrewOS-Section:')), false);
   db.close();
 });
 
@@ -266,6 +340,104 @@ test('legacy binding refuses destructive migration without trustworthy section i
   db.close();
 });
 
+test('existing v2 document removes visible section markers without rewriting content blocks', async () => {
+  const { db, fake, project, sync, state } = await setup();
+  try {
+    await sync(first);
+    const original = fake.ids();
+    seedOldSectionMarkers(db, fake, project.id, state().map);
+    assert.equal(visibleText(fake).filter((text) => text.startsWith('CrewOS-Section:')).length, 3);
+    await sync(first);
+    assert.equal(state().map.markerless, true);
+    assert.deepEqual(fake.ids(), original);
+    assert.equal(fake.deletes, 3);
+    assert.equal(fake.inserts, 1);
+    assert.equal(visibleText(fake).some((text) => text.startsWith('CrewOS-Section:')), false);
+  } finally { db.close(); }
+});
+
+test('existing v2 document cleans markers before a surgical section revision', async () => {
+  const { db, fake, project, sync, state } = await setup();
+  try {
+    await sync(first);
+    const original = state().map.sections;
+    seedOldSectionMarkers(db, fake, project.id, state().map);
+    await sync(changed);
+    const revised = state().map.sections;
+    assert.deepEqual(revised[0]!.blockIds, original[0]!.blockIds);
+    assert.deepEqual(revised[2]!.blockIds, original[2]!.blockIds);
+    assert.notDeepEqual(revised[1]!.blockIds, original[1]!.blockIds);
+    assert.equal(state().map.markerless, true);
+    assert.equal(visibleText(fake).some((text) => text.startsWith('CrewOS-Section:')), false);
+    assert.equal(fake.creates, 1);
+  } finally { db.close(); }
+});
+
+test('visible marker cleanup survives a lost delete response and a process restart', async () => {
+  const { db, fake, project, sync, state } = await setup();
+  try {
+    await sync(first);
+    const original = fake.ids();
+    seedOldSectionMarkers(db, fake, project.id, state().map);
+    fake.afterDelete = () => { fake.afterDelete = undefined; throw new Error('lost response'); };
+    await assert.rejects(sync(first), /FEISHU_DOC_DELETE_UNKNOWN/);
+    assert.equal((state().map.pending as { kind: string }).kind, 'marker_cleanup');
+    const restarted = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client);
+    await restarted.sync(project, 'delivery_handbook', first, sha(first));
+    assert.deepEqual(fake.ids(), original);
+    assert.equal(fake.deletes, 3);
+    assert.equal(state().map.markerless, true);
+  } finally { db.close(); }
+});
+
+test('marker cleanup preserves an existing Mermaid image and its block ID', async () => {
+  const { db, fake, project, state } = await setup();
+  const sink = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, { render: async () => tinyPng });
+  try {
+    await sink.sync(project, 'delivery_handbook', withMermaid, sha(withMermaid));
+    const original = fake.ids();
+    const imageId = state().map.sections[1]!.diagrams![0]!.blockId;
+    seedOldSectionMarkers(db, fake, project.id, state().map, withMermaid);
+    await sink.sync(project, 'delivery_handbook', withMermaid, sha(withMermaid));
+    assert.deepEqual(fake.ids(), original);
+    assert.equal(state().map.sections[1]!.diagrams![0]!.blockId, imageId);
+    assert.equal(fake.rootBlocks.find((item) => item.block_id === imageId)?.image?.token, 'media-1');
+    assert.equal(fake.imageCreates, 1);
+  } finally { db.close(); }
+});
+
+test('human revision after a lost marker delete blocks recovery and further deletion', async () => {
+  const { db, fake, project, sync, state } = await setup();
+  try {
+    await sync(first);
+    seedOldSectionMarkers(db, fake, project.id, state().map);
+    fake.afterDelete = () => { fake.afterDelete = undefined; throw new Error('lost response'); };
+    await assert.rejects(sync(first), /FEISHU_DOC_DELETE_UNKNOWN/);
+    const before = fake.ids();
+    fake.revision++;
+    await assert.rejects(sync(first), /FEISHU_DOC_REVISION_CONFLICT/);
+    assert.deepEqual(fake.ids(), before);
+    assert.equal(fake.deletes, 1);
+    assert.equal((state().map.pending as { kind: string }).kind, 'marker_cleanup');
+  } finally { db.close(); }
+});
+
+test('altered visible marker or unexpected block blocks cleanup without deleting content', async () => {
+  for (const corruption of ['marker', 'extra'] as const) {
+    const { db, fake, project, sync, state } = await setup();
+    try {
+      await sync(first);
+      seedOldSectionMarkers(db, fake, project.id, state().map);
+      if (corruption === 'marker') fake.rootBlocks.find((item) => item.block_id === 'old-marker-0')!.text.elements[0]!.text_run.content = '人工修改';
+      else fake.rootBlocks.splice(1, 0, block('human-extra', '人工插入'));
+      const before = fake.ids();
+      await assert.rejects(sync(first), corruption === 'marker' ? /FEISHU_DOC_MARKER_CLEANUP_CONFLICT/ : /FEISHU_DOC_SECTION_MAP_CONFLICT/);
+      assert.deepEqual(fake.ids(), before);
+      assert.equal(fake.deletes, 0);
+    } finally { db.close(); }
+  }
+});
+
 test('unwritten legacy binding upgrades to a section map without creating another document', async () => {
   const { db, fake, project, sync, state } = await setup();
   db.raw.prepare(`INSERT INTO feishu_doc_bindings (project_id,artifact_id,feishu_doc_id,last_doc_rev_id,last_synced_ver,section_map_json)
@@ -295,7 +467,8 @@ test('verified old Markdown migrates legacy block ids before a surgical second-s
   await sync(changed);
   const after = state().map.sections;
   assert.deepEqual(after[0], before[0]);
-  assert.deepEqual(after[2], before[2]);
+  assert.deepEqual(after[2]!.blockIds, before[2]!.blockIds.slice(0, -1));
+  assert.equal(visibleText(fake).some((text) => text.startsWith('CrewOS-Sync:')), false);
   assert.equal(fake.creates, 0);
   db.close();
 });

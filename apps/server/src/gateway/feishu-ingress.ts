@@ -30,7 +30,7 @@ export interface IngressConfig {
   packHash: string;
   projectBudgetUsd?: number;
   stepBudgetUsd?: number;
-  runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> & Partial<Pick<WorkflowRunner, 'abort'>>;
+  runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> & Partial<Pick<WorkflowRunner, 'abort' | 'restartBudgetPaused'>>;
 }
 
 // Persist the request before a separate worker resumes the workflow. The event
@@ -46,12 +46,13 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
   const current = inThread ? db.getProjectByThread(message.chatId, threadRoot) : undefined;
   if (inThread && !current) return { kind: 'ignored', reason: 'UNKNOWN_THREAD' };
   if (inThread && /^\/new(?:\s|$)/i.test(text)) return { kind: 'slash', text: '请在群主输入框发送 /new 需求，以新根消息创建项目。' };
-  const explicitProjectRef = text.match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
+  const explicitProjectRef = text.match(/^\/budget\s+raise\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1]
+    ?? text.match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
   if (inThread && explicitProjectRef && db.resolveProjectRef(explicitProjectRef)?.id !== current?.id) {
     return { kind: 'slash', text: '本话题只处理所属项目；请切换到目标项目的话题，或在群主输入框明确发送项目 ID。' };
   }
   const slash = (message.mentionedBusinessBot || text.startsWith('/') || Boolean(inThread && current))
-    ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: inThread ? threadRoot : undefined,
+    ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: inThread ? threadRoot : undefined, messageId: message.messageId,
       actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id),
       releaseGateIds: new Set(config.pack.workflow.nodes.filter((node) => node.releaseEvidence).map((node) => node.id)), runner: config.runner })
     : { handled: false as const };

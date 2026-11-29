@@ -1,0 +1,9 @@
+{
+  "name": "crewos-mermaid-runtime",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Pinned Mermaid CLI for the optional Feishu Docx image renderer",
+  "dependencies": {
+    "@mermaid-js/mermaid-cli": "12.2.0"
+  }
+}

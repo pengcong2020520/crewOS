@@ -4,18 +4,14 @@ import path from 'node:path';
 import { strFromU8, unzipSync } from 'fflate';
 import YAML from 'yaml';
 import { validateCrewDefinition, type CrewManifest, type WorkflowDefinition } from '../../protocol/src/crew.js';
-import { doctorCheckEnv, type DoctorResult, type HostEnvironment } from './doctor.js';
+import { doctorCheckEnv, skillContentIssues, type DoctorResult, type HostEnvironment } from './doctor.js';
+import { evaluationScope, verifyEvalReport, type EvalReport } from './eval.js';
+import { allowedPackFile, packContentHash, sha256 } from './pack.js';
 
 const maxArchiveBytes = 10_000_000;
 const maxExpandedBytes = 20_000_000;
 const maxEntries = 500;
 const decoder = new TextDecoder('utf-8', { fatal: true });
-
-function pathAllowed(rel: string): boolean {
-  return rel === 'crew.yaml' || rel === 'workflow.yaml'
-    || /^evals\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.ya?ml$/.test(rel)
-    || /^roles\/[a-z][a-z0-9-]*\/(?:IDENTITY\.md|SOUL\.md|AGENTS\.md|skills\/[a-z][a-z0-9-]*\/SKILL\.md|wiki\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.md|avatars\/[a-zA-Z0-9_-]+\.(?:png|svg))$/.test(rel);
-}
 
 // Inspect central-directory sizes and names before any decompression.
 function preflightZip(bytes: Uint8Array): string[] {
@@ -56,7 +52,7 @@ function preflightZip(bytes: Uint8Array): string[] {
     if (seen.has(folded)) throw new Error(`ARCHIVE_DUPLICATE_PATH: ${name}`);
     seen.add(folded);
     if (((external >>> 16) & 0o170000) === 0o120000) throw new Error(`ARCHIVE_SYMLINK: ${name}`);
-    if (name !== 'crewpack.lock.json' && !pathAllowed(name)) throw new Error(`ARCHIVE_UNDECLARED_FILE: ${name}`);
+    if (name !== 'crewpack.lock.json' && name !== 'crewpack.eval.json' && !allowedPackFile(name)) throw new Error(`ARCHIVE_UNDECLARED_FILE: ${name}`);
     names.push(name);
     offset = end;
   }
@@ -65,11 +61,17 @@ function preflightZip(bytes: Uint8Array): string[] {
 }
 
 interface LockEntry { path: string; size: number; sha256: string }
-interface LockFile { schemaVersion: number; packId: string; version: string; evalPassed: boolean; files: LockEntry[] }
-export interface ArchiveDoctorResult { ok: boolean; issues: string[]; packId?: string; version?: string; evalPassed: boolean; environment?: DoctorResult }
+interface LockFile { schemaVersion: number; packId: string; version: string; evalPassed: boolean; files: LockEntry[];
+  packContentHash?: string; reportSha256?: string }
+export interface ArchiveDoctorResult { ok: boolean; issues: string[]; packId?: string; version?: string; evalPassed: boolean;
+  evaluationScope?: typeof evaluationScope; environment?: DoctorResult }
 
 export async function doctorArchive(filePath: string, host?: HostEnvironment): Promise<ArchiveDoctorResult> {
   const bytes = await readFile(filePath);
+  return doctorArchiveBytes(bytes, host);
+}
+
+export async function doctorArchiveBytes(bytes: Uint8Array, host?: HostEnvironment): Promise<ArchiveDoctorResult> {
   const names = preflightZip(bytes);
   const files = unzipSync(bytes);
   const issues: string[] = [];
@@ -84,25 +86,52 @@ export async function doctorArchive(filePath: string, host?: HostEnvironment): P
   for (const role of manifest?.roles ?? []) {
     if (!['harness', 'messages-tool-use'].includes(role.runtime)) issues.push(`${role.id} 运行时 ${role.runtime} 尚未接入当前 CrewOS`);
   }
-  if (lock.schemaVersion !== 1 || !Array.isArray(lock.files)) issues.push('lock 文件版本或清单无效');
+  if (![1, 2].includes(lock.schemaVersion) || !Array.isArray(lock.files)) issues.push('lock 文件版本或清单无效');
   if (lock.packId !== manifest?.id || lock.version !== manifest?.version) issues.push('团队标识/版本与 lock 不一致');
   const expected = new Map((lock.files ?? []).map((entry) => [entry.path, entry]));
   if (expected.size !== (lock.files ?? []).length) issues.push('lock 文件包含重复路径');
-  for (const name of names.filter((value) => value !== 'crewpack.lock.json')) {
+  const sourceNames = names.filter((value) => value !== 'crewpack.lock.json' && value !== 'crewpack.eval.json');
+  for (const name of sourceNames) {
     const entry = expected.get(name);
     const body = files[name];
     if (!entry || !body) { issues.push(`${name} 未在 lock 中声明`); continue; }
     if (body.length !== entry.size || createHash('sha256').update(body).digest('hex') !== entry.sha256) issues.push(`${name} 哈希或大小不匹配`);
   }
   for (const name of expected.keys()) if (!files[name]) issues.push(`${name} 在压缩包中缺失`);
+  if (expected.size !== sourceNames.length) issues.push('lock 文件清单数量与源码文件不一致');
+  if (lock.schemaVersion === 1) {
+    if (lock.evalPassed || files['crewpack.eval.json']) issues.push('v1 草稿包不得携带正式评测声明');
+  } else if (lock.schemaVersion === 2) {
+    const reportBytes = files['crewpack.eval.json'];
+    if (!reportBytes || !lock.reportSha256 || !lock.packContentHash) issues.push('正式包缺少评测报告或内容摘要');
+    else {
+      if (sha256(reportBytes) !== lock.reportSha256) issues.push('评测报告哈希不匹配');
+      const sourceFiles = sourceNames.sort((a, b) => a.localeCompare(b, 'en')).map((name) => ({
+        path: name, bytes: files[name]!, sha256: sha256(files[name]!),
+      }));
+      const actualHash = packContentHash(sourceFiles);
+      if (actualHash !== lock.packContentHash) issues.push('团队源码哈希与 lock 不匹配');
+      try {
+        const report = JSON.parse(decoder.decode(reportBytes)) as EvalReport;
+        await verifyEvalReport(report, false);
+        if (report.packHash !== actualHash || report.packId !== manifest?.id || report.packVersion !== manifest?.version ||
+          report.configHash !== (files['evals/promptfooconfig.yaml'] ? sha256(files['evals/promptfooconfig.yaml']) : undefined)) {
+          issues.push('评测报告与团队内容、版本或评测配置不匹配');
+        }
+      } catch (error) { issues.push(error instanceof Error ? error.message : '评测报告不可验证'); }
+    }
+  }
   for (const role of manifest?.roles ?? []) {
     for (const name of ['IDENTITY.md', 'SOUL.md', 'AGENTS.md', 'wiki/WIKI.md', 'wiki/index.md']) {
-      if (!files[`roles/${role.id}/${name}`]) issues.push(`${role.id}/${name} 缺失`);
+      const body = files[`roles/${role.id}/${name}`];
+      if (!body) issues.push(`${role.id}/${name} 缺失`);
+      else if (!strFromU8(body).trim()) issues.push(`${role.id}/${name} 为空`);
     }
     for (const skill of role.skills ?? []) {
       const name = `roles/${role.id}/skills/${skill}/SKILL.md`;
-      const body = files[name] ? strFromU8(files[name]) : '';
-      if (body.length < 500 || !['## 触发条件', '## 执行步骤', '## 正反例对照', '## 交付验收清单'].every((heading) => body.includes(heading))) issues.push(`${name} 反空壳检查失败`);
+      const body = files[name];
+      if (!body) issues.push(`${name} 缺失`);
+      else issues.push(...skillContentIssues(strFromU8(body), name));
     }
     for (const name of names) {
       const prefix = `roles/${role.id}/skills/`;
@@ -116,5 +145,7 @@ export async function doctorArchive(filePath: string, host?: HostEnvironment): P
   if (environment && !environment.ok) issues.push(...environment.issues);
   if (!host) issues.push('未提供宿主环境能力，无法判定可安装');
   if (!lock.evalPassed) issues.push('团队包未通过真实评测门禁（草稿包）');
-  return { ok: issues.length === 0, issues, packId: manifest?.id, version: manifest?.version, evalPassed: lock.evalPassed === true, environment };
+  const verifiedEval = lock.schemaVersion === 2 && lock.evalPassed === true && issues.length === 0;
+  return { ok: issues.length === 0, issues, packId: manifest?.id, version: manifest?.version, evalPassed: verifiedEval,
+    ...(verifiedEval ? { evaluationScope } : {}), environment };
 }

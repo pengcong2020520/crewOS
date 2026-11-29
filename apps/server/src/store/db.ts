@@ -44,6 +44,7 @@ export class CrewDb {
   constructor(file: string) {
     mkdirSync(dirname(file), { recursive: true });
     this.raw = new DatabaseSync(file);
+    this.raw.exec('PRAGMA busy_timeout = 5000');
     const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
     this.raw.exec(schema);
     const columns = this.raw.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>;
