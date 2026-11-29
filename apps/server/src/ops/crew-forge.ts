@@ -27,7 +27,7 @@ export interface ForgeDraftAsset { relativePath: string; sha256: string; size: n
 export interface VerifiedEval {
   source: 'crewpack-eval'; packHash: string; reportPath: string; reportSha256: string;
   evaluationScope: typeof evaluationScope; total: number; passed: number; failures: number; errors: number;
-  providerId: string; costUsd: number | null;
+  providerId: string; costUsd: number | null; modelRequests?: { dispatched: number; limit: number };
 }
 export interface ForgeRelease { archivePath: string; archiveSha256: string; evalPassed: true;
   evaluationScope: typeof evaluationScope }

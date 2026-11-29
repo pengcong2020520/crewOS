@@ -18,7 +18,7 @@
 
 交互收尾回归：常驻发布恢复成功后，原审批卡被更新为“已定型”并记录一条 `forge_published_card` 回执。首轮卡片更新故障时重试同一卡，正式包只签发一次、回执只记录一次。
 
-真实模型费用边界复查：固定 Promptfoo 0.126.0 的 Anthropic Messages provider 由 Anthropic SDK 发请求，SDK 默认最多自行重试两次；Promptfoo 评测配置现在显式给出 `maxRetries: 0`，评测子进程又在 SDK `fetch` 前安装请求围栏。离线 harness 验证只允许指定模型 API 的 POST、请求体最多 100 KB、输出 token 不超过配置值、总请求不超过题数；对网络强制 `redirect: manual` 并拒绝所有 3xx 和已重定向响应，防止绕过目标域与计数。直接驱动固定版本 SDK 的 500 重试，也只能实际发送一次并被围栏阻断；OpenAI Chat 的两种输出 token 配置归一并拒绝冲突值。超限不会生成签名报告。费用仍按已知单价和请求量预估，报告自身没有供应商账单；真实评测前还需核当次 Pack 上下文并记录软上界。
+真实模型费用边界复查：固定 Promptfoo 0.126.0 的 Anthropic Messages provider 由 Anthropic SDK 发请求，SDK 默认最多自行重试两次；Promptfoo 评测配置现在显式给出 `maxRetries: 0`，评测子进程又在 SDK `fetch` 前安装请求围栏。离线 harness 验证只允许指定模型 API 的 POST、请求体最多 100 KB、输出 token 不超过配置值、总请求不超过题数；对网络强制 `redirect: manual` 并拒绝所有 3xx 和已重定向响应，防止绕过目标域与计数。直接驱动固定版本 SDK 的 500 重试，也只能实际发送一次并被围栏阻断；OpenAI Chat 的两种输出 token 配置归一并拒绝冲突值。每次外发前记录一次独立计数，结果全绿后要求计数恰等于题数，计数和上限随报告签名并在管家审阅卡展示。超限不会生成签名报告。费用仍按已知单价和请求量预估，报告自身没有供应商账单；真实评测前还需核当次 Pack 上下文并记录软上界。
 
 ## 尚需外部验收
 

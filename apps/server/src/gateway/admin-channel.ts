@@ -97,7 +97,8 @@ export function renderForgeReviewCard(evidence: ForgeReviewEvidence,
     header: { title: { tag: 'plain_text', content: '🧰 CrewForge · 第 4 步：定型核对' }, template: 'orange' },
     body: { elements: [
       { tag: 'markdown', content: `${safe(evidence.label)}｜${safe(evidence.packId)}\n包哈希：${evidence.packHash}` },
-      { tag: 'markdown', content: `评测：${evidence.evaluation.passed}/${evidence.evaluation.total}，provider：${safe(evidence.evaluation.providerId)}，费用：${cost}\n报告哈希：${evidence.evaluation.reportSha256}` },
+      { tag: 'markdown', content: `评测：${evidence.evaluation.passed}/${evidence.evaluation.total}，provider：${safe(evidence.evaluation.providerId)}，模型请求：${evidence.evaluation.modelRequests ? `${evidence.evaluation.modelRequests.dispatched}/${evidence.evaluation.modelRequests.limit}` : '报告未提供'}，费用：${cost}\n报告哈希：${evidence.evaluation.reportSha256}` },
+      { tag: 'markdown', content: '此评测只覆盖声明的角色、节点和候选模型题，属于基础烟测；未证明团队已完成真实项目、工具调用或飞书交付。' },
       { tag: 'markdown', content: `环境契约：${safe(JSON.stringify(evidence.environmentContract).slice(0, 3000))}` },
       { tag: 'markdown', content: `初始文件 ${evidence.initialFiles.length} 项；后续修改 ${evidence.changes.length} 次。\n${edits.join('\n\n').slice(0, 9000) || '此会话无逐文件修改记录。'}` },
       ...(approval ? [

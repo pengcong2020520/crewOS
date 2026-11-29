@@ -1,10 +1,14 @@
 // Loaded before the pinned Promptfoo CLI. Its Anthropic SDK uses global fetch
 // and may retry a request even when Promptfoo's own retry setting is zero.
+import { writeFileSync } from 'node:fs';
+import path from 'node:path';
+
 export interface EvalRequestLimit {
   baseUrl: string;
   maxRequests: number;
   maxOutputTokens: number;
   maxBodyBytes?: number;
+  onDispatch?: (sequence: number) => void;
 }
 
 export function boundedEvalFetch(send: typeof fetch, limit: EvalRequestLimit): typeof fetch {
@@ -37,6 +41,7 @@ export function boundedEvalFetch(send: typeof fetch, limit: EvalRequestLimit): t
       (outputTokens as number) > limit.maxOutputTokens) throw new Error('EVAL_REQUEST_OUTPUT_LIMIT');
     if (attempts >= limit.maxRequests) throw new Error('EVAL_MODEL_REQUEST_LIMIT');
     attempts++;
+    limit.onDispatch?.(attempts);
     const response = await send(input, { ...init, redirect: 'manual' });
     if (response.status >= 300 && response.status < 400 || response.type === 'opaqueredirect' ||
       response.redirected || (response.url && response.url !== url.href)) {
@@ -48,10 +53,13 @@ export function boundedEvalFetch(send: typeof fetch, limit: EvalRequestLimit): t
 
 if (process.env.CREWOS_EVAL_GUARD_BASE_URL || process.env.CREWOS_EVAL_GUARD_MAX_REQUESTS) {
   const baseUrl = process.env.CREWOS_EVAL_GUARD_BASE_URL;
-  if (!baseUrl) throw new Error('EVAL_REQUEST_GUARD_CONFIG_INVALID');
+  const usageDir = process.env.CREWOS_EVAL_GUARD_USAGE_DIR;
+  if (!baseUrl || !usageDir || !path.isAbsolute(usageDir)) throw new Error('EVAL_REQUEST_GUARD_CONFIG_INVALID');
   globalThis.fetch = boundedEvalFetch(globalThis.fetch.bind(globalThis), {
     baseUrl,
     maxRequests: Number(process.env.CREWOS_EVAL_GUARD_MAX_REQUESTS),
     maxOutputTokens: Number(process.env.CREWOS_EVAL_GUARD_MAX_OUTPUT_TOKENS),
+    onDispatch: (sequence) => writeFileSync(path.join(usageDir, `request-${String(sequence).padStart(3, '0')}.json`),
+      JSON.stringify({ sequence }), { flag: 'wx', mode: 0o600 }),
   });
 }

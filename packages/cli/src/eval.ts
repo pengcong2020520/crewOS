@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -20,6 +20,7 @@ const assertionTypes = new Set(['contains', 'not-contains', 'equals', 'regex', '
 
 export const packEvalPrompt = '## CrewOS 团队包角色与节点上下文\n{{packContext}}\n\n## 验收场景\n{{question}}\n\n只根据当前角色、技能、Wiki 和节点约定回答，不声称已经调用工具或交付文件。';
 export const evaluationScope = 'pack-declared-model-cases-and-offline-ontology-workflow-graph' as const;
+export interface ModelRequestUsage { dispatched: number; limit: number }
 
 interface EvalCase { description: string; category: string; nodeId?: string; roleId?: string }
 interface EvalConfig { resolved: Record<string, unknown>; providerId: string; providerType: 'anthropic-messages' | 'openai-chat'; cases: EvalCase[]; childEnv: NodeJS.ProcessEnv }
@@ -29,10 +30,10 @@ export interface EvalReport {
   packHash: string; configHash: string; providerId: string; providerType: string; cases: EvalCase[];
   harnessVersion: 1; harnessHash: string; nodeEvidence: NodeEvidence[]; successPath: string[];
   total: number; passed: number; failures: 0; errors: 0; cached: 0; evaluatedAt: string;
-  outputHash: string; signature: string;
+  outputHash: string; modelRequests?: ModelRequestUsage; signature: string;
 }
 export interface EvalResult { reportPath: string; packHash: string; providerId: string; passed: number; harnessHash: string; evaluatedNodes: number;
-  evaluationScope: typeof evaluationScope }
+  evaluationScope: typeof evaluationScope; modelRequests: ModelRequestUsage }
 
 function object(value: unknown, error: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(error);
@@ -272,10 +273,13 @@ export async function verifyEvalReport(report: EvalReport, requireFresh = true):
     report.cases.some((item) => !item || typeof item.description !== 'string' || !item.description || !categories.has(item.category) ||
       !report.nodeEvidence.some((node) => node.nodeId === item.nodeId && node.roleId === item.roleId)) ||
     report.nodeEvidence.some((node) => !report.cases.some((item) => item.nodeId === node.nodeId)) ||
+    (report.modelRequests !== undefined && (!report.modelRequests || typeof report.modelRequests !== 'object' ||
+      Array.isArray(report.modelRequests) || !Number.isSafeInteger(report.modelRequests.dispatched) ||
+      report.modelRequests.dispatched !== report.total || report.modelRequests.limit !== report.total)) ||
     [...categories].some((category) => !report.cases.some((item) => item.category === category))) throw new Error('EVAL_REPORT_INVALID');
 }
 
-async function runPromptfoo(parsed: EvalConfig, cwd: string): Promise<{ total: number; passed: number; outputHash: string }> {
+async function runPromptfoo(parsed: EvalConfig, cwd: string): Promise<{ total: number; passed: number; outputHash: string; modelRequests: ModelRequestUsage }> {
   const packagePath = path.resolve(path.dirname(createRequire(import.meta.url).resolve('promptfoo')), '../../package.json');
   const packageInfo = JSON.parse(await readFile(packagePath, 'utf8')) as { version: string; bin: { promptfoo: string } };
   if (packageInfo.version !== promptfooVersion) throw new Error('EVAL_TOOL_VERSION_MISMATCH');
@@ -291,6 +295,8 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string): Promise<{ total: n
   try {
     const resolvedPath = path.join(temp, 'config.yaml');
     const outputPath = path.join(temp, 'results.json');
+    const usageDir = path.join(temp, 'request-audit');
+    await mkdir(usageDir, { mode: 0o700 });
     await writeFile(resolvedPath, YAML.stringify(parsed.resolved), { mode: 0o600 });
     let exitCode = 0;
     try {
@@ -298,7 +304,8 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string): Promise<{ total: n
         '-o', outputPath, '--no-cache', '--no-share', '--safe-mode', '--no-progress-bar', '--no-table', '--max-concurrency', '1'],
       { cwd, env: { ...parsed.childEnv, PROMPTFOO_CONFIG_DIR: path.join(temp, 'state'),
         CREWOS_EVAL_GUARD_BASE_URL: baseUrl, CREWOS_EVAL_GUARD_MAX_REQUESTS: String(parsed.cases.length),
-        CREWOS_EVAL_GUARD_MAX_OUTPUT_TOKENS: String(maxOutputTokens) }, timeout: 300_000, maxBuffer: 1_000_000 });
+        CREWOS_EVAL_GUARD_MAX_OUTPUT_TOKENS: String(maxOutputTokens),
+        CREWOS_EVAL_GUARD_USAGE_DIR: usageDir }, timeout: 300_000, maxBuffer: 1_000_000 });
     } catch (error) {
       exitCode = typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : -1;
     }
@@ -307,7 +314,12 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string): Promise<{ total: n
     if (output.length > 5_000_000) throw new Error('EVAL_OUTPUT_SIZE_LIMIT');
     const result = validatePromptfooOutput(JSON.parse(output.toString('utf8')) as unknown, parsed);
     if (exitCode !== 0) throw new Error(`PROMPTFOO_EVAL_EXIT_${exitCode}`);
-    return { total: result.total, passed: result.passed, outputHash: sha256(output) };
+    const auditFiles = (await readdir(usageDir)).sort();
+    const expectedFiles = Array.from({ length: parsed.cases.length }, (_, index) =>
+      `request-${String(index + 1).padStart(3, '0')}.json`);
+    if (JSON.stringify(auditFiles) !== JSON.stringify(expectedFiles)) throw new Error('EVAL_REQUEST_AUDIT_MISMATCH');
+    return { total: result.total, passed: result.passed, outputHash: sha256(output),
+      modelRequests: { dispatched: auditFiles.length, limit: parsed.cases.length } };
   } finally { await rm(temp, { recursive: true, force: true }); }
 }
 
@@ -343,9 +355,11 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
     providerId: parsed.providerId, providerType: parsed.providerType, cases: parsed.cases,
     harnessVersion: 1, harnessHash: harness.harnessHash, nodeEvidence: harness.nodes, successPath: harness.successPath,
     total: result.total, passed: result.passed, failures: 0, errors: 0, cached: 0,
-    evaluatedAt: new Date().toISOString(), outputHash: result.outputHash });
+    evaluatedAt: new Date().toISOString(), outputHash: result.outputHash,
+    modelRequests: result.modelRequests });
   await mkdir(path.dirname(destination), { recursive: true });
   await writeFile(destination, JSON.stringify(report, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
   return { reportPath: destination, packHash, providerId: parsed.providerId, passed: result.passed,
-    harnessHash: harness.harnessHash, evaluatedNodes: harness.nodes.length, evaluationScope };
+    harnessHash: harness.harnessHash, evaluatedNodes: harness.nodes.length, evaluationScope,
+    modelRequests: result.modelRequests };
 }
