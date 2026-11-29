@@ -1,0 +1,285 @@
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import type { CardActionEvent, LarkChannel } from '@larksuiteoapi/node-sdk';
+import type { CrewPack } from '../../../../packages/protocol/src/crew.js';
+import { hashPack } from '../../../../packages/protocol/src/hash.js';
+import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
+import type { CrewDb, ProjectRow } from '../store/db.js';
+import type { WorkflowRunner } from '../engine/workflow.js';
+import { FeishuRoleImages } from './feishu-role-images.js';
+
+interface Question { id: string; question: string; options: Array<{ key: string; label: string }>; default_option: string }
+interface GateCardRow { card_token: string; message_id: string | null; project_id: string; chat_id: string; node_id: string;
+  pack_hash: string; state: string; issued_at: string }
+
+export interface RoleVisual { roleId: string; name: string; emoji: string; color: string; avatar?: string }
+const allowedColors = new Set(['blue', 'turquoise', 'purple', 'green', 'orange', 'red', 'grey']);
+
+export async function loadRoleVisual(pack: CrewPack, roleId: string): Promise<RoleVisual> {
+  const role = pack.manifest.roles.find((item) => item.id === roleId);
+  if (!role) throw new Error('ROLE_NOT_FOUND');
+  const identity = await readFile(await assertSafePath(pack.dir, path.join('roles', roleId, 'IDENTITY.md')), 'utf8');
+  const field = (key: string) => identity.match(new RegExp(`^${key}:\\s*["']?(.+?)["']?\\s*$`, 'm'))?.[1];
+  const color = field('theme_color') ?? 'blue';
+  return { roleId, name: field('name') ?? roleId, emoji: field('emoji') ?? '🤖', color: allowedColors.has(color) ? color : 'blue',
+    ...(field('avatar') ? { avatar: field('avatar') } : {}) };
+}
+
+export function rolePrefix(visual: RoleVisual): string { return `${visual.emoji} ${visual.name}`; }
+const safeMarkdown = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+function cardContainsToken(value: unknown, token: string, depth = 0): boolean {
+  if (depth > 24 || !value || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.some((item) => cardContainsToken(item, token, depth + 1));
+  const item = value as Record<string, unknown>;
+  if (item.action === 'crewos_gate' && item.token === token) return true;
+  return Object.values(item).some((child) => cardContainsToken(child, token, depth + 1));
+}
+
+export function renderGateCard(input: { project: ProjectRow; summary: string; visual: RoleVisual; questions: Question[];
+  token: string; projectLabel: string; avatarImageKey?: string }): object {
+  const { project, summary, visual, questions, token } = input;
+  const summaryBody = summary.startsWith(input.projectLabel)
+    ? summary.slice(input.projectLabel.length).replace(/^[:：]\s*/, '') : summary;
+  if (questions.length > 3 || questions.some((q) => !q.options.some((option) => option.key === q.default_option))) {
+    throw new Error('GATE_CARD_QUESTIONS_INVALID');
+  }
+  const value = (decision: 'approve' | 'reject') => ({ action: 'crewos_gate', decision, projectId: project.id,
+    nodeId: project.current_node_id, token });
+  const button = (label: string, decision: 'approve' | 'reject', submit = false) => ({
+    tag: 'button', name: `gate_${decision}`, text: { tag: 'plain_text', content: label },
+    type: decision === 'approve' ? 'primary' : 'default', ...(submit ? { form_action_type: 'submit' } : {}),
+    behaviors: [{ type: 'callback', value: value(decision) }],
+  });
+  const questionElements = questions.flatMap((q) => [
+    { tag: 'markdown', content: `**${safeMarkdown(q.id)} · ${safeMarkdown(q.question)}**` },
+    { tag: 'select_static', name: q.id, required: true,
+      initial_index: q.options.findIndex((option) => option.key === q.default_option) + 1,
+      options: q.options.map((option) => ({ text: { tag: 'plain_text', content: option.label.slice(0, 120) }, value: option.key })) },
+  ]);
+  const approval = questions.length
+    ? { tag: 'form', name: 'gate_answers', elements: [...questionElements, button('确认并继续', 'approve', true)] }
+    : button('确认并继续', 'approve');
+  return { schema: '2.0', config: { update_multi: true },
+    header: { title: { tag: 'plain_text', content: `${rolePrefix(visual)} · 待确认` }, template: visual.color,
+      ...(input.avatarImageKey ? { icon: { tag: 'custom_icon', img_key: input.avatarImageKey } } : {}) },
+    body: { elements: [
+      { tag: 'markdown', content: `${safeMarkdown(input.projectLabel)}\n\n${safeMarkdown(summaryBody.slice(0, 1200))}` },
+      approval,
+      button('打回修改', 'reject'),
+    ] },
+  };
+}
+
+function rawCardAction(event: CardActionEvent): { unionId?: string; formValue?: Record<string, unknown> } {
+  const raw = event.raw as { operator?: { union_id?: unknown }; action?: { form_value?: unknown } } | undefined;
+  const unionId = typeof raw?.operator?.union_id === 'string' && raw.operator.union_id ? raw.operator.union_id : undefined;
+  const formValue = raw?.action?.form_value;
+  return { ...(unionId ? { unionId } : {}),
+    ...(formValue && typeof formValue === 'object' && !Array.isArray(formValue) ? { formValue: formValue as Record<string, unknown> } : {}) };
+}
+
+export class FeishuGateCards {
+  private images?: FeishuRoleImages;
+  constructor(private readonly db: CrewDb, private readonly appId: string, private readonly repoRoot: string) {}
+
+  rememberIdentity(openId: string | undefined, unionId: string): void {
+    if (!openId || !unionId) return;
+    const prior = this.db.raw.prepare('SELECT union_id FROM feishu_user_identities WHERE app_id=? AND open_id=?')
+      .get(this.appId, openId) as { union_id: string } | undefined;
+    if (prior && prior.union_id !== unionId) throw new Error('FEISHU_IDENTITY_CONFLICT');
+    this.db.raw.prepare(`INSERT INTO feishu_user_identities(app_id,open_id,union_id,last_seen_at) VALUES(?,?,?,?)
+      ON CONFLICT(app_id,open_id) DO UPDATE SET last_seen_at=excluded.last_seen_at`)
+      .run(this.appId, openId, unionId, new Date().toISOString());
+  }
+
+  private questions(project: ProjectRow, pack: CrewPack): Promise<Question[]> {
+    const gate = pack.workflow.nodes.find((node) => node.id === project.current_node_id);
+    const predecessor = pack.workflow.nodes.find((node) => node.type === 'task' && node.next === gate?.id);
+    const artifactId = predecessor?.validatorConfig?.max_three_clarify_questions?.artifactId;
+    const artifact = pack.manifest.artifacts.find((item) => item.id === artifactId);
+    if (!artifact) return Promise.resolve([]);
+    const dir = path.join(this.repoRoot, 'workspace', project.id, 'artifacts');
+    return assertSafePath(dir, artifact.path).then((file) => readFile(file, 'utf8'))
+      .then((file) => JSON.parse(file) as Question[]);
+  }
+
+  private async reconcileSending(project: ProjectRow, row: GateCardRow,
+    channel: Partial<Pick<LarkChannel, 'rawClient'>>): Promise<boolean> {
+    if (!channel.rawClient) return false;
+    const issued = Date.parse(row.issued_at);
+    if (!Number.isFinite(issued)) return false;
+    try {
+      const matches: string[] = [];
+      let pageToken: string | undefined;
+      let complete = false;
+      for (let page = 0; page < 20; page++) {
+        const response = await channel.rawClient.im.message.list({ params: {
+          container_id_type: 'chat', container_id: project.feishu_chat_id,
+          start_time: String(Math.max(0, Math.floor(issued / 1000) - 60)), sort_type: 'ByCreateTimeAsc',
+          page_size: 50, ...(pageToken ? { page_token: pageToken } : {}),
+        } });
+        if (response?.code && response.code !== 0) throw new Error(`FEISHU_MESSAGE_LIST_${response.code}`);
+        for (const item of response?.data?.items ?? []) {
+          if (item.msg_type !== 'interactive' || !item.message_id
+            || (item.root_id !== project.feishu_root_id && item.parent_id !== project.feishu_root_id)) continue;
+          let content: unknown;
+          try { content = JSON.parse(item.body?.content ?? ''); } catch { continue; }
+          if (cardContainsToken(content, row.card_token)) matches.push(item.message_id);
+        }
+        if (!response?.data?.has_more) { complete = true; break; }
+        pageToken = response.data.page_token;
+        if (!pageToken) break;
+      }
+      if (!complete || matches.length !== 1) return false;
+      return this.db.transaction(() => {
+        const current = this.db.getProject(project.id);
+        if (!current || current.status !== 'waiting_gate' || current.current_node_id !== row.node_id
+          || current.pack_hash !== row.pack_hash) return false;
+        const changed = this.db.raw.prepare("UPDATE feishu_gate_cards SET message_id=?,state='open' WHERE card_token=? AND state='sending'")
+          .run(matches[0]!, row.card_token);
+        if (changed.changes !== 1) return false;
+        this.db.raw.prepare('UPDATE projects SET active_card_token=? WHERE id=?').run(row.card_token, project.id);
+        this.db.emitEvent(project.id, 'gate_card_reconciled', { nodeId: row.node_id, messageId: matches[0] },
+          `gate-card-reconciled:${row.card_token}`);
+        return true;
+      });
+    } catch (error) {
+      this.db.emitEvent(project.id, 'gate_card_reconcile_failed',
+        { nodeId: row.node_id, reason: error instanceof Error ? error.message : String(error) },
+        `gate-card-reconcile-failed:${row.card_token}`);
+      return false;
+    }
+  }
+
+  async publish(projectId: string, pack: CrewPack, summary: string, channel: Pick<LarkChannel, 'send'> & Partial<Pick<LarkChannel, 'rawClient'>>,
+    reply: { replyTo: string; replyInThread: true }): Promise<'sent' | 'existing' | 'ambiguous'> {
+    const project = this.db.getProject(projectId);
+    if (!project || project.status !== 'waiting_gate') return 'existing';
+    if (reply.replyTo !== project.feishu_root_id) throw new Error('GATE_CARD_THREAD_MISMATCH');
+    if (project.pack_hash !== await hashPack(pack.dir)) throw new Error('PACK_PIN_MISMATCH');
+    const existing = this.db.raw.prepare(`SELECT * FROM feishu_gate_cards WHERE project_id=? AND node_id=?
+      AND state IN ('sending','open') ORDER BY issued_at DESC LIMIT 1`).get(projectId, project.current_node_id) as GateCardRow | undefined;
+    if (existing) return existing.state === 'sending'
+      ? await this.reconcileSending(project, existing, channel) ? 'existing' : 'ambiguous'
+      : 'existing';
+    const token = randomUUID();
+    this.db.raw.prepare(`INSERT INTO feishu_gate_cards(card_token,project_id,chat_id,node_id,pack_hash,state,issued_at)
+      VALUES(?,?,?,?,?,'sending',?)`).run(token, project.id, project.feishu_chat_id, project.current_node_id, project.pack_hash, new Date().toISOString());
+    let attemptedSend = false;
+    try {
+      const node = pack.workflow.nodes.find((item) => item.id === project.current_node_id);
+      if (node?.type !== 'human_gate') throw new Error('GATE_CARD_NODE_INVALID');
+      const predecessor = pack.workflow.nodes.find((item) => item.type === 'task' && item.next === node.id);
+      if (!predecessor || !this.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'")
+        .get(project.id, predecessor.id)) throw new Error('GATE_CARD_EVIDENCE_MISSING');
+      const visual = await loadRoleVisual(pack, predecessor?.role ?? pack.manifest.roles[0]!.id);
+      let avatarImageKey: string | undefined;
+      if (channel.rawClient) {
+        this.images ??= new FeishuRoleImages(this.db, this.appId, project.feishu_domain === 'lark' ? 'lark' : 'feishu', channel.rawClient);
+        try { avatarImageKey = await this.images.forRole(pack, visual); }
+        catch { console.warn('CrewOS role avatar upload failed; using the role emoji.'); }
+      }
+      const card = renderGateCard({ project, projectLabel: this.db.projectLabel(project), summary, visual,
+        questions: await this.questions(project, pack), token,
+        ...(avatarImageKey ? { avatarImageKey } : {}) });
+      attemptedSend = true;
+      const sent = await channel.send(project.feishu_chat_id, { card }, reply);
+      if (!sent.messageId) throw new Error('GATE_CARD_MESSAGE_ID_MISSING');
+      this.db.raw.prepare("UPDATE feishu_gate_cards SET message_id=?,state='open' WHERE card_token=? AND state='sending'")
+        .run(sent.messageId, token);
+      this.db.raw.prepare('UPDATE projects SET active_card_token=? WHERE id=?').run(token, project.id);
+      this.db.emitEvent(project.id, 'gate_card_sent', { nodeId: node.id, messageId: sent.messageId }, `gate-card:${token}`);
+      return 'sent';
+    } catch (error) {
+      // A timeout can mean Feishu accepted the card. Keep that reservation;
+      // deterministic preparation failures are safe to retry.
+      if (!attemptedSend) this.db.raw.prepare("UPDATE feishu_gate_cards SET state='failed' WHERE card_token=?").run(token);
+      else this.db.emitEvent(project.id, 'gate_card_send_ambiguous', { nodeId: project.current_node_id }, `gate-card-ambiguous:${token}`);
+      throw error;
+    }
+  }
+
+  handle(event: CardActionEvent, runner: WorkflowRunner, channel?: Pick<LarkChannel, 'updateCard'>):
+    { accepted: boolean; projectId?: string; reason: string; resume: boolean } {
+    const value = event.action.value;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { accepted: false, reason: 'CARD_VALUE_INVALID', resume: false };
+    const input = value as Record<string, unknown>;
+    if (input.action !== 'crewos_gate' || (input.decision !== 'approve' && input.decision !== 'reject')
+      || typeof input.token !== 'string' || typeof input.projectId !== 'string' || typeof input.nodeId !== 'string') {
+      return { accepted: false, reason: 'CARD_ACTION_INVALID', resume: false };
+    }
+    const token = input.token as string;
+    const projectId = input.projectId as string;
+    const nodeId = input.nodeId as string;
+    const decision = input.decision as 'approve' | 'reject';
+    const raw = rawCardAction(event);
+    const known = this.db.raw.prepare('SELECT union_id FROM feishu_user_identities WHERE app_id=? AND open_id=?')
+      .get(this.appId, event.operator.openId) as { union_id: string } | undefined;
+    if (raw.unionId && known && raw.unionId !== known.union_id) return { accepted: false, reason: 'CARD_IDENTITY_CONFLICT', resume: false };
+    const actor = raw.unionId ?? known?.union_id;
+    if (!actor) return { accepted: false, reason: 'CARD_FORBIDDEN', resume: false };
+    const answers: Record<string, string> = {};
+    if (decision === 'approve' && raw.formValue) {
+      for (const [key, answer] of Object.entries(raw.formValue)) {
+        if (typeof answer !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(key) || answer.length > 64) {
+          return { accepted: false, reason: 'CARD_ANSWER_INVALID', resume: false };
+        }
+        answers[key] = answer;
+      }
+    }
+    let decided: { project: ProjectRow; row: GateCardRow } | undefined;
+    try {
+      const rejection = this.db.transaction(() => {
+        const row = this.db.raw.prepare('SELECT * FROM feishu_gate_cards WHERE card_token=?').get(token) as GateCardRow | undefined;
+        const project = this.db.getProject(projectId);
+        if (!row || !project || row.state !== 'open' || row.message_id !== event.messageId || row.chat_id !== event.chatId
+          || row.project_id !== project.id || row.node_id !== nodeId || row.pack_hash !== project.pack_hash
+          || project.feishu_chat_id !== event.chatId || project.current_node_id !== row.node_id || project.status !== 'waiting_gate') {
+          return 'CARD_STALE_OR_MISMATCH';
+        }
+        const active = this.db.raw.prepare('SELECT active_card_token FROM projects WHERE id=?').get(project.id) as { active_card_token: string | null };
+        if (active.active_card_token !== row.card_token) return 'CARD_NOT_ACTIVE';
+        const issued = Date.parse(row.issued_at);
+        if (!Number.isFinite(issued) || issued > Date.now() || Date.now() - issued > 14 * 24 * 60 * 60 * 1000) return 'CARD_EXPIRED';
+        if (actor !== project.owner_union_id) return 'CARD_FORBIDDEN';
+        const claimed = this.db.raw.prepare("UPDATE feishu_gate_cards SET state='used',decided_at=? WHERE card_token=? AND state='open'")
+          .run(new Date().toISOString(), row.card_token);
+        if (claimed.changes !== 1) return 'CARD_STALE_OR_MISMATCH';
+        runner.submitGate(project.id, actor, decision, answers);
+        this.db.raw.prepare('UPDATE projects SET active_card_token=NULL WHERE id=? AND active_card_token=?').run(project.id, row.card_token);
+        this.db.emitEvent(project.id, 'gate_card_decision', { nodeId: row.node_id, decision, actorUnionId: actor },
+          `gate-card-decision:${row.card_token}`);
+        decided = { project, row };
+        return undefined;
+      });
+      if (rejection) return { accepted: false, reason: rejection, resume: false };
+    } catch (error) { return { accepted: false, reason: error instanceof Error ? error.message : String(error), resume: false }; }
+    const { project, row } = decided!;
+    if (channel && row.message_id) {
+      const closed = renderGateCard({ project, projectLabel: this.db.projectLabel(project),
+        summary: decision === 'approve' ? '已由负责人确认，工作流继续。' : '已由负责人打回，等待修订。',
+        visual: { roleId: 'coordinator', name: '总协调官', emoji: '🟦', color: 'blue' }, questions: [], token: row.card_token });
+      const body = closed as { body: { elements: object[] } };
+      body.body.elements = [{ tag: 'markdown', content: decision === 'approve' ? '✅ 已确认' : '↩️ 已打回' }];
+      void channel.updateCard(row.message_id, closed).catch(() => {});
+    }
+    return { accepted: true, projectId: project.id, reason: 'OK', resume: decision === 'approve' };
+  }
+
+  closeAfterSlash(projectId: string, text: string, channel: Pick<LarkChannel, 'updateCard'>): void {
+    const row = this.db.raw.prepare(`SELECT * FROM feishu_gate_cards WHERE project_id=? AND state='open'
+      ORDER BY issued_at DESC LIMIT 1`).get(projectId) as GateCardRow | undefined;
+    if (!row?.message_id) return;
+    const project = this.db.getProject(projectId);
+    if (!project || project.status === 'waiting_gate') return;
+    this.db.raw.prepare("UPDATE feishu_gate_cards SET state='used',decided_at=? WHERE card_token=? AND state='open'")
+      .run(new Date().toISOString(), row.card_token);
+    this.db.raw.prepare('UPDATE projects SET active_card_token=NULL WHERE id=? AND active_card_token=?').run(projectId, row.card_token);
+    void channel.updateCard(row.message_id, { schema: '2.0', config: { update_multi: true },
+      header: { title: { tag: 'plain_text', content: '🟦 总协调官 · 关口已处理' }, template: 'blue' },
+      body: { elements: [{ tag: 'markdown', content: safeMarkdown(text) }] },
+    }).catch(() => {});
+  }
+}

@@ -1,4 +1,4 @@
-import { createLarkChannel, Domain, type NormalizedMessage, type SendOptions } from '@larksuiteoapi/node-sdk';
+import { createLarkChannel, Domain, type CardActionEvent, type NormalizedMessage, type SendOptions } from '@larksuiteoapi/node-sdk';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { CrewDb, ProjectRow } from '../store/db.js';
@@ -7,6 +7,8 @@ import type { WorkflowRunner } from '../engine/workflow.js';
 import type { PackRuntime, PackRuntimeRegistry } from '../engine/pack-runtime-registry.js';
 import type { GracefulLifecycle } from '../ops/graceful-lifecycle.js';
 import type { ServiceWorkGate } from '../ops/service-work-gate.js';
+import { FeishuGateCards } from './feishu-gate-cards.js';
+import { parseRoleChat, resolveRole, type RoleDiscussion } from '../agents/role-discussion.js';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import { ingestBusinessMessage, type InboundGroupMessage, type IngressConfig } from './feishu-ingress.js';
 
@@ -17,6 +19,7 @@ export function fromLarkMessage(message: NormalizedMessage, domain: 'feishu' | '
   if (!sender || typeof sender !== 'object' || !('sender_id' in sender)) return undefined;
   const ids = sender.sender_id;
   if (!ids || typeof ids !== 'object' || !('union_id' in ids) || typeof ids.union_id !== 'string' || !ids.union_id) return undefined;
+  const openId = (ids as Record<string, unknown>).open_id;
   return {
     domain,
     chatId: message.chatId,
@@ -25,6 +28,7 @@ export function fromLarkMessage(message: NormalizedMessage, domain: 'feishu' | '
     rootId: message.rootId,
     replyToMessageId: message.replyToMessageId,
     senderUnionId: ids.union_id,
+    ...(typeof openId === 'string' ? { senderOpenId: openId } : {}),
     mentionedBusinessBot: message.mentionedBot,
     text: message.content,
   };
@@ -43,6 +47,8 @@ export interface BusinessChannelOptions {
   workGate?: ServiceWorkGate;
   onWorkflowFailure?: (project: ProjectRow, error: unknown) => Promise<void>;
   onIngressTrace?: (event: IngressTrace) => void;
+  gateCardsEnabled?: boolean;
+  roleDiscussion?: RoleDiscussion;
   channelFactory?: typeof createLarkChannel;
 }
 export interface IngressTrace {
@@ -68,8 +74,8 @@ export async function runtimeForInbound(options: BusinessChannelOptions, inbound
   if (!options.runtimes) return { pack: options.ingress.pack, packHash: options.ingress.packHash, runner: options.runner };
   const root = inbound.rootId || inbound.replyToMessageId;
   const threadProject = root ? options.db.getProjectByThread(inbound.chatId, root) : undefined;
-  const explicitId = inbound.text.trim().match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36})(?:\s|$)/i)?.[1];
-  const explicitProject = explicitId ? options.db.getProject(explicitId) : undefined;
+  const explicitId = inbound.text.trim().match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
+  const explicitProject = explicitId ? options.db.resolveProjectRef(explicitId) : undefined;
   const project = threadProject ?? (explicitProject?.feishu_chat_id === inbound.chatId ? explicitProject : undefined);
   return project ? options.runtimes.forProject(project.id) : options.runtimes.forChat(inbound.chatId);
 }
@@ -80,12 +86,12 @@ export function projectFailureSummary(error: string | null): string {
   return compact.length > 240 ? `${compact.slice(0, 240)}…` : compact;
 }
 
-export function workflowProgressText(projectId: string, kind: string, payload: { nodeId?: string; next?: string; attempt?: number }): string | undefined {
-  if (kind === 'audit_blocked') return `项目 ${projectId} 的独立审计未通过，已按审计意见返回研发修复（第 ${payload.attempt ?? 1} 次）。`;
+export function workflowProgressText(projectLabel: string, kind: string, payload: { nodeId?: string; next?: string; attempt?: number }): string | undefined {
+  if (kind === 'audit_blocked') return `${projectLabel}：审计未通过，研发按意见修复（第 ${payload.attempt ?? 1} 次）。`;
   if (kind !== 'step_completed') return undefined;
-  if (payload.nodeId === 'design_contract') return `项目 ${projectId}：架构师契约已发布，研发正在实现并执行无网沙箱测试。`;
-  if (payload.nodeId === 'implement_app') return `项目 ${projectId}：研发源码和自动测试已通过无网沙箱，独立审计开始。`;
-  if (payload.nodeId === 'independent_audit' && payload.next !== 'implement_app') return `项目 ${projectId}：独立审计通过，正在编写并同步飞书交付文档。`;
+  if (payload.nodeId === 'design_contract') return `${projectLabel}：架构师契约已发布，研发开始。`;
+  if (payload.nodeId === 'implement_app') return `${projectLabel}：源码和自动测试已通过无网沙箱，开始独立审计。`;
+  if (payload.nodeId === 'independent_audit' && payload.next !== 'implement_app') return `${projectLabel}：独立审计通过，正在同步交付文档。`;
   return undefined;
 }
 
@@ -98,9 +104,9 @@ export function projectReplyOptions(db: CrewDb, chatId: string, projectId: strin
 export function commandReplyOptions(db: CrewDb, inbound: InboundGroupMessage): SendOptions | undefined {
   const threadRoot = inbound.rootId || inbound.replyToMessageId;
   if (threadRoot && db.getProjectByThread(inbound.chatId, threadRoot)) return { replyTo: threadRoot, replyInThread: true };
-  const id = inbound.text.trim().match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36})(?:\s|$)/i)?.[1];
+  const id = inbound.text.trim().match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
   if (!id) return undefined;
-  const project = db.getProject(id);
+  const project = db.resolveProjectRef(id);
   return project?.feishu_chat_id === inbound.chatId ? { replyTo: project.feishu_root_id, replyInThread: true } : undefined;
 }
 
@@ -108,6 +114,7 @@ export function commandReplyOptions(db: CrewDb, inbound: InboundGroupMessage): S
 // its in-memory duplicate filter. SQLite remains the durable idempotency layer.
 export async function connectBusinessChannel(options: BusinessChannelOptions): Promise<BusinessChannelConnection> {
   const active = new Map<string, Promise<void>>();
+  const gateCards = options.gateCardsEnabled ? new FeishuGateCards(options.db, options.appId, options.runner.repoRoot) : undefined;
   let stopping = false;
   const trace = (event: IngressTrace) => {
     try { options.onIngressTrace?.(event); }
@@ -116,6 +123,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   const projectStatusText = async (projectId: string): Promise<string> => {
     const project = options.db.getProject(projectId);
     if (!project) return '项目不存在。';
+    const label = options.db.projectLabel(project);
+    const code = options.db.projectCode(project.id);
     if (project.status === 'waiting_gate') {
       const pack = options.runtimes ? (await options.runtimes.forProject(projectId)).pack : options.ingress.pack;
       const gate = pack.workflow.nodes.find((node) => node.id === project.current_node_id);
@@ -132,16 +141,16 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         const reportPath = artifactPath(release.auditArtifactId);
         const audit = reportPath ? await readFile(await assertSafePath(artifactsDir, reportPath), 'utf8').catch(() => '') : '';
         if (!binding?.feishu_doc_id || sandbox?.code !== 0 || auditSandbox?.code !== 0 || !audit.startsWith('VERDICT: PASS')) {
-          return `项目 ${projectId} 的最终关口缺少文档、沙箱或独立审计通过证据，请勿批准。`;
+          return `${label}：最终关口缺少文档、沙箱或独立审计证据，请勿批准。`;
         }
         const url = `https://${project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn'}/docx/${binding.feishu_doc_id}`;
-        return `项目 ${projectId} 已完成 ${pack.manifest.roles.length} 个角色的产物、无网沙箱测试和独立审计，交付文档：${url}\n\n等待负责人最终验收。批准请 @Bot /approve ${projectId}；打回请 @Bot /reject ${projectId}。`;
+        return `${label}：${pack.manifest.roles.length} 个角色的产物、沙箱测试和独立审计已完成。\n交付文档：${url}\n等待负责人验收：/approve ${code} 或 /reject ${code}。`;
       }
       const predecessor = pack.workflow.nodes.find((node) => node.type === 'task' && node.next === gate?.id);
-      if (!predecessor) return `项目 ${projectId} 等待负责人确认节点 ${project.current_node_id}。`;
+      if (!predecessor) return `${label}：等待负责人确认。`;
       const evidence = options.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=?")
         .get(projectId, predecessor.id) as { n: number };
-      if (evidence.n < (predecessor.outputs?.length ?? 1)) return `项目 ${projectId} 虽处于待确认状态，但缺少真实工具回执；请勿批准。`;
+      if (evidence.n < (predecessor.outputs?.length ?? 1)) return `${label}：待确认，但缺少真实工具回执，请勿批准。`;
       const questionId = predecessor.validatorConfig?.max_three_clarify_questions?.artifactId;
       const briefId = predecessor.outputs?.find((id) => id !== questionId);
       const briefPath = briefId ? artifactPath(briefId) : undefined;
@@ -150,10 +159,10 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       const questions = questionPath ? await readFile(await assertSafePath(artifactsDir, questionPath), 'utf8')
         .then((file) => JSON.parse(file) as Array<{ id: string; question: string; options: Array<{ key: string; label: string }>; default_option: string }>).catch(() => null)
         : [];
-      if (!questions) return `项目 ${projectId} 范围书或澄清题读取失败，请勿批准。`;
+      if (!questions) return `${label}：范围书或澄清题读取失败，请勿批准。`;
       const questionText = questions.map((item) => `${item.id} ${item.question}\n${item.options.map((option) => `  ${option.key}. ${option.label}`).join('\n')}\n推荐：${item.default_option}`).join('\n\n');
       const example = questions.length ? ` /approve ${questions.map((item) => `${item.id}=${item.default_option}`).join(',')}` : ' /approve';
-      return `项目 ${projectId} 的范围书已由工作流发布，现等待负责人确认。\n\n范围摘录：\n${brief.slice(0, 800)}${brief.length > 800 ? '\n…' : ''}\n\n${questionText ? `需要逐题选择：\n${questionText}\n\n` : ''}确认请 @Bot${example}；打回请 @Bot /reject。`;
+      return `${label}：范围书待确认。\n${brief.slice(0, 420)}${brief.length > 420 ? '…' : ''}\n${questionText ? `\n澄清题：\n${questionText}\n` : ''}确认：${example.replace('/approve', `/approve ${code}`)}；打回：/reject ${code}。`;
     }
     if (project.status === 'done') {
       const pack = options.runtimes ? (await options.runtimes.forProject(projectId)).pack : options.ingress.pack;
@@ -161,16 +170,16 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       if (document) {
         const binding = options.db.raw.prepare('SELECT feishu_doc_id FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
           .get(projectId, document.id) as { feishu_doc_id: string } | undefined;
-        if (!binding?.feishu_doc_id) return `项目 ${projectId} 已归档，但缺少云文档绑定；请人工排查。`;
+        if (!binding?.feishu_doc_id) return `${label}：已归档，但缺少云文档绑定，请排查。`;
         const url = `https://${project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn'}/docx/${binding.feishu_doc_id}`;
-        return `项目 ${projectId} 经负责人最终验收完成；交付文档：${url}。累计费用 $${project.spent_usd.toFixed(4)}。`;
+        return `${label}：已验收完成。交付文档：${url}；费用 $${project.spent_usd.toFixed(4)}。`;
       }
-      return `项目 ${projectId} 的工作流已完成；${pack.manifest.artifacts.length} 项声明产物已登记。累计费用 $${project.spent_usd.toFixed(4)}。`;
+      return `${label}：已完成，登记 ${pack.manifest.artifacts.length} 项产物；费用 $${project.spent_usd.toFixed(4)}。`;
     }
-    if (project.status === 'budget_paused') return `项目 ${projectId} 因预算熔断暂停，未发布本步产物；/budget 可查看已登记费用。`;
-    if (project.status === 'failed') return `项目 ${projectId} 在节点 ${project.current_node_id} 执行失败：${projectFailureSummary(project.error_message)}。未将失败节点标为完成。负责人可直接在群里发送 /retry ${projectId}。`;
-    if (project.status === 'stopped') return `项目 ${projectId} 已停止。`;
-    return `项目 ${projectId} 当前状态 ${project.status}，节点 ${project.current_node_id}。`;
+    if (project.status === 'budget_paused') return `${label}：预算已用尽，本步未发布。用 /budget ${code} 查看。`;
+    if (project.status === 'failed') return `${label}：${project.current_node_id} 执行失败：${projectFailureSummary(project.error_message)}。可用 /retry ${code}。`;
+    if (project.status === 'stopped') return `${label}：已停止。`;
+    return `${label}：${project.status} · ${project.current_node_id}。`;
   };
   const channel = (options.channelFactory ?? createLarkChannel)({
     appId: options.appId,
@@ -199,7 +208,9 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
             .all(projectId, cursor) as Array<{ seq: number; kind: string; payload_json: string }>;
           for (const row of rows) {
             if (options.db.getProject(projectId)?.status === 'stopped') return;
-            const message = workflowProgressText(projectId, row.kind, JSON.parse(row.payload_json) as { nodeId?: string; next?: string; attempt?: number });
+            const project = options.db.getProject(projectId);
+            const message = project ? workflowProgressText(options.db.projectLabel(project), row.kind,
+              JSON.parse(row.payload_json) as { nodeId?: string; next?: string; attempt?: number }) : undefined;
             if (message) await channel.send(chatId, { text: message }, reply);
             cursor = row.seq;
           }
@@ -209,6 +220,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       const timer = setInterval(() => { void sendProgress(); }, 2000);
       timer.unref();
       try {
+        await options.roleDiscussion?.abortAndDrain(projectId);
         const finished = await (options.runtimes ? (await options.runtimes.forProject(projectId)).runner : options.runner).resume(projectId);
         if (finished?.status === 'stopped' || options.db.getProject(projectId)?.status === 'stopped') return;
         if (finished?.status === 'failed' && options.onWorkflowFailure) {
@@ -218,7 +230,18 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       }
       finally { clearInterval(timer); await sendProgress(); }
       if (options.db.getProject(projectId)?.status === 'stopped') return;
-      await channel.send(chatId, { text: await projectStatusText(projectId) }, reply);
+      const current = options.db.getProject(projectId);
+      const status = await projectStatusText(projectId);
+      if (gateCards && current?.status === 'waiting_gate') {
+        try {
+          const pack = options.runtimes ? (await options.runtimes.forProject(projectId)).pack : options.ingress.pack;
+          const outcome = await gateCards.publish(projectId, pack, status, channel, reply as { replyTo: string; replyInThread: true });
+          if (outcome === 'sent' || outcome === 'existing') return;
+        } catch (error) {
+          console.error('CrewOS gate card send failed:', error instanceof Error ? error.message : String(error));
+        }
+      }
+      await channel.send(chatId, { text: status }, reply);
     };
     const task = prior.catch(() => {}).then(() => options.workGate ? options.workGate.runWork(execute) : execute()).catch(async (error: unknown) => {
       const project = options.db.getProject(projectId);
@@ -228,7 +251,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         try { await options.onWorkflowFailure(project, error); }
         catch (reportError) { console.error('CrewOS incident report failed:', reportError); }
       }
-      const text = project?.status === 'failed' ? await projectStatusText(projectId) : `项目 ${projectId} 的工作流未能继续：${error instanceof Error ? error.message : String(error)}`;
+      const text = project?.status === 'failed' ? await projectStatusText(projectId)
+        : `${project ? options.db.projectLabel(project) : '当前项目'}：工作流未能继续：${error instanceof Error ? error.message : String(error)}`;
       try { await channel.send(chatId, { text }, reply); }
       catch (sendError) { console.error('CrewOS failure reply failed:', sendError); }
     }).finally(() => { if (active.get(projectId) === task) active.delete(projectId); });
@@ -247,6 +271,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       trace({ stage: 'filtered', reason: inbound.chatType !== 'group' ? 'GROUP_ONLY' : 'GROUP_NOT_ALLOWED' });
       return;
     }
+    gateCards?.rememberIdentity(inbound.senderOpenId, inbound.senderUnionId);
     const text = inbound.text.trim();
     const root = inbound.rootId || inbound.replyToMessageId || inbound.messageId;
     if (root !== inbound.messageId && !options.db.getProjectByThread(inbound.chatId, root)) {
@@ -254,8 +279,53 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       return;
     }
     if (root === inbound.messageId && !inbound.mentionedBusinessBot
-      && !/^\/(?:status|budget|stop|help|role|approve|reject|retry|new)(?:\s|$)/i.test(text)) {
+      && !/^\/(?:status|budget|stop|help|role|approve|reject|retry|new|ask)(?:\s|$)/i.test(text)) {
       trace({ stage: 'filtered', reason: 'BOT_NOT_MENTIONED_OR_COMMAND' });
+      return;
+    }
+    const request = options.roleDiscussion ? parseRoleChat(text) : undefined;
+    if (request) {
+      const project = root !== inbound.messageId
+        ? options.db.getProjectByThread(inbound.chatId, root)
+        : request.projectId ? options.db.resolveProjectRef(request.projectId) : undefined;
+      if (!project || project.feishu_chat_id !== inbound.chatId || (root === inbound.messageId && !request.projectId)) {
+        await channel.send(inbound.chatId, { text: '请在项目话题中点名角色，或发送 /ask 编号 角色 问题（如 /ask P-0001 架构师 如何验收）。' },
+          { replyTo: inbound.messageId, replyInThread: true });
+        return;
+      }
+      if (root !== inbound.messageId && request.projectId && options.db.resolveProjectRef(request.projectId)?.id !== project.id) {
+        await channel.send(inbound.chatId, { text: '本话题只讨论所属项目，请切换到目标项目的话题。' },
+          projectReplyOptions(options.db, inbound.chatId, project.id));
+        return;
+      }
+      if (active.has(project.id)) {
+        await channel.send(inbound.chatId, { text: `${options.db.projectLabel(project)} 正在执行；当前步骤完成后再发起角色讨论。` },
+          projectReplyOptions(options.db, inbound.chatId, project.id));
+        return;
+      }
+      const runtime = options.runtimes ? await options.runtimes.forProject(project.id)
+        : { pack: options.ingress.pack, packHash: options.ingress.packHash, runner: options.runner };
+      const roleId = resolveRole(runtime.pack, request.role);
+      if (!roleId) {
+        await channel.send(inbound.chatId, { text: `这个团队没有“${request.role}”；可选角色：${runtime.pack.manifest.roles.map((role) => role.id).join('、')}。` },
+          projectReplyOptions(options.db, inbound.chatId, project.id));
+        return;
+      }
+      const work = options.roleDiscussion!.ask({ project, pack: runtime.pack, roleId, question: request.question,
+        messageId: inbound.messageId, actorUnionId: inbound.senderUnionId })
+        .then(async (answer) => {
+          if (options.db.getProject(project.id)?.status !== 'stopped') {
+            await channel.send(inbound.chatId, { text: answer }, projectReplyOptions(options.db, inbound.chatId, project.id));
+          }
+        }).catch(async (error: unknown) => {
+          const code = error instanceof Error ? error.message : String(error);
+          if (code === 'CHAT_DUPLICATE_MESSAGE' || options.db.getProject(project.id)?.status === 'stopped') return;
+          const replyText = code === 'CHAT_BUDGET_LIMIT' ? '讨论预算不足；用 /budget 查看已登记费用。'
+            : code === 'CHAT_ALREADY_RUNNING' ? '本项目已有一条角色讨论在处理中，请稍后再问。'
+              : '角色讨论未完成；请稍后重试或查看服务状态。';
+          await channel.send(inbound.chatId, { text: replyText }, projectReplyOptions(options.db, inbound.chatId, project.id));
+        });
+      options.lifecycle?.track(work);
       return;
     }
     trace({ stage: 'admitted' });
@@ -268,20 +338,46 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     }, inbound);
     trace({ stage: 'ingested', kind: result.kind, ...(result.kind === 'ignored' ? { reason: result.reason } : {}) });
     if (result.kind === 'slash') {
+      if (/^\/(?:stop|approve|reject)(?:\s|$)/i.test(text)) {
+        const explicit = text.match(/^\/stop\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
+        const gateId = text.match(/^\/(?:approve|reject)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
+        const target = explicit || gateId ? options.db.resolveProjectRef((explicit ?? gateId)!)
+          : root !== inbound.messageId ? options.db.getProjectByThread(inbound.chatId, root) : undefined;
+        if (target?.status === 'stopped') options.roleDiscussion?.abort(target.id);
+        if (target && target.feishu_chat_id === inbound.chatId) gateCards?.closeAfterSlash(target.id, result.text, channel);
+      }
       await channel.send(message.chatId, { text: result.text }, commandReplyOptions(options.db, inbound));
       if (result.resumeProjectId) schedule(result.resumeProjectId, message.chatId);
     } else if (result.kind === 'project' && result.shouldReply) {
       if (result.isRoot) {
-        await channel.send(message.chatId, { text: `项目 ${result.project.id} 已接收，协调官正在按声明 Skill 收敛范围并写出真实产物。请稍候，期间可用 /status 或 /budget ${result.project.id} 查询。` },
+        await channel.send(message.chatId, { text: `${options.db.projectLabel(result.project)} 已接收。正在整理范围；后续进展会回到此话题。` },
           projectReplyOptions(options.db, message.chatId, result.project.id));
         schedule(result.project.id, message.chatId);
       } else {
-        await channel.send(message.chatId, { text: `消息已记入项目 ${result.project.id}。${await projectStatusText(result.project.id)}` },
+        await channel.send(message.chatId, { text: `已记入 ${options.db.projectLabel(result.project)}。` },
           projectReplyOptions(options.db, message.chatId, result.project.id));
         if (!active.has(result.project.id) && result.project.status === 'queued') schedule(result.project.id, message.chatId);
       }
     }
   };
+  if (gateCards) channel.on('cardAction', (event: CardActionEvent) => {
+    if (stopping || !options.ingress.allowedGroupChats.has(event.chatId)) return;
+    const value = event.action.value as { projectId?: unknown } | undefined;
+    const projectId = typeof value?.projectId === 'string' ? value.projectId : undefined;
+    const project = projectId ? options.db.getProject(projectId) : undefined;
+    if (!project || project.feishu_chat_id !== event.chatId) return;
+    const task = (async () => {
+      const runner = options.runtimes ? (await options.runtimes.forProject(project.id)).runner : options.runner;
+      const outcome = gateCards.handle(event, runner, channel);
+      if (!outcome.accepted) return;
+      const label = options.db.projectLabel(project);
+      await channel.send(project.feishu_chat_id,
+        { text: outcome.resume ? `${label}：已确认，开始下一步。` : `${label}：已打回，等待修订。` },
+        projectReplyOptions(options.db, project.feishu_chat_id, project.id));
+      if (outcome.resume) schedule(project.id, project.feishu_chat_id);
+    })().catch((error: unknown) => { console.error('CrewOS card action failed:', error instanceof Error ? error.message : String(error)); });
+    options.lifecycle?.track(task);
+  });
   channel.on('message', async (message) => {
     const rawText = message.content.trim();
     trace({ stage: 'sdk', chatType: message.chatType, allowlisted: options.ingress.allowedGroupChats.has(message.chatId),
@@ -317,6 +413,9 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       if (project.status === 'queued' && (options.runtimes ||
         (project.pack_id === options.ingress.pack.manifest.id && project.pack_hash === options.ingress.packHash))) {
         schedule(project.id, project.feishu_chat_id);
+      } else if (gateCards && project.status === 'waiting_gate' && options.db.raw.prepare(`SELECT 1 FROM feishu_gate_cards
+        WHERE project_id=? AND node_id=? AND state='sending'`).get(project.id, project.current_node_id)) {
+        schedule(project.id, project.feishu_chat_id); // Read-only reconciliation; publish() never resends an ambiguous card.
       }
     }
   }

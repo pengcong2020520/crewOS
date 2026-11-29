@@ -14,6 +14,7 @@ export interface InboundGroupMessage {
   rootId?: string;
   replyToMessageId?: string;
   senderUnionId: string;
+  senderOpenId?: string;
   mentionedBusinessBot: boolean;
   text: string;
 }
@@ -45,8 +46,8 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
   const current = inThread ? db.getProjectByThread(message.chatId, threadRoot) : undefined;
   if (inThread && !current) return { kind: 'ignored', reason: 'UNKNOWN_THREAD' };
   if (inThread && /^\/new(?:\s|$)/i.test(text)) return { kind: 'slash', text: '请在群主输入框发送 /new 需求，以新根消息创建项目。' };
-  const explicitProjectId = text.match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36})(?:\s|$)/i)?.[1];
-  if (inThread && explicitProjectId && explicitProjectId !== current?.id) {
+  const explicitProjectRef = text.match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
+  if (inThread && explicitProjectRef && db.resolveProjectRef(explicitProjectRef)?.id !== current?.id) {
     return { kind: 'slash', text: '本话题只处理所属项目；请切换到目标项目的话题，或在群主输入框明确发送项目 ID。' };
   }
   const slash = (message.mentionedBusinessBot || text.startsWith('/') || Boolean(inThread && current))
