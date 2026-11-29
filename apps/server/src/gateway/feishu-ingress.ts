@@ -1,6 +1,7 @@
 import type { CrewPack } from '../../../../packages/protocol/src/crew.js';
 import type { CrewDb, ProjectRow } from '../store/db.js';
 import type { Lanes } from '../engine/lanes.js';
+import type { WorkflowRunner } from '../engine/workflow.js';
 import { handleSlash } from './slash.js';
 
 // A verified transport adapter must supply unionId. The SDK's normalized senderId
@@ -18,13 +19,14 @@ export interface InboundGroupMessage {
 
 export type IngressResult =
   | { kind: 'ignored'; reason: string }
-  | { kind: 'slash'; text: string }
+  | { kind: 'slash'; text: string; resumeProjectId?: string }
   | { kind: 'project'; project: ProjectRow; isRoot: boolean; inThread: boolean; shouldReply: boolean };
 
 export interface IngressConfig {
   allowedGroupChats: ReadonlySet<string>;
   pack: CrewPack;
   packHash: string;
+  runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'>;
 }
 
 // Persist the request before a separate worker resumes the workflow. The event
@@ -37,12 +39,13 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
   const text = message.text.trim();
   const threadRoot = message.rootId || message.messageId;
   const inThread = Boolean(message.rootId && message.rootId !== message.messageId);
-  const current = inThread ? db.getProjectByThread(message.chatId, threadRoot) : db.recentProjectForOwner(message.chatId, message.senderUnionId, 10 * 60_000);
+  const current = inThread ? db.getProjectByThread(message.chatId, threadRoot)
+    : db.recentProjectForOwner(message.chatId, message.senderUnionId, 10 * 60_000, /^\/retry(?:\s|$)/i.test(text));
   const slash = (message.mentionedBusinessBot || Boolean(inThread && current))
     ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: inThread ? threadRoot : undefined,
-      actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id) })
+      actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id), runner: config.runner })
     : { handled: false as const };
-  if (slash.handled) return { kind: 'slash', text: slash.text ?? '' };
+  if (slash.handled) return { kind: 'slash', text: slash.text ?? '', ...(slash.resumeProjectId ? { resumeProjectId: slash.resumeProjectId } : {}) };
   if (!text) return { kind: 'ignored', reason: 'EMPTY_DEMAND' };
 
   if (inThread) {

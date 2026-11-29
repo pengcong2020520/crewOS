@@ -27,6 +27,13 @@ test('doctor reports missing abstract capabilities without spending model tokens
   assert.deepEqual(ready, { ok: true, issues: [] });
 });
 
+test('doctor accepts a compatible prerelease but rejects a prerelease below the floor', () => {
+  const contract = { crewosCompat: '>=0.1.0', requiredModelCapabilities: { default: ['tool_use'] }, requiredMcpTools: [] };
+  const host = { crewosVersion: '0.1.1-mvp.1', modelCapabilities: { default: ['tool_use'] }, mcpTools: [], sandboxProfiles: [] };
+  assert.deepEqual(doctorCheckEnv(contract, host), { ok: true, issues: [] });
+  assert.equal(doctorCheckEnv(contract, { ...host, crewosVersion: '0.1.0-rc.1' }).ok, false);
+});
+
 test('short placeholder skills fail the anti-hollow gate', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-doctor-'));
   const dir = path.join(root, 'fullstack-product-crew');

@@ -1,0 +1,109 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { access, cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { CrewDb } from '../apps/server/src/store/db.js';
+import { ModelToolExecutor } from '../apps/server/src/agents/model-tool-executor.js';
+import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
+import { handleSlash } from '../apps/server/src/gateway/slash.js';
+import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { hashPack } from '../packages/protocol/src/hash.js';
+
+const scope = '# 范围确认书\n\n## 核心目标\n做报名页。\n## 输入清单\n仅用户需求。\n## 默认假设\n单活动。\n## 明确不做\n不发短信。\n## 验收标准\n重复提交只生成一条记录。';
+const questions = JSON.stringify([{ id: 'Q1', question: '报名是否需要审批？', reason: '影响状态机与权限设计。', options: [{ key: 'A', label: '不需要' }, { key: 'B', label: '需要' }], default_option: 'A' }]);
+const spec = '# 架构契约\n\n```ts\nconst Submit = z.object({ name: z.string() });\n```\n\n```mermaid\nflowchart LR\nA-->B\n```\n\nGiven A When B Then C\nGiven D When E Then F\nGiven G When H Then I\nGiven J When K Then L\nGiven M When N Then O';
+
+async function setup(fetchImpl: typeof fetch) {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-mvp-'));
+  await mkdir(path.join(root, 'crews'), { recursive: true });
+  await cp(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'), path.join(root, 'crews/mvp-brief-spec-crew'), { recursive: true });
+  const pack = await loadCrewPack(path.join(root, 'crews/mvp-brief-spec-crew'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const project = db.createProject({ title: '报名页', demand: '做一个报名页', chatId: 'chat-mvp', rootId: 'root-mvp', ownerId: 'owner',
+    packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir), entryNodeId: pack.workflow.entry,
+    budgetLimitUsd: 2.5, stepLimitUsd: .45 });
+  db.emitEvent(project.id, 'project_message', { text: project.demand_raw });
+  const runner = new WorkflowRunner(db, root, pack, new ModelToolExecutor(db, { baseUrl: 'https://model.test', apiKey: 'test-only', model: 'test-model', fetchImpl }));
+  return { root, db, pack, project, runner };
+}
+
+function fakeModel(cost = .001, override?: (name: string, system: string) => unknown): { fetchImpl: typeof fetch; calls: () => number } {
+  let count = 0;
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    count++;
+    const request = JSON.parse(String(init?.body)) as { tools: Array<{ name: string; input_schema: { properties?: { artifact_id?: { enum?: string[] } } } }>; system: string };
+    const name = request.tools[0]!.name;
+    const input = override?.(name, request.system) ?? (name === 'load_skill'
+      ? { skill: request.system.includes('clarify_scope') ? 'scope-clarify-and-dispatch' : 'executable-prd-and-contract' }
+      : name === 'submit_questions' ? { questions: JSON.parse(questions) }
+      : { artifact_id: request.tools[0]!.input_schema.properties?.artifact_id?.enum?.[0],
+        content: request.tools[0]!.input_schema.properties?.artifact_id?.enum?.[0] === 'scope_brief' ? scope
+          : request.tools[0]!.input_schema.properties?.artifact_id?.enum?.[0] === 'clarify_questions' ? questions : spec });
+    return new Response(JSON.stringify({ model: 'test-model', stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', id: `tool-${count}`, name, input }], usage: { input_tokens: 10, output_tokens: 20, cost } }), { status: 200 });
+  }) as typeof fetch;
+  return { fetchImpl, calls: () => count };
+}
+
+test('real tool protocol connects two roles, files, budget, owner gate, and restart', async () => {
+  const model = fakeModel();
+  const { root, db, pack, project, runner } = await setup(model.fetchImpl);
+  assert.equal((await runner.resume(project.id)).status, 'waiting_gate');
+  assert.match(await readFile(path.join(root, 'workspace', project.id, 'artifacts/brief/scope-brief.md'), 'utf8'), /核心目标/);
+  assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_call'").get(project.id)!.n, 3);
+  assert.throws(() => runner.submitGate(project.id, 'intruder', 'approve', { Q1: 'A' }), /GATE_FORBIDDEN/);
+  assert.throws(() => runner.submitGate(project.id, 'owner', 'approve'), /GATE_ANSWERS_REQUIRED/);
+  const approved = handleSlash(db, runner.lanes, { text: '/approve Q1=B', chatId: 'chat-mvp', rootId: 'root-mvp', actorId: 'owner', runner });
+  assert.equal(approved.resumeProjectId, project.id);
+  assert.equal((await runner.resume(project.id)).status, 'done');
+  assert.match(await readFile(path.join(root, 'workspace', project.id, 'artifacts/specs/system-contract.md'), 'utf8'), /z\.object/);
+  assert.equal(db.raw.prepare("SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?").get(project.id)!.n, 2);
+  assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution'").get(project.id)!.n, 2);
+  assert.equal(db.getProject(project.id)!.spent_usd, .005);
+  assert.equal(model.calls(), 5);
+  db.close();
+  const restartedDb = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const restarted = new WorkflowRunner(restartedDb, root, pack, new ModelToolExecutor(restartedDb, { baseUrl: 'https://model.test', apiKey: 'test-only', model: 'test-model', fetchImpl: model.fetchImpl }));
+  assert.equal((await restarted.resume(project.id)).status, 'done');
+  assert.equal(model.calls(), 5);
+  restartedDb.close();
+});
+
+test('text-only model response is a billed failure, never a completed artifact', async () => {
+  const fake = (async () => new Response(JSON.stringify({ stop_reason: 'end_turn', content: [{ type: 'text', text: '我已完成' }], usage: { input_tokens: 10, output_tokens: 4, cost: .01 } }), { status: 200 })) as typeof fetch;
+  const { root, db, project, runner } = await setup(fake);
+  await assert.rejects(runner.resume(project.id), /MODEL_TOOL_REQUIRED/);
+  assert.equal(db.getProject(project.id)?.status, 'failed');
+  assert.equal(db.getProject(project.id)?.spent_usd, .01);
+  assert.deepEqual(db.modelUsage(project.id), { inputTokens: 10, outputTokens: 4, replies: 1 });
+  await assert.rejects(access(path.join(root, 'workspace', project.id, 'artifacts/brief/scope-brief.md')));
+  assert.throws(() => runner.retryFailed(project.id, 'intruder'), /RETRY_FORBIDDEN/);
+  db.close();
+});
+
+test('owner gate rejects a published artifact changed after tool execution', async () => {
+  const { root, db, project, runner } = await setup(fakeModel().fetchImpl);
+  assert.equal((await runner.resume(project.id)).status, 'waiting_gate');
+  await writeFile(path.join(root, 'workspace', project.id, 'artifacts/brief/scope-brief.md'), 'tampered');
+  assert.throws(() => runner.submitGate(project.id, 'owner', 'approve', { Q1: 'A' }), /GATE_ARTIFACT_TAMPERED/);
+  assert.equal(db.getProject(project.id)?.status, 'waiting_gate');
+  db.close();
+});
+
+test('extra tool output is rejected and a priced over-budget step publishes nothing', async () => {
+  const malformed = fakeModel(.01, (name) => name === 'load_skill' ? { skill: 'scope-clarify-and-dispatch' }
+    : { artifact_id: 'secret_file', content: 'bad' });
+  const first = await setup(malformed.fetchImpl);
+  await assert.rejects(first.runner.resume(first.project.id), /ARTIFACT_CONTENT_INVALID/);
+  assert.equal(first.db.getProject(first.project.id)?.spent_usd, .02);
+  await assert.rejects(access(path.join(first.root, 'workspace', first.project.id, 'artifacts/brief/scope-brief.md')));
+  first.db.close();
+
+  const costly = fakeModel(.3);
+  const second = await setup(costly.fetchImpl);
+  assert.equal((await second.runner.resume(second.project.id)).status, 'budget_paused');
+  assert.ok(Math.abs(second.db.getProject(second.project.id)!.spent_usd - .9) < 1e-9);
+  await assert.rejects(access(path.join(second.root, 'workspace', second.project.id, 'artifacts/brief/scope-brief.md')));
+  second.db.close();
+});

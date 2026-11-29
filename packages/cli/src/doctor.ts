@@ -14,7 +14,7 @@ export interface DoctorResult { ok: boolean; issues: string[] }
 export function doctorCheckEnv(contract: Record<string, unknown>, host: HostEnvironment): DoctorResult {
   const issues: string[] = [];
   const compat = String(contract.crewosCompat ?? '');
-  if (!semver.valid(host.crewosVersion) || !semver.validRange(compat) || !semver.satisfies(host.crewosVersion, compat)) {
+  if (!semver.valid(host.crewosVersion) || !semver.validRange(compat) || !semver.satisfies(host.crewosVersion, compat, { includePrerelease: true })) {
     issues.push(`CrewOS ${host.crewosVersion} 不满足 ${compat || '(未声明)'}`);
   }
   const modelRequirements = contract.requiredModelCapabilities;

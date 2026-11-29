@@ -1,0 +1,27 @@
+entry: clarify_scope
+coordinator: coordinator
+maxSteps: 8
+
+nodes:
+  - id: clarify_scope
+    type: task
+    role: coordinator
+    skills: [scope-clarify-and-dispatch]
+    outputs: [scope_brief, clarify_questions]
+    validators: [non_empty_outputs, max_three_clarify_questions]
+    next: gate_kickoff
+  - id: gate_kickoff
+    type: human_gate
+    role: coordinator
+    next: design_contract
+    rejectTarget: clarify_scope
+  - id: design_contract
+    type: task
+    role: spec-architect
+    skills: [executable-prd-and-contract]
+    dependsOnArtifacts: [scope_brief, clarify_questions]
+    outputs: [system_spec]
+    validators: [non_empty_outputs, contains_zod_or_json_schema, contains_mermaid_block]
+    next: done
+  - id: done
+    type: done
