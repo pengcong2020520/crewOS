@@ -16,7 +16,10 @@ test('maintenance archives old completed events but retains active work', async 
   db.raw.prepare("UPDATE projects SET status='done',updated_at='2026-01-01T00:00:00.000Z' WHERE id=?").run(done.id);
   db.emitEvent(done.id, 'old_event', { okay: true });
   db.emitEvent(active.id, 'active_event', {});
-  db.raw.prepare('INSERT INTO media_parse_cache VALUES (?,?,?,?,?)').run('sha', 'text/plain', 'body', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+  db.raw.prepare(`INSERT INTO media_parse_cache
+    (cache_key,file_sha256,parser_id,parser_version,contract_version,mime_type,parsed_json,parsed_markdown,last_hit_at,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run('key', 'sha', 'test', '1', '1', 'text/plain', '{}', 'body',
+      '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
   const result = await runDailyMaintenance(db, root, new Date('2026-11-29T00:00:00.000Z'));
   assert.equal(result.archivedEvents, 2); // project_created and old_event
   assert.equal(result.evictedMedia, 1);

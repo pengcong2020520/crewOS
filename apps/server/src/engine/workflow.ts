@@ -395,7 +395,8 @@ export class WorkflowRunner {
         if (!docId) throw new Error(`VALIDATOR_ARTIFACT_UNDECLARED: ${node.id}:${name}`);
         const doc = await readFile(await assertSafePath(stageDir, this.artifact(docId).path), 'utf8');
         for (const match of doc.matchAll(/\[ref:(src_[A-Za-z0-9_-]+)(?:#[^\]]+)?\]/g)) {
-          const exists = this.db.raw.prepare('SELECT 1 FROM source_ledger WHERE project_id=? AND source_id=?').get(project.id, match[1]!);
+          const exists = this.db.raw.prepare("SELECT 1 FROM source_ledger WHERE project_id=? AND source_id=? AND status='ready' AND cache_key IS NOT NULL")
+            .get(project.id, match[1]!);
           if (!exists) throw new Error(`SOURCE_REF_MISSING: ${match[1]}`);
         }
       } else {
