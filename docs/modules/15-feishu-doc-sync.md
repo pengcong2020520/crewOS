@@ -8,7 +8,7 @@
 - **唯一绑定**：`(project_id, artifact_id)` 固定一个 `feishu_doc_id`。首次同步后不可因改稿创建第二份文档。最终关口只有文档写入与读回都成功才能通过。
 - **章节锚点**：按 Markdown 标题划分章节；围栏代码块中的 `#` 不算标题。标题文本加同名标题序号生成稳定 `anchorKey`。`section_map_json` v2 保存每节的 `sha256`、所有一级块 ID、整篇内容 hash 和共享状态。相同 `anchorKey` 且 hash 未变的章节不调用写入 API，原一级块及其子孙块和批注保持原位。
 - **局部替换**：新章节先插到旧章节首块索引，再删除旧块；删除前必须重新读取一级块列表并确认旧块连续、与本地映射一致。修改第二节时第一、三节一级块 ID 不得变化。支持新增、删除章节；已有章节重排先拒绝，避免块与评论锚点错位。
-- **并发与恢复**：每次外部写入前将 pending 操作、稳定 `client_token`、预期 revision、旧块 ID 持久化。每次写入均携带 `document_revision_id`；远端 revision 与预期不符则停止，不覆盖人工编辑。创建返回后读回块和章节标记确认；进程在调用后、落库前崩溃时，只能在远端 revision 恰为预期的下一版且标记/旧块状态完全吻合时恢复，否则 fail closed。一个章节完成后立即持久化新映射，整篇 hash 仅在全部章节完成后更新。
+- **并发与恢复**：每次外部写入前将 pending 操作、稳定 `client_token`、预期 revision、旧块 ID 持久化。Image 创建的 token 包含此次写入的基准 revision；同一 Mermaid 图在后来只改正文时会创建新的章节 Image 块，不会命中飞书上次请求的幂等结果。每次写入均携带 `document_revision_id`；远端 revision 与预期不符则停止，不覆盖人工编辑。创建返回后读回块和章节标记确认；进程在调用后、落库前崩溃时，只能在远端 revision 恰为预期的下一版且标记/旧块状态完全吻合时恢复，否则 fail closed。一个章节完成后立即持久化新映射，整篇 hash 仅在全部章节完成后更新。
 - **停止边界**：工作流传入的 `AbortSignal` 贯穿章节读写、素材上传和 Mermaid 子进程。停止后不再发起下一次 SDK 调用；已发出的远端写入可能完成，保留本地 binding/pending，由下次按 revision 与块状态恢复。取消异常不得被包装为普通飞书 API 错误。
 - **旧版绑定**：旧记录若尚未写入正文，可升级为 v2 后继续初次同步；旧记录若只有整篇 `CrewOS-Sync` 标记、无章节块 ID，则必须由[专用迁移命令](../implementation/feishu-doc-legacy-migration.md)提供原次同步的旧 Markdown。迁移前确认本地旧稿 hash、远端 marker、revision、转换后一级块的类型与文本逐块一致，再把旧块 ID 按标题锚点归入 `section_map_json`；任何一项不一致就停止，要求人工选择处理范围。迁移只更新本地映射，不写远端正文。无法取得旧稿时，相同内容可重试，不同内容不能自动改稿。
 - **图表**：官方[文档块概述](https://open.feishu.cn/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/docs)列出创建嵌套块和删除子块接口，并明确 Diagram 块不支持作为新子块插入。[飞书更新日志](https://open.feishu.cn/changelog)说明可创建空白 Board 块，但空白 Board 不等于 Mermaid DSL 已渲染。[Markdown 转块接口](https://open.feishu.cn/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/document-docx/docx-v1/document/convert)说明了图片路径：配置 `CREWOS_MERMAID_CLI_PATH` 指向精确版本 `@mermaid-js/mermaid-cli@12.2.0`，限制外部 URL/指令并以 2 倍比例渲染 PNG；在相应章节末创建 Image 块，以[上传素材接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/drive-v1/media/upload_all)指定 `parent_type=docx_image`、`parent_node=Image BlockID`，再以[更新块接口](https://open.feishu.cn/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/document-docx/docx-v1/document-block/patch)的 `replace_image` 绑定图片 token。每次文档编辑前记录 pending/revision；上传后丢响应可能产生不可见孤儿素材，但不能重复创建可见图片块。未配置渲染器时保留 Mermaid 代码块作为可读降级，不标记为可视验收。图片是栅格图，不是可编辑画板；生产隔离运行环境仍待验证。
@@ -34,6 +34,7 @@
 - 配置渲染器时，合法 Mermaid fence 在同节生成 PNG Image 块；上传和 `replace_image` 成功后才记入 hash 映射，插入/绑定丢响应重试不重复可见块。未配置时保留代码块且明示降级。只有真实租户验收后才能宣称图片展示完成；原生画板另验。
 - 上传接口返回 HTTP/业务错误时，仅显示脱敏数值码并保留 pending；错误对象即使带请求体、授权头或服务端消息也不得出现在日志和异常文本中。
 - Image 创建成功后若读回 revision 与预期或响应不符，错误只含安全整数 revision 和固定操作名，pending 保持原样；重试不得创建第二个可见 Image 块。
+- 同一章节的正文变化、Mermaid 代码未变时，第二次 Image 创建应使用新 token；飞书幂等响应不会指向上一版 Image 块，第一、三节块 ID 保留。
 - 在创建文档、章节写入和图片处理期间触发停止时，不发起下一次远端调用；仍保留可以恢复的本地 binding/pending，重试不重复可见块。
 
 **完成判定**：离线测试和真实飞书回归分别留证；本页状态及[模块索引](README.md)按实际结果更新。

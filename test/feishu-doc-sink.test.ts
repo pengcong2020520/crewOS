@@ -28,6 +28,7 @@ class FakeDocx {
   uploads = 0;
   private nextId = 1;
   private nextTempId = 1;
+  private imageCreateResults = new Map<string, { code: number; data: { document_revision_id: number; children: FakeBlock[] } }>();
   beforeInsert?: () => void;
   afterInsert?: () => void;
   afterDelete?: () => void;
@@ -75,6 +76,8 @@ class FakeDocx {
       },
     }, documentBlockChildren: {
       create: async ({ params, data }: { params: { client_token: string; document_revision_id: number }; data: { index: number; children: Array<{ block_type: number; image: object }> } }) => {
+        const prior = this.imageCreateResults.get(params.client_token);
+        if (prior) return prior;
         assert.equal(params.document_revision_id, this.revision);
         assert.match(params.client_token, /^[0-9a-f-]{36}$/);
         assert.equal(data.children.length, 1);
@@ -83,8 +86,10 @@ class FakeDocx {
         this.rootBlocks.splice(data.index, 0, image);
         this.imageCreates++;
         this.revision++;
+        const result = { code: 0, data: { document_revision_id: this.revision, children: [image] } };
+        this.imageCreateResults.set(params.client_token, result);
         this.afterImageCreate?.();
-        return { code: 0, data: { document_revision_id: this.revision, children: [image] } };
+        return result;
       },
       get: async ({ params }: { params: { page_size: number; page_token?: string } }) => {
         const offset = Number(params.page_token ?? '0');
@@ -423,6 +428,27 @@ test('Mermaid renderer inserts one image in the matching section and retries wit
   db.close();
 });
 
+test('unchanged Mermaid after a text revision gets a new Image create token instead of an old idempotent response', async () => {
+  const { db, fake, project, state } = await setup();
+  const sink = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, { render: async () => tinyPng });
+  const sync = (markdown: string) => sink.sync(project, 'delivery_handbook', markdown, sha(markdown));
+  try {
+    await sync(withMermaid);
+    const before = state().map.sections;
+    const oldImage = before[1]!.diagrams![0]!.blockId;
+    const changedText = withMermaid.replace('```mermaid', '说明二已改\n\n```mermaid');
+    await sync(changedText);
+    const after = state().map.sections;
+    assert.deepEqual(after[0], before[0]);
+    assert.deepEqual(after[2], before[2]);
+    assert.notEqual(after[1]!.diagrams![0]!.blockId, oldImage);
+    assert.equal(fake.rootBlocks.some((item) => item.block_id === oldImage), false);
+    assert.deepEqual([fake.imageCreates, fake.uploads, fake.imagePatches], [2, 2, 2]);
+    await sync(changedText);
+    assert.deepEqual([fake.imageCreates, fake.uploads, fake.imagePatches], [2, 2, 2]);
+  } finally { db.close(); }
+});
+
 test('Mermaid image creation and patch recover after a lost response', async () => {
   const { db, fake, project, state } = await setup();
   const sink = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, { render: async () => tinyPng });
@@ -449,7 +475,7 @@ test('image revision drift reports only numeric versions and keeps the pending o
   fake.afterImageCreate = () => { fake.revision++; };
   try {
     await assert.rejects(sync(), (error: unknown) => {
-      assert.equal((error as Error).message, 'FEISHU_DOC_REVISION_CONFLICT_IMAGE_CREATE_BASE_2_RESPONSE_4_REMOTE_4');
+      assert.equal((error as Error).message, 'FEISHU_DOC_REVISION_CONFLICT_IMAGE_CREATE_BASE_2_RESPONSE_3_REMOTE_4');
       return true;
     });
     assert.equal((state().map.pending as { kind: string }).kind, 'image_create');

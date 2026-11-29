@@ -521,7 +521,7 @@ export class FeishuDocSink implements DeliveryDocSink {
           const index = known.indexOf(mapped.blockIds.at(-1)!);
           if (index < 0) throw new Error('FEISHU_DOC_SECTION_MAP_CONFLICT');
           const pending: ImageCreatePending = { kind: 'image_create', targetHash: contentHash, baseRevision: remoteRevision,
-            token: stableToken(project.id, artifactId, 'image', section.anchorKey, String(diagramIndex), diagram.sha256),
+            token: stableToken(project.id, artifactId, 'image', section.anchorKey, String(diagramIndex), diagram.sha256, String(remoteRevision)),
             anchorKey: section.anchorKey, diagramIndex, diagramHash: diagram.sha256, index };
           state = { ...state, pending };
           row = this.save(project.id, artifactId, row, state);
