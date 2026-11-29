@@ -64,13 +64,15 @@ limactl shell crewos-preview env \
 
 ## 创建与回收预览
 
-在项目状态为 `done`、最终发布关口有批准事件、团队包与锁定哈希一致，且已生成 `app/server.mjs` 与 `app/public/index.html` 时执行：
+在项目状态为 `done`、最终发布关口有批准事件、团队包与锁定哈希一致、当前发布源码与该批准前的独立审计回执一致，且已生成 `app/server.mjs` 与 `app/public/index.html` 时执行：
 
 ```bash
 npm run preview:compose -- launch <project-uuid>
 ```
 
 命令返回 `http://<租约ID>.localhost:4871/` 格式的预览 URL 和到期时间。使用前须确认本机浏览器将 `*.localhost` 解析到回环地址；每个租约有独立浏览器源，支持应用的同源请求与绝对路径。随机租约 ID 仅用于临时预览；默认有效 30 分钟。检查完成可立即执行 `npm run preview:compose -- release <lease-uuid>`。服务每 60 秒扫描过期、停止和失败租约；网关在项目停止或租约过期时立即拒绝新请求。`npm run preview:compose -- sweep` 可手动触发回收；`npm run preview:compose -- down` 关闭网关与代理。
+
+旧版无版本号的源码审计哈希不能用于预览。已有项目若因此收到 `PREVIEW_APPROVED_AUDIT_MISSING`，须用当前版本重新独立审计源码，并由负责人重新批准最终关口；不可直接改写历史回执。
 
 网关只接受约束后的 GET/HEAD/POST，并给所有响应设置 CSP sandbox、不转发请求 Cookie 和上游 `Set-Cookie`、不开放 CORS、限制文件类型与体积。模型产物运行于固定 Node 镜像、非 root、只读根文件系统、去权限和限资源容器中。加载器在无网络容器中把已校验产物放入租约专用具名卷，预览容器只读挂载。
 
