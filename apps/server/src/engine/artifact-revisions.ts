@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { link, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { assertSafePath, type RoleWorkspace } from '../../../../packages/core-guard/src/access.js';
 import type { CrewDb } from '../store/db.js';
@@ -57,6 +57,39 @@ export async function discardUncommittedSnapshots(db: CrewDb, repoRoot: string, 
     if (referenced) continue;
     const projectRoot = path.join(repoRoot, 'workspace', projectId);
     await rm(await assertSafePath(projectRoot, item.snapshotPath), { force: true });
+  }
+}
+
+// Run only while holding the project's execution lease, after publication
+// journal recovery. A crash can leave snapshots that were linked before the
+// SQLite revision rows committed; these files are private but would accumulate.
+export async function discardOrphanRevisionSnapshots(db: CrewDb, repoRoot: string, projectId: string,
+  declaredArtifactIds: ReadonlySet<string>): Promise<void> {
+  if (!safeId.test(projectId)) throw new Error('ARTIFACT_REVISION_ID_INVALID');
+  const projectRoot = path.join(repoRoot, 'workspace', projectId);
+  try { if (!(await lstat(projectRoot)).isDirectory()) throw new Error('ARTIFACT_REVISION_RECOVERY_PATH_INVALID'); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+  const revisionsRoot = await assertSafePath(projectRoot, '.revisions');
+  try { if (!(await lstat(revisionsRoot)).isDirectory()) throw new Error('ARTIFACT_REVISION_RECOVERY_PATH_INVALID'); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+  for (const directory of await readdir(revisionsRoot, { withFileTypes: true })) {
+    if (!declaredArtifactIds.has(directory.name)) continue;
+    if (!safeId.test(directory.name) || !directory.isDirectory()) throw new Error('ARTIFACT_REVISION_RECOVERY_PATH_INVALID');
+    const relativeDir = `.revisions/${directory.name}`;
+    const artifactDir = await assertSafePath(projectRoot, relativeDir);
+    for (const entry of await readdir(artifactDir, { withFileTypes: true })) {
+      const match = /^([a-f0-9]{64})\.txt$/.exec(entry.name);
+      if (!match) continue;
+      const relative = `${relativeDir}/${entry.name}`;
+      const referenced = db.raw.prepare(`SELECT 1 FROM artifact_revisions
+        WHERE project_id=? AND snapshot_path=? LIMIT 1`).get(projectId, relative);
+      if (referenced) continue;
+      const file = await assertSafePath(projectRoot, relative);
+      const info = await lstat(file);
+      if (!entry.isFile() || !info.isFile() || info.size > maxSnapshotBytes ||
+        sha256(await readFile(file)) !== match[1]) throw new Error('ARTIFACT_REVISION_RECOVERY_PATH_INVALID');
+      await rm(file);
+    }
   }
 }
 

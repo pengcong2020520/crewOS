@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cp, mkdir, mkdtemp, readFile, readdir, writeFile, access, rm, symlink } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, writeFile, access, rm, symlink, lstat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -390,6 +390,73 @@ test('startup recovery rolls back uncommitted publication and preserves committe
     assert.equal(await readFile(ctx.oldFile, 'utf8'), '# 新版本');
     assert.equal(await readFile(ctx.newFile, 'utf8'), '# 第二份新文件');
     assert.deepEqual(await readdir(path.join(ctx.root, 'workspace', ctx.project.id, '.publication')), []);
+  } finally { ctx.db.close(); }
+});
+
+test('crash recovery removes only unreferenced verified snapshots from declared artifact directories', async () => {
+  const ctx = await setup();
+  const stage = path.join(ctx.workspace.scratchDir, 'crash-revision-stage');
+  await mkdir(path.join(stage, 'brief'), { recursive: true });
+  const source = path.join(stage, 'brief/scope-brief.md');
+  const next = '# 崩溃前的新版本';
+  await writeFile(source, next);
+  const publication = await Publication.prepare(ctx.workspace.artifactsDir, ctx.project.id, 'clarify_scope', [
+    { relativePath: 'brief/scope-brief.md', source, target: ctx.oldFile },
+  ]);
+  await publication.publish(new AbortController().signal);
+  const projectRoot = path.join(ctx.root, 'workspace', ctx.project.id);
+  const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+  const orphanRel = `.revisions/scope_brief/${digest(next)}.txt`;
+  const keptRel = `.revisions/scope_brief/${digest('# 已入库旧版')}.txt`;
+  const unknownRel = `.revisions/not_declared/${digest('unknown')}.txt`;
+  for (const rel of [orphanRel, keptRel, unknownRel]) await mkdir(path.dirname(path.join(projectRoot, rel)), { recursive: true });
+  await writeFile(path.join(projectRoot, orphanRel), next);
+  await writeFile(path.join(projectRoot, keptRel), '# 已入库旧版');
+  await writeFile(path.join(projectRoot, unknownRel), 'unknown');
+  ctx.db.raw.prepare(`INSERT INTO artifact_revisions
+    (project_id,artifact_id,version,rel_path,content_sha256,snapshot_path,upstream_hashes,created_by_agent,trigger_reason,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(ctx.project.id, 'scope_brief', 1, 'brief/scope-brief.md',
+    digest('# 已入库旧版'), keptRel, '{}', 'coordinator', 'prior', new Date().toISOString());
+  const runner = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, ctx.executor);
+  try {
+    await runner.recoverPendingPublications();
+    assert.equal(await readFile(ctx.oldFile, 'utf8'), '# 旧版本');
+    await assert.rejects(access(path.join(projectRoot, orphanRel)));
+    assert.equal(await readFile(path.join(projectRoot, keptRel), 'utf8'), '# 已入库旧版');
+    assert.equal(await readFile(path.join(projectRoot, unknownRel), 'utf8'), 'unknown');
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM artifact_revisions').get()!.n, 1);
+  } finally { ctx.db.close(); }
+});
+
+test('snapshot recovery fails closed on a symlink in a declared directory', async () => {
+  const ctx = await setup();
+  const projectRoot = path.join(ctx.root, 'workspace', ctx.project.id);
+  const digest = createHash('sha256').update('# 旧版本').digest('hex');
+  const symlinkPath = path.join(projectRoot, `.revisions/scope_brief/${digest}.txt`);
+  await mkdir(path.dirname(symlinkPath), { recursive: true });
+  await symlink(ctx.oldFile, symlinkPath);
+  const runner = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, ctx.executor);
+  try {
+    await assert.rejects(runner.recoverPendingPublications(), /SYMLINK_PATH|ARTIFACT_REVISION_RECOVERY_PATH_INVALID/);
+    assert.equal((await lstat(symlinkPath)).isSymbolicLink(), true);
+    assert.equal(await readFile(ctx.oldFile, 'utf8'), '# 旧版本');
+  } finally { ctx.db.close(); }
+});
+
+test('a different pack runner preserves private snapshots until the pinned runner recovers', async () => {
+  const ctx = await setup();
+  const projectRoot = path.join(ctx.root, 'workspace', ctx.project.id);
+  const content = '# 未入库快照';
+  const hash = createHash('sha256').update(content).digest('hex');
+  const snapshot = path.join(projectRoot, `.revisions/scope_brief/${hash}.txt`);
+  await mkdir(path.dirname(snapshot), { recursive: true });
+  await writeFile(snapshot, content);
+  const otherPack = await loadCrewPack(path.resolve('crews/mvp-brief-spec-crew'));
+  try {
+    await new WorkflowRunner(ctx.db, ctx.root, otherPack, ctx.executor).recoverPendingPublications();
+    assert.equal(await readFile(snapshot, 'utf8'), content);
+    await new WorkflowRunner(ctx.db, ctx.root, ctx.pack, ctx.executor).recoverPendingPublications();
+    await assert.rejects(access(snapshot));
   } finally { ctx.db.close(); }
 });
 

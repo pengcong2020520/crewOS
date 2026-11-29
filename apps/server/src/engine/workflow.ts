@@ -13,7 +13,7 @@ import { Publication, publicationCommitKey, recoverProjectPublications } from '.
 import { deliverPendingDocs, enqueueDocDeliveries } from './doc-delivery-outbox.js';
 import { ProjectExecutionLease } from './project-execution-lease.js';
 import { inspectBudgetRestartDraft } from '../agents/budget-restart-draft.js';
-import { commitArtifactRevisions, discardUncommittedSnapshots, prepareArtifactRevisions,
+import { commitArtifactRevisions, discardOrphanRevisionSnapshots, discardUncommittedSnapshots, prepareArtifactRevisions,
   type PreparedArtifactRevision } from './artifact-revisions.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 
@@ -78,6 +78,12 @@ export class WorkflowRunner {
   private async recoverProjectPublication(projectId: string): Promise<void> {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(projectId)) throw new Error('PROJECT_ID_UNSAFE');
     await recoverProjectPublications(this.db, path.join(this.repoRoot, 'workspace', projectId, 'artifacts'), projectId);
+    const project = this.db.getProject(projectId);
+    if (project?.pack_id === this.pack.manifest.id && project.pack_version === this.pack.manifest.version
+      && project.pack_hash === await hashPack(this.pack.dir).catch(() => undefined)) {
+      await discardOrphanRevisionSnapshots(this.db, this.repoRoot, projectId,
+        new Set(this.pack.manifest.artifacts.map((artifact) => artifact.id)));
+    }
   }
 
   private assertRunning(projectId: string, signal: AbortSignal): void {
