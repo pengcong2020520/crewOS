@@ -1,0 +1,36 @@
+name: CD
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Require a tagged main commit and matching package version
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
+      - run: npm ci
+      - run: npm test
+      - name: Package tested server and team slice
+        run: |
+          tar -czf "crewos-${GITHUB_REF_NAME}.tar.gz" dist crews/mvp-brief-spec-crew package.json package-lock.json README.md .env.local.example
+          sha256sum "crewos-${GITHUB_REF_NAME}.tar.gz" > "crewos-${GITHUB_REF_NAME}.sha256"
+      - name: Publish scope-limited prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "crewos-${GITHUB_REF_NAME}.tar.gz" "crewos-${GITHUB_REF_NAME}.sha256" --verify-tag --prerelease --title "CrewOS ${GITHUB_REF_NAME} · two-role tool workflow slice" --notes-file docs/implementation/release-notes-v0.1.1-mvp.1.md

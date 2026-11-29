@@ -1,0 +1,39 @@
+schemaVersion: 1
+id: mvp-brief-spec-crew
+name: 真实工具与关口纵向切片
+version: 0.1.0
+description: 从原五角色标杆包裁出协调官和架构师，用真实工具调用验证范围、人工关口与契约交接；不代表完整研发交付
+
+environmentContract:
+  crewosCompat: ">=0.1.0"
+  requiredModelCapabilities:
+    default: [tool_use, structured_output]
+  requiredMcpTools: []
+
+budget:
+  defaultProjectLimitUsd: 2.50
+  defaultStepLimitUsd: 0.45
+  warnThresholdRatio: 0.80
+
+roles:
+  - id: coordinator
+    runtime: messages-tool-use
+    skills: [scope-clarify-and-dispatch]
+    readDirs: [inputs, context, brief]
+    writeDirs: [brief]
+  - id: spec-architect
+    runtime: messages-tool-use
+    skills: [executable-prd-and-contract]
+    readDirs: [inputs, context, brief]
+    writeDirs: [specs]
+
+artifacts:
+  - id: scope_brief
+    path: brief/scope-brief.md
+    syncFeishuDoc: false
+  - id: clarify_questions
+    path: brief/questions.json
+    syncFeishuDoc: false
+  - id: system_spec
+    path: specs/system-contract.md
+    syncFeishuDoc: false

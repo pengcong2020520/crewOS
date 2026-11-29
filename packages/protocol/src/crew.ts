@@ -18,6 +18,7 @@ export interface WorkflowNode {
   id: string;
   type: 'task' | 'review' | 'human_gate' | 'done';
   role?: string;
+  skills?: string[];
   outputs?: string[];
   validators?: string[];
   next?: string;
@@ -70,6 +71,8 @@ export async function loadCrewPack(dir: string): Promise<CrewPack> {
     required(idPattern.test(node.id.replaceAll('_', '-')) && !nodes.has(node.id), `invalid/duplicate node ${node.id}`);
     required(['task', 'review', 'human_gate', 'done'].includes(node.type), `invalid node type ${node.id}`);
     required(node.type === 'done' || (node.role && roles.has(node.role)), `invalid role on ${node.id}`);
+    const role = manifest.roles.find((item) => item.id === node.role);
+    for (const skill of node.skills ?? []) required(role?.skills?.includes(skill), `undeclared skill ${skill} on ${node.id}`);
     for (const output of [...(node.outputs ?? []), ...(node.dependsOnArtifacts ?? [])]) {
       required(artifacts.has(output), `unknown artifact ${output} on ${node.id}`);
     }

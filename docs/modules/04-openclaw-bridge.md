@@ -14,7 +14,9 @@
 2. 核实实际 SDK v4 接口；实现适配层和超时/取消；不得退化为本地模板。
 3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
 
-开发期已接入 Anthropic 兼容 Messages API 的直接角色会话适配器，验证真实角色身份提示和用量；声明 Skill 只作为提示文本，没有工具调用。该适配器不替代本模块最终要求的 OpenClaw Gateway 协议验收。映射见[旧项目调研](../implementation/legacy-agent-handoff.md)。
+开发期已接入 Anthropic 兼容 Messages API 的直接角色会话适配器；本轮又接入受限的 `ModelToolExecutor`，在两角色飞书切片中实际调用 `load_skill`、`write_artifact` 和 `submit_questions`，验证真实工具事件和产物。它仍不替代本模块最终要求的 OpenClaw Gateway 协议验收。映射见[旧项目调研](../implementation/legacy-agent-handoff.md)，现场证据见[真实工具联调](../implementation/mvp-tool-workflow-live-2026-11-29.md)。
+
+本轮 P0 已补真实 `tool_use` 适配器作为受限开发期 `RoleExecutor`：仅允许当前节点声明的产物工具，记录工具调用及失败，不以文本回复或离线模板充数。OpenClaw Gateway 仍需独立验收。
 
 ## Harness 验收
 
