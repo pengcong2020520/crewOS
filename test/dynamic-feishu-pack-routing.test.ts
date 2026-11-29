@@ -22,8 +22,10 @@ test('transport selects each group default for new roots and pinned runner for p
   for (const id of [briefId, fullId]) await cp(path.resolve('crews', id), path.join(root, 'crews', id), { recursive: true });
   const db = new CrewDb(path.join(root, 'crewos.sqlite'));
   const resumed: Array<{ id: string; packId: string }> = [];
+  const aborted: Array<{ id: string; packId: string }> = [];
   const runtimes = new PackRuntimeRegistry<WorkflowRunner>(db, root, (pack) => ({
     repoRoot: root,
+    abort: (id: string) => { aborted.push({ id, packId: pack.manifest.id }); },
     resume: async (id: string) => {
       resumed.push({ id, packId: pack.manifest.id });
       db.setProjectState(id, 'gate_scope_confirm', 'waiting_gate');
@@ -71,6 +73,8 @@ test('transport selects each group default for new roots and pinned runner for p
     await connection.drain();
     assert.ok(resumed.some((run) => run.id === old.id && run.packId === briefId));
     assert.ok(resumed.some((run) => run.id === other.id && run.packId === fullId));
+    await onMessage(message('chat-a', 'stop-old', `/stop ${old.id}`));
+    assert.deepEqual(aborted, [{ id: old.id, packId: briefId }]);
   } finally { await connection.disconnect(); db.close(); }
 });
 

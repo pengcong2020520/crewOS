@@ -46,6 +46,6 @@ PR04 动态装包：立项时按 `channels.default_pack_id` 选择可执行团�
 
 PR04 另验：两个群选择不同默认包；改默认后旧项目续跑仍命中原哈希快照；删除或篡改快照时明确报错，不能执行另一版本。
 
-当前 harness：`test/pack-runtime-registry.test.ts` 验证群切包、旧项目哈希与本体模板钉住、篡改拒绝及参考包拒绝；`test/dynamic-feishu-pack-routing.test.ts` 验证入站选择 Runner。全量 `npm test` 62 项通过；真实多群切包仍待联调。
+当前 harness：`test/pack-runtime-registry.test.ts` 验证群切包、旧项目哈希与本体模板钉住、篡改拒绝及参考包拒绝；`test/dynamic-feishu-pack-routing.test.ts` 验证入站选择 Runner。全量 `npm test` 77 项通过；真实多群切包仍待联调。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
