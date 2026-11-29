@@ -49,7 +49,10 @@ export class CrewDb {
     if (!columns.some((column) => column.name === 'active_card_token')) {
       this.raw.exec('ALTER TABLE projects ADD COLUMN active_card_token TEXT');
     }
-    this.raw.exec('INSERT OR IGNORE INTO project_refs(project_id) SELECT id FROM projects ORDER BY created_at,id');
+    this.raw.exec(`INSERT INTO project_refs(project_id)
+      SELECT p.id FROM projects p
+      WHERE NOT EXISTS (SELECT 1 FROM project_refs r WHERE r.project_id=p.id)
+      ORDER BY p.created_at,p.id`);
   }
   close(): void { this.raw.close(); }
   transaction<T>(fn: () => T): T {
@@ -79,7 +82,8 @@ export class CrewDb {
         input.packId, input.packVersion, input.packHash, input.entryNodeId, 'queued', input.budgetLimitUsd, input.stepLimitUsd, now, now,
       );
       const project = this.getProjectByThread(input.chatId, input.rootId)!;
-      this.raw.prepare('INSERT OR IGNORE INTO project_refs(project_id) VALUES(?)').run(project.id);
+      this.raw.prepare(`INSERT INTO project_refs(project_id) SELECT ?
+        WHERE NOT EXISTS (SELECT 1 FROM project_refs WHERE project_id=?)`).run(project.id, project.id);
       if (project.id === id) this.emitEvent(id, 'project_created', { title: input.title }, `project:${id}`);
       return project;
     });

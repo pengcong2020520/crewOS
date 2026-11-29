@@ -135,7 +135,7 @@ export class ModelToolExecutor implements RoleExecutor {
     const tools = [
       tool('load_skill', '加载当前节点声明的技能原文', { type: 'object', additionalProperties: false,
         properties: { skill: { type: 'string', enum: node.skills } }, required: ['skill'] }),
-      tool('read_file', '只读角色 Wiki 使用 scope=wiki 与列出的 wiki_path；scratch 是空白可写草稿区，使用相对路径 path；input/output 使用 artifact_id。', {
+      tool('read_file', '只读角色 Wiki 使用 scope=wiki 与列出的 wiki_path；scratch 是空白可写草稿区，使用相对路径 path；input 只接受 dependsOnArtifacts 的上游 artifact_id；output 只接受本节点已由 write_file 写入的输出 artifact_id。', {
         type: 'object', additionalProperties: false, properties: {
           scope: { type: 'string', enum: node.dependsOnArtifacts?.length ? ['wiki', 'scratch', 'input', 'output'] : ['wiki', 'scratch', 'output'] },
           artifact_id: { type: 'string', enum: [...(node.dependsOnArtifacts ?? []), ...node.outputs] }, path: { type: 'string' },
@@ -250,14 +250,18 @@ export class ModelToolExecutor implements RoleExecutor {
       }
       if (call.name === 'read_file') {
         const scope = stringField(args, 'scope');
+        const artifactId = scope === 'input' || scope === 'output' ? stringField(args, 'artifact_id') : undefined;
+        if (scope === 'input' && node.outputs?.includes(artifactId!) && !node.dependsOnArtifacts?.includes(artifactId!)) {
+          throw new Error(`TOOL_SCOPE_MISMATCH: ${artifactId} 是当前节点的 output；若尚未写入，请先用 write_file scope=output artifact_id=${artifactId}。`);
+        }
         const content = scope === 'scratch' ? await toolWorkspace.readScratch(stringField(args, 'path'))
           : scope === 'wiki' ? (() => {
             const page = profile.wiki.find((item) => item.path === stringField(args, 'wiki_path'));
             if (!page) throw new Error('TOOL_WIKI_PATH_DENIED');
             return page.content;
           })()
-          : scope === 'input' ? await toolWorkspace.readInput(stringField(args, 'artifact_id'))
-          : scope === 'output' ? await toolWorkspace.readOutput(stringField(args, 'artifact_id'))
+          : scope === 'input' ? await toolWorkspace.readInput(artifactId!)
+          : scope === 'output' ? await toolWorkspace.readOutput(artifactId!)
           : (() => { throw new Error('TOOL_SCOPE_DENIED'); })();
         assertActive();
         return success(content, { sha256: createHash('sha256').update(content).digest('hex'), bytes: Buffer.byteLength(content, 'utf8') });

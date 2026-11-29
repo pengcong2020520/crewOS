@@ -53,7 +53,7 @@ test('existing SQLite projects gain the card pointer on startup', async () => {
 });
 
 test('project short numbers survive restart and address the same project as UUIDs', async () => {
-  const { db, root, project } = await fixture();
+  const { db, root, pack, project } = await fixture();
   const code = db.projectCode(project.id);
   assert.equal(code, 'P-0001');
   assert.equal(db.resolveProjectRef(code)?.id, project.id);
@@ -65,8 +65,24 @@ test('project short numbers survive restart and address the same project as UUID
   assert.match(overview.text!, /P-0001｜Synthetic scope/);
   assert.doesNotMatch(overview.text!, new RegExp(project.id));
   db.close();
-  const reopened = new CrewDb(path.join(root, 'test.sqlite'));
-  try { assert.equal(reopened.projectCode(project.id), code); }
+  const dbPath = path.join(root, 'test.sqlite');
+  for (let restart = 0; restart < 3; restart++) {
+    const reopened = new CrewDb(dbPath);
+    assert.equal(reopened.projectCode(project.id), code);
+    reopened.close();
+  }
+  const reopened = new CrewDb(dbPath);
+  try {
+    const originalInput = { title: 'Synthetic scope', demand: 'Synthetic volunteer sign-up page', chatId: 'oc_group',
+      rootId: 'om_root', ownerId: 'on_owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
+      packHash: project.pack_hash, entryNodeId: pack.workflow.entry, budgetLimitUsd: 2.5, stepLimitUsd: 0.45 };
+    for (let repeat = 0; repeat < 3; repeat++) {
+      assert.equal(reopened.createProject(originalInput).id, project.id);
+    }
+    const next = reopened.createProject({ ...originalInput, title: 'Second project', rootId: 'om_second' });
+    assert.equal(reopened.projectCode(next.id), 'P-0002');
+    assert.equal(reopened.projectCode(project.id), code);
+  }
   finally { reopened.close(); }
 });
 

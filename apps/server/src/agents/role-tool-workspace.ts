@@ -69,7 +69,14 @@ export class RoleToolWorkspace {
   }
 
   async readOutput(id: string): Promise<string> {
-    const content = await readFile(await this.outputPath(id), 'utf8');
+    let content: string;
+    try { content = await readFile(await this.outputPath(id), 'utf8'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new Error(`TOOL_OUTPUT_FILE_MISSING: ${id} 尚未写入；请先用 write_file scope=output artifact_id=${id} 提交草稿，再读取或编辑。`);
+      }
+      throw error;
+    }
     if (Buffer.byteLength(content, 'utf8') > maxFileBytes) throw new Error('TOOL_READ_TOO_LARGE');
     return content;
   }

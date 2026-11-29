@@ -159,6 +159,35 @@ test('draft schema failure feeds back to the model for an in-loop edit before pu
   } finally { state.db.close(); }
 });
 
+test('declared output read through input scope or before writing gets a correctable tool reply', async () => {
+  const valid = '# 架构契约\nconst InputSchema = z.object({ title: z.string() });\n```mermaid\nflowchart TD\nA --> B\n```';
+  const steps = [
+    [use('a', 'load_skill', { skill: 'executable-prd-and-contract' }),
+      use('b', 'read_file', { scope: 'input', artifact_id: 'system_spec' })],
+    [use('c', 'read_file', { scope: 'output', artifact_id: 'system_spec' })],
+    [use('d', 'write_file', { scope: 'output', artifact_id: 'system_spec', content: valid })],
+    [],
+  ];
+  const requests: Array<{ messages: Array<{ content: unknown }> }> = [];
+  let index = 0;
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return reply(steps[index++]!);
+  }) as typeof fetch;
+  const state = await fixture(fetchImpl, { nodeId: 'design_contract' });
+  try {
+    const result = await state.execute();
+    assert.equal(result.artifacts.system_spec, valid);
+    const mismatch = (requests[1]!.messages.at(-1)!.content as Array<{ content: string; is_error?: boolean }>)[1]!;
+    assert.equal(mismatch.is_error, true);
+    assert.match(mismatch.content, /TOOL_SCOPE_MISMATCH.*write_file scope=output/);
+    const missing = (requests[2]!.messages.at(-1)!.content as Array<{ content: string; is_error?: boolean }>)[0]!;
+    assert.equal(missing.is_error, true);
+    assert.match(missing.content, /TOOL_OUTPUT_FILE_MISSING.*write_file scope=output/);
+    assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_rejected' AND json_extract(payload_json,'$.status')='failed'").get(state.project.id)!.n, 2);
+  } finally { state.db.close(); }
+});
+
 test('tool fence denies traversal, undeclared input, symlink, arbitrary test command and unknown tools', async () => {
   const cases: Array<{ call: ToolCall; error: RegExp; withTest?: boolean }> = [
     { call: use('a', 'read_file', { scope: 'scratch', path: '../secret.txt' }), error: /TOOL_SCRATCH_PATH_DENIED/ },
