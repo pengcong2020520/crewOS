@@ -36,14 +36,18 @@ function fakeModel(cost: number | null = .001, override?: (name: string, system:
   let count = 0;
   const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
     count++;
-    const request = JSON.parse(String(init?.body)) as { tools: Array<{ name: string; input_schema: { properties?: { artifact_id?: { enum?: string[] } } } }>; system: string };
-    const name = request.tools[0]!.name;
+    const request = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: unknown }>; system: string };
+    const completed = request.messages.filter((message) => message.role === 'user' && Array.isArray(message.content)
+      && (message.content as Array<{ type: string; is_error?: boolean }>).some((block) => block.type === 'tool_result' && !block.is_error)).length;
+    const clarify = request.system.includes('clarify_scope');
+    const actions = clarify ? ['load_skill', 'write_file', 'submit_questions'] : ['load_skill', 'write_file'];
+    const name = actions[completed];
+    if (!name) return new Response(JSON.stringify({ model: responseModel, stop_reason: 'end_turn', content: [{ type: 'text', text: '已完成' }],
+      usage: { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 30, ...(cost === null ? {} : { cost }) } }), { status: 200 });
     const input = override?.(name, request.system) ?? (name === 'load_skill'
       ? { skill: request.system.includes('clarify_scope') ? 'scope-clarify-and-dispatch' : 'executable-prd-and-contract' }
       : name === 'submit_questions' ? { questions: JSON.parse(questions) }
-      : { artifact_id: request.tools[0]!.input_schema.properties?.artifact_id?.enum?.[0],
-        content: request.tools[0]!.input_schema.properties?.artifact_id?.enum?.[0] === 'scope_brief' ? scope
-          : request.tools[0]!.input_schema.properties?.artifact_id?.enum?.[0] === 'clarify_questions' ? questions : spec });
+      : { scope: 'output', artifact_id: clarify ? 'scope_brief' : 'system_spec', content: clarify ? scope : spec });
     return new Response(JSON.stringify({ model: responseModel, stop_reason: 'tool_use',
       content: [{ type: 'tool_use', id: `tool-${count}`, name, input }],
       usage: { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 30, ...(cost === null ? {} : { cost }) } }), { status: 200 });
@@ -65,13 +69,13 @@ test('real tool protocol connects two roles, files, budget, owner gate, and rest
   assert.match(await readFile(path.join(root, 'workspace', project.id, 'artifacts/specs/system-contract.md'), 'utf8'), /z\.object/);
   assert.equal(db.raw.prepare("SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?").get(project.id)!.n, 2);
   assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution'").get(project.id)!.n, 2);
-  assert.equal(db.getProject(project.id)!.spent_usd, .005);
-  assert.equal(model.calls(), 5);
+  assert.equal(db.getProject(project.id)!.spent_usd, .007);
+  assert.equal(model.calls(), 7);
   db.close();
   const restartedDb = new CrewDb(path.join(root, 'data/crewos.sqlite'));
   const restarted = new WorkflowRunner(restartedDb, root, pack, new ModelToolExecutor(restartedDb, { baseUrl: 'https://model.test', apiKey: 'test-only', model: 'test-model', fetchImpl: model.fetchImpl }));
   assert.equal((await restarted.resume(project.id)).status, 'done');
-  assert.equal(model.calls(), 5);
+  assert.equal(model.calls(), 7);
   restartedDb.close();
 });
 
@@ -87,7 +91,7 @@ test('model requests select the declared role override without changing the othe
     assert.equal((await runner.resume(project.id)).status, 'waiting_gate');
     runner.submitGate(project.id, 'owner', 'approve', { Q1: 'A' });
     assert.equal((await runner.resume(project.id)).status, 'done');
-    assert.deepEqual(requested, ['test-model', 'test-model', 'test-model', 'strong-model', 'strong-model']);
+    assert.deepEqual(requested, ['test-model', 'test-model', 'test-model', 'test-model', 'strong-model', 'strong-model', 'strong-model']);
   } finally { db.close(); }
 });
 
@@ -131,33 +135,33 @@ test('owner gate rejects a published artifact changed after tool execution', asy
   db.close();
 });
 
-test('extra tool output is rejected and a priced over-budget step publishes nothing', async () => {
+test('undeclared output is denied and a priced over-budget step publishes nothing', async () => {
   const malformed = fakeModel(.01, (name) => name === 'load_skill' ? { skill: 'scope-clarify-and-dispatch' }
-    : { artifact_id: 'secret_file', content: 'bad' });
+    : { scope: 'output', artifact_id: 'secret_file', content: 'bad' });
   const first = await setup(malformed.fetchImpl);
-  await assert.rejects(first.runner.resume(first.project.id), /ARTIFACT_CONTENT_INVALID/);
-  assert.equal(first.db.getProject(first.project.id)?.spent_usd, .03);
-  assert.equal(first.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_rejected'").get(first.project.id)!.n, 2);
+  await assert.rejects(first.runner.resume(first.project.id), /TOOL_OUTPUT_NOT_DECLARED/);
+  assert.equal(first.db.getProject(first.project.id)?.spent_usd, .02);
+  assert.equal(first.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_rejected'").get(first.project.id)!.n, 1);
   await assert.rejects(access(path.join(first.root, 'workspace', first.project.id, 'artifacts/brief/scope-brief.md')));
   first.db.close();
 
   const costly = fakeModel(.3);
   const second = await setup(costly.fetchImpl);
   assert.equal((await second.runner.resume(second.project.id)).status, 'budget_paused');
-  assert.ok(Math.abs(second.db.getProject(second.project.id)!.spent_usd - .9) < 1e-9);
+  assert.ok(Math.abs(second.db.getProject(second.project.id)!.spent_usd - .6) < 1e-9);
   await assert.rejects(access(path.join(second.root, 'workspace', second.project.id, 'artifacts/brief/scope-brief.md')));
   second.db.close();
 });
 
 test('one invalid artifact tool call is corrected in the same billed role execution', async () => {
   let writes = 0;
-  const model = fakeModel(.01, (name) => name === 'write_artifact' && writes++ === 0
-    ? { artifact_id: 'wrong_file', content: 'invalid' } : undefined);
+  const model = fakeModel(.01, (name) => name === 'write_file' && writes++ === 0
+    ? { scope: 'output', artifact_id: 'scope_brief', content: '' } : undefined);
   const { root, db, project, runner } = await setup(model.fetchImpl);
   assert.equal((await runner.resume(project.id)).status, 'waiting_gate');
   assert.match(await readFile(path.join(root, 'workspace', project.id, 'artifacts/brief/scope-brief.md'), 'utf8'), /核心目标/);
   assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_rejected'").get(project.id)!.n, 1);
-  assert.equal(db.getProject(project.id)!.spent_usd, .04);
+  assert.equal(db.getProject(project.id)!.spent_usd, .05);
   db.close();
 });
 
@@ -168,14 +172,14 @@ test('OpenCode Go fallback records cost and checkpoint model, input, output and 
   try {
     assert.equal((await runner.resume(project.id)).status, 'waiting_gate');
     const each = (10 * .1 + 20 * .5 + 30 * .01) / 1_000_000;
-    assert.ok(Math.abs(db.getProject(project.id)!.spent_usd - each * 3) < 1e-12);
+    assert.ok(Math.abs(db.getProject(project.id)!.spent_usd - each * 4) < 1e-12);
     const checkpoint = db.raw.prepare(`SELECT model_used,input_tokens,cache_read_tokens,output_tokens,cost_usd
       FROM step_checkpoints WHERE project_id=? AND node_id='clarify_scope'`).get(project.id) as {
       model_used: string; input_tokens: number; cache_read_tokens: number; output_tokens: number; cost_usd: number;
     };
-    assert.deepEqual({ ...checkpoint }, { model_used: 'gpt-6-luna', input_tokens: 30,
-      cache_read_tokens: 90, output_tokens: 60, cost_usd: each * 3 });
-    assert.equal(fake.calls(), 3);
+    assert.deepEqual({ ...checkpoint }, { model_used: 'gpt-6-luna', input_tokens: 40,
+      cache_read_tokens: 120, output_tokens: 80, cost_usd: each * 4 });
+    assert.equal(fake.calls(), 4);
   } finally { db.close(); }
 });
 

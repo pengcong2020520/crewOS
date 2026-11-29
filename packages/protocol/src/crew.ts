@@ -31,6 +31,7 @@ export interface WorkflowNode {
   validatorConfig?: Record<string, ValidatorConfig>;
   releaseEvidence?: ReleaseEvidence;
   maxAutoRetries?: number;
+  agentLimits?: { maxRounds?: number; maxToolCalls?: number; maxDurationMs?: number; maxCostUsd?: number };
 }
 export interface ValidatorConfig {
   artifactId?: string;
@@ -115,6 +116,16 @@ export function validateCrewDefinition(manifest: CrewManifest, workflow: Workflo
     for (const skill of node.skills ?? []) required(role?.skills?.includes(skill), `undeclared skill ${skill} on ${node.id}`);
     if (node.instructions !== undefined) required(typeof node.instructions === 'string' && node.instructions.trim().length > 0, `empty instructions on ${node.id}`);
     if (node.maxAutoRetries !== undefined) required(node.type === 'review' && Number.isSafeInteger(node.maxAutoRetries) && node.maxAutoRetries > 0, `invalid maxAutoRetries on ${node.id}`);
+    if (node.agentLimits) {
+      required(node.type === 'task' || node.type === 'review', `agentLimits requires task/review on ${node.id}`);
+      for (const [name, value] of Object.entries(node.agentLimits)) {
+        required(['maxRounds', 'maxToolCalls', 'maxDurationMs', 'maxCostUsd'].includes(name), `unknown agent limit ${name} on ${node.id}`);
+        required(typeof value === 'number' && Number.isFinite(value) && value > 0, `invalid agent limit ${name} on ${node.id}`);
+        if (name !== 'maxCostUsd') required(Number.isSafeInteger(value), `invalid agent limit ${name} on ${node.id}`);
+      }
+      required((node.agentLimits.maxRounds ?? 24) <= 24 && (node.agentLimits.maxToolCalls ?? 48) <= 48
+        && (node.agentLimits.maxDurationMs ?? 600_000) <= 600_000, `agent limits may only tighten defaults on ${node.id}`);
+    }
     for (const output of [...(node.outputs ?? []), ...(node.dependsOnArtifacts ?? [])]) {
       required(artifacts.has(output), `unknown artifact ${output} on ${node.id}`);
     }
