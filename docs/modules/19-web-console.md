@@ -20,6 +20,8 @@ PR12 的 :4870 数据、鉴权与 W-01～W-12 分片施工见[Web 指挥台计�
 
 PR12 复查要求：无身份验证的本机指挥台只能显式开启，常驻飞书服务默认不开；Host/Origin 检查不能当作本机进程鉴权。项目列表与详情均从 `project_refs` 输出同一短编号。SSE 自动重连必须以浏览器的新 `Last-Event-ID` 为准，覆盖初始 URL 中已过时的 `sinceSeq`；前端将多次事件合并为单个进行中的快照刷新，并只渲染不早于已展示 `seq` 的结果，避免旧请求覆盖新状态。
 
+PR08 合并后的短编号契约：`GET /api/snapshot` 的每个项目和 `GET /api/projects/:id` 的 `project` 都返回相同的 `code`（例如 `P-0001`），从持久 `project_refs.seq` 读取；界面直接显示这个编号，不再回退到 UUID 前缀。项目查询仍使用内部 UUID 路由，展示编号只用于人机识别。
+
 ## Harness 验收
 
 断线用 Last-Event-ID 补齐无重复；静置不轮询；预览脚本不能读取控制台 Cookie；未经授权不可改预算。

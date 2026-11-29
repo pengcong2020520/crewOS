@@ -24,16 +24,26 @@ test('console isolates allowlisted chats and serves a read-only real database sn
     entryNodeId: 'start', budgetLimitUsd: 2, stepLimitUsd: .4 });
   const a = make('chat-a');
   const b = make('chat-b');
+  const a2 = db.createProject({ title: 'chat-a second project', demand: 'test', chatId: 'chat-a', rootId: 'root-chat-a-2',
+    ownerId: 'owner', packId: 'mvp-fullstack-crew', packVersion: '0.2.0', packHash: 'a'.repeat(64),
+    entryNodeId: 'start', budgetLimitUsd: 2, stepLimitUsd: .4 });
   const consoleServer = await startConsoleServer({ db, repoRoot: root, allowedChatIds: new Set(['chat-a']), port: 0 });
   try {
     const response = await fetch(`${consoleServer.address}/api/snapshot`);
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-security-policy') ?? '', /default-src 'none'/);
-    const snapshot = await response.json() as { channels: Array<{ chatId: string }>; projects: Array<{ id: string }>; seq: number };
+    const snapshot = await response.json() as { channels: Array<{ chatId: string }>;
+      projects: Array<{ id: string; code: string }>; seq: number };
     assert.deepEqual(snapshot.channels.map((item) => item.chatId), ['chat-a']);
-    assert.deepEqual(snapshot.projects.map((item) => item.id), [a.id]);
-    assert.equal(snapshot.seq, 2);
-    assert.equal((await fetch(`${consoleServer.address}/api/projects/${a.id}`)).status, 200);
+    assert.deepEqual(new Set(snapshot.projects.map((item) => item.id)), new Set([a.id, a2.id]));
+    assert.equal(snapshot.seq, 3);
+    assert.deepEqual(new Set(snapshot.projects.map((item) => item.code)), new Set(['P-0001', 'P-0003']));
+    for (const item of snapshot.projects) {
+      const detailResponse = await fetch(`${consoleServer.address}/api/projects/${item.id}`);
+      assert.equal(detailResponse.status, 200);
+      const detail = await detailResponse.json() as { project: { id: string; code: string } };
+      assert.equal(detail.project.code, item.code);
+    }
     assert.equal((await fetch(`${consoleServer.address}/api/projects/${b.id}`)).status, 404);
     assert.equal((await fetch(`${consoleServer.address}/api/snapshot`, { method: 'POST' })).status, 405);
     assert.equal((await fetch(`${consoleServer.address}/api/snapshot`, { headers: { Origin: 'https://other.example' } })).status, 403);

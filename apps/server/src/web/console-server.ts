@@ -16,6 +16,7 @@ interface ChannelView {
 
 interface ProjectView {
   id: string;
+  code: string;
   chatId: string;
   title: string;
   status: string;
@@ -75,9 +76,10 @@ function listChannels(options: ConsoleOptions): ChannelView[] {
   }));
 }
 
-function projectView(row: Record<string, unknown>): ProjectView {
+function projectView(db: CrewDb, row: Record<string, unknown>): ProjectView {
   return {
-    id: String(row.id), chatId: String(row.feishu_chat_id), title: String(row.title), status: String(row.status),
+    id: String(row.id), code: db.projectCode(String(row.id)), chatId: String(row.feishu_chat_id),
+    title: String(row.title), status: String(row.status),
     nodeId: String(row.current_node_id), packId: String(row.pack_id), packVersion: String(row.pack_version),
     spentUsd: Number(row.spent_usd), budgetUsd: Number(row.budget_limit_usd), updatedAt: String(row.updated_at),
   };
@@ -90,7 +92,7 @@ function listProjects(options: ConsoleOptions): ProjectView[] {
   const rows = options.db.raw.prepare(`SELECT id,title,feishu_chat_id,status,current_node_id,pack_id,pack_version,
     spent_usd,budget_limit_usd,updated_at FROM projects WHERE feishu_chat_id IN (${placeholders})
     ORDER BY updated_at DESC LIMIT 200`).all(...chatIds) as Record<string, unknown>[];
-  return rows.map(projectView);
+  return rows.map((row) => projectView(options.db, row));
 }
 
 async function projectDetail(options: ConsoleOptions, projectId: string): Promise<unknown | undefined> {
@@ -120,7 +122,8 @@ async function projectDetail(options: ConsoleOptions, projectId: string): Promis
       } catch { /* A missing or altered snapshot is shown as unavailable. */ }
     }
   }
-  return { project: projectView(project as unknown as Record<string, unknown>), workflow, roles, steps, artifacts, documents };
+  return { project: projectView(options.db, project as unknown as Record<string, unknown>),
+    workflow, roles, steps, artifacts, documents };
 }
 
 function validOrigin(req: IncomingMessage, port: number): boolean {

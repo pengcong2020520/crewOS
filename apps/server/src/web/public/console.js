@@ -24,7 +24,7 @@ function statusClass(status) {
   return status === 'done' ? 'done' : status === 'failed' || status === 'stopped' ? 'failed'
     : status === 'waiting_gate' || status === 'budget_paused' ? 'waiting' : 'running';
 }
-function shortId(project) { return project.code || project.id.slice(0, 8); }
+function shortId(project) { return project.code; }
 
 function renderChannels() {
   const select = $('channel-select');
@@ -87,7 +87,7 @@ function renderBoard() {
       const button = element('button', `project-card${state.projectId === project.id ? ' selected' : ''}`);
       button.type = 'button';
       button.setAttribute('aria-label', `查看 ${project.title}`);
-      button.append(element('span', 'id', `#${shortId(project)} · ${statusLabel(project.status)}`),
+      button.append(element('span', 'id', `${shortId(project)} · ${statusLabel(project.status)}`),
         element('strong', '', project.title), element('span', 'node', `当前步骤：${project.nodeId}`),
         element('span', 'money', `${money(project.spentUsd)} / ${money(project.budgetUsd)}`));
       button.addEventListener('click', () => { state.projectId = project.id; renderBoard(); void loadDetail(); });
@@ -101,7 +101,7 @@ function renderDetail() {
   const detail = state.detail;
   if (!detail) return;
   const project = detail.project;
-  $('project-title').textContent = `#${shortId(project)} ${project.title}`;
+  $('project-title').textContent = `${shortId(project)} ${project.title}`;
   $('project-meta').textContent = `${project.packId} · ${project.packVersion} · 当前步骤 ${project.nodeId} · 最近更新 ${new Date(project.updatedAt).toLocaleString('zh-CN')}`;
   const stateNode = $('project-state');
   stateNode.className = `status-pill ${statusClass(project.status)}`;
