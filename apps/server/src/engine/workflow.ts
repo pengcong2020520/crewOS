@@ -1,0 +1,160 @@
+import { createHash } from 'node:crypto';
+import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import path from 'node:path';
+import { CrewDb, type ProjectRow } from '../store/db.js';
+import { assertSafePath, prepareRoleWorkspace, type RoleWorkspace } from '../../../../packages/core-guard/src/access.js';
+import { nodeById, type CrewPack, type WorkflowNode } from '../../../../packages/protocol/src/crew.js';
+import { hashPack } from '../../../../packages/protocol/src/hash.js';
+import { Lanes } from './lanes.js';
+
+export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string }
+export interface RoleExecutor {
+  execute(input: { project: ProjectRow; node: WorkflowNode; workspace: RoleWorkspace; pack: CrewPack; idempotencyKey: string }): Promise<ExecutionResult>;
+}
+
+export class WorkflowRunner {
+  constructor(readonly db: CrewDb, readonly repoRoot: string, readonly pack: CrewPack, readonly executor: RoleExecutor, readonly lanes = new Lanes()) {}
+
+  async resume(projectId: string): Promise<ProjectRow> {
+    const pinnedHash = await hashPack(this.pack.dir);
+    for (let iteration = 0; iteration < this.pack.workflow.maxSteps; iteration++) {
+      const project = this.db.getProject(projectId);
+      if (!project) throw new Error('PROJECT_NOT_FOUND');
+      if (['stopped', 'done', 'budget_paused', 'failed'].includes(project.status)) return project;
+      if (project.pack_id !== this.pack.manifest.id || project.pack_version !== this.pack.manifest.version || project.pack_hash !== pinnedHash) throw new Error('PACK_MISMATCH');
+      const node = nodeById(this.pack, project.current_node_id);
+      if (node.type === 'done') {
+        this.db.transaction(() => { this.db.setProjectState(projectId, node.id, 'done'); this.db.emitEvent(projectId, 'project_done', {}); });
+        return this.db.getProject(projectId)!;
+      }
+      if (node.type === 'human_gate') {
+        this.db.transaction(() => { this.db.setProjectState(projectId, node.id, 'waiting_gate'); this.db.emitEvent(projectId, 'gate_waiting', { nodeId: node.id }, `gate:${projectId}:${node.id}:waiting`); });
+        return this.db.getProject(projectId)!;
+      }
+      await this.runTask(project, node);
+    }
+    this.db.setProjectState(projectId, this.db.getProject(projectId)!.current_node_id, 'failed', 'MAX_STEPS_EXCEEDED');
+    return this.db.getProject(projectId)!;
+  }
+
+  private async runTask(project: ProjectRow, node: WorkflowNode): Promise<void> {
+    const role = this.pack.manifest.roles.find((item) => item.id === node.role);
+    if (!role) throw new Error(`ROLE_NOT_FOUND: ${node.role}`);
+    const workspace = await prepareRoleWorkspace(this.repoRoot, project.pack_id, project.id, role.id);
+    const lineage = createHash('sha256').update(`${project.demand_raw}\0${node.id}\0${project.pack_hash}`).digest('hex');
+    if (this.db.hasCheckpoint(project.id, node.id, lineage)) {
+      const next = node.next ?? node.onPass;
+      if (!next) throw new Error(`NO_NEXT_NODE: ${node.id}`);
+      this.db.setProjectState(project.id, next, 'queued');
+      return;
+    }
+    const lane = role.runtime.startsWith('acp:') ? 'heavy_acp' : 'standard';
+    const started = performance.now();
+    let result: ExecutionResult;
+    try {
+      result = await this.lanes.runInLane(lane, () => this.executor.execute({
+        project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`,
+      }));
+      if (!Number.isFinite(result.costUsd) || result.costUsd < 0) throw new Error('INVALID_COST');
+    } catch (error) {
+      this.db.transaction(() => {
+        this.db.setProjectState(project.id, node.id, 'failed', String(error));
+        this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(error) });
+      });
+      throw error;
+    }
+    const paused = this.db.transaction(() => {
+      const updated = this.db.addCost(project.id, result.costUsd);
+      this.db.emitEvent(project.id, 'telemetry_span', { nodeId: node.id, durationMs: Math.round(performance.now() - started), costUsd: result.costUsd, totalUsd: updated.spent_usd });
+      if (result.costUsd > updated.step_limit_usd || updated.spent_usd >= updated.budget_limit_usd) {
+        this.db.setProjectState(project.id, node.id, 'budget_paused', 'BUDGET_CIRCUIT_OPEN');
+        this.db.emitEvent(project.id, 'budget_paused', { nodeId: node.id, spentUsd: updated.spent_usd });
+        return true;
+      }
+      if (!updated.budget_warned_80 && updated.spent_usd >= updated.budget_limit_usd * this.pack.manifest.budget.warnThresholdRatio) {
+        this.db.raw.prepare('UPDATE projects SET budget_warned_80=1 WHERE id=?').run(project.id);
+        this.db.emitEvent(project.id, 'budget_warning', { spentUsd: updated.spent_usd });
+      }
+      return false;
+    });
+    if (paused) return;
+    try {
+      await this.publishArtifacts(node, role.writeDirs, workspace, result.artifacts);
+      await this.validate(node, workspace);
+    } catch (error) {
+      this.db.transaction(() => {
+        this.db.setProjectState(project.id, node.id, 'failed', String(error));
+        this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(error) });
+      });
+      throw error;
+    }
+    this.db.transaction(() => {
+      const next = node.next ?? node.onPass;
+      if (!next) throw new Error(`NO_NEXT_NODE: ${node.id}`);
+      this.db.saveCheckpoint(project.id, node.id, lineage, role.id, role.runtime, result.costUsd, Math.round(performance.now() - started));
+      this.db.setProjectState(project.id, next, 'queued');
+      this.db.emitEvent(project.id, 'step_completed', { nodeId: node.id, next });
+    });
+  }
+
+  private async publishArtifacts(node: WorkflowNode, writeDirs: string[], workspace: RoleWorkspace, artifacts: Record<string, string>): Promise<void> {
+    for (const [id, content] of Object.entries(artifacts)) {
+      if (!node.outputs?.includes(id)) throw new Error(`UNDECLARED_OUTPUT: ${id}`);
+      const declaration = this.pack.manifest.artifacts.find((item) => item.id === id);
+      if (!declaration) throw new Error(`UNKNOWN_ARTIFACT: ${id}`);
+      const rel = declaration.path.replaceAll('\\', '/');
+      const allowed = writeDirs.some((dir) => {
+        const normalized = dir.replace(/^artifacts\//, '').replace(/\/$/, '');
+        return rel === normalized || rel.startsWith(normalized + '/');
+      });
+      if (!allowed) throw new Error(`ROLE_WRITE_DENIED: ${node.role}:${rel}`);
+      const target = await assertSafePath(workspace.artifactsDir, rel);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content, 'utf8');
+    }
+  }
+
+  private async validate(node: WorkflowNode, workspace: RoleWorkspace): Promise<void> {
+    for (const name of node.validators ?? []) {
+      if (name === 'non_empty_outputs') {
+        for (const id of node.outputs ?? []) {
+          const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
+          const file = await readFile(await assertSafePath(workspace.artifactsDir, artifact.path), 'utf8');
+          if (!file.trim()) throw new Error(`EMPTY_OUTPUT: ${id}`);
+        }
+      } else if (name === 'max_three_clarify_questions') {
+        const file = path.join(workspace.artifactsDir, 'brief/questions.json');
+        try {
+          const questions = JSON.parse(await readFile(file, 'utf8')) as unknown;
+          if (!Array.isArray(questions) || questions.length > 3) throw new Error('TOO_MANY_CLARIFY_QUESTIONS');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+      } else if (name === 'contains_mermaid_block') {
+        for (const id of node.outputs ?? []) {
+          const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
+          if (!(await readFile(await assertSafePath(workspace.artifactsDir, artifact.path), 'utf8')).includes('```mermaid')) throw new Error(`MERMAID_REQUIRED: ${id}`);
+        }
+      } else {
+        throw new Error(`VALIDATOR_NOT_IMPLEMENTED: ${name}`);
+      }
+    }
+  }
+
+  submitGate(projectId: string, actorId: string, decision: 'approve' | 'reject'): ProjectRow {
+    return this.db.transaction(() => {
+      const project = this.db.getProject(projectId);
+      if (!project) throw new Error('PROJECT_NOT_FOUND');
+      if (project.owner_union_id !== actorId) throw new Error('GATE_FORBIDDEN');
+      if (project.status !== 'waiting_gate') throw new Error('GATE_NOT_WAITING');
+      const node = nodeById(this.pack, project.current_node_id);
+      if (node.type !== 'human_gate') throw new Error('NODE_NOT_GATE');
+      const next = decision === 'approve' ? node.next : node.rejectTarget;
+      if (!next) throw new Error(`NO_GATE_TARGET: ${node.id}`);
+      if (decision === 'reject') this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(projectId, next);
+      this.db.setProjectState(projectId, next, 'queued');
+      this.db.emitEvent(projectId, 'gate_decision', { nodeId: node.id, decision, actorId });
+      return this.db.getProject(projectId)!;
+    });
+  }
+}

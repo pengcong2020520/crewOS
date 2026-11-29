@@ -1,0 +1,118 @@
+import { readFileSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+
+export interface ProjectRow {
+  id: string;
+  title: string;
+  demand_raw: string;
+  feishu_domain: string;
+  feishu_chat_id: string;
+  feishu_root_id: string;
+  owner_union_id: string;
+  pack_id: string;
+  pack_version: string;
+  pack_hash: string;
+  current_node_id: string;
+  status: string;
+  budget_limit_usd: number;
+  step_limit_usd: number;
+  spent_usd: number;
+  budget_warned_80: number;
+  error_message: string | null;
+}
+export interface CreateProject {
+  title: string;
+  demand: string;
+  domain?: 'feishu' | 'lark';
+  chatId: string;
+  rootId: string;
+  ownerId: string;
+  packId: string;
+  packVersion: string;
+  packHash: string;
+  entryNodeId: string;
+  budgetLimitUsd: number;
+  stepLimitUsd: number;
+}
+
+export class CrewDb {
+  readonly raw: DatabaseSync;
+  constructor(file: string) {
+    mkdirSync(dirname(file), { recursive: true });
+    this.raw = new DatabaseSync(file);
+    const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
+    this.raw.exec(schema);
+  }
+  close(): void { this.raw.close(); }
+  transaction<T>(fn: () => T): T {
+    this.raw.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.raw.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.raw.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  createProject(input: CreateProject): ProjectRow {
+    if (!input.chatId || !input.rootId || !input.ownerId || !input.demand.trim()) throw new Error('INVALID_PROJECT_INPUT');
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    return this.transaction(() => {
+      this.raw.prepare(`INSERT INTO projects (
+        id,title,demand_raw,feishu_domain,feishu_chat_id,feishu_root_id,owner_union_id,
+        pack_id,pack_version,pack_hash,current_node_id,status,budget_limit_usd,step_limit_usd,created_at,updated_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(feishu_chat_id,feishu_root_id) DO NOTHING`).run(
+        id, input.title, input.demand, input.domain ?? 'feishu', input.chatId, input.rootId, input.ownerId,
+        input.packId, input.packVersion, input.packHash, input.entryNodeId, 'queued', input.budgetLimitUsd, input.stepLimitUsd, now, now,
+      );
+      const project = this.getProjectByThread(input.chatId, input.rootId)!;
+      if (project.id === id) this.emitEvent(id, 'project_created', { title: input.title }, `project:${id}`);
+      return project;
+    });
+  }
+  getProject(id: string): ProjectRow | undefined {
+    return this.raw.prepare('SELECT * FROM projects WHERE id=?').get(id) as unknown as ProjectRow | undefined;
+  }
+  getProjectByThread(chatId: string, rootId: string): ProjectRow | undefined {
+    return this.raw.prepare('SELECT * FROM projects WHERE feishu_chat_id=? AND feishu_root_id=?').get(chatId, rootId) as unknown as ProjectRow | undefined;
+  }
+  listActiveProjects(chatId: string): ProjectRow[] {
+    return this.raw.prepare("SELECT * FROM projects WHERE feishu_chat_id=? AND status NOT IN ('done','stopped') ORDER BY created_at DESC").all(chatId) as unknown as ProjectRow[];
+  }
+  setProjectState(id: string, nodeId: string, status: string, errorMessage: string | null = null): void {
+    this.raw.prepare('UPDATE projects SET current_node_id=?, status=?, error_message=?, updated_at=? WHERE id=?')
+      .run(nodeId, status, errorMessage, new Date().toISOString(), id);
+  }
+  emitEvent(projectId: string, kind: string, payload: unknown, dedupKey?: string): void {
+    this.raw.prepare(`INSERT OR IGNORE INTO project_events
+      (project_id,dedup_key,kind,actor_name,payload_json,created_at) VALUES (?,?,?,?,?,?)`)
+      .run(projectId, dedupKey ?? null, kind, 'crewos', JSON.stringify(payload), new Date().toISOString());
+  }
+  hasCheckpoint(projectId: string, nodeId: string, lineage: string): boolean {
+    return Boolean(this.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done' AND input_lineage_sha=?")
+      .get(projectId, nodeId, lineage));
+  }
+  saveCheckpoint(projectId: string, nodeId: string, lineage: string, roleId: string, runtime: string, costUsd: number, durationMs: number): void {
+    this.raw.prepare(`INSERT INTO step_checkpoints
+      (project_id,node_id,status,input_lineage_sha,agent_id,runtime_kind,cost_usd,duration_ms,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(project_id,node_id) DO UPDATE SET status=excluded.status,input_lineage_sha=excluded.input_lineage_sha,
+      agent_id=excluded.agent_id,runtime_kind=excluded.runtime_kind,cost_usd=excluded.cost_usd,
+      duration_ms=excluded.duration_ms,updated_at=excluded.updated_at`).run(
+        projectId, nodeId, 'done', lineage, roleId, runtime, costUsd, durationMs, new Date().toISOString(),
+      );
+  }
+  addCost(projectId: string, costUsd: number): ProjectRow {
+    this.raw.prepare('UPDATE projects SET spent_usd=spent_usd+?,updated_at=? WHERE id=?').run(costUsd, new Date().toISOString(), projectId);
+    const project = this.getProject(projectId);
+    if (!project) throw new Error('PROJECT_NOT_FOUND');
+    return project;
+  }
+  eventsAfter(seq: number): Array<{ seq: number; project_id: string; kind: string; payload_json: string }> {
+    return this.raw.prepare('SELECT seq,project_id,kind,payload_json FROM project_events WHERE seq>? ORDER BY seq LIMIT 100').all(seq) as unknown as Array<{ seq: number; project_id: string; kind: string; payload_json: string }>;
+  }
+}

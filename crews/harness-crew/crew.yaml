@@ -1,0 +1,19 @@
+schemaVersion: 1
+id: harness-crew
+name: CrewOS 本地离线验收战队
+version: 0.1.0
+description: 仅供确定性 harness 演练，不代表模型或飞书已接入
+environmentContract: {}
+budget:
+  defaultProjectLimitUsd: 2.50
+  defaultStepLimitUsd: 0.45
+  warnThresholdRatio: 0.80
+roles:
+  - id: coordinator
+    runtime: harness
+    readDirs: [inputs, context]
+    writeDirs: [brief]
+artifacts:
+  - id: scope_brief
+    path: brief/scope-brief.md
+    syncFeishuDoc: false

@@ -1,0 +1,124 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtemp, cp, readFile, symlink, mkdir, access, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { CrewDb } from '../apps/server/src/store/db.js';
+import { WorkflowRunner, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
+import { LocalHarnessExecutor } from '../apps/server/src/harness-executor.js';
+import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { hashPack } from '../packages/protocol/src/hash.js';
+import { assertSafePath, prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
+import { handleSlash } from '../apps/server/src/gateway/slash.js';
+import { Lanes } from '../apps/server/src/engine/lanes.js';
+
+async function setup(): Promise<{ root: string; db: CrewDb; pack: Awaited<ReturnType<typeof loadCrewPack>>; projectId: string }> {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-test-'));
+  await mkdir(path.join(root, 'crews'), { recursive: true });
+  await cp(path.join(process.cwd(), 'crews/harness-crew'), path.join(root, 'crews/harness-crew'), { recursive: true });
+  const pack = await loadCrewPack(path.join(root, 'crews/harness-crew'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const project = db.createProject({
+    title: '测试项目', demand: '明确范围并完成审批', chatId: 'chat-a', rootId: 'thread-a', ownerId: 'owner-a',
+    packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir),
+    entryNodeId: pack.workflow.entry, budgetLimitUsd: pack.manifest.budget.defaultProjectLimitUsd,
+    stepLimitUsd: pack.manifest.budget.defaultStepLimitUsd,
+  });
+  return { root, db, pack, projectId: project.id };
+}
+
+test('source crew manifest and full sample parse against protocol', async () => {
+  const pack = await loadCrewPack(path.join(process.cwd(), 'crews/fullstack-product-crew'));
+  assert.equal(pack.manifest.roles.length, 5);
+  assert.equal(pack.workflow.entry, 'clarify_scope');
+  assert.equal(pack.workflow.nodes.at(-1)?.type, 'done');
+});
+
+test('thread uniqueness, durable gate resume, and persisted artifact survive process restart', async () => {
+  const { root, db, pack, projectId } = await setup();
+  const runner = new WorkflowRunner(db, root, pack, new LocalHarnessExecutor());
+  assert.equal((await runner.resume(projectId)).status, 'waiting_gate');
+  const same = db.createProject({
+    title: '重复事件', demand: '重复', chatId: 'chat-a', rootId: 'thread-a', ownerId: 'owner-a',
+    packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir),
+    entryNodeId: pack.workflow.entry, budgetLimitUsd: 2.5, stepLimitUsd: .45,
+  });
+  assert.equal(same.id, projectId);
+  assert.match(await readFile(path.join(root, `workspace/${projectId}/artifacts/brief/scope-brief.md`), 'utf8'), /明确范围并完成审批/);
+  assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 1);
+  db.close();
+
+  const restartedDb = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const restarted = new WorkflowRunner(restartedDb, root, pack, new LocalHarnessExecutor());
+  assert.equal((await restarted.resume(projectId)).status, 'waiting_gate');
+  assert.throws(() => restarted.submitGate(projectId, 'intruder', 'approve'), /GATE_FORBIDDEN/);
+  restarted.submitGate(projectId, 'owner-a', 'approve');
+  assert.equal((await restarted.resume(projectId)).status, 'done');
+  assert.equal(restartedDb.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 1);
+  restartedDb.close();
+});
+
+test('rejected gate clears prior checkpoint and re-executes the prior step', async () => {
+  const { root, db, pack, projectId } = await setup();
+  let calls = 0;
+  const executor: RoleExecutor = { execute: async (input) => { calls++; return new LocalHarnessExecutor().execute(input); } };
+  const runner = new WorkflowRunner(db, root, pack, executor);
+  await runner.resume(projectId);
+  runner.submitGate(projectId, 'owner-a', 'reject');
+  await runner.resume(projectId);
+  assert.equal(calls, 2);
+  assert.equal(db.getProject(projectId)?.status, 'waiting_gate');
+  db.close();
+});
+
+test('budget breaker pauses without writing a completed checkpoint', async () => {
+  const { root, db, pack, projectId } = await setup();
+  const executor: RoleExecutor = { execute: async (input) => ({ ...(await new LocalHarnessExecutor().execute(input)), costUsd: .5 }) };
+  const runner = new WorkflowRunner(db, root, pack, executor);
+  assert.equal((await runner.resume(projectId)).status, 'budget_paused');
+  assert.equal(db.getProject(projectId)?.spent_usd, .5);
+  assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 0);
+  await assert.rejects(access(path.join(root, `workspace/${projectId}/artifacts/brief/scope-brief.md`)));
+  db.close();
+});
+
+test('project rejects a modified in-flight pack', async () => {
+  const { root, db, pack, projectId } = await setup();
+  await writeFile(path.join(pack.dir, 'roles/coordinator/IDENTITY.md'), '# changed');
+  await assert.rejects(new WorkflowRunner(db, root, pack, new LocalHarnessExecutor()).resume(projectId), /PACK_MISMATCH/);
+  db.close();
+});
+
+test('lane semaphore never exceeds configured heavy capacity', async () => {
+  const lanes = new Lanes();
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  const running = Array.from({ length: 8 }, () => lanes.runInLane('heavy_acp', async () => { await hold; }));
+  assert.equal(lanes.snapshot().heavy_acp.active, 3);
+  assert.equal(lanes.snapshot().heavy_acp.waiting, 5);
+  release();
+  await Promise.all(running);
+  assert.equal(lanes.snapshot().heavy_acp.active, 0);
+  assert.equal(lanes.snapshot().heavy_acp.waiting, 0);
+});
+
+test('application path guard denies traversal and symlink, and roles get separate scratch', async () => {
+  const { root, db, projectId } = await setup();
+  const coordinator = await prepareRoleWorkspace(root, 'harness-crew', projectId, 'coordinator');
+  assert.notEqual(coordinator.scratchDir, path.join(root, `workspace/${projectId}/roles/other/scratch`));
+  await assert.rejects(assertSafePath(coordinator.artifactsDir, '../leak.txt'), /UNSAFE_PATH/);
+  await symlink(tmpdir(), path.join(coordinator.artifactsDir, 'escape'));
+  await assert.rejects(assertSafePath(coordinator.artifactsDir, 'escape/leak.txt'), /SYMLINK_PATH/);
+  db.close();
+});
+
+test('slash commands read local state with no executor and enforce owner on stop', async () => {
+  const { db, projectId } = await setup();
+  const lanes = new Lanes();
+  assert.match(handleSlash(db, lanes, { text: '/status', chatId: 'chat-a', actorId: 'guest' }).text!, /1 个活动项目/);
+  assert.match(handleSlash(db, lanes, { text: '/budget', chatId: 'chat-a', rootId: 'thread-a', actorId: 'guest' }).text!, /\$0.000/);
+  assert.match(handleSlash(db, lanes, { text: '/stop', chatId: 'chat-a', rootId: 'thread-a', actorId: 'guest' }).text!, /只有项目负责人/);
+  assert.match(handleSlash(db, lanes, { text: '/stop', chatId: 'chat-a', rootId: 'thread-a', actorId: 'owner-a' }).text!, /已停止/);
+  assert.equal(db.getProject(projectId)?.status, 'stopped');
+  db.close();
+});

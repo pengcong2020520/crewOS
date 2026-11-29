@@ -1,0 +1,17 @@
+entry: clarify_scope
+coordinator: coordinator
+maxSteps: 4
+nodes:
+  - id: clarify_scope
+    type: task
+    role: coordinator
+    outputs: [scope_brief]
+    validators: [non_empty_outputs]
+    next: gate_kickoff
+  - id: gate_kickoff
+    type: human_gate
+    role: coordinator
+    next: done
+    rejectTarget: clarify_scope
+  - id: done
+    type: done

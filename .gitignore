@@ -1,0 +1,8 @@
+node_modules/
+dist/
+data/
+workspace/
+.env
+*.crew.zip
+.DS_Store
+coverage/

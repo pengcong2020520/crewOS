@@ -1,0 +1,191 @@
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+PRAGMA auto_vacuum = INCREMENTAL;
+
+-- 1. 常驻业务群配置表（支持国内 feishu 与海外 lark 双域名及管家 Bot 热调预算）
+CREATE TABLE IF NOT EXISTS channels (
+  chat_id             TEXT PRIMARY KEY,
+  feishu_domain       TEXT NOT NULL DEFAULT 'feishu',
+  name                TEXT NOT NULL,
+  default_pack_id     TEXT NOT NULL,
+  default_budget_usd  REAL NOT NULL DEFAULT 2.00,
+  step_budget_usd     REAL NOT NULL DEFAULT 0.40,
+  channel_context     TEXT NOT NULL DEFAULT '',
+  created_at          TEXT NOT NULL
+);
+
+-- 2. 不可变战队包仓库（记录环境复现契约、反空壳质检与 Promptfoo 评测门禁状态）
+CREATE TABLE IF NOT EXISTS crew_packs (
+  pack_id             TEXT NOT NULL,
+  version             TEXT NOT NULL,
+  pack_hash           TEXT NOT NULL,
+  storage_dir         TEXT NOT NULL,
+  manifest_json       TEXT NOT NULL,
+  env_contract_json   TEXT NOT NULL DEFAULT '{}',     -- 跨环境复现所需能力特征与工具契约
+  anti_hollow_passed  INTEGER NOT NULL DEFAULT 0,
+  eval_passed         INTEGER NOT NULL DEFAULT 0,
+  eval_report_json    TEXT,
+  status              TEXT NOT NULL DEFAULT 'draft',  -- draft | canary | active | archived
+  published_at        TEXT,
+  PRIMARY KEY (pack_id, version, pack_hash)
+);
+
+-- 3. 项目主表（以复合唯一键绑定常驻群内的独立飞书话题 Thread）
+CREATE TABLE IF NOT EXISTS projects (
+  id                  TEXT PRIMARY KEY,
+  title               TEXT NOT NULL,
+  demand_raw          TEXT NOT NULL,
+  feishu_domain       TEXT NOT NULL DEFAULT 'feishu',
+  feishu_chat_id      TEXT NOT NULL,
+  feishu_root_id      TEXT NOT NULL,
+  feishu_thread_id    TEXT,
+  is_dedicated_chat   INTEGER NOT NULL DEFAULT 0,
+  summary_card_id     TEXT,
+  owner_union_id      TEXT NOT NULL,
+  pack_id             TEXT NOT NULL,
+  pack_version        TEXT NOT NULL,
+  pack_hash           TEXT NOT NULL,
+  current_node_id     TEXT NOT NULL,
+  status              TEXT NOT NULL,
+  active_card_token   TEXT,
+  budget_limit_usd    REAL NOT NULL DEFAULT 2.00,
+  step_limit_usd      REAL NOT NULL DEFAULT 0.40,
+  spent_usd           REAL NOT NULL DEFAULT 0.00,
+  budget_warned_80    INTEGER NOT NULL DEFAULT 0,
+  error_message       TEXT,
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL,
+  UNIQUE (feishu_chat_id, feishu_root_id)
+);
+
+-- 4. 持久化步骤书签与 Span 计量表
+CREATE TABLE IF NOT EXISTS step_checkpoints (
+  project_id          TEXT NOT NULL REFERENCES projects(id),
+  node_id             TEXT NOT NULL,
+  status              TEXT NOT NULL,
+  input_lineage_sha   TEXT NOT NULL,
+  agent_id            TEXT NOT NULL,
+  runtime_kind        TEXT NOT NULL,
+  model_used          TEXT,
+  input_tokens        INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens   INTEGER NOT NULL DEFAULT 0,
+  output_tokens       INTEGER NOT NULL DEFAULT 0,
+  cost_usd            REAL NOT NULL DEFAULT 0.00,
+  duration_ms         INTEGER NOT NULL DEFAULT 0,
+  failover_count      INTEGER NOT NULL DEFAULT 0,
+  updated_at          TEXT NOT NULL,
+  PRIMARY KEY (project_id, node_id)
+);
+
+-- 5. 外部副作用幂等登记表
+CREATE TABLE IF NOT EXISTS idempotent_hooks (
+  idempotency_key     TEXT PRIMARY KEY,
+  project_id          TEXT NOT NULL,
+  hook_name           TEXT NOT NULL,
+  result_json         TEXT NOT NULL,
+  executed_at         TEXT NOT NULL
+);
+
+-- 6. 单调递增增量事件表（驱动 Web 控制台 seq 游标 SSE）
+CREATE TABLE IF NOT EXISTS project_events (
+  seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id          TEXT,
+  dedup_key           TEXT UNIQUE,
+  kind                TEXT NOT NULL,
+  actor_union_id      TEXT,
+  actor_name          TEXT NOT NULL,
+  payload_json        TEXT NOT NULL,
+  created_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_project_seq ON project_events(project_id, seq);
+
+-- 7. 产物修订快照与上游血缘表
+CREATE TABLE IF NOT EXISTS artifact_revisions (
+  project_id          TEXT NOT NULL REFERENCES projects(id),
+  artifact_id         TEXT NOT NULL,
+  version             INTEGER NOT NULL,
+  rel_path            TEXT NOT NULL,
+  content_sha256      TEXT NOT NULL,
+  snapshot_path       TEXT NOT NULL,
+  upstream_hashes     TEXT NOT NULL,
+  created_by_agent    TEXT NOT NULL,
+  trigger_reason      TEXT NOT NULL,
+  created_at          TEXT NOT NULL,
+  PRIMARY KEY (project_id, artifact_id, version)
+);
+
+-- 8. 唯一飞书云文档乐观锁与画板图表幂等映射表
+CREATE TABLE IF NOT EXISTS feishu_doc_bindings (
+  project_id          TEXT NOT NULL,
+  artifact_id         TEXT NOT NULL,
+  feishu_doc_id       TEXT NOT NULL UNIQUE,
+  last_synced_ver     INTEGER NOT NULL DEFAULT 0,
+  last_doc_rev_id     INTEGER NOT NULL DEFAULT 0,
+  section_map_json    TEXT NOT NULL DEFAULT '[]',
+  diagram_hashes_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY (project_id, artifact_id)
+);
+
+-- 9. 多模态 SHA256 解析缓存与外部事实溯源账本
+CREATE TABLE IF NOT EXISTS media_parse_cache (
+  file_sha256         TEXT PRIMARY KEY,
+  mime_type           TEXT NOT NULL,
+  parsed_markdown     TEXT NOT NULL,
+  last_hit_at         TEXT NOT NULL,
+  created_at          TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS source_ledger (
+  source_id           TEXT PRIMARY KEY,
+  project_id          TEXT NOT NULL,
+  kind                TEXT NOT NULL,
+  locator             TEXT NOT NULL,
+  content_sha256      TEXT NOT NULL,
+  snapshot_path       TEXT NOT NULL,
+  fetched_at          TEXT NOT NULL
+);
+
+-- 10. 飞书关口打回与线上故障沉淀考题候选池
+CREATE TABLE IF NOT EXISTS eval_candidates (
+  id                  TEXT PRIMARY KEY,
+  pack_id             TEXT NOT NULL,
+  project_id          TEXT NOT NULL,
+  failed_node_id      TEXT NOT NULL,
+  agent_id            TEXT NOT NULL,
+  demand_snapshot     TEXT NOT NULL,
+  bad_output_excerpt  TEXT NOT NULL,
+  human_reject_reason TEXT NOT NULL,
+  exported_to_yaml    INTEGER NOT NULL DEFAULT 0,
+  created_at          TEXT NOT NULL
+);
+
+-- 11. 线上异常自动 Notify 指纹聚合与诊断自愈台账表
+CREATE TABLE IF NOT EXISTS incident_alerts (
+  fingerprint         TEXT PRIMARY KEY,               -- sha256(severity + module + packId + nodeId + errCode)
+  severity            TEXT NOT NULL,                  -- P0 | P1 | P2
+  pack_id             TEXT,
+  sample_project_id   TEXT,
+  failed_node_id      TEXT,
+  occurrence_count    INTEGER NOT NULL DEFAULT 1,
+  window_start_at     TEXT NOT NULL,                  -- 10 分钟防刷屏滑动窗口起点
+  notify_card_id      TEXT,                           -- 运维群/管家 Bot 原位更新的告警卡 ID
+  bundle_path         TEXT NOT NULL,                  -- 自动抓取的黑匣子诊断快照路径
+  proposed_patch_json TEXT,                           -- 诊断 Agent 拟定的角色本体热修补丁 Diff
+  heal_status         TEXT NOT NULL DEFAULT 'open',   -- open | auto_healed | patch_ready | hotfix_applied
+  updated_at          TEXT NOT NULL
+);
+
+-- 12. 角色本体双栖交互微调审计与回滚快照表（记录线上管家 Bot 与本地 Agent 每次改包）
+CREATE TABLE IF NOT EXISTS ontology_tuning_commits (
+  commit_id           TEXT PRIMARY KEY,
+  pack_id             TEXT NOT NULL,
+  source_channel      TEXT NOT NULL,                  -- 'admin_bot_online' | 'local_coding_agent' | 'incident_hotfix'
+  operator_id         TEXT NOT NULL,
+  touched_files_json  TEXT NOT NULL,                  -- 严格校验均位于 crews/<packId>/ 内，0 内核文件
+  prev_pack_hash      TEXT NOT NULL,
+  next_pack_hash      TEXT NOT NULL,
+  smoke_eval_passed   INTEGER NOT NULL DEFAULT 0,
+  created_at          TEXT NOT NULL
+);

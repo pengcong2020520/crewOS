@@ -1,0 +1,5 @@
+import { mkdirSync, copyFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+const target = new URL('../dist/apps/server/src/store/schema.sql', import.meta.url);
+mkdirSync(dirname(target.pathname), { recursive: true });
+copyFileSync(new URL('../apps/server/src/store/schema.sql', import.meta.url), target);

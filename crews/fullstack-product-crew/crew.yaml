@@ -1,0 +1,89 @@
+schemaVersion: 1
+id: fullstack-product-crew
+name: 筑域全栈产品研发战队
+version: 1.0.0
+description: 从业务需求与参考草图出发，完成可执行架构契约、TDD 全栈实现、独立对抗安全审计与唯一飞书文档交付
+
+# 跨环境 100% 复现能力契约（不绑定私有供应商名称，供 npx crewpack doctor 零消耗体检对齐）
+environmentContract:
+  crewosCompat: ">=1.0.0"
+  requiredModelCapabilities:
+    default: [tool_use, structured_output]
+    strong: [tool_use, vision, structured_output]
+    critic: [tool_use, reasoning]
+  requiredMcpTools: [safe_public_fetch, sandbox_exec]
+  sandboxProfile: py-node-calc
+
+budget:
+  defaultProjectLimitUsd: 2.50
+  defaultStepLimitUsd: 0.45
+  warnThresholdRatio: 0.80
+
+# 注：每个角色运行期均自动挂载私有隔离草稿目录 workspace/<pid>/roles/<roleId>/scratch/，正式产物写入 artifacts/
+roles:
+  - id: coordinator
+    name: 总协调官 · 苏明
+    color: blue
+    runtime: openclaw
+    visionAccess: false
+    privateScratch: roles/coordinator/scratch
+    skills: [scope-clarify-and-dispatch]
+    readDirs: [inputs, context, artifacts/brief, artifacts/specs, artifacts/app, artifacts/tests, artifacts/audit, artifacts/docs]
+    writeDirs: [roles/coordinator/scratch, artifacts/brief, artifacts/report]
+
+  - id: spec-architect
+    name: 方案与原型架构师 · 林深
+    color: turquoise
+    runtime: openclaw
+    visionAccess: true               # 允许直接读取用户上传的参考设计原图与交互草图
+    skills: [executable-prd-and-contract]
+    readDirs: [inputs, context, brief]
+    writeDirs: [specs]
+
+  - id: fullstack-builder
+    name: 全栈研发工程师 · 陈默
+    color: purple
+    runtime: acp:codex               # 经 OpenClaw ACP 调度 Codex / Claude Code 执行多文件工程构建
+    visionAccess: false
+    sandboxProfile: py-node-calc
+    skills: [tdd-slice-implementation]
+    readDirs: [inputs, context, brief, specs, audit]
+    writeDirs: [app, tests]
+
+  - id: qa-security-auditor
+    name: 测试与安全审计官 · 顾严
+    color: red
+    runtime: openclaw
+    modelTier: critic                # 强制使用异构模型与隔离会话进行只读代码挑刺与沙箱实测
+    visionAccess: false
+    sandboxProfile: py-node-calc
+    skills: [adversarial-verify-and-audit]
+    readDirs: [inputs, context, brief, specs, app, tests]
+    writeDirs: [audit]               # 物理禁止修改 app/ 源码，防止既当运动员又当裁判员
+
+  - id: docs-growth-specialist
+    name: 文档与增长交付官 · 许知
+    color: green
+    runtime: acp:hermes              # 挂载 Hermes Profile 兼具深度行业对标与技能自沉淀能力
+    visionAccess: false
+    skills: [feishu-doc-and-diagram-delivery]
+    readDirs: [inputs, context, brief, specs, app, audit]
+    writeDirs: [docs]
+
+artifacts:
+  - id: scope_brief
+    name: 项目范围与边界确认书
+    path: brief/scope-brief.md
+    syncFeishuDoc: false
+  - id: system_spec
+    name: 可执行系统架构与接口契约
+    path: specs/system-contract.md
+    syncFeishuDoc: false
+  - id: audit_report
+    name: 安全与质量独立审计报告
+    path: audit/audit-verdict.md
+    syncFeishuDoc: false
+  - id: delivery_handbook
+    name: 产品交付方案与架构运维手册
+    path: docs/delivery-handbook.md
+    syncFeishuDoc: true              # 终身绑定唯一飞书云文档，支持块级乐观锁更新与画板架构图渲染

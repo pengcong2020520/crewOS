@@ -1,0 +1,77 @@
+entry: clarify_scope
+coordinator: coordinator
+maxSteps: 36
+
+nodes:
+  - id: clarify_scope
+    type: task
+    name: 收敛需求边界与识别风险前提
+    role: coordinator
+    skills: [scope-clarify-and-dispatch]
+    outputs: [scope_brief]
+    validators: [non_empty_outputs, max_three_clarify_questions]
+    next: gate_kickoff
+
+  - id: gate_kickoff
+    type: human_gate
+    name: 确认立项范围与关键澄清项
+    role: coordinator
+    mode: clarify_or_confirm
+    next: design_contract
+    rejectTarget: clarify_scope
+
+  - id: design_contract
+    type: task
+    name: 编写可执行架构规范与接口契约
+    role: spec-architect
+    skills: [executable-prd-and-contract]
+    dependsOnArtifacts: [scope_brief]
+    outputs: [system_spec]
+    validators: [non_empty_outputs, contains_zod_or_json_schema, contains_mermaid_block]
+    next: implement_app
+
+  - id: implement_app
+    type: task
+    name: 测试先行全栈切片编码与沙箱自测
+    role: fullstack-builder
+    skills: [tdd-slice-implementation]
+    dependsOnArtifacts: [scope_brief, system_spec]
+    outputs: []
+    validators: [sandbox_unit_tests_exit_zero, no_todo_or_mock_hardcode]
+    next: independent_audit
+
+  - id: independent_audit
+    type: review
+    name: 隔离会话对抗性测试与安全审计
+    role: qa-security-auditor
+    skills: [adversarial-verify-and-audit]
+    dependsOnArtifacts: [system_spec]
+    outputs: [audit_report]
+    validators: [auditor_verified_real_files, audit_verdict_pass]
+    onPass: compose_delivery_doc
+    onFailRetry: implement_app
+    maxAutoRetries: 2
+
+  - id: compose_delivery_doc
+    type: task
+    name: 编制唯一飞书交付文档与高清画板图
+    role: docs-growth-specialist
+    skills: [feishu-doc-and-diagram-delivery]
+    dependsOnArtifacts: [scope_brief, system_spec, audit_report]
+    outputs: [delivery_handbook]
+    validators: [non_empty_outputs, valid_source_ledger_refs, contains_mermaid_block]
+    idempotentHooks: [sync_unique_feishu_doc]
+    next: gate_release_accept
+
+  - id: gate_release_accept
+    type: human_gate
+    name: 沙箱预览上线与最终验收关口
+    role: coordinator
+    isReleaseGate: true              # 高敏上线硬关口：强制真人审批后启动带租约标签的预览容器
+    idempotentHooks: [launch_leased_preview_container]
+    next: done
+    rejectTarget: compose_delivery_doc
+
+  - id: done
+    type: done
+    name: 项目归档完成
