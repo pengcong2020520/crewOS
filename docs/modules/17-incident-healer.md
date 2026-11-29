@@ -22,4 +22,6 @@ PR04 接线：工作流失败事件进入 `IncidentHealer.report`，按原指纹
 
 PR04 另验：失败被服务入口送入指纹聚合；通知失败不能掩盖原工作流错误；黑匣子不含密钥原文；服务重启后沿用十分钟窗口。
 
+当前 harness：`test/incident-healer.test.ts` 验证十分钟聚合、幂等键和密钥去敏；`test/dynamic-feishu-pack-routing.test.ts` 验证工作流失败接入告警且群内仍收到失败回执。`feishu-dev` 目前只写本地告警记录并输出日志，管理员 Bot 真通知未验收。全量 `npm test` 62 项通过。
+
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。

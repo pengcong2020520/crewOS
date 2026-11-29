@@ -24,4 +24,6 @@ PR04 接线约定：服务入口仅注册一次 SIGINT/SIGTERM；先拒绝新入
 
 PR04 另验：真实服务入口用 `GracefulLifecycle` 管理连接与任务，而不是另写独立信号函数；维护计时器在退出时取消；退出流程只在活跃任务排空后关闭数据库。
 
+当前 harness：`test/graceful-lifecycle.test.ts` 覆盖停收、超时与排空中产生的后续任务；`test/dynamic-feishu-pack-routing.test.ts` 以假 SDK 通道验证停收后拒绝新根消息、旧工作流完成后才关闭传输；`test/service-work-gate.test.ts` 验证维护与活跃任务互斥。`npm test` 共 62 项通过。正式 LaunchAgent 的本次版本重启仍待真实环境复测。
+
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。

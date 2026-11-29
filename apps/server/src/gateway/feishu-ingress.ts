@@ -29,7 +29,7 @@ export interface IngressConfig {
   packHash: string;
   projectBudgetUsd?: number;
   stepBudgetUsd?: number;
-  runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'>;
+  runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> & Partial<Pick<WorkflowRunner, 'abort'>>;
 }
 
 // Persist the request before a separate worker resumes the workflow. The event
@@ -51,7 +51,8 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
   }
   const slash = (message.mentionedBusinessBot || text.startsWith('/') || Boolean(inThread && current))
     ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: inThread ? threadRoot : undefined,
-      actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id), runner: config.runner })
+      actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id),
+      releaseGateIds: new Set(config.pack.workflow.nodes.filter((node) => node.releaseEvidence).map((node) => node.id)), runner: config.runner })
     : { handled: false as const };
   if (slash.handled) return { kind: 'slash', text: slash.text ?? '', ...(slash.resumeProjectId ? { resumeProjectId: slash.resumeProjectId } : {}) };
   if (!text) return { kind: 'ignored', reason: 'EMPTY_DEMAND' };
