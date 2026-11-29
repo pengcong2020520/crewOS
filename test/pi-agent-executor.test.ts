@@ -77,8 +77,15 @@ class FakePiSession {
       await this.call('load_skill', 'builder-skill', { skill: 'tdd-slice-implementation' });
       await this.call('write_file', 'builder-server', { scope: 'output', artifact_id: 'app_server',
         content: 'export function status() { return 503; }\n' });
-      await this.call('write_file', 'builder-html', { scope: 'output', artifact_id: 'app_html',
-        content: '<!doctype html><title>Pi test</title>\n' });
+      const writeHtml = this.call('write_file', 'builder-html', { scope: 'output', artifact_id: 'app_html',
+        content: this.scenario === 'builder_asset_repair'
+          ? '<!doctype html><title>Pi test</title><script src="/unlisted.js"></script>\n'
+          : '<!doctype html><title>Pi test</title>\n' });
+      if (this.scenario === 'builder_asset_repair') {
+        await assert.rejects(writeHtml, /STATIC_ASSET_UNDECLARED/);
+        await this.call('edit_file', 'builder-inline-asset', { scope: 'output', artifact_id: 'app_html',
+          before: '<script src="/unlisted.js"></script>', after: '<script>document.body.dataset.ready="1"</script>' });
+      } else await writeHtml;
       await this.call('write_file', 'builder-tests', { scope: 'output', artifact_id: 'app_tests',
         content: "import { test } from 'node:test';\ntest('status', () => {});\n" });
       try { await this.call('test', 'builder-failed-test', {}); }
@@ -106,7 +113,7 @@ class FakePiSession {
       assert.match(this.lastTestError, /TOOL_TEST_FAILED:.*expected 200 got 503/s);
       await this.call('edit_file', 'builder-fix', { scope: 'output', artifact_id: 'app_server',
         before: 'return 503', after: 'return 200' });
-      if (this.scenario === 'builder_fix') {
+      if (this.scenario === 'builder_fix' || this.scenario === 'builder_asset_repair') {
         const passed = await this.call('test', 'builder-passed-test', {});
         assert.match(JSON.stringify(passed), /tests=8, pass=8, fail=0/);
         assert.match(JSON.stringify(passed), /测试已通过/);
@@ -206,7 +213,7 @@ async function setup(scenario: string | string[] = 'success', nodeId = 'clarify_
   return { root, db, pack, project, node, workspace, sessions, controller, executor, execute };
 }
 
-async function setupFullstack(scenario: 'builder_fix' | 'builder_no_retest' | 'builder_many_retests'
+async function setupFullstack(scenario: 'builder_fix' | 'builder_asset_repair' | 'builder_no_retest' | 'builder_many_retests'
   | 'builder_repair_exhaustion' | 'builder_infra'
   | 'builder_invalid_exit' | 'builder_docker_cli_exit' | 'builder_timeout' | 'audit_receipt') {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-fullstack-test-'));
@@ -514,6 +521,22 @@ test('Pi repairs a failed Docker test from a bounded redacted receipt, retests a
     const checkpoint = state.db.raw.prepare("SELECT COUNT(*) AS n FROM step_checkpoints WHERE project_id=? AND node_id='implement_app'")
       .get(state.project.id) as { n: number };
     assert.equal(checkpoint.n, 1);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi rejects an undeclared static script during write and accepts an inline repair before Docker', async () => {
+  const state = await setupFullstack('builder_asset_repair');
+  try {
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
+      state.executor.options.sandbox);
+    assert.equal((await runner.resume(state.project.id)).status, 'done');
+    assert.equal(state.sandboxCalls(), 3);
+    assert.match(state.sessions[0]!.lastPrompt, /单页脚本与样式可直接内联 HTML/);
+    assert.equal((state.db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=?
+      AND kind='agent_tool_call' AND json_extract(payload_json,'$.reason')='STATIC_ASSET_UNDECLARED'`)
+      .get(state.project.id) as { n: number }).n, 1);
+    assert.match(await readFile(path.join(state.workspace.artifactsDir, 'app/public/index.html'), 'utf8'),
+      /<script>document\.body/);
   } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });
 

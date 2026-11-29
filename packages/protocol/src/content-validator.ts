@@ -1,4 +1,31 @@
+import path from 'node:path';
+
 export type DraftContentValidator = 'contains_zod_or_json_schema' | 'contains_mermaid_block';
+
+function htmlAttribute(tag: string, name: string): string | undefined {
+  const match = tag.match(new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i'));
+  return match?.[1] ?? match?.[2] ?? match?.[3];
+}
+
+/** Check only opted-in client assets against the node's declared input/output paths. */
+export function declaredClientAssetFailure(artifactId: string, htmlPath: string, html: string,
+  availablePaths: readonly string[]): string | undefined {
+  const declared = new Set(availablePaths);
+  const htmlDir = path.posix.dirname(htmlPath);
+  for (const match of html.matchAll(/<(script|link)\b([^>]*)>/gi)) {
+    const kind = match[1]!.toLowerCase();
+    const attrs = match[2]!;
+    if (kind === 'link' && !/\b(?:stylesheet|modulepreload)\b/i.test(htmlAttribute(attrs, 'rel') ?? '')) continue;
+    const ref = htmlAttribute(attrs, kind === 'script' ? 'src' : 'href');
+    if (!ref) continue;
+    const clean = ref.split(/[?#]/, 1)[0]!;
+    const candidates = clean.startsWith('/')
+      ? [path.posix.normalize(path.posix.join(htmlDir, clean.slice(1))), path.posix.normalize(clean.slice(1))]
+      : [path.posix.normalize(path.posix.join(htmlDir, clean))];
+    if (!candidates.some((candidate) => declared.has(candidate))) return `STATIC_ASSET_UNDECLARED: ${artifactId}`;
+  }
+  return undefined;
+}
 
 function hasClosedMermaidBlock(content: string): boolean {
   let fenceLength = 0;

@@ -35,8 +35,9 @@ nodes:
     skills: [tdd-slice-implementation]
     dependsOnArtifacts: [scope_brief, clarify_questions, system_spec]
     outputs: [app_server, app_html, app_tests]
-    validators: [non_empty_outputs, no_todo_or_mock_hardcode, sandbox_unit_tests_exit_zero]
+    validators: [non_empty_outputs, no_todo_or_mock_hardcode, declared_client_assets_only, sandbox_unit_tests_exit_zero]
     validatorConfig:
+      declared_client_assets_only: {artifactId: app_html}
       sandbox_unit_tests_exit_zero:
         sourceArtifacts: [app_server, app_html, app_tests]
         testCommand: [node, --test, tests/server.test.mjs]

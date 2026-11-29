@@ -6,7 +6,8 @@ import type { CrewDb } from '../store/db.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
-import { contentValidationFailure, docDeliveryClaimFailure, type DraftContentValidator } from '../../../../packages/protocol/src/content-validator.js';
+import { contentValidationFailure, declaredClientAssetFailure, docDeliveryClaimFailure,
+  type DraftContentValidator } from '../../../../packages/protocol/src/content-validator.js';
 import { loadRoleProfile, roleTaskPrompt } from './role-profile.js';
 import { priceOpenCodeGoUsage, type TokenUsage } from './model-pricing.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
@@ -135,6 +136,8 @@ export class ModelToolExecutor implements RoleExecutor {
         && `独立复跑的沙箱回执（只能按此证据引用，不得编造）：${JSON.stringify(auditSandboxEvidence)}`,
       approvedAnswers && `负责人在飞书关口确认的选项：${JSON.stringify(approvedAnswers)}。必须遵守这些选择，不得采用其他默认项。`,
       `本节点只能提交以下产物：${outputs.map((item) => `${item.id} → ${item.path}${item.syncFeishuDoc ? '（发布后由系统投递飞书文档，正文不得断言投递状态）' : ''}`).join('；')}。`,
+      node.validators?.includes('declared_client_assets_only')
+        && 'HTML 客户端只引用本节点或上游已声明的静态产物；单页脚本与样式可直接内联 HTML。不要引用未声明的额外 JS/CSS 文件或网络资源。',
       node.validatorConfig?.max_three_clarify_questions?.artifactId
         && `澄清题产物 ${node.validatorConfig.max_three_clarify_questions.artifactId} 请调用 submit_questions 提交结构化题目；无需澄清时提交空数组。`,
       node.instructions,
@@ -336,11 +339,18 @@ export class ModelToolExecutor implements RoleExecutor {
           .filter((name): name is DraftContentValidator => name === 'contains_zod_or_json_schema' || name === 'contains_mermaid_block')
           .map((name) => ({ validator: name, artifactId: id, code: contentValidationFailure(name, id, artifacts[id]!) })))
           .find((item) => item.code);
+        const staticId = node.validators?.includes('declared_client_assets_only')
+          ? node.validatorConfig?.declared_client_assets_only?.artifactId : undefined;
+        const staticArtifact = staticId ? outputs.find((item) => item.id === staticId) : undefined;
+        const staticIssue = staticArtifact ? { validator: 'declared_client_assets_only', artifactId: staticId!,
+          code: declaredClientAssetFailure(staticId!, staticArtifact.path, artifacts[staticId!]!,
+            [...(node.outputs ?? []), ...(node.dependsOnArtifacts ?? [])]
+              .map((id) => pack.manifest.artifacts.find((item) => item.id === id)!.path)) } : undefined;
         const deliveryIssue = outputs.filter((item) => item.syncFeishuDoc && item.path.endsWith('.md'))
           .map((item) => ({ validator: 'doc_delivery_claim', artifactId: item.id,
             code: docDeliveryClaimFailure(item.id, artifacts[item.id]!) }))
           .find((item) => item.code);
-        const draftIssue = declaredIssue ?? deliveryIssue;
+        const draftIssue = declaredIssue ?? (staticIssue?.code ? staticIssue : undefined) ?? deliveryIssue;
         if (draftIssue) {
           this.db.emitEvent(project.id, 'agent_draft_rejected', { nodeId: node.id, roleId: node.role,
             validator: draftIssue.validator, artifactId: draftIssue.artifactId, code: draftIssue.code });
@@ -348,6 +358,8 @@ export class ModelToolExecutor implements RoleExecutor {
           messages.push({ role: 'assistant', content: blocks.length ? blocks : '草稿已提交' });
           const guidance = draftIssue.validator === 'doc_delivery_claim'
             ? '删除本角色或下游系统已/未同步、修改或发布外部文档的执行状态自述；只保留业务范围与已核实证据，文档投递由系统另行回执'
+            : draftIssue.validator === 'declared_client_assets_only'
+            ? '删除未声明 JS/CSS 静态文件引用，将单页脚本或样式内联到已声明 HTML；如需独立文件须先修改团队包声明'
             : draftIssue.validator === 'contains_zod_or_json_schema'
             ? '补上可执行的 z.object(...) 或 JSON Schema {"type":"object"} 对象约束'
             : '补上闭合的 ```mermaid 代码块';

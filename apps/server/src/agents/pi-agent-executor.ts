@@ -8,7 +8,7 @@ import type { RoleExecutor, ExecutionResult } from '../engine/workflow.js';
 import type { CrewDb } from '../store/db.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
-import { contentValidationFailure, docDeliveryClaimFailure,
+import { contentValidationFailure, declaredClientAssetFailure, docDeliveryClaimFailure,
   type DraftContentValidator } from '../../../../packages/protocol/src/content-validator.js';
 import { loadRoleProfile } from './role-profile.js';
 import { priceOpenCodeGoUsage } from './model-pricing.js';
@@ -95,6 +95,18 @@ export class PiAgentExecutor implements RoleExecutor {
     const cap = Math.min(project.step_limit_usd, node.agentLimits?.maxCostUsd ?? Infinity);
     const questionId = node.validatorConfig?.max_three_clarify_questions?.artifactId;
     const testConfig = node.validatorConfig?.sandbox_unit_tests_exit_zero;
+    const clientAssetId = node.validators?.includes('declared_client_assets_only')
+      ? node.validatorConfig?.declared_client_assets_only?.artifactId : undefined;
+    const clientAssetPath = clientAssetId
+      ? pack.manifest.artifacts.find((artifact) => artifact.id === clientAssetId)?.path : undefined;
+    const availableAssetPaths = [...(node.outputs ?? []), ...(node.dependsOnArtifacts ?? [])]
+      .map((id) => pack.manifest.artifacts.find((artifact) => artifact.id === id)!.path);
+    const checkClientAssets = async (id: unknown): Promise<void> => {
+      if (!clientAssetId || id !== clientAssetId || !clientAssetPath) return;
+      const html = await toolWorkspace.readOutput(clientAssetId);
+      const failure = declaredClientAssetFailure(clientAssetId, clientAssetPath, html, availableAssetPaths);
+      if (failure) throw new Error(failure);
+    };
     const needsTest = node.validators?.includes('sandbox_unit_tests_exit_zero') ?? false;
     if (needsTest && (!testConfig?.testCommand || !this.options.sandbox)) throw new Error('PI_TEST_SANDBOX_NOT_CONFIGURED');
     const loadedSkills = new Set<string>();
@@ -192,6 +204,7 @@ export class PiAgentExecutor implements RoleExecutor {
               ? await toolWorkspace.writeScratch(relative, content) : undefined;
           if (!proof) throw new Error('PI_WRITE_SCOPE_DENIED');
           if (scope === 'output' && testConfig?.sourceArtifacts?.includes(String(artifact_id))) testPassed = false;
+          await checkClientAssets(artifact_id);
           return `sha256=${proof.sha256}`;
         }) },
       { name: 'edit_file', label: 'edit_file', description: 'Replace exactly one matching text span in a declared output or current role scratch.',
@@ -205,6 +218,7 @@ export class PiAgentExecutor implements RoleExecutor {
               ? await toolWorkspace.editScratch(relative, before, after) : undefined;
           if (!proof) throw new Error('PI_EDIT_SCOPE_DENIED');
           if (scope === 'output' && testConfig?.sourceArtifacts?.includes(String(artifact_id))) testPassed = false;
+          await checkClientAssets(artifact_id);
           return `sha256=${proof.sha256}`;
         }) },
       ...(questionId ? [{ name: 'submit_questions', label: 'submit_questions',
@@ -285,6 +299,7 @@ export class PiAgentExecutor implements RoleExecutor {
         `锁定团队包的产物路径：上游输入 ${node.dependsOnArtifacts?.map((id) =>
           `${id} → ${pack.manifest.artifacts.find((artifact) => artifact.id === id)!.path}`).join('；') || '无'}；本节点输出 ${node.outputs.map((id) =>
           `${id} → ${pack.manifest.artifacts.find((artifact) => artifact.id === id)!.path}`).join('；')}。工具仍使用 artifact_id；若测试文件引用源码，按这些路径计算相对 import，保留声明的 .js/.mjs 等扩展名。`,
+        clientAssetId && `HTML 客户端只引用本节点或上游已声明的静态产物；单页脚本与样式可直接内联 HTML。不要引用未声明的额外 JS/CSS 文件或网络资源。`,
         approvedAnswers && `负责人已批准的关口选项：${JSON.stringify(approvedAnswers)}。后续产物必须遵守。`,
         restart && `负责人已提高预算并要求重新执行本节点。前一次尝试已计费 $${restart.priorAttemptCostUsd.toFixed(4)}；以下是未发布的隔离草稿，仅供参考，必须重新提交全部声明输出，最后一次源码修改后重新测试：\n${pausedDraft!.files.map((file) => `### ${file.artifactId}\n${file.content}`).join('\n\n') || '上次没有可读取的隔离输出。'}`,
         auditSummary,
@@ -368,18 +383,24 @@ export class PiAgentExecutor implements RoleExecutor {
             .map((name) => ({ validator: name, artifactId: id,
               code: contentValidationFailure(name, id, artifacts[id]!) })))
             .find((item) => item.code);
+          const staticIssue = clientAssetId && clientAssetPath
+            ? { validator: 'declared_client_assets_only', artifactId: clientAssetId,
+              code: declaredClientAssetFailure(clientAssetId, clientAssetPath,
+                artifacts[clientAssetId]!, availableAssetPaths) } : undefined;
           const deliveryIssue = node.outputs.filter((id) => {
             const output = pack.manifest.artifacts.find((artifact) => artifact.id === id);
             return output?.syncFeishuDoc && output.path.endsWith('.md');
           }).map((id) => ({ validator: 'doc_delivery_claim', artifactId: id,
             code: docDeliveryClaimFailure(id, artifacts[id]!) })).find((item) => item.code);
-          const issue = declaredIssue ?? deliveryIssue;
+          const issue = declaredIssue ?? (staticIssue?.code ? staticIssue : undefined) ?? deliveryIssue;
           if (!issue) break;
           this.db.emitEvent(project.id, 'agent_draft_rejected', { nodeId: node.id, roleId: role.id,
             validator: issue.validator, artifactId: issue.artifactId, code: issue.code });
           if (++draftRepairs > 4) throw fail(`PI_DRAFT_VALIDATION_LIMIT: ${issue.code}`);
           const guidance = issue.validator === 'doc_delivery_claim'
             ? '删除本角色或下游系统已/未同步、修改或发布外部文档的执行状态自述；只保留业务范围与已核实证据，文档投递由系统另行回执'
+            : issue.validator === 'declared_client_assets_only'
+              ? '删除未声明 JS/CSS 静态文件引用，将单页脚本或样式内联到已声明 HTML；如需独立文件须先修改团队包声明，不能由角色临时新增'
             : issue.validator === 'contains_zod_or_json_schema'
               ? '补上可执行的 z.object(...) 或 JSON Schema {"type":"object"} 对象约束'
               : '补上闭合的 ```mermaid 代码块';

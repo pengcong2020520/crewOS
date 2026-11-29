@@ -56,6 +56,7 @@ export function isKnownRuntimeId(runtime: string): boolean { return knownRuntime
 const validatorNames = new Set([
   'non_empty_outputs', 'max_three_clarify_questions', 'contains_zod_or_json_schema',
   'contains_mermaid_block', 'no_todo_or_mock_hardcode', 'sandbox_unit_tests_exit_zero',
+  'declared_client_assets_only',
   'auditor_verified_real_files', 'audit_verdict_pass', 'valid_source_ledger_refs',
 ]);
 function required(condition: unknown, message: string): asserts condition {
@@ -147,6 +148,11 @@ export function validateCrewDefinition(manifest: CrewManifest, workflow: Workflo
       }
       if (['max_three_clarify_questions', 'audit_verdict_pass', 'valid_source_ledger_refs'].includes(name)) {
         required(config?.artifactId && outputs.has(config.artifactId), `${name} requires a declared output artifactId on ${node.id}`);
+      }
+      if (name === 'declared_client_assets_only') {
+        required(config?.artifactId && outputs.has(config.artifactId)
+          && definitions.get(config.artifactId)?.path.endsWith('.html'),
+        `${name} requires a declared HTML output artifactId on ${node.id}`);
       }
       if (name === 'sandbox_unit_tests_exit_zero') {
         required(config?.sourceArtifacts?.length && config.sourceArtifacts.every((id) => outputs.has(id)), `${name} requires declared sourceArtifacts on ${node.id}`);
