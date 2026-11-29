@@ -122,7 +122,8 @@ export class FeishuGateCards {
         } });
         if (response?.code && response.code !== 0) throw new Error(`FEISHU_MESSAGE_LIST_${response.code}`);
         for (const item of response?.data?.items ?? []) {
-          if (item.msg_type !== 'interactive' || !item.message_id
+          if (item.msg_type !== 'interactive' || !item.message_id || item.chat_id !== project.feishu_chat_id
+            || item.sender?.sender_type !== 'app' || item.sender.id_type !== 'app_id' || item.sender.id !== this.appId
             || (item.root_id !== project.feishu_root_id && item.parent_id !== project.feishu_root_id)) continue;
           let content: unknown;
           try { content = JSON.parse(item.body?.content ?? ''); } catch { continue; }

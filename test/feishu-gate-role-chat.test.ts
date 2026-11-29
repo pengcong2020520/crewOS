@@ -191,10 +191,14 @@ test('an ambiguous card is rebound only after an exact read-only thread match', 
   } } as unknown as Pick<LarkChannel, 'send'>;
   try {
     await assert.rejects(cards.publish(project.id, pack, 'scope', first, { replyTo: 'om_root', replyInThread: true }), /SEND_TIMEOUT/);
+    let listedApp = 'cli_other';
     const recovered = { send: first.send, rawClient: { im: { message: { list: async () => ({ code: 0, data: { has_more: false,
       items: [{ message_id: 'om_remote_card', root_id: 'om_root', chat_id: 'oc_group', msg_type: 'interactive',
+        sender: { id: listedApp, id_type: 'app_id', sender_type: 'app' },
         body: { content: JSON.stringify(sentCard) } }],
     } }) } } } } as unknown as Pick<LarkChannel, 'send' | 'rawClient'>;
+    assert.equal(await cards.publish(project.id, pack, 'scope', recovered, { replyTo: 'om_root', replyInThread: true }), 'ambiguous');
+    listedApp = 'cli_test';
     assert.equal(await cards.publish(project.id, pack, 'scope', recovered, { replyTo: 'om_root', replyInThread: true }), 'existing');
     assert.equal(sends, 1);
     const rebound = db.raw.prepare('SELECT state,message_id FROM feishu_gate_cards WHERE project_id=?').get(project.id);
