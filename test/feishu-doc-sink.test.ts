@@ -356,6 +356,23 @@ test('existing v2 document removes visible section markers without rewriting con
   } finally { db.close(); }
 });
 
+test('existing v2 document cleans markers before a surgical section revision', async () => {
+  const { db, fake, project, sync, state } = await setup();
+  try {
+    await sync(first);
+    const original = state().map.sections;
+    seedOldSectionMarkers(db, fake, project.id, state().map);
+    await sync(changed);
+    const revised = state().map.sections;
+    assert.deepEqual(revised[0]!.blockIds, original[0]!.blockIds);
+    assert.deepEqual(revised[2]!.blockIds, original[2]!.blockIds);
+    assert.notDeepEqual(revised[1]!.blockIds, original[1]!.blockIds);
+    assert.equal(state().map.markerless, true);
+    assert.equal(visibleText(fake).some((text) => text.startsWith('CrewOS-Section:')), false);
+    assert.equal(fake.creates, 1);
+  } finally { db.close(); }
+});
+
 test('visible marker cleanup survives a lost delete response and a process restart', async () => {
   const { db, fake, project, sync, state } = await setup();
   try {
