@@ -303,6 +303,32 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
     try { return isDeepStrictEqual(JSON.parse(item.body.content), card); }
     catch { return false; }
   });
+  const closePublishedCard = async (session: ForgeSession): Promise<void> => {
+    if (session.stage !== 'published' || !session.approval_card_id || !session.pack_hash) return;
+    const key = `forge:published-card:${session.id}`;
+    if (options.db.raw.prepare('SELECT 1 FROM admin_action_receipts WHERE idempotency_key=?').get(key)) return;
+    // Card edits are idempotent. Persist the receipt only after Feishu confirms
+    // the edit so a lost local acknowledgement can safely retry the same card.
+    await channel.updateCard(session.approval_card_id, renderForgeStageCard(session));
+    options.db.raw.prepare(`INSERT OR IGNORE INTO admin_action_receipts
+      (idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at) VALUES(?,?,?,?,?,?)`)
+      .run(key, session.actor_union_id, session.chat_id, 'forge_published_card',
+        JSON.stringify({ sessionId: session.id, cardId: session.approval_card_id,
+          packHash: session.pack_hash }), new Date().toISOString());
+  };
+  const reconcilePublishedCards = async (): Promise<void> => {
+    const rows = options.db.raw.prepare(`SELECT * FROM crewforge_sessions AS s
+      WHERE s.stage='published' AND s.approval_card_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM admin_action_receipts AS r
+          WHERE r.idempotency_key='forge:published-card:' || s.id)
+      ORDER BY s.updated_at LIMIT 100`).all() as unknown as ForgeSession[];
+    for (const row of rows) {
+      try { await closePublishedCard(row); }
+      catch (error) {
+        console.error('CrewOS admin published card recovery failed:', error instanceof Error ? error.message : String(error));
+      }
+    }
+  };
   let stopping = false;
   channel.on('message', async (message: NormalizedMessage) => {
     if (stopping) return;
@@ -514,7 +540,7 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
         const session = options.forge.get(value.sessionId, actor);
         const published = await options.forge.publish(session.id, actor, event.messageId, value.token);
         committed = 'forge';
-        await channel.updateCard(event.messageId, renderForgeStageCard(published));
+        await closePublishedCard(published);
         await channel.send(identity.chatId, { text: `${forgeLabel(published)} 已生成正式包；已有项目仍锁定原团队包。` },
           { replyTo: published.origin_root_id ?? event.messageId, replyInThread: options.policy.opsChatIds.has(identity.chatId) });
       } else if (value.action === 'hotfix_approve_pending' && options.hotfix && identity.chatId === options.notifyChatId &&
@@ -546,6 +572,7 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
   await channel.connect();
   try { await pump.tick(); }
   catch (error) { console.error('CrewOS admin incident delivery failed:', error instanceof Error ? error.message : String(error)); }
+  await reconcilePublishedCards();
   if (pump.unresolvedSends()) console.error(`CrewOS admin incident send requires remote reconciliation: ${pump.unresolvedSends()} notice(s).`);
   const timer = setInterval(() => { if (!stopping) void pump.tick().catch((error) => {
     console.error('CrewOS admin incident delivery failed:', error instanceof Error ? error.message : String(error));
@@ -555,8 +582,9 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
   const recover = (): Promise<void> => {
     if (stopping) return Promise.resolve();
     if (recoveryInFlight) return recoveryInFlight;
-    const work = options.forge.recoverPublishing().then((result) => {
+    const work = options.forge.recoverPublishing().then(async (result) => {
       if (result.failed) console.error(`CrewOS admin release recovery pending: ${result.failed} session(s).`);
+      await reconcilePublishedCards();
     });
     recoveryInFlight = work.finally(() => { recoveryInFlight = undefined; });
     return recoveryInFlight;

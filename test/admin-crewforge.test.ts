@@ -456,6 +456,7 @@ test('admin trial report and review card bind one owner, chat, card and token be
     await click(approvalUpdate.messageId, actor.unionId);
     assert.equal(forge.get(session.id, actor).stage, 'published');
     assert.equal(publishes, 1);
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='forge_published_card'").get() as { n: number }).n, 1);
     assert.equal(sent.at(-1)?.replyTo, 'review-root');
     await click(approvalUpdate.messageId, actor.unionId);
     assert.equal(publishes, 1);
@@ -958,6 +959,7 @@ test('resident admin channel retries a transient approved release without restar
     evaluationScope, total: 5, passed: 5, failures: 0, errors: 0,
     providerId: 'synthetic-provider', costUsd: null };
   let attempts = 0;
+  let cardUpdates = 0;
   const verificationOptions: Array<{ allowExpiredReport?: boolean } | undefined> = [];
   const forge = new CrewForge(db, root, {
     verifyEval: async (_file, options) => { verificationOptions.push(options); return evalReport; },
@@ -980,17 +982,26 @@ test('resident admin channel retries a transient approved release without restar
     await assert.rejects(forge.publish(session.id, actor, 'resident-card', token), /TRANSIENT_RELEASE_FAULT/);
     assert.equal(forge.get(session.id, actor).stage, 'publishing');
     const channel = { on: () => () => {}, connect: async () => {}, disconnect: async () => {},
-      send: async () => ({ messageId: 'unused' }), updateCard: async () => {} } as unknown as LarkChannel;
+      send: async () => ({ messageId: 'unused' }), updateCard: async (messageId: string, card: object) => {
+        assert.equal(messageId, 'resident-card');
+        assert.match(JSON.stringify(card), /已定型/);
+        cardUpdates++;
+        if (cardUpdates === 1) throw new Error('TRANSIENT_CARD_UPDATE_FAULT');
+      } } as unknown as LarkChannel;
     connection = await connectAdminChannel({ appId: 'admin-app', appSecret: 'secret', domain: 'feishu', db, forge,
       policy: { unionIds: new Set([actor.unionId]), opsChatIds: new Set([actor.chatId]) }, notifyChatId: actor.chatId,
       publicationRecoveryIntervalMs: 20,
       channelFactory: (() => channel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
     const deadline = Date.now() + 1000;
-    while (forge.get(session.id, actor).stage !== 'published' && Date.now() < deadline) {
+    while ((forge.get(session.id, actor).stage !== 'published' ||
+      (db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='forge_published_card'").get() as { n: number }).n !== 1)
+      && Date.now() < deadline) {
       await new Promise<void>((resolve) => setTimeout(resolve, 10));
     }
     assert.equal(forge.get(session.id, actor).stage, 'published');
     assert.equal(attempts, 2);
+    assert.equal(cardUpdates, 2);
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='forge_published_card'").get() as { n: number }).n, 1);
     assert.ok(verificationOptions.some((item) => item?.allowExpiredReport === true));
     assert.equal((db.raw.prepare("SELECT count(*) AS n FROM ontology_tuning_commits WHERE pack_id='mvp-fullstack-crew'").get() as { n: number }).n, 1);
     await assert.rejects(forge.publish(session.id, actor, 'resident-card', token), /FORGE_APPROVAL_INVALID/);
