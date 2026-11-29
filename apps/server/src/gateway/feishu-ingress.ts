@@ -12,6 +12,7 @@ export interface InboundGroupMessage {
   chatType: 'group' | 'p2p';
   messageId: string;
   rootId?: string;
+  replyToMessageId?: string;
   senderUnionId: string;
   mentionedBusinessBot: boolean;
   text: string;
@@ -37,14 +38,15 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
   if (!message.chatId || !message.messageId || !message.senderUnionId) return { kind: 'ignored', reason: 'MISSING_IDENTITY' };
 
   const text = message.text.trim();
-  const threadRoot = message.rootId || message.messageId;
-  const inThread = Boolean(message.rootId && message.rootId !== message.messageId);
-  const recent = !inThread ? db.recentProjectForOwner(message.chatId, message.senderUnionId, 30 * 60_000, /^\/retry(?:\s|$)/i.test(text)) : undefined;
-  const recentIncludingFailed = !inThread && !message.mentionedBusinessBot
-    ? db.recentProjectForOwner(message.chatId, message.senderUnionId, 30 * 60_000, true) : undefined;
-  const soleOwnerProject = recentIncludingFailed && db.listActiveProjects(message.chatId)
-    .filter((project) => project.owner_union_id === message.senderUnionId).length === 1 ? recentIncludingFailed : undefined;
-  const current = inThread ? db.getProjectByThread(message.chatId, threadRoot) : message.mentionedBusinessBot ? recent : soleOwnerProject;
+  const threadRoot = message.rootId || message.replyToMessageId || message.messageId;
+  const inThread = threadRoot !== message.messageId;
+  const current = inThread ? db.getProjectByThread(message.chatId, threadRoot) : undefined;
+  if (inThread && !current) return { kind: 'ignored', reason: 'UNKNOWN_THREAD' };
+  if (inThread && /^\/new(?:\s|$)/i.test(text)) return { kind: 'slash', text: '请在群主输入框发送 /new 需求，以新根消息创建项目。' };
+  const explicitProjectId = text.match(/^\/(?:budget|approve|reject|retry|stop)\s+([a-f0-9-]{36})(?:\s|$)/i)?.[1];
+  if (inThread && explicitProjectId && explicitProjectId !== current?.id) {
+    return { kind: 'slash', text: '本话题只处理所属项目；请切换到目标项目的话题，或在群主输入框明确发送项目 ID。' };
+  }
   const slash = (message.mentionedBusinessBot || text.startsWith('/') || Boolean(inThread && current))
     ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: inThread ? threadRoot : undefined,
       actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id), runner: config.runner })
@@ -60,15 +62,9 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
     return { kind: 'project', project, isRoot: false, inThread: true, shouldReply: recorded && (message.mentionedBusinessBot || project.owner_union_id === message.senderUnionId) };
   }
 
-  if (!message.mentionedBusinessBot && !soleOwnerProject) return { kind: 'ignored', reason: 'BOT_NOT_MENTIONED' };
+  if (!message.mentionedBusinessBot && !/^\/new(?:\s|$)/i.test(text)) return { kind: 'ignored', reason: 'BOT_NOT_MENTIONED' };
 
-  if (current && !text.startsWith('/new ')) {
-    const recorded = db.emitEvent(current.id, 'group_message', { messageId: message.messageId, actorUnionId: message.senderUnionId, text }, `message:${message.messageId}`);
-    db.touchProject(current.id);
-    return { kind: 'project', project: current, isRoot: false, inThread: false, shouldReply: recorded };
-  }
-
-  const demand = text.startsWith('/new ') ? text.slice(5).trim() : text;
+  const demand = /^\/new(?:\s|$)/i.test(text) ? text.slice(4).trim() : text;
   if (!demand) return { kind: 'ignored', reason: 'EMPTY_DEMAND' };
 
   const pack = config.pack.manifest;
