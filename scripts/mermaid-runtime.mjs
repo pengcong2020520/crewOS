@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { accessSync, readFileSync, statSync } from 'node:fs';
-import { constants } from 'node:fs';
+import { accessSync, constants, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
@@ -45,6 +45,30 @@ export function checkResidentMermaidConfig({ cliPath = '', browserPath = '' }, b
     throw new Error('MERMAID_CLI_VERSION_CHECK_FAILED');
   }
   if (version !== pinnedVersion) throw new Error('MERMAID_CLI_VERSION_MISMATCH');
+  const dir = mkdtempSync(path.join(tmpdir(), 'crewos-mermaid-check-'));
+  try {
+    const input = path.join(dir, 'diagram.mmd');
+    const output = path.join(dir, 'diagram.png');
+    writeFileSync(input, 'graph TD\nA-->B\n', { mode: 0o600 });
+    const env = Object.fromEntries(['HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'DISPLAY', 'XDG_RUNTIME_DIR',
+      'PUPPETEER_CACHE_DIR', 'FONTCONFIG_PATH'].flatMap((key) => baseEnv[key] ? [[key, baseEnv[key]]] : []));
+    env.PATH = [path.dirname(process.execPath), baseEnv.PATH || '/usr/bin:/bin'].join(path.delimiter);
+    env.PUPPETEER_EXECUTABLE_PATH = browserPath;
+    try {
+      execFileSync(cliPath, ['-i', input, '-o', output, '-b', 'white', '-s', '1'], {
+        timeout: 30_000, maxBuffer: 100_000, stdio: ['ignore', 'pipe', 'ignore'], env,
+      });
+      const bytes = readFileSync(output);
+      if (bytes.length <= 8 || bytes.length > 20_000_000 ||
+        !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+        throw new Error('INVALID_PNG');
+      }
+    } catch {
+      throw new Error('MERMAID_CLI_RENDER_CHECK_FAILED');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
   return { mode: 'png', version };
 }
 

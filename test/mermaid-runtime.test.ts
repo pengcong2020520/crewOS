@@ -20,7 +20,11 @@ test('resident Mermaid check preserves code fallback and rejects unusable config
     assert.equal(fallback.status, 0);
     assert.deepEqual(JSON.parse(fallback.stdout), { mode: 'code-block-fallback' });
 
-    writeFileSync(cli, '#!/usr/bin/env node\nconsole.log("12.2.0")\n', { mode: 0o755 });
+    writeFileSync(cli, `#!/usr/bin/env node
+const fs = require('node:fs');
+if (process.argv.includes('--version')) console.log('12.2.0');
+else fs.writeFileSync(process.argv[process.argv.indexOf('-o') + 1], Buffer.from([137,80,78,71,13,10,26,10,1]));
+`, { mode: 0o755 });
     chmodSync(cli, 0o755);
     writeFileSync(browser, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     chmodSync(browser, 0o755);
@@ -39,6 +43,11 @@ test('resident Mermaid check preserves code fallback and rejects unusable config
     const mismatch = check(envFile);
     assert.notEqual(mismatch.status, 0);
     assert.match(mismatch.stderr, /MERMAID_CLI_VERSION_MISMATCH/);
+
+    writeFileSync(cli, '#!/usr/bin/env node\nif (process.argv.includes("--version")) console.log("12.2.0"); else process.exit(1);\n', { mode: 0o755 });
+    const cannotRender = check(envFile);
+    assert.notEqual(cannotRender.status, 0);
+    assert.match(cannotRender.stderr, /MERMAID_CLI_RENDER_CHECK_FAILED/);
 
     writeFileSync(envFile, `CREWOS_MERMAID_CLI_PATH=${path.join(dir, 'missing')}\nPUPPETEER_EXECUTABLE_PATH=${browser}\n`);
     const missingCli = check(envFile);

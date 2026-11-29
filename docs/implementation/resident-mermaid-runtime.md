@@ -10,7 +10,7 @@
    PUPPETEER_EXECUTABLE_PATH=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome
    ```
 
-3. 运行 `npm run mermaid:check`，应看到 `{"mode":"png","version":"12.2.0"}`。随后运行 `npm run service:install` 和 `npm run service:status`；安装命令会在停止旧 LaunchAgent 前检查两条路径、可执行性和 CLI 版本。检查失败时旧服务继续运行。若有意使用代码块降级，移除 CLI 变量后检查结果应为 `code-block-fallback`。
+3. 运行 `npm run mermaid:check`，应看到 `{"mode":"png","version":"12.2.0"}`。命令会用固定合成图试渲染一张 PNG。随后运行 `npm run service:install` 和 `npm run service:status`；安装命令会在停止旧 LaunchAgent 前检查两条路径、可执行性、CLI 版本及 PNG 试渲染。检查失败时旧服务继续运行。若有意使用代码块降级，移除 CLI 变量后检查结果应为 `code-block-fallback`。
 4. 在准入测试群发起一条会生成 Mermaid 图的**新项目**，打开 Bot 交付的飞书文档，确认图像而非仅有代码块。应用需已发布 `docs:document.media:upload`；先前以代码块同步的文档不会因重启自动补图。
 
 CLI 在本机 Chrome 中渲染，适用于当前测试租户；生产部署仍需单独验收无网隔离的渲染环境。程序限制 Mermaid 源码大小、外部 URL 和指令，超时或失败会保留文档同步状态供排查，不应把本机预检视为生产隔离验收。
