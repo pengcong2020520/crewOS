@@ -14,7 +14,7 @@
 | 快照隔离 | 符号链接指向项目存储外时附件失败，不写外部目录或成功缓存。 |
 | 来源引用 | 已完成项目的轻量角色讨论只读本项目 `[ref:source_id]`，跨项目来源不进入上下文；新增 `ready` 来源改变工作节点输入血缘，不复用旧 checkpoint，无来源项目的历史血缘保持原值。 |
 
-`npm test` 在上述集成后共 **153/153** 项通过；`npm run build` 随测试通过。解析器原有样本覆盖 PDF 两页、Word 标题与表格、Excel 行列、伪造类型、超限、恶意 OOXML、超时和版本化缓存。[模块规格](../modules/11-intake-parser.md)与[施工计划](multimodal-intake-plan.md)包含输入边界和状态机。
+合并 PR09 后，`npm test` 累计 **161/161** 项通过；`npm run build` 随测试通过。解析器原有样本覆盖 PDF 两页、Word 标题与表格、Excel 行列、伪造类型、超限、恶意 OOXML、超时和版本化缓存。[模块规格](../modules/11-intake-parser.md)与[施工计划](multimodal-intake-plan.md)包含输入边界和状态机。
 
 ## 真实环境待验
 
