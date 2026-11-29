@@ -110,13 +110,16 @@ export async function initCrewPackLocal(id: string, crewsRoot: string): Promise<
 }
 
 export async function packRelease(packDir: string, reportPath: string, outputPath: string,
-  options?: { allowExpiredReport?: boolean }): Promise<{ outputPath: string; archiveSha256: string; evalPassed: true; evaluationScope: typeof evaluationScope }> {
+  options?: { allowExpiredReport?: boolean; expectedReportSha256?: string }): Promise<{ outputPath: string; archiveSha256: string; reportSha256: string; evalPassed: true; evaluationScope: typeof evaluationScope }> {
   const pack = await loadCrewPack(path.resolve(packDir));
   const assets = await validatePackAssets(pack);
   const execution = doctorCheckExecution(pack);
   if (!assets.ok || !execution.ok) throw new Error(`PACK_NOT_READY: ${[...assets.issues, ...execution.issues].join('; ')}`);
   const files = await collectPackFiles(pack.dir);
-  const report = JSON.parse(await readFile(path.resolve(reportPath), 'utf8')) as EvalReport;
+  const reportBytes = await readFile(path.resolve(reportPath));
+  const reportSha256 = sha256(reportBytes);
+  if (options?.expectedReportSha256 && reportSha256 !== options.expectedReportSha256) throw new Error('FORGE_REPORT_CHANGED');
+  const report = JSON.parse(reportBytes.toString('utf8')) as EvalReport;
   await verifyEvalReport(report, !options?.allowExpiredReport);
   const contentHash = packContentHash(files);
   const evalFile = files.find((file) => file.path === 'evals/promptfooconfig.yaml');
@@ -125,20 +128,26 @@ export async function packRelease(packDir: string, reportPath: string, outputPat
   const harness = await runPackHarness(pack);
   if (report.harnessHash !== harness.harnessHash || JSON.stringify(report.nodeEvidence) !== JSON.stringify(harness.nodes) ||
     JSON.stringify(report.successPath) !== JSON.stringify(harness.successPath)) throw new Error('PACK_HARNESS_REPORT_MISMATCH');
-  const reportBytes = Buffer.from(JSON.stringify(report, null, 2) + '\n');
   const lock = { schemaVersion: 2, packId: pack.manifest.id, version: pack.manifest.version, evalPassed: true,
-    packContentHash: contentHash, reportSha256: sha256(reportBytes),
+    packContentHash: contentHash, reportSha256,
     files: files.map(({ path: name, bytes, sha256: digest }) => ({ path: name, size: bytes.length, sha256: digest })) };
   const archive = buildPackArchive(files, lock, { 'crewpack.eval.json': reportBytes });
   const destination = path.resolve(outputPath);
   if (!destination.endsWith('.crew.zip') || destination.startsWith(`${pack.dir}${path.sep}`)) throw new Error('PACK_OUTPUT_INVALID');
   await mkdir(path.dirname(destination), { recursive: true });
   await writeFile(destination, archive, { flag: 'wx', mode: 0o600 });
-  return { outputPath: destination, archiveSha256: sha256(archive), evalPassed: true, evaluationScope };
+  return { outputPath: destination, archiveSha256: sha256(archive), reportSha256, evalPassed: true, evaluationScope };
 }
 
 export async function installCrewPack(archivePath: string, host: HostEnvironment, crewsRoot: string): Promise<{ packDir: string; packId: string; version: string; evaluationScope: typeof evaluationScope }> {
   const bytes = await readFile(path.resolve(archivePath));
+  return installCrewPackBytes(bytes, host, crewsRoot);
+}
+
+// Runtime activation passes the exact archive bytes whose release SHA it
+// checked, so a file replacement between verification and extraction cannot
+// change the installed team.
+export async function installCrewPackBytes(bytes: Uint8Array, host: HostEnvironment, crewsRoot: string): Promise<{ packDir: string; packId: string; version: string; evaluationScope: typeof evaluationScope }> {
   const result = await doctorArchiveBytes(bytes, host);
   if (!result.ok || !result.packId || !result.version || !result.evalPassed) throw new Error(`CREWPACK_INSTALL_REJECTED: ${result.issues.join('; ')}`);
   const root = await crewsDirectory(crewsRoot);

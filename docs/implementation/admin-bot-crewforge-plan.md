@@ -33,7 +33,9 @@ PR15 第 2 步消息入口已按[模块 20 规范](../modules/20-crewpack-forge.
 
 提案批量生成按[模块 20 契约](../modules/20-crewpack-forge.md#pr15--提案生成多角色草稿与试跑样例契约)接线：`/forge generate` 在同一持久意图与审计链中生成多角色初稿，`/forge samples` 返回两条可复制试跑需求。官方模板本身须有三角色对应的三个动作节点，环境版本范围按真实 `0.2.0-mvp.1` 宿主校准；源文本造成的 Skill 占位或评测配置错误在持久写入前拒绝或规范化。已有 canonical 包或任何先前会话的 Pack ID 不能重新立项，避免遮挡业务解析；解析器只拦未发布草稿。它消除逐文件手填的正常路径，但保留真实模型评测与 A-02 点击试跑/反馈回写门禁。
 
-真实评测前须核对候选题数、provider、单题输出上限和 Pack 上下文字节数。固定 Promptfoo/Anthropic SDK 的重试可能增加计费请求，因此正式 eval 子进程把 Promptfoo 重试设为零，并在 SDK 请求前硬性限制目标 API、请求体 100 KB、输出 token 和总请求数（最多题数）；网络重定向一律拒绝，OpenAI Chat 的 `max_tokens`/`max_completion_tokens` 归一。每次外发前留独立计数回执，成功时须与题数吻合，实际请求数/上限随报告一同签名并显示在审阅卡；超限、计数缺失或结果异常均不签报告。费用按模型单价给出软上界，报告无费用字段时仍写“未提供”，不得把估算写成实际账单。
+真实评测前须核对候选题数、provider、单题输出上限和 Pack 上下文字节数。固定 Promptfoo/Anthropic SDK 的重试可能增加计费请求，因此正式 eval 子进程把 Promptfoo 重试设为零，并在 SDK 请求前硬性限制目标 API、请求体 100 KB、输出 token 和总请求数（最多题数）；网络重定向一律拒绝，OpenAI Chat 的 `max_tokens`/`max_completion_tokens` 归一。每次外发前留独立计数回执，成功时须与题数吻合，外发尝试数/上限随报告一同签名并显示在审阅卡；旧报告缺此字段须重新真实评测，不能后补签名。超限、计数缺失或结果异常均不签报告。外发尝试数不等于供应商已接收数或账单；费用按模型单价给出软上界，报告无费用字段时仍写“未提供”。
+
+正式包签发前后用同一份报告**原始字节**：已审批报告的 SHA 传入发布适配器和 `packRelease`，ZIP 内原样保存报告，出包后再校验嵌入报告 SHA。业务运行时若发现 Pack ID 有 CrewForge 会话，只接受 `published` 且评测、发布记录齐全的会话；校验固定 ZIP 的 SHA、签名报告、审批报告 SHA、lock 和宿主能力，从该 ZIP 字节原子建立固定运行快照。`packContentHash` 约束评测源码，`hashPack` 单独锁定含报告和 lock 的运行目录，不能把两种哈希直接互比。草稿源目录的新改动或附加文件不得带入运行；正式快照登记 `eval_passed=1`，旧 canary 无 Forge 会话的路由仍按既有规则。群切包须另行操作，运行中项目继续锁定自己的快照。
 
 聚合告警卡在远端调用前持久保留发送意图，启动和计时器调用共用单飞执行；原位更新按同一内容重试。首次发送使用固定 UUID 和飞书官方 `im.v1.message.create`，依据[发送消息接口的一小时 UUID 去重约束](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US)在 55 分钟内只重试同一请求。超过窗口的未知结果保持待核对并阻止创建第二张卡。维护调用可给出消息 ID，由[获取指定消息接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/get)只读核对应用、群与完整卡片内容后补记回执；目前没有在线维护按钮，第二应用权限与真实卡片返回格式仍待验收。
 

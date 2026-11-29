@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import YAML from 'yaml';
+import { unzipSync } from 'fflate';
 import type { CardActionEvent, LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { PackRuntimeRegistry } from '../apps/server/src/engine/pack-runtime-registry.js';
@@ -17,6 +18,7 @@ import { doctorArchive } from '../packages/cli/src/archive-doctor.js';
 import { bindPackCases, evaluationScope, packEvalPrompt, validateEvalConfig, type EvalReport } from '../packages/cli/src/eval.js';
 import { doctorCheckEnv, doctorCheckExecution, validatePackAssets } from '../packages/cli/src/doctor.js';
 import { collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/pack.js';
+import { packRelease } from '../packages/cli/src/release.js';
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { authorizeAdminCard, authorizeAdminMessage } from '../apps/server/src/gateway/admin-policy.js';
 import { CrewForge, forgeLabel, type ForgeGoalProposal, type ForgeProposal, type VerifiedEval } from '../apps/server/src/ops/crew-forge.js';
@@ -350,7 +352,7 @@ test('one proposal generates three complete roles, workflow, wiki and candidate 
     assert.ok(files.some((file) => file.relativePath === 'roles/builder/wiki/topic-01.md'));
     assert.equal((db.raw.prepare("SELECT count(*) AS n FROM ontology_tuning_commits WHERE pack_id='generated-smoke-team'").get() as { n: number }).n, 1);
     assert.equal((db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='forge_asset_write'").get() as { n: number }).n, 0);
-    const registry = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id);
+    const registry = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host);
     registry.seedChannel('generated-business-chat', 'feishu', '合成业务群', 'generated-smoke-team', 2, 0.4);
     await assert.rejects(registry.forChat('generated-business-chat'), /PACK_FORGE_DRAFT_UNRELEASED/);
     const samples = forge.samplePrompts(session.id, actor);
@@ -374,7 +376,8 @@ test('one proposal generates three complete roles, workflow, wiki and candidate 
     await mkdir(path.join(root, 'crews/preexisting-pack'), { recursive: true });
     assert.throws(() => publisher.start(actor, 'preexisting-pack', '接管现有目录', 'preexisting-pack-start'),
       /CREWPACK_ALREADY_EXISTS/);
-    assert.equal((await registry.forChat('generated-business-chat')).pack.manifest.id, 'generated-smoke-team');
+    await assert.rejects(registry.forChat('generated-business-chat'), /PACK_RELEASE_RECORD_INVALID/,
+      'a fake publish adapter has no approved archive and cannot activate a business team');
   } finally { db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -933,6 +936,17 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     const verified = await adapters.verifyEval(reportPath);
     assert.equal(verified.packHash, body.packHash);
     assert.equal(verified.costUsd, null);
+    const alternateBody = { ...body, outputHash: sha256(Buffer.from('another valid model result')) };
+    const alternate: EvalReport = { ...alternateBody,
+      signature: createHmac('sha256', key).update(JSON.stringify(alternateBody)).digest('hex') };
+    await writeFile(reportPath, JSON.stringify(alternate));
+    assert.notEqual((await adapters.verifyEval(reportPath)).reportSha256, verified.reportSha256,
+      'two valid reports for one unchanged pack must remain distinguishable');
+    await assert.rejects(adapters.publish(packDir, reportPath, '00000000-0000-4000-8000-000000000001',
+      { expectedReportSha256: verified.reportSha256 }), /FORGE_REPORT_CHANGED/);
+    await assert.rejects(packRelease(packDir, reportPath, path.join(root, 'swapped.crew.zip'),
+      { expectedReportSha256: verified.reportSha256 }), /FORGE_REPORT_CHANGED/);
+    await writeFile(reportPath, JSON.stringify(report));
     assert.notEqual(body.packHash, await hashPack(packDir), 'PR09 report hash differs from the runtime directory hash');
     await assert.rejects(adapters.verifyEval(path.join(root, 'outside.json')), /UNSAFE_PATH/);
     const linked = path.join(reports, 'linked.json');
@@ -978,11 +992,72 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     } finally { Date.now = originalNow; }
     const released = forge.get(session.id, actor);
     assert.equal(released.stage, 'published');
-    const archive = JSON.parse(released.release_json!) as { archivePath: string; evalPassed: boolean };
+    const archive = JSON.parse(released.release_json!) as { archivePath: string; archiveSha256: string; evalPassed: boolean };
     assert.equal(archive.evalPassed, true);
+    assert.equal(sha256(unzipSync(await readFile(archive.archivePath))['crewpack.eval.json']!), verified.reportSha256);
     const host = { crewosVersion: '0.2.0', modelCapabilities: { default: ['tool_use', 'structured_output'] },
       mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'] };
     assert.equal((await doctorArchive(archive.archivePath, host)).ok, true);
+    const registry = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host);
+    registry.seedChannel('formal-business-chat', 'feishu', 'Formal team', pack.manifest.id, 3, 0.5);
+    const approved = await registry.forChat('formal-business-chat');
+    const snapshotDir = path.join(root, 'data/pack-snapshots/formal', session.id, 'crews', pack.manifest.id);
+    assert.equal(approved.pack.dir, snapshotDir);
+    assert.notEqual(approved.packHash, body.packHash, 'runtime hash includes immutable release evidence');
+    const approvedRow = db.raw.prepare('SELECT storage_dir,eval_passed,status FROM crew_packs WHERE pack_id=? AND pack_hash=?')
+      .get(pack.manifest.id, approved.packHash) as { storage_dir: string; eval_passed: number; status: string };
+    assert.equal(approvedRow.storage_dir, snapshotDir);
+    assert.equal(approvedRow.eval_passed, 1);
+    assert.equal(approvedRow.status, 'active');
+    const project = db.createProject({ title: 'Pinned formal', demand: 'Review scope', chatId: 'formal-business-chat',
+      rootId: 'formal-root', ownerId: 'owner', packId: pack.manifest.id, packVersion: approved.pack.manifest.version,
+      packHash: approved.packHash, entryNodeId: approved.pack.workflow.entry, budgetLimitUsd: 3, stepLimitUsd: 0.5 });
+    const canonicalIdentity = path.join(packDir, 'roles/coordinator/IDENTITY.md');
+    const approvedIdentity = await readFile(path.join(snapshotDir, 'roles/coordinator/IDENTITY.md'), 'utf8');
+    await writeFile(canonicalIdentity, '# Unapproved source mutation\n');
+    await writeFile(path.join(packDir, 'unlisted-local.txt'), 'Not in the signed archive');
+    assert.equal((await registry.forChat('formal-business-chat')).packHash, approved.packHash);
+    assert.equal(await readFile(path.join(snapshotDir, 'roles/coordinator/IDENTITY.md'), 'utf8'), approvedIdentity);
+    assert.equal((await registry.forProject(project.id)).packHash, approved.packHash);
+    await assert.rejects(new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id).forChat('formal-business-chat'),
+      /PACK_HOST_ENVIRONMENT_REQUIRED/);
+    const archivedBytes = await readFile(archive.archivePath);
+    const unavailablePath = `${archive.archivePath}.hidden`;
+    await rename(archive.archivePath, unavailablePath);
+    await assert.rejects(registry.forChat('formal-business-chat'), /PACK_RELEASE_ARCHIVE_MISSING/);
+    assert.equal((await registry.forProject(project.id)).packHash, approved.packHash,
+      'existing projects remain pinned even while a new activation is refused');
+    await rename(unavailablePath, archive.archivePath);
+    await writeFile(archive.archivePath, Buffer.concat([archivedBytes, Buffer.from('tampered')]));
+    await assert.rejects(registry.forChat('formal-business-chat'), /PACK_RELEASE_ARCHIVE_HASH_MISMATCH/);
+    await writeFile(archive.archivePath, archivedBytes);
+    db.raw.prepare('UPDATE crewforge_sessions SET release_json=? WHERE id=?')
+      .run(JSON.stringify({ ...archive, archiveSha256: '0'.repeat(64) }), session.id);
+    await assert.rejects(registry.forChat('formal-business-chat'), /PACK_RELEASE_ARCHIVE_HASH_MISMATCH/);
+    db.raw.prepare('UPDATE crewforge_sessions SET release_json=? WHERE id=?')
+      .run(JSON.stringify({ ...archive, archivePath: path.join(root, 'other.crew.zip') }), session.id);
+    await assert.rejects(registry.forChat('formal-business-chat'), /PACK_RELEASE_RECORD_INVALID/);
+    db.raw.prepare('UPDATE crewforge_sessions SET release_json=? WHERE id=?').run(released.release_json, session.id);
+    db.raw.prepare('UPDATE crewforge_sessions SET pack_hash=? WHERE id=?').run('0'.repeat(64), session.id);
+    await assert.rejects(registry.forChat('formal-business-chat'), /PACK_RELEASE_RECORD_INVALID/);
+    db.raw.prepare('UPDATE crewforge_sessions SET pack_hash=? WHERE id=?').run(released.pack_hash, session.id);
+    db.raw.prepare('UPDATE crewforge_sessions SET eval_json=? WHERE id=?')
+      .run(JSON.stringify({ ...JSON.parse(released.eval_json!), providerId: 'unapproved-provider' }), session.id);
+    await assert.rejects(registry.forChat('formal-business-chat'), /PACK_RELEASE_EVAL_MISMATCH/);
+    db.raw.prepare('UPDATE crewforge_sessions SET eval_json=? WHERE id=?')
+      .run(JSON.stringify({ ...JSON.parse(released.eval_json!), reportSha256: '0'.repeat(64) }), session.id);
+    await assert.rejects(registry.forChat('formal-business-chat'), /PACK_RELEASE_EVAL_MISMATCH/);
+    db.raw.prepare('UPDATE crewforge_sessions SET eval_json=? WHERE id=?').run(released.eval_json, session.id);
+    const snapshotIdentity = path.join(snapshotDir, 'roles/coordinator/IDENTITY.md');
+    await writeFile(snapshotIdentity, 'Tampered approved snapshot');
+    await assert.rejects(registry.forChat('formal-business-chat'), /PACK_RELEASE_SNAPSHOT_MISMATCH/);
+    await assert.rejects(registry.forProject(project.id), /PACK_PIN_MISMATCH/);
+    await writeFile(snapshotIdentity, approvedIdentity);
+    db.raw.prepare('DELETE FROM crew_packs WHERE pack_id=? AND pack_hash=?').run(pack.manifest.id, approved.packHash);
+    const recovered = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host);
+    assert.equal((await recovered.forChat('formal-business-chat')).packHash, approved.packHash,
+      'a crash after installing the approved snapshot can register the same bytes once');
+    assert.equal((await recovered.forChat('formal-business-chat')).packHash, approved.packHash);
   } finally {
     db.close();
     if (prior === undefined) delete process.env.CREWOS_EVAL_STATE_DIR;

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { unzipSync } from 'fflate';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import { evaluationScope, verifyEvalReport, type EvalReport } from '../../../../packages/cli/src/eval.js';
 import { sha256 } from '../../../../packages/cli/src/pack.js';
@@ -39,6 +40,8 @@ export function createForgeReleaseAdapters(repoRoot: string): Required<ForgeAdap
     if (pack.dir !== canonical) throw new Error('FORGE_PACK_PATH_INVALID');
     await assertSafePath(root, path.join('crews', pack.manifest.id, 'crew.yaml'));
     const verified = await verifyEval(reportPath, options);
+    if (options?.expectedReportSha256 && verified.reportSha256 !== options.expectedReportSha256)
+      throw new Error('FORGE_REPORT_CHANGED');
     await mkdir(releasesRoot, { recursive: true, mode: 0o700 });
     if ((await lstat(releasesRoot)).isSymbolicLink()) throw new Error('FORGE_RELEASE_PATH_INVALID');
     const output = path.join(releasesRoot, `${sessionId}.crew.zip`);
@@ -47,6 +50,8 @@ export function createForgeReleaseAdapters(repoRoot: string): Required<ForgeAdap
     await assertSafePath(root, path.relative(root, temporary));
     try {
       const result = await packRelease(pack.dir, verified.reportPath, temporary, options);
+      if (options?.expectedReportSha256 && result.reportSha256 !== options.expectedReportSha256)
+        throw new Error('FORGE_REPORT_CHANGED');
       if ((await lstat(temporary)).size > 10_000_000) throw new Error('FORGE_RELEASE_SIZE_LIMIT');
       let linked = false;
       try { await link(temporary, output); linked = true; }
@@ -54,7 +59,11 @@ export function createForgeReleaseAdapters(repoRoot: string): Required<ForgeAdap
       try {
         const safeOutput = await assertSafePath(root, path.relative(root, output));
         const info = await lstat(safeOutput);
-        if (!info.isFile() || info.size > 10_000_000 || sha256(await readFile(safeOutput)) !== result.archiveSha256) {
+        if (!info.isFile() || info.size > 10_000_000) throw new Error('FORGE_RELEASE_CONFLICT');
+        const outputBytes = await readFile(safeOutput);
+        const embeddedReport = unzipSync(outputBytes)['crewpack.eval.json'];
+        if (sha256(outputBytes) !== result.archiveSha256 ||
+          !embeddedReport || (options?.expectedReportSha256 && sha256(embeddedReport) !== options.expectedReportSha256)) {
           throw new Error('FORGE_RELEASE_CONFLICT');
         }
       } catch (error) {

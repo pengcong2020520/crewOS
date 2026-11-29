@@ -60,7 +60,7 @@ export interface ForgeAdapters {
   // The evaluator must verify the signed PR09 report, not accept values from chat.
   verifyEval?(reportPath: string, options?: { allowExpiredReport?: boolean }): Promise<VerifiedEval>;
   publish?(packDir: string, reportPath: string, sessionId: string,
-    options?: { allowExpiredReport?: boolean }): Promise<ForgeRelease>;
+    options?: { allowExpiredReport?: boolean; expectedReportSha256?: string }): Promise<ForgeRelease>;
 }
 export interface ForgeSession {
   id: string; display_no: number; actor_union_id: string; chat_id: string; origin_root_id: string | null;
@@ -857,7 +857,7 @@ export class CrewForge {
     if (!equalHash(fresh.reportSha256, prior.reportSha256) || !equalHash(fresh.packHash, row.pack_hash)
       || fresh.evaluationScope !== evaluationScope) throw new Error('FORGE_EVAL_CHANGED');
     const release = await this.adapters.publish(packDir, prior.reportPath, row.id,
-      { allowExpiredReport: true });
+      { allowExpiredReport: true, expectedReportSha256: prior.reportSha256 });
     if (!release.evalPassed || release.evaluationScope !== evaluationScope ||
       !shaPattern.test(release.archiveSha256) || !release.archivePath) throw new Error('FORGE_RELEASE_INVALID');
     this.db.transaction(() => {
