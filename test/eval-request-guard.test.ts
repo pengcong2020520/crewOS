@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import path from 'node:path';
+import Anthropic from '@anthropic-ai/sdk';
 import { boundedEvalFetch } from '../packages/cli/src/eval-request-guard.js';
 
 test('formal eval counts SDK retries and denies extra or oversized model requests', async () => {
@@ -33,4 +34,21 @@ test('Promptfoo child preload installs the network fence before its entrypoint',
     timeout: 10_000, encoding: 'utf8',
   });
   assert.equal(child.status, 0, child.stderr);
+});
+
+test('the pinned Anthropic SDK retry cannot dispatch beyond the eval request cap', async () => {
+  let dispatched = 0;
+  const fetcher = boundedEvalFetch(async () => {
+    dispatched++;
+    return new Response(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'synthetic retry' } }), {
+      status: 500, headers: { 'content-type': 'application/json' },
+    });
+  }, { baseUrl: 'https://opencode.ai/inference/go/v1', maxRequests: 1, maxOutputTokens: 16 });
+  const client = new Anthropic({ apiKey: 'synthetic-test-only', baseURL: 'https://opencode.ai/inference/go/v1',
+    maxRetries: 2, fetch: fetcher });
+  await assert.rejects(client.messages.create({ model: 'gpt-6-luna', max_tokens: 16,
+    messages: [{ role: 'user', content: 'synthetic test' }] }),
+  (error: unknown) => error instanceof Error &&
+    (error as Error & { cause?: Error }).cause?.message === 'EVAL_MODEL_REQUEST_LIMIT');
+  assert.equal(dispatched, 1);
 });
