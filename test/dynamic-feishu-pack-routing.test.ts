@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { cp, mkdtemp } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk';
@@ -8,6 +9,7 @@ import { CrewDb } from '../apps/server/src/store/db.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
 import { PackRuntimeRegistry } from '../apps/server/src/engine/pack-runtime-registry.js';
 import type { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
+import { DocDeliveryRetryTimers } from '../apps/server/src/engine/doc-delivery-outbox.js';
 import { connectBusinessChannel, runtimeForInbound, type IngressTrace } from '../apps/server/src/gateway/lark-channel.js';
 import { GracefulLifecycle } from '../apps/server/src/ops/graceful-lifecycle.js';
 import { ServiceWorkGate } from '../apps/server/src/ops/service-work-gate.js';
@@ -93,6 +95,121 @@ test('transport selects each group default for new roots and pinned runner for p
     ]);
     assert.equal(db.raw.prepare('SELECT count(*) AS n FROM projects').get()!.n, 4);
   } finally { await connection.disconnect(); db.close(); }
+});
+
+test('document outbox retries automatically, serially and without repeated group failure replies', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-doc-delivery-retry-'));
+  const db = new CrewDb(path.join(root, 'crewos.sqlite'));
+  const pack = await loadCrewPack(path.resolve('crews/harness-crew'));
+  const packHash = await hashPack(pack.dir);
+  const project = db.createProject({ title: '自动投递', demand: '测试文档', chatId: 'chat', rootId: 'root', ownerId: 'owner',
+    packId: pack.manifest.id, packVersion: pack.manifest.version, packHash, entryNodeId: pack.workflow.entry,
+    budgetLimitUsd: 3, stepLimitUsd: 0.5 });
+  const markdown = '# 自动投递';
+  db.raw.prepare(`INSERT INTO doc_delivery_outbox
+    (publication_id,project_id,node_id,artifact_id,content_sha256,markdown,created_at)
+    VALUES (?,?,?,?,?,?,?)`).run('publication', project.id, pack.workflow.entry, 'scope_brief',
+    createHash('sha256').update(markdown).digest('hex'), markdown, new Date().toISOString());
+  let attempts = 0;
+  let active = 0;
+  let peakActive = 0;
+  let recovered!: () => void;
+  const completed = new Promise<void>((resolve) => { recovered = resolve; });
+  const runner = { repoRoot: root, resume: async (id: string) => {
+    attempts++;
+    active++;
+    peakActive = Math.max(peakActive, active);
+    try {
+      if (attempts === 1) throw new Error('DOC_DELIVERY_PENDING_FEISHU_DOC_GET_503');
+      db.raw.prepare("UPDATE doc_delivery_outbox SET status='delivered' WHERE project_id=?").run(id);
+      db.setProjectState(id, 'gate_scope_confirm', 'waiting_gate');
+      recovered();
+      return db.getProject(id)!;
+    } finally { active--; }
+  } } as unknown as WorkflowRunner;
+  const sent: string[] = [];
+  const fakeChannel = { on: () => () => {}, connect: async () => {}, disconnect: async () => {},
+    send: async (_chat: string, input: { text: string }) => { sent.push(input.text); return { messageId: `bot-${sent.length}` }; },
+  } as unknown as LarkChannel;
+  const connection = await connectBusinessChannel({ appId: 'app', appSecret: 'secret', domain: 'feishu', db,
+    lanes: new Lanes(), runner, ingress: { allowedGroupChats: new Set(['chat']), pack, packHash },
+    deliveryRetryDelaysMs: { initial: 10, max: 20 },
+    channelFactory: (() => fakeChannel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+  try {
+    await Promise.race([completed, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('DOC_RETRY_TIMEOUT')), 800))]);
+    await connection.drain();
+    assert.equal(attempts, 2);
+    assert.equal(peakActive, 1);
+    assert.equal(sent.filter((text) => text.includes('飞书文档暂未同步')).length, 1);
+    assert.equal(db.getProject(project.id)?.status, 'waiting_gate');
+  } finally { await connection.disconnect(); db.close(); }
+});
+
+test('document retry timers cap backoff and stop prevents further callbacks', async () => {
+  const timers = new DocDeliveryRetryTimers(5, 20);
+  assert.equal(timers.schedule('p', () => {}), 5);
+  timers.cancelTimer('p');
+  assert.equal(timers.schedule('p', () => {}), 10);
+  timers.cancelTimer('p');
+  assert.equal(timers.schedule('p', () => {}), 20);
+  timers.cancelTimer('p');
+  assert.equal(timers.schedule('p', () => {}), 20);
+  timers.cancelTimer('p');
+  let fired = false;
+  timers.schedule('p', () => { fired = true; });
+  timers.stop();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(fired, false);
+  assert.equal(timers.schedule('p', () => { fired = true; }), undefined);
+});
+
+test('/stop and channel shutdown cancel pending document retry without another remote attempt', async () => {
+  for (const mode of ['stop', 'shutdown'] as const) {
+    const root = await mkdtemp(path.join(tmpdir(), `crewos-doc-retry-${mode}-`));
+    const db = new CrewDb(path.join(root, 'crewos.sqlite'));
+    const pack = await loadCrewPack(path.resolve('crews/harness-crew'));
+    const packHash = await hashPack(pack.dir);
+    const project = db.createProject({ title: mode, demand: '测试', chatId: 'chat', rootId: 'root', ownerId: 'owner',
+      packId: pack.manifest.id, packVersion: pack.manifest.version, packHash, entryNodeId: pack.workflow.entry,
+      budgetLimitUsd: 3, stepLimitUsd: 0.5 });
+    const markdown = '# 测试';
+    db.raw.prepare(`INSERT INTO doc_delivery_outbox
+      (publication_id,project_id,node_id,artifact_id,content_sha256,markdown,created_at)
+      VALUES (?,?,?,?,?,?,?)`).run('publication', project.id, pack.workflow.entry, 'scope_brief',
+      createHash('sha256').update(markdown).digest('hex'), markdown, new Date().toISOString());
+    let attempts = 0;
+    let aborts = 0;
+    const runner = { repoRoot: root,
+      resume: async () => { attempts++; throw new Error('DOC_DELIVERY_PENDING_FEISHU_DOC_GET_503'); },
+      abort: () => { aborts++; },
+    } as unknown as WorkflowRunner;
+    let onMessage!: (message: NormalizedMessage) => Promise<void>;
+    let firstFailure!: () => void;
+    const failed = new Promise<void>((resolve) => { firstFailure = resolve; });
+    const fakeChannel = {
+      on: (_name: string, handler: typeof onMessage) => { onMessage = handler; return () => {}; },
+      connect: async () => {}, disconnect: async () => {},
+      send: async (_chat: string, input: { text: string }) => {
+        if (input.text.includes('飞书文档暂未同步')) firstFailure();
+        return { messageId: 'bot' };
+      },
+    } as unknown as LarkChannel;
+    const connection = await connectBusinessChannel({ appId: 'app', appSecret: 'secret', domain: 'feishu', db,
+      lanes: new Lanes(), runner, ingress: { allowedGroupChats: new Set(['chat']), pack, packHash },
+      deliveryRetryDelaysMs: { initial: 50, max: 50 },
+      channelFactory: (() => fakeChannel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+    try {
+      await Promise.race([failed, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('DOC_RETRY_FAILURE_TIMEOUT')), 800))]);
+      if (mode === 'shutdown') connection.stopAccepting();
+      else await onMessage({ messageId: 'stop-command', chatId: 'chat', chatType: 'group', senderId: 'open-owner',
+        content: `/stop ${db.projectCode(project.id)}`, rawContentType: 'text', resources: [], mentions: [],
+        mentionAll: false, mentionedBot: false, createTime: Date.now(),
+        raw: { sender: { sender_id: { union_id: 'owner' } } } });
+      await new Promise((resolve) => setTimeout(resolve, 85));
+      assert.equal(attempts, 1, mode);
+      if (mode === 'stop') { assert.equal(aborts, 1); assert.equal(db.getProject(project.id)?.status, 'stopped'); }
+    } finally { await connection.disconnect(); db.close(); }
+  }
 });
 
 test('service shutdown stops new group intake and drains a running workflow before closing transport', async () => {

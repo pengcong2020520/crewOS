@@ -58,31 +58,32 @@ test('stop after first rename restores the old file and leaves no partial artifa
   } finally { ctx.db.close(); }
 });
 
-test('failed document sync rolls back existing files and retry publishes a complete version', async () => {
+test('failed document delivery keeps the local commit and retries without rerunning its node', async () => {
   const ctx = await setup();
   ctx.pack.manifest.artifacts[0]!.syncFeishuDoc = true;
   let calls = 0;
+  let executions = 0;
+  const executor: RoleExecutor = { execute: async (input) => { executions++; return ctx.executor.execute(input); } };
   const sink: DeliveryDocSink = { sync: async () => {
     if (++calls === 1) throw new Error('DOC_TEMPORARY_FAILURE');
     return { docId: 'test-doc', url: 'https://feishu.cn/docx/test-doc', revision: 1 };
   } };
-  const runner = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, ctx.executor, undefined, undefined, sink);
+  const runner = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, executor, undefined, undefined, sink);
   try {
-    await assert.rejects(runner.resume(ctx.project.id), /DOC_TEMPORARY_FAILURE/);
-    assert.equal(ctx.db.getProject(ctx.project.id)?.status, 'failed');
-    assert.equal(await readFile(ctx.oldFile, 'utf8'), '# 旧版本');
-    await assert.rejects(access(ctx.newFile));
-    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 0);
-    runner.retryFailed(ctx.project.id, 'owner');
-    assert.equal((await runner.resume(ctx.project.id)).status, 'waiting_gate');
+    await assert.rejects(runner.resume(ctx.project.id), /DOC_DELIVERY_PENDING_DOC_TEMPORARY_FAILURE/);
+    assert.equal(ctx.db.getProject(ctx.project.id)?.status, 'queued');
     assert.equal(await readFile(ctx.oldFile, 'utf8'), '# 新版本');
     assert.equal(await readFile(ctx.newFile, 'utf8'), '# 第二份新文件');
     assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 1);
+    assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='pending'").get()!.n, 1);
+    assert.equal((await runner.resume(ctx.project.id)).status, 'waiting_gate');
+    assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='delivered'").get()!.n, 1);
     assert.equal(calls, 2);
+    assert.equal(executions, 1);
   } finally { ctx.db.close(); }
 });
 
-test('stop during the first document sync prevents the next sync and rolls back local files', async () => {
+test('stop during the first document delivery preserves committed work but starts no next delivery', async () => {
   const ctx = await setup();
   for (const artifact of ctx.pack.manifest.artifacts) artifact.syncFeishuDoc = true;
   let entered!: () => void;
@@ -103,11 +104,225 @@ test('stop during the first document sync prevents the next sync and rolls back 
     release();
     await assert.rejects(running, /PROJECT_STOPPED/);
     assert.deepEqual(calls, ['scope_brief']);
+    assert.equal(await readFile(ctx.oldFile, 'utf8'), '# 新版本');
+    assert.equal(await readFile(ctx.newFile, 'utf8'), '# 第二份新文件');
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 1);
+    assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='delivered'").get()!.n, 1);
+    assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='pending'").get()!.n, 1);
+    assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='feishu_doc_synced'").get()!.n, 1);
+  } finally { release(); ctx.db.close(); }
+});
+
+test('stop with an uncertain remote error keeps only unconfirmed deliveries pending', async () => {
+  const ctx = await setup();
+  for (const artifact of ctx.pack.manifest.artifacts) artifact.syncFeishuDoc = true;
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let calls = 0;
+  const sink: DeliveryDocSink = { sync: async () => { calls++; entered(); await held; throw new Error('REMOTE_RESPONSE_UNKNOWN'); } };
+  const runner = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, ctx.executor, undefined, undefined, sink);
+  try {
+    const running = runner.resume(ctx.project.id);
+    await started;
+    handleSlash(ctx.db, runner.lanes, { text: '/stop', chatId: 'chat', rootId: 'root', actorId: 'owner', runner });
+    release();
+    await assert.rejects(running, /REMOTE_RESPONSE_UNKNOWN/);
+    assert.equal(calls, 1);
+    assert.equal(ctx.db.getProject(ctx.project.id)?.status, 'stopped');
+    assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='pending'").get()!.n, 2);
+    assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='feishu_doc_synced'").get()!.n, 0);
+  } finally { release(); ctx.db.close(); }
+});
+
+test('document outbox rejects multibyte content beyond the byte limit before remote delivery', async () => {
+  const ctx = await setup();
+  ctx.pack.manifest.artifacts[0]!.syncFeishuDoc = true;
+  const oversized = '中'.repeat(20_001);
+  const executor: RoleExecutor = { execute: async () => ({ costUsd: .01,
+    artifacts: { scope_brief: oversized, second_brief: '# 第二份新文件' } }) };
+  let remoteCalls = 0;
+  const sink: DeliveryDocSink = { sync: async () => { remoteCalls++; return { docId: 'doc', url: 'https://feishu.cn/docx/doc', revision: 1 }; } };
+  const runner = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, executor, undefined, undefined, sink);
+  try {
+    await assert.rejects(runner.resume(ctx.project.id), /DOC_DELIVERY_INPUT_INVALID/);
+    assert.equal(remoteCalls, 0);
+    assert.equal(await readFile(ctx.oldFile, 'utf8'), '# 旧版本');
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM doc_delivery_outbox').get()!.n, 0);
+  } finally { ctx.db.close(); }
+});
+
+test('SQLite publication failure rolls back files and outbox before any remote document call', async () => {
+  const ctx = await setup();
+  ctx.pack.manifest.artifacts[0]!.syncFeishuDoc = true;
+  let remoteCalls = 0;
+  const sink: DeliveryDocSink = { sync: async () => { remoteCalls++; return { docId: 'doc', url: 'https://feishu.cn/docx/doc', revision: 1 }; } };
+  const runner = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, ctx.executor, undefined, undefined, sink);
+  ctx.db.raw.exec(`CREATE TEMP TRIGGER reject_publication BEFORE INSERT ON idempotent_hooks
+    BEGIN SELECT RAISE(ABORT, 'forced_publication_failure'); END`);
+  try {
+    await assert.rejects(runner.resume(ctx.project.id), /forced_publication_failure/);
+    assert.equal(remoteCalls, 0);
     assert.equal(await readFile(ctx.oldFile, 'utf8'), '# 旧版本');
     await assert.rejects(access(ctx.newFile));
     assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 0);
-    assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='feishu_doc_synced'").get()!.n, 0);
-  } finally { release(); ctx.db.close(); }
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM doc_delivery_outbox').get()!.n, 0);
+  } finally { ctx.db.close(); }
+});
+
+test('remote success and failed outbox acknowledgement replay after restart without a second visible edit', async () => {
+  const ctx = await setup();
+  ctx.pack.manifest.artifacts[0]!.syncFeishuDoc = true;
+  const delivered = new Set<string>();
+  let calls = 0;
+  let visibleWrites = 0;
+  let executions = 0;
+  const executor: RoleExecutor = { execute: async (input) => { executions++; return ctx.executor.execute(input); } };
+  const sink: DeliveryDocSink = { sync: async (_project, id, _markdown, contentHash) => {
+    calls++;
+    const key = `${id}:${contentHash}`;
+    if (!delivered.has(key)) { delivered.add(key); visibleWrites++; }
+    return { docId: 'doc', url: 'https://feishu.cn/docx/doc', revision: visibleWrites };
+  } };
+  let db = ctx.db;
+  try {
+    db.raw.exec(`CREATE TEMP TRIGGER reject_ack BEFORE UPDATE OF status ON doc_delivery_outbox
+      WHEN NEW.status='delivered' BEGIN SELECT RAISE(ABORT, 'forced_ack_failure'); END`);
+    const first = new WorkflowRunner(db, ctx.root, ctx.pack, executor, undefined, undefined, sink);
+    await assert.rejects(first.resume(ctx.project.id), /forced_ack_failure/);
+    assert.equal(await readFile(ctx.oldFile, 'utf8'), '# 新版本');
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 1);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='pending'").get()!.n, 1);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='feishu_doc_synced'").get()!.n, 0);
+    db.close();
+    db = new CrewDb(path.join(ctx.root, 'data/crewos.sqlite'));
+    const recovered = new WorkflowRunner(db, ctx.root, ctx.pack, executor, undefined, undefined, sink);
+    await recovered.recoverPendingPublications();
+    assert.equal((await recovered.resume(ctx.project.id)).status, 'waiting_gate');
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='delivered'").get()!.n, 1);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='feishu_doc_synced'").get()!.n, 1);
+    assert.equal(calls, 2);
+    assert.equal(visibleWrites, 1);
+    assert.equal(executions, 1);
+  } finally { db.close(); }
+});
+
+test('two database connections serialize a project across model execution and failed Docx acknowledgement', async () => {
+  const ctx = await setup();
+  ctx.pack.manifest.artifacts[0]!.syncFeishuDoc = true;
+  const secondDb = new CrewDb(path.join(ctx.root, 'data/crewos.sqlite'));
+  let releaseModel!: () => void;
+  const modelHeld = new Promise<void>((resolve) => { releaseModel = resolve; });
+  let modelStarted!: () => void;
+  const enteredModel = new Promise<void>((resolve) => { modelStarted = resolve; });
+  let executions = 0;
+  const executor: RoleExecutor = { execute: async (input) => {
+    executions++;
+    modelStarted();
+    await modelHeld;
+    return ctx.executor.execute(input);
+  } };
+  const delivered = new Set<string>();
+  let calls = 0;
+  let visibleWrites = 0;
+  const sink: DeliveryDocSink = { sync: async (_project, id, _markdown, contentHash) => {
+    calls++;
+    const key = `${id}:${contentHash}`;
+    if (!delivered.has(key)) { delivered.add(key); visibleWrites++; }
+    return { docId: 'doc', url: 'https://feishu.cn/docx/doc', revision: visibleWrites };
+  } };
+  const first = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, executor, undefined, undefined, sink);
+  const second = new WorkflowRunner(secondDb, ctx.root, ctx.pack, executor, undefined, undefined, sink);
+  ctx.db.raw.exec(`CREATE TRIGGER reject_concurrent_ack BEFORE UPDATE OF status ON doc_delivery_outbox
+    WHEN NEW.status='delivered' BEGIN SELECT RAISE(ABORT, 'forced_ack_failure'); END`);
+  try {
+    const firstRun = first.resume(ctx.project.id);
+    await enteredModel;
+    const secondRun = second.resume(ctx.project.id);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(executions, 1);
+    assert.equal(calls, 0);
+    releaseModel();
+    await assert.rejects(firstRun, /forced_ack_failure/);
+    await assert.rejects(secondRun, /forced_ack_failure/);
+    assert.equal(executions, 1);
+    assert.equal(calls, 2);
+    assert.equal(visibleWrites, 1);
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM doc_delivery_outbox').get()!.n, 1);
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 1);
+    ctx.db.raw.exec('DROP TRIGGER reject_concurrent_ack');
+    assert.equal((await first.resume(ctx.project.id)).status, 'waiting_gate');
+    assert.equal(calls, 3);
+    assert.equal(visibleWrites, 1);
+    assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE status='delivered'").get()!.n, 1);
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM project_execution_leases').get()!.n, 0);
+  } finally { releaseModel(); secondDb.close(); ctx.db.close(); }
+});
+
+test('expired project execution lease is reclaimed after a crashed owner', async () => {
+  const ctx = await setup();
+  ctx.db.raw.prepare('INSERT INTO project_execution_leases (project_id,owner_token,expires_at_ms) VALUES (?,?,?)')
+    .run(ctx.project.id, 'crashed-owner', Date.now() - 1);
+  try {
+    assert.equal((await new WorkflowRunner(ctx.db, ctx.root, ctx.pack, ctx.executor).resume(ctx.project.id)).status, 'waiting_gate');
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM project_execution_leases').get()!.n, 0);
+  } finally { ctx.db.close(); }
+});
+
+test('a cancelled waiter never runs a model or takes another runner\'s live lease', async () => {
+  const ctx = await setup();
+  const secondDb = new CrewDb(path.join(ctx.root, 'data/crewos.sqlite'));
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let executions = 0;
+  const executor: RoleExecutor = { execute: async (input) => {
+    executions++;
+    entered();
+    await held;
+    return ctx.executor.execute(input);
+  } };
+  const first = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, executor);
+  const second = new WorkflowRunner(secondDb, ctx.root, ctx.pack, executor);
+  try {
+    const firstRun = first.resume(ctx.project.id);
+    await started;
+    const waiting = second.resume(ctx.project.id);
+    second.abort(ctx.project.id);
+    await assert.rejects(waiting);
+    assert.equal(executions, 1);
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM project_execution_leases').get()!.n, 1);
+    release();
+    assert.equal((await firstRun).status, 'waiting_gate');
+    assert.equal(ctx.db.raw.prepare('SELECT count(*) AS n FROM project_execution_leases').get()!.n, 0);
+  } finally { release(); secondDb.close(); ctx.db.close(); }
+});
+
+test('two document deliveries acknowledge independently and resume only the failed item', async () => {
+  const ctx = await setup();
+  for (const artifact of ctx.pack.manifest.artifacts) artifact.syncFeishuDoc = true;
+  const calls: string[] = [];
+  let failSecond = true;
+  const sink: DeliveryDocSink = { sync: async (_project, id) => {
+    calls.push(id);
+    if (id === 'second_brief' && failSecond) { failSecond = false; throw new Error('DOC_TEMPORARY_FAILURE'); }
+    return { docId: id, url: `https://feishu.cn/docx/${id}`, revision: 1 };
+  } };
+  const runner = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, ctx.executor, undefined, undefined, sink);
+  try {
+    await assert.rejects(runner.resume(ctx.project.id), /DOC_DELIVERY_PENDING_DOC_TEMPORARY_FAILURE/);
+    const rows = ctx.db.raw.prepare('SELECT artifact_id,status FROM doc_delivery_outbox ORDER BY rowid').all() as
+      Array<{ artifact_id: string; status: string }>;
+    assert.deepEqual(rows.map((row) => ({ ...row })), [
+      { artifact_id: 'scope_brief', status: 'delivered' },
+      { artifact_id: 'second_brief', status: 'pending' },
+    ]);
+    assert.equal((await runner.resume(ctx.project.id)).status, 'waiting_gate');
+    assert.deepEqual(calls, ['scope_brief', 'second_brief', 'second_brief']);
+    assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='feishu_doc_synced'").get()!.n, 2);
+  } finally { ctx.db.close(); }
 });
 
 test('startup recovery rolls back uncommitted publication and preserves committed publication', async () => {
