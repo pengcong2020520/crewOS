@@ -1,6 +1,6 @@
 # 04-openclaw-bridge · OpenClaw 角色调度
 
-状态：OpenClaw 桥接未开始；开发期直接 Messages 工具适配器已完成五角色真实项目。
+状态：部分。Gateway RPC 适配器通过假服务契约测试，尚无真实 Gateway；独立 Pi SDK 首节点真实模型预检通过，五角色与线上服务未验收。
 
 ## Spec
 
@@ -15,6 +15,8 @@ Gateway 连接由宿主持有设备身份及 token 存储，按最小 `operator`
 Gateway 主机须配置沙箱 `mode: all`、`scope: session`、`workspaceAccess: none`、会话可见性 `self` 且关闭跨 Agent 工具；这些配置仍需用真实五角色与恶意跨会话读写测试验证。[沙箱作用域](https://docs.openclaw.ai/gateway/sandboxing/modes-scope-and-backend)、[工作区访问](https://docs.openclaw.ai/gateway/sandboxing/workspace-access)、[会话工具](https://docs.openclaw.ai/gateway/config-tools/sessions-and-subagents)给出配置语义。输入仅传当前节点声明的内容；输出必须从该 session 的私有文件区取回、校验大小与路径再交给 `RoleToolWorkspace`。`sessions.files.set` 不是普通输入上传接口，不能据此设计写入链路。费用或使用量缺失时保守阻断，不能把未知当零。
 
 独立 Pi 路径显式建立每个项目 × 角色的 `createAgentSession`、私有 cwd 和内存会话，不自动发现宿主工具/Skill；只挂受控工具及资源加载器。`abort()` 后等待 `agent_settled`，检查费用和声明输出后才允许提交。这条路径不是 OpenClaw 内部的 Pi 别名，须单独验收。
+
+Pi 运行时从独立的 `CREWOS_PI_PROVIDER`、`CREWOS_PI_MODEL`、`CREWOS_PI_API_KEY` 选固定模型；只允许 SDK 静态目录中的已知模型。`DefaultResourceLoader` 明确关闭 extensions、宿主 Skill、上下文文件和模板，`SettingsManager` 与 `SessionManager` 用内存实例。自定义工具仅通过 `RoleToolWorkspace` 读取节点声明输入/Skill、当前角色 scratch 和节点输出；测试工具仅调用节点固定命令的无网 Docker 沙箱。每次工具 ID 唯一，最多 24 轮/48 调用/10 分钟，节点限额只能收紧。逐次响应必须有可核算的 USD 费用：优先供应商回传实收费用；仅 `opencode-go` 的已核实精确模型可使用 [模型价格兜底](06-model-proxy.md)，其余目录估算不直接当账单。急停和预算越线均先中止 Pi 会话，再禁止发布。缺失费用、模型错误或未写齐声明产物不可被文本回复冒充完成。
 
 ## Plan / Tasks
 
@@ -45,6 +47,8 @@ PR07 分段施工：先 ACP 进程与通用运行时路由，再 Gateway 连接/
 五角色逐一握手；同节点重试不双写；取消在限定时间生效；角色错误和 token 用量可追踪。
 
 PR07 还须证明未知运行时不回退；Gateway 重连后远端运行不重复；session 文件越权、跨角色工具和缺失费用均阻断；Pi 不复用 OpenClaw 连接。离线 fake server 只证明契约，不证明外部系统已验收。
+
+2026-11-30 证据：[独立运行时验收记录](../implementation/runtime-adapters-acceptance-2026-11-30.md)。Gateway 假服务验证请求/会话/文件/费用/取消及重启账本；Pi 固定 SDK 在私有目录无网络初始化并完成 OpenCode Go 真实模型首节点 7 轮预检，`npm test` 103/103。真实 Gateway 未具备，不能据此关闭本模块。
 
 PR06 先在直接 Messages 适配器内实现可选工具、多轮回执和有界循环，作为 PR07 OpenClaw/ACP 适配器的本地安全基线。该回归只证明内核工具围栏，不计入 Gateway 握手验收。
 

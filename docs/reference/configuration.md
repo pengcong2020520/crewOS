@@ -13,6 +13,17 @@
 | `MODEL_API_KEY` | 无 | 是 | 模型服务密钥。 |
 | `MODEL_NAME` | 无 | 是 | 默认工具调用模型名称。 |
 | `MODEL_BUILDER_NAME` | `MODEL_NAME` | 否 | 仅覆盖 `fullstack-builder` 角色的模型。 |
+| `CREWOS_ACP_CODEX_ENABLED` | 关闭 | 否 | 设为 `1` 时允许 `acp:codex` 节点使用固定安装的 Codex ACP 代理；本地开发路径仍待目标主机 OS 级读写隔离验收。 |
+| `CREWOS_ACP_CODEX_API_KEY` | 无 | 启用 Codex ACP 时必填 | 只传入该代理子进程的模型凭据；不复用业务 Bot 或直接 Messages 模型密钥。 |
+| `CREWOS_OPENCLAW_GATEWAY_URL` | 无 | 启用 OpenClaw 时必填 | Gateway WebSocket 地址；设置后加载独立的 `openclaw` 运行时。 |
+| `CREWOS_OPENCLAW_GATEWAY_TOKEN` | 无 | 启用 OpenClaw 时必填 | Gateway 配对引导 token；不会进入角色提示或项目事件。 |
+| `CREWOS_OPENCLAW_IDENTITY_FILE` | 无 | 启用 OpenClaw 时必填 | 主机持有的设备身份 JSON 绝对路径，文件权限须为 600；包含 deviceId 与 Ed25519 公私钥。 |
+| `CREWOS_OPENCLAW_DEVICE_TOKEN_FILE` | 无 | 启用 OpenClaw 时必填 | 配对后设备 token 的受限本地文件绝对路径，CrewOS 以 600 写入。 |
+| `CREWOS_OPENCLAW_AGENT_MAP_JSON` | 无 | 启用 OpenClaw 时必填 | `{"packId:roleId":"gateway-agent-id"}` 映射；未映射角色明确失败，不回退到直接模型。 |
+| `CREWOS_PI_ENABLED` | 关闭 | 否 | 设为 `1` 时启用独立 Pi SDK 角色运行时；当前仅本地契约测试，尚未真实模型验收。 |
+| `CREWOS_PI_PROVIDER` | `opencode-go` | 否 | Pi SDK 静态模型目录中的供应商 ID。 |
+| `CREWOS_PI_MODEL` | `MODEL_NAME` | 否 | Pi SDK 静态模型目录中的精确模型 ID。 |
+| `CREWOS_PI_API_KEY` | `MODEL_API_KEY` | 否 | Pi 模型凭据；仅用于当前 Pi SDK 内存运行时。 |
 | `CREWOS_DEFAULT_PACK_ID` | `mvp-fullstack-crew` | 否 | 新准入群首次写入 `channels` 时的团队包 ID。已有群按表中 `default_pack_id` 运行，不受重启时此变量变更影响。 |
 | `CREWOS_PACK_DIR` | 无 | 否 | 旧配置兼容项；未设 `CREWOS_DEFAULT_PACK_ID` 时取目录名作为初始包 ID，实际包仍从仓库 `crews/<ID>/` 读取。 |
 | `CREWOS_DB_PATH` | `data/crewos.sqlite` | 否 | SQLite 文件路径；相对路径按仓库工作目录解析。 |

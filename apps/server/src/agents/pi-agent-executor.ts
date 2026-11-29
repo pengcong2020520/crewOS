@@ -1,0 +1,290 @@
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { Type } from 'typebox';
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
+  type AgentSession, type ToolDefinition } from '@earendil-works/pi-coding-agent';
+import type { RoleExecutor, ExecutionResult } from '../engine/workflow.js';
+import type { CrewDb } from '../store/db.js';
+import type { NodeSandbox } from '../sandbox/docker-node.js';
+import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
+import { loadRoleProfile } from './role-profile.js';
+import { priceOpenCodeGoUsage } from './model-pricing.js';
+import { RoleToolWorkspace } from './role-tool-workspace.js';
+import { RuntimeExecutionError } from './runtime-error.js';
+
+type ExecuteInput = Parameters<RoleExecutor['execute']>[0];
+type PiSession = Pick<AgentSession, 'prompt' | 'abort' | 'subscribe' | 'dispose' | 'state'>;
+type FactoryInput = { cwd: string; agentDir: string; systemPrompt: string; tools: ToolDefinition[];
+  providerId: string; modelId: string; apiKey: string; signal: AbortSignal };
+const maxPromptBytes = 100_000;
+
+export async function createPrivateSession(options: FactoryInput): Promise<AgentSession> {
+  const runtime = await ModelRuntime.create({ authPath: path.join(options.agentDir, 'auth.json'),
+    modelsPath: null, allowModelNetwork: false, refreshOnCreate: false, signal: options.signal });
+  await runtime.setRuntimeApiKey(options.providerId, options.apiKey, { signal: options.signal });
+  const model = runtime.getModel(options.providerId, options.modelId);
+  if (!model) throw new Error('PI_MODEL_UNAVAILABLE');
+  const settingsManager = SettingsManager.inMemory();
+  const resourceLoader = new DefaultResourceLoader({ cwd: options.cwd, agentDir: options.agentDir,
+    settingsManager, noExtensions: true, noSkills: true, noPromptTemplates: true,
+    noThemes: true, noContextFiles: true, systemPrompt: options.systemPrompt });
+  await resourceLoader.reload();
+  const { session } = await createAgentSession({ cwd: options.cwd, agentDir: options.agentDir,
+    modelRuntime: runtime, model, sessionManager: SessionManager.inMemory(options.cwd),
+    settingsManager, resourceLoader, noTools: 'all', tools: options.tools.map((tool) => tool.name),
+    customTools: options.tools, thinkingLevel: 'off' });
+  return session;
+}
+
+function digest(value: string): string { return createHash('sha256').update(value).digest('hex'); }
+function safeCount(value: unknown): value is number { return Number.isSafeInteger(value) && Number(value) >= 0; }
+function safeCost(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value) && value >= 0; }
+
+/** Independent Pi SDK loop. Its only filesystem tools are CrewOS RoleToolWorkspace operations. */
+export class PiAgentExecutor implements RoleExecutor {
+  constructor(readonly db: CrewDb, readonly options: {
+    providerId: string; modelId: string; apiKey: string; sandbox?: NodeSandbox;
+    /** Protocol harness only. Production always uses the pinned Pi SDK. */
+    createSession?: (input: FactoryInput) => Promise<PiSession>;
+  }) {}
+
+  async execute(input: ExecuteInput): Promise<ExecutionResult> {
+    const { project, node, pack, workspace, signal } = input;
+    const role = pack.manifest.roles.find((item) => item.id === node.role);
+    if (!role || role.runtime !== 'pi' || !node.outputs?.length) throw new Error('PI_NODE_UNSUPPORTED');
+    signal.throwIfAborted();
+    const profile = await loadRoleProfile(pack, role.id);
+    const toolWorkspace = new RoleToolWorkspace(workspace, pack, node);
+    await toolWorkspace.prepare();
+    const stage = await mkdtemp(path.join(workspace.scratchDir, `.pi-${node.id}-`));
+    const agentDir = path.join(stage, 'agent');
+    await mkdir(agentDir, { recursive: true });
+    const duration = AbortSignal.timeout(node.agentLimits?.maxDurationMs ?? 600_000);
+    const runSignal = AbortSignal.any([signal, duration]);
+    const maxRounds = node.agentLimits?.maxRounds ?? 24;
+    const maxTools = node.agentLimits?.maxToolCalls ?? 48;
+    const cap = Math.min(project.step_limit_usd, node.agentLimits?.maxCostUsd ?? Infinity);
+    const questionId = node.validatorConfig?.max_three_clarify_questions?.artifactId;
+    const testConfig = node.validatorConfig?.sandbox_unit_tests_exit_zero;
+    const needsTest = node.validators?.includes('sandbox_unit_tests_exit_zero') ?? false;
+    if (needsTest && (!testConfig?.testCommand || !this.options.sandbox)) throw new Error('PI_TEST_SANDBOX_NOT_CONFIGURED');
+    const loadedSkills = new Set<string>();
+    const seenToolIds = new Set<string>();
+    let session: PiSession | undefined;
+    let rounds = 0;
+    let toolCalls = 0;
+    let recoverableFailures = 0;
+    let testPassed = false;
+    let costUsd = 0;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheReadTokens = 0;
+    let modelUsed = this.options.modelId;
+    let fatal: string | undefined;
+    let sawUsage = false;
+    const fail = (code: string) => new RuntimeExecutionError(code, costUsd, modelUsed,
+      inputTokens, outputTokens, cacheReadTokens);
+    const abortWith = (code: string) => {
+      fatal ??= code;
+      if (session) void session.abort().catch(() => {});
+    };
+    const assertActive = () => {
+      if (signal.aborted) throw fail('PI_ABORTED');
+      if (duration.aborted) throw fail('PI_TIME_LIMIT');
+      if (fatal) throw fail(fatal);
+    };
+    const event = (tool: string, toolId: string, args: unknown, status: string,
+      extra: Record<string, unknown> = {}) => {
+      this.db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, roleId: role.id,
+        tool, toolId, inputHash: digest(JSON.stringify(args)), status, ...extra },
+      `pi:${input.idempotencyKey}:${toolId}:${status}`);
+    };
+    const result = (text: string) => ({ content: [{ type: 'text' as const, text }], details: undefined });
+    const guarded = <T extends Record<string, unknown>>(name: string,
+      action: (args: T) => Promise<string>) => async (id: string, args: T, toolSignal?: AbortSignal) => {
+      assertActive();
+      toolSignal?.throwIfAborted();
+      try {
+        const text = await action(args);
+        assertActive();
+        event(name, id, args, 'succeeded');
+        return result(text);
+      } catch (error) {
+        const code = String(error).match(/([A-Z][A-Z0-9_]+)(?::|$)/)?.[1] ?? 'PI_TOOL_FAILED';
+        event(name, id, args, 'failed', { reason: code });
+        const denied = /(?:DENIED|NOT_DECLARED|UNSAFE_PATH|SYMLINK_|TOOL_READ_TOO_LARGE|TOOL_CONTENT_TOO_LARGE)/.test(code);
+        if (!denied && ++recoverableFailures <= 4) throw error;
+        abortWith(code);
+        throw error;
+      }
+    };
+    const tools: ToolDefinition[] = [
+      { name: 'load_skill', label: 'load_skill', description: 'Read one skill declared by this workflow node.',
+        parameters: Type.Object({ skill: Type.String() }, { additionalProperties: false }),
+        execute: guarded('load_skill', async ({ skill }) => {
+          if (typeof skill !== 'string' || !node.skills?.includes(skill)) throw new Error('PI_SKILL_NOT_DECLARED');
+          const found = profile.skills.find((item) => item.id === skill);
+          if (!found || Buffer.byteLength(found.content, 'utf8') > 60_000) throw new Error('PI_SKILL_INVALID');
+          loadedSkills.add(skill);
+          return found.content;
+        }) },
+      { name: 'read_file', label: 'read_file',
+        description: node.dependsOnArtifacts?.length
+          ? 'Read declared input/output or current role scratch. Use artifact_id for input/output and path for scratch.'
+          : 'Read current node output or role scratch. Use artifact_id for output and path for scratch; this node has no upstream input.',
+        parameters: Type.Object({ scope: node.dependsOnArtifacts?.length
+          ? Type.Union([Type.Literal('scratch'), Type.Literal('input'), Type.Literal('output')])
+          : Type.Union([Type.Literal('scratch'), Type.Literal('output')]), artifact_id: Type.Optional(Type.String()),
+          path: Type.Optional(Type.String()) }, { additionalProperties: false }),
+        execute: guarded('read_file', async ({ scope, artifact_id, path: relative }) => {
+          if (scope === 'input' && typeof artifact_id === 'string') return toolWorkspace.readInput(artifact_id);
+          if (scope === 'output' && typeof artifact_id === 'string') return toolWorkspace.readOutput(artifact_id);
+          if (scope === 'scratch' && typeof relative === 'string') return toolWorkspace.readScratch(relative);
+          throw new Error('PI_READ_SCOPE_DENIED');
+        }) },
+      { name: 'write_file', label: 'write_file', description: 'Write declared output or current role scratch.',
+        parameters: Type.Object({ scope: Type.String(), artifact_id: Type.Optional(Type.String()),
+          path: Type.Optional(Type.String()), content: Type.String() }, { additionalProperties: false }),
+        execute: guarded('write_file', async ({ scope, artifact_id, path: relative, content }) => {
+          if (scope === 'output' && artifact_id === questionId) {
+            if (typeof content !== 'string') throw new Error('PI_QUESTIONS_INVALID');
+            try { validateClarifyQuestions(JSON.parse(content)); }
+            catch { throw new Error('PI_QUESTIONS_INVALID'); }
+          }
+          const proof = scope === 'output' && typeof artifact_id === 'string'
+            ? await toolWorkspace.writeOutput(artifact_id, content)
+            : scope === 'scratch' && typeof relative === 'string'
+              ? await toolWorkspace.writeScratch(relative, content) : undefined;
+          if (!proof) throw new Error('PI_WRITE_SCOPE_DENIED');
+          if (scope === 'output' && testConfig?.sourceArtifacts?.includes(String(artifact_id))) testPassed = false;
+          return `sha256=${proof.sha256}`;
+        }) },
+      { name: 'edit_file', label: 'edit_file', description: 'Replace exactly one matching text span in a declared output or current role scratch.',
+        parameters: Type.Object({ scope: Type.String(), artifact_id: Type.Optional(Type.String()),
+          path: Type.Optional(Type.String()), before: Type.String(), after: Type.String() }, { additionalProperties: false }),
+        execute: guarded('edit_file', async ({ scope, artifact_id, path: relative, before, after }) => {
+          if (scope === 'output' && artifact_id === questionId) throw new Error('PI_QUESTION_EDIT_UNSUPPORTED');
+          const proof = scope === 'output' && typeof artifact_id === 'string'
+            ? await toolWorkspace.editOutput(artifact_id, before, after)
+            : scope === 'scratch' && typeof relative === 'string'
+              ? await toolWorkspace.editScratch(relative, before, after) : undefined;
+          if (!proof) throw new Error('PI_EDIT_SCOPE_DENIED');
+          if (scope === 'output' && testConfig?.sourceArtifacts?.includes(String(artifact_id))) testPassed = false;
+          return `sha256=${proof.sha256}`;
+        }) },
+      ...(questionId ? [{ name: 'submit_questions', label: 'submit_questions',
+        description: 'Submit up to three structured clarification questions; use an empty array when none are needed.',
+        parameters: Type.Object({ questions: Type.Array(Type.Any()) }, { additionalProperties: false }),
+        execute: guarded('submit_questions', async ({ questions }) => {
+          const content = JSON.stringify(validateClarifyQuestions(questions), null, 2);
+          const proof = await toolWorkspace.writeOutput(questionId, content);
+          return `sha256=${proof.sha256}`;
+        }) } satisfies ToolDefinition] : []),
+      ...(testConfig?.testCommand && this.options.sandbox ? [{ name: 'test', label: 'test',
+        description: 'Run only the fixed network-disabled test command declared by this workflow node.',
+        parameters: Type.Object({}, { additionalProperties: false }),
+        execute: guarded('test', async () => {
+          const tested = await this.options.sandbox!.runTests(toolWorkspace.stageDir, testConfig.testCommand, runSignal);
+          testPassed = tested.exitCode === 0 && !tested.timedOut;
+          if (!testPassed) throw new Error('TOOL_TEST_FAILED');
+          return `exitCode=${tested.exitCode}; outputHash=${digest(tested.output)}`;
+        }) } satisfies ToolDefinition] : []),
+    ];
+    const toolNames = new Set(tools.map((tool) => tool.name));
+    try {
+      const inputs = await Promise.all((node.dependsOnArtifacts ?? []).map(async (id) => `${id}:\n${await toolWorkspace.readInput(id)}`));
+      const prompt = [
+        `角色 ${profile.name} (${role.id})，节点 ${node.id}。\n${profile.identity}\n${profile.soul}\n${profile.instructions}`,
+        `项目需求：\n${project.demand_raw}`,
+        node.instructions ?? '',
+        `仅有这些上游输入：\n${inputs.join('\n\n') || '无'}`,
+        `必须先 load_skill 加载这些技能：${(node.skills ?? []).join(', ') || '无'}。`,
+        `只写声明输出：${node.outputs.join(', ')}。如需代码测试，调用 test；不要请求 shell 或网络。`,
+      ].filter(Boolean).join('\n\n');
+      if (Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) throw new Error('PI_PROMPT_TOO_LARGE');
+      session = await (this.options.createSession ?? createPrivateSession)({ cwd: stage, agentDir,
+        systemPrompt: 'You are an isolated CrewOS role. Obey declared node inputs, tools, and outputs only.',
+        tools, providerId: this.options.providerId, modelId: this.options.modelId,
+        apiKey: this.options.apiKey, signal: runSignal });
+      const unsubscribe = session.subscribe((update) => {
+        if (update.type === 'tool_execution_start') {
+          if (!update.toolCallId || seenToolIds.has(update.toolCallId) || !toolNames.has(update.toolName)) {
+            abortWith('PI_TOOL_ID_INVALID'); return;
+          }
+          seenToolIds.add(update.toolCallId);
+          if (++toolCalls > maxTools) abortWith('PI_TOOL_CALL_LIMIT');
+        }
+        if (update.type !== 'message_end' || update.message.role !== 'assistant') return;
+        rounds++;
+        modelUsed = update.message.model;
+        const usage = update.message.usage;
+        if (!safeCount(usage.input) || !safeCount(usage.output) || !safeCount(usage.cacheRead)
+          || !safeCount(usage.cacheWrite) || !safeCost(usage.cost?.total)) {
+          this.db.emitEvent(project.id, 'model_cost_unpriced', { nodeId: node.id, runtime: 'pi', model: modelUsed });
+          abortWith('PI_COST_UNKNOWN'); return;
+        }
+        const fallback = this.options.providerId === 'opencode-go'
+          ? priceOpenCodeGoUsage('https://opencode.ai/inference/go/openai/v1', modelUsed, {
+            input_tokens: usage.input, output_tokens: usage.output,
+            cache_read_input_tokens: usage.cacheRead,
+            cache_creation_input_tokens: usage.cacheWrite,
+          }) : undefined;
+        const charge = usage.cost.totalFromProvider === true ? usage.cost.total : fallback?.costUsd;
+        if (charge === undefined) {
+          this.db.emitEvent(project.id, 'model_cost_unpriced', { nodeId: node.id, runtime: 'pi', model: modelUsed });
+          abortWith('PI_COST_UNKNOWN'); return;
+        }
+        sawUsage = true;
+        inputTokens += usage.input;
+        outputTokens += usage.output;
+        cacheReadTokens += usage.cacheRead;
+        costUsd += charge;
+        if (costUsd > cap || project.spent_usd + costUsd >= project.budget_limit_usd)
+          abortWith('BUDGET_CIRCUIT_OPEN');
+        else if (rounds > maxRounds) abortWith('PI_ROUND_LIMIT');
+        else if (update.message.stopReason === 'error') abortWith('PI_MODEL_FAILED');
+      });
+      const onAbort = () => { if (session) void session.abort().catch(() => {}); };
+      runSignal.addEventListener('abort', onAbort, { once: true });
+      let rejectAborted!: (reason: unknown) => void;
+      const aborted = new Promise<never>((_, reject) => { rejectAborted = reject; });
+      const rejectOnAbort = () => rejectAborted(runSignal.reason ?? new Error('PI_ABORTED'));
+      runSignal.addEventListener('abort', rejectOnAbort, { once: true });
+      try {
+        assertActive();
+        await Promise.race([session.prompt(prompt, { expandPromptTemplates: false }), aborted]);
+      } finally {
+        runSignal.removeEventListener('abort', onAbort);
+        runSignal.removeEventListener('abort', rejectOnAbort);
+        unsubscribe();
+      }
+      assertActive();
+      if (!sawUsage) throw fail('PI_COST_UNKNOWN');
+      const artifacts = toolWorkspace.submittedOutputs();
+      if (node.outputs.some((id) => typeof artifacts[id] !== 'string')
+        || (node.skills ?? []).some((id) => !loadedSkills.has(id)) || (needsTest && !testPassed))
+        throw fail('PI_REQUIRED_WORK_MISSING');
+      for (const id of node.outputs) {
+        const content = artifacts[id]!;
+        this.db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, roleId: role.id,
+          tool: 'pi_output_collect', artifactId: id, sha256: digest(content),
+          bytes: Buffer.byteLength(content, 'utf8'), status: 'succeeded' });
+      }
+      this.db.emitEvent(project.id, 'agent_execution', { nodeId: node.id, roleId: role.id,
+        runtime: 'pi', model: modelUsed, inputTokens, outputTokens, cacheReadTokens,
+        costUsd, rounds, toolCalls, usageSource: this.options.providerId === 'opencode-go' ? 'provider_or_verified_fallback' : 'provider_reported' });
+      return { artifacts, costUsd, modelUsed, inputTokens, outputTokens, cacheReadTokens };
+    } catch (error) {
+      if (signal.aborted) throw fail('PI_ABORTED');
+      if (duration.aborted) throw fail('PI_TIME_LIMIT');
+      if (fatal) throw fail(fatal);
+      if (error instanceof RuntimeExecutionError) throw error;
+      const code = error instanceof Error ? error.message.match(/^([A-Z][A-Z0-9_]+)/)?.[1] : undefined;
+      throw fail(code ?? 'PI_RUNTIME_FAILED');
+    } finally {
+      if (session) { await session.abort().catch(() => {}); session.dispose(); }
+      await rm(stage, { recursive: true, force: true });
+    }
+  }
+}

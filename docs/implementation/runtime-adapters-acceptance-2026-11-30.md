@@ -1,0 +1,21 @@
+# 独立运行时适配器验收记录（2026-11-30）
+
+本记录区分协议夹具、真实 SDK 初始化与真实外部运行。所有测试项目均使用临时 SQLite 和工作区；未连接第二个飞书长连接。
+
+| 路径 | 已取得证据 | 尚未验收 |
+| --- | --- | --- |
+| ACP `acp:codex` | 固定 `@agentclientprotocol/sdk@2.12.0`、`codex-acp@2.12.1`；本地假 ACP stdio 子进程覆盖握手、声明 Skill/输出、权限拒绝、预算、取消、崩溃。 | 真实 Codex ACP 登录；目标主机 OS 级宿主文件只读隔离、跨角色/项目阻断。当前私有 cwd 与环境 allowlist 不能替代 OS 沙箱。 |
+| OpenClaw Gateway | 固定 `@openclaw/gateway-client@2026.11.12`；假 Gateway 覆盖一次派发、`agent.wait` 超时续等、session 文件哈希/归属、费用缺失、预算、急停、重启沿用原 run 与 token 基线、未知结果不重派。 | 真实 Gateway 握手、设备配对、五角色 session 沙箱、断线重连、远端停止及账单对账。本机没有可用 Gateway。 |
+| Pi SDK | 固定 `@earendil-works/pi-coding-agent@1.7.0`；真实 SDK 在私有目录无网络初始化，只激活声明工具，宿主 Skill 与上下文为零；假会话覆盖读改写、题目格式修正、越权、费用缺失、预算、急停。 | 真实模型的五角色全流程、Docker 测试节点与线上服务运行。 |
+
+## Pi 真实模型首节点预检
+
+运行 `npm run build` 后，以已有 `MODEL_*` 环境执行 `node --env-file=/absolute/path/to/.env.local scripts/pi-agent-live-preflight.mjs`。脚本只接受 OpenCode Go 端点，创建合成的会议室预约需求，复制两角色团队包到系统临时目录，将首角色运行时改为 `pi`，结束后删除临时文件。终端只打印工具名、轮数、模型 ID、费用、checkpoint 数和产物哈希；不打印密钥、模型原始响应或需求正文。
+
+真实 `opencode-go/gpt-6-luna` 在 7 轮中调用 `load_skill`、`write_file`、`submit_questions`，最终进入 `waiting_gate`；费用为 `$0.00215576`，`step_checkpoints=1`，`scope_brief` 和 `clarify_questions` 均有非空 SHA256 证据，问题数组满足最多三题的约束。该费用在模型未回传实收账单时使用 [已核实单价兜底](../modules/06-model-proxy.md)，服务商账单仍是最终口径。
+
+首次预检暴露三项真实模型差异：澄清题格式错误需要作为可修正工具回执；通用 `write_file` 不得绕过题目校验；无上游产物的节点不能向模型展示 `read_file(input)`。三项均已修复并纳入定向回归，复跑通过。
+
+## 回归与边界
+
+`npm test`：103/103 通过。ACP 和 Gateway 的协议夹具测试不证明已连接真实代理/服务；Pi 首节点预检不证明飞书体验、全角色链、OS 级隔离或服务端 Gateway 沙箱。上述外部条件未满足前，三个模块都保持“部分”状态。

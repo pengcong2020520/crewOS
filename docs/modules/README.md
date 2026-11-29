@@ -7,7 +7,7 @@
 | [01-sqlite-store · SQLite WAL 与持久账本](01-sqlite-store.md) | L5 | M1 | 部分：13 表 DDL、事务、复合唯一键、30 天已完成事件压缩归档、45 天媒体缓存淘汰与 WAL 回收已测；迁移版本和多实例维护锁未做。 |
 | [02-graceful-lifecycle · 优雅启停](02-graceful-lifecycle.md) | L5 | M1 | 部分：停收、排空、租约释放与刷盘已测；macOS LaunchAgent 常驻和杀进程恢复通过真实飞书续测；跨平台服务管理未做。 |
 | [03-ontology-fence · 只改团队本体围栏](03-ontology-fence.md) | L5 | M1 | 部分：已实现本体文件路径白名单与符号链接、越界拦截，并有单元验收；补丁事务、审计和回滚未做。 |
-| [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | OpenClaw 未开始；开发期直接 Messages 工具适配器完成五角色真实项目，不等于 OpenClaw 验收。 |
+| [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | 部分：Gateway 假服务契约测试；独立 Pi 真实模型首节点通过；真实 Gateway 与全角色未验收。 |
 | [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、符号链接祖先检查、目录准备和声明产物读写校验已测；OS 级隔离未做。 |
 | [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 部分：真实工具调用、角色模型覆盖、用量费用入账与预算熔断已测；网关级多提供商治理未做。 |
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，压力及取消未测。 |
@@ -15,7 +15,7 @@
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型用量/估算费用入账、群内 `/budget` 回执及发布前熔断已测；服务商账单对账未做。 |
 | [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：同群双项目首回、普通补充、预算与服务重启后命令路由已真实复测；排队续跑、失败/完成回帖待本版复测；管理员 Bot 和卡片回调未做。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 未开始。 |
-| [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 未开始。 |
+| [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 部分：固定 ACP SDK 与假 stdio 代理契约测试通过；真实 Codex 与 OS 隔离未验收。 |
 | [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 部分：研发及独立审计在真实无网、只读、非 root Docker 中测试通过；预览容器与更广泛语言运行时未做。 |
 | [14-safe-fetch · 公网抓取防 SSRF](14-safe-fetch.md) | L4 | M2 | 部分：公网 IP 分类、DNS 答案验证、固定 IP 建连、逐跳重定向核验及大小/超时限制已实现；Fake-IP DoH 与真实网络对抗测试未做。 |
 | [15-feishu-doc-sync · 唯一文档乐观锁同步](15-feishu-doc-sync.md) | L1 | M2 | 部分：新文档局部修订、revision 冲突、Mermaid PNG 图片已在测试租户实测；旧稿迁移仅离线测，批注锚点、原生画板与长明文标记体验未验收。 |

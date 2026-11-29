@@ -428,7 +428,7 @@ export class WorkflowRunner {
           if (!realFile.startsWith(realRoot + path.sep)) throw new Error('GATE_ARTIFACT_PATH_INVALID');
           return realFile;
         };
-        if (this.pack.manifest.roles.find((role) => role.id === predecessor.role)?.runtime === 'messages-tool-use') {
+        if (this.pack.manifest.roles.find((role) => role.id === predecessor.role)?.runtime !== 'harness') {
           for (const id of predecessor.outputs ?? []) {
             const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
             const evidence = this.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
