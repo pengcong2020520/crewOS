@@ -3,14 +3,25 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-build-assets.mjs",
     "check": "tsc --noEmit -p tsconfig.json",
     "test": "npm run build && node --test dist/test/*.test.js",
     "demo": "npm run build && node dist/apps/server/src/cli.js demo",
+    "doctor": "npm run build && node dist/packages/cli/src/cli.js doctor",
     "extract:source": "node scripts/extract-source.mjs"
   },
-  "dependencies": { "yaml": "^2.8.1" },
-  "devDependencies": { "@types/node": "^24.0.0", "typescript": "^5.9.3" }
+  "dependencies": {
+    "ipaddr.js": "2.5.0",
+    "semver": "7.7.3",
+    "yaml": "^2.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/semver": "7.7.1",
+    "typescript": "^5.9.3"
+  }
 }

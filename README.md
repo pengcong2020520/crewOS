@@ -1,10 +1,20 @@
 # CrewOS
 
-CrewOS 是面向飞书 / Lark 业务协作的数字战队平台。它以常驻群中的独立话题承载项目，用确定性工作流调度角色本体，在人工关口、预算和安全边界内交付可追溯的产物。完整产品目标与技术蓝图见[原始规范总览](docs/source/00-总览导航与阅读索引.md)。
+CrewOS 是面向飞书 / Lark 业务协作的数字战队平台。它以常驻群中的独立话题承载项目，用确定性工作流调度角色本体，在人工关口、预算和安全边界内交付可追溯的产物。产品目标与工程边界来自[用户提供的四册原始规范](docs/source/00-总览导航与阅读索引.md)。
+
+## 产品蓝图
+
+- **双入口**：业务主 Bot 处理群内项目与话题协作；管理员管家 Bot 承载造队、热调和故障通知。
+- **确定性编排**：三车道并发、持久步骤书签、人工关口、双维预算和事件追踪控制执行权。
+- **角色本体**：团队包声明角色、技能、知识库、工作流与环境能力；静态母包、角色家园和项目私有草稿分层隔离。
+- **可信交付**：唯一飞书文档、块级乐观锁、结构化画板、批注局部修订和独立审计共同形成产物链。
+- **开放复现**：CrewForge 与 `crewpack` 的 init / pack / doctor / eval / install 流程用于创建和验证新团队。
+
+![CrewOS 五层施工蓝图](docs/source/assets/06-technical-construction-blueprint.png)
 
 ## 当前进度
 
-仓库处于 **0.1.0 工程启动阶段**。已交付离线 M1 harness：SQLite WAL 数据底座、完整标杆团队包资产、团队声明解析与约束、话题唯一键、角色目录准备与路径守卫、步骤书签、人工关口、预算熔断、三车道信号量、斜杠控制及自动化回归。`LocalHarnessExecutor` 是确定性的本地测试替身，不会调用模型或飞书。
+仓库处于 **0.1.0 工程启动阶段**。已交付离线 M1 harness：SQLite WAL 数据底座、完整标杆团队包资产、团队声明解析与约束、话题唯一键、角色目录准备与路径守卫、步骤书签、人工关口、预算熔断、三车道信号量、斜杠控制及自动化回归。另有本体围栏、环境 doctor、安全抓取和优雅启停的基础实现。`LocalHarnessExecutor` 是确定性的本地测试替身，不会调用模型或飞书。
 
 飞书双 Bot、OpenClaw / ACP、pi-durable、模型网关、多模态、云文档、沙箱、Web 指挥台和 CrewForge 尚未接入。各模块的规格、实施顺序与 harness 验收见[施工总计划](docs/implementation/roadmap.md)及[模块目录](docs/modules/README.md)。任何未通过真实外部环境验收的能力都不标为完成。
 
@@ -19,6 +29,8 @@ npm run demo
 ```
 
 `npm run demo` 创建一个离线话题项目，执行范围确认节点，经过负责人批准关口后完成归档；项目状态、事件和产物保存在被 Git 忽略的 `data/`、`workspace/`。规范中的 `fullstack-product-crew` 原样落在 `crews/`，与供离线验证的 `harness-crew` 分开。
+
+`npm run doctor -- crews/fullstack-product-crew [host-environment.json]` 可离线检查五角色本体资产与目标环境的抽象能力。未提供真实宿主能力文件时会报告“尚未核验”，不会误报可投产。当前 CLI 仅支持目录预检，`.crew.zip` 打包与安装仍属 M4 任务。
 
 ## 项目结构
 
@@ -37,4 +49,4 @@ npm run demo
 
 每个模块按 `spec → plan → tasks → 实现 → harness 报告 → 全量回归` 推进。`docs/source/` 是产品与架构需求来源，不直接将其中的代码片段视为已经验证的 SDK 接口。平台内核与团队本体的更改分别管理；任何生产发布都需要对应外部系统的真实验收证据。
 
-参考仓库的历史与方法映射见[OryxOS 调研](docs/implementation/oryxos-study.md)。
+参考仓库的历史与方法映射见[OryxOS 调研](docs/implementation/oryxos-study.md)，当前工程与依赖核查见[项目分析](docs/implementation/source-analysis.md)。

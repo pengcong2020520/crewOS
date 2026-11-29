@@ -44,6 +44,12 @@ test('thread uniqueness, durable gate resume, and persisted artifact survive pro
     entryNodeId: pack.workflow.entry, budgetLimitUsd: 2.5, stepLimitUsd: .45,
   });
   assert.equal(same.id, projectId);
+  const otherThread = db.createProject({
+    title: '并行项目', demand: '独立话题', chatId: 'chat-a', rootId: 'thread-b', ownerId: 'owner-a',
+    packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir),
+    entryNodeId: pack.workflow.entry, budgetLimitUsd: 2.5, stepLimitUsd: .45,
+  });
+  assert.notEqual(otherThread.id, projectId);
   assert.match(await readFile(path.join(root, `workspace/${projectId}/artifacts/brief/scope-brief.md`), 'utf8'), /明确范围并完成审批/);
   assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 1);
   db.close();
@@ -53,9 +59,23 @@ test('thread uniqueness, durable gate resume, and persisted artifact survive pro
   assert.equal((await restarted.resume(projectId)).status, 'waiting_gate');
   assert.throws(() => restarted.submitGate(projectId, 'intruder', 'approve'), /GATE_FORBIDDEN/);
   restarted.submitGate(projectId, 'owner-a', 'approve');
+  assert.throws(() => restarted.submitGate(projectId, 'owner-a', 'approve'), /GATE_NOT_WAITING/);
   assert.equal((await restarted.resume(projectId)).status, 'done');
   assert.equal(restartedDb.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 1);
   restartedDb.close();
+});
+
+test('80 percent budget warning emits once before the hard limit', async () => {
+  const { root, db, pack, projectId } = await setup();
+  db.raw.prepare('UPDATE projects SET budget_limit_usd=? WHERE id=?').run(.5, projectId);
+  const executor: RoleExecutor = { execute: async (input) => ({ ...(await new LocalHarnessExecutor().execute(input)), costUsd: .41 }) };
+  const runner = new WorkflowRunner(db, root, pack, executor);
+  assert.equal((await runner.resume(projectId)).status, 'waiting_gate');
+  assert.equal((await runner.resume(projectId)).status, 'waiting_gate');
+  assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='budget_warning'").get()!.n, 1);
+  const events = db.eventsAfter(0).map((event) => event.seq);
+  assert.deepEqual(events, [...events].sort((a, b) => a - b));
+  db.close();
 });
 
 test('rejected gate clears prior checkpoint and re-executes the prior step', async () => {
@@ -100,6 +120,52 @@ test('lane semaphore never exceeds configured heavy capacity', async () => {
   await Promise.all(running);
   assert.equal(lanes.snapshot().heavy_acp.active, 0);
   assert.equal(lanes.snapshot().heavy_acp.waiting, 0);
+});
+
+test('concurrent resume of the same project executes once in one runner', async () => {
+  const { root, db, pack, projectId } = await setup();
+  let calls = 0;
+  const executor: RoleExecutor = { execute: async (input) => {
+    calls++;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return new LocalHarnessExecutor().execute(input);
+  } };
+  const runner = new WorkflowRunner(db, root, pack, executor);
+  const [a, b] = await Promise.all([runner.resume(projectId), runner.resume(projectId)]);
+  assert.equal(a.status, 'waiting_gate');
+  assert.equal(b.status, 'waiting_gate');
+  assert.equal(calls, 1);
+  db.close();
+});
+
+test('stop during execution prevents artifact publication and checkpoint while retaining cost', async () => {
+  const { root, db, pack, projectId } = await setup();
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  const executor: RoleExecutor = { execute: async (input) => { started(); await hold; return { ...(await new LocalHarnessExecutor().execute(input)), costUsd: .1 }; } };
+  const runner = new WorkflowRunner(db, root, pack, executor);
+  const running = runner.resume(projectId);
+  await entered;
+  handleSlash(db, runner.lanes, { text: '/stop', chatId: 'chat-a', rootId: 'thread-a', actorId: 'owner-a' });
+  release();
+  assert.equal((await running).status, 'stopped');
+  assert.equal(db.getProject(projectId)?.spent_usd, .1);
+  assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 0);
+  await assert.rejects(access(path.join(root, `workspace/${projectId}/artifacts/brief/scope-brief.md`)));
+  db.close();
+});
+
+test('failed validator keeps the incurred cost but never publishes an invalid artifact', async () => {
+  const { root, db, pack, projectId } = await setup();
+  const executor: RoleExecutor = { execute: async () => ({ costUsd: .12, artifacts: { scope_brief: '   ' } }) };
+  const runner = new WorkflowRunner(db, root, pack, executor);
+  await assert.rejects(runner.resume(projectId), /EMPTY_OUTPUT/);
+  assert.equal(db.getProject(projectId)?.status, 'failed');
+  assert.equal(db.getProject(projectId)?.spent_usd, .12);
+  await assert.rejects(access(path.join(root, `workspace/${projectId}/artifacts/brief/scope-brief.md`)));
+  db.close();
 });
 
 test('application path guard denies traversal and symlink, and roles get separate scratch', async () => {

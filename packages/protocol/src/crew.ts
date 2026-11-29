@@ -3,7 +3,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 
 export interface ArtifactDefinition { id: string; path: string; syncFeishuDoc?: boolean }
-export interface RoleDefinition { id: string; runtime: string; readDirs: string[]; writeDirs: string[] }
+export interface RoleDefinition { id: string; runtime: string; skills?: string[]; readDirs: string[]; writeDirs: string[] }
 export interface CrewManifest {
   schemaVersion: number;
   id: string;

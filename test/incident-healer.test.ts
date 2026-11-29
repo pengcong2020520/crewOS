@@ -1,0 +1,33 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtemp, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { CrewDb } from '../apps/server/src/store/db.js';
+import { IncidentHealer, type IncidentNotice } from '../apps/server/src/ops/incident-healer.js';
+
+test('incidents aggregate in ten minutes and create a new window afterwards', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-incident-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const notices: IncidentNotice[] = [];
+  let minute = 0;
+  const healer = new IncidentHealer(db, root, { upsert: async (notice) => { notices.push(notice); return notice.cardId ?? `card-${notices.length}`; } }, () => new Date(Date.UTC(2026, 10, 29, 0, minute)));
+  const input = { severity: 'P1' as const, module: 'workflow', packId: 'pack', projectId: 'p1', nodeId: 'n1', errorCode: 'E1', errorDetail: 'Bearer secret123 sk-abcdefghijklmnop' };
+  const first = await healer.report(input);
+  minute = 5;
+  const second = await healer.report(input);
+  assert.equal(second.deduplicated, true);
+  assert.equal(second.occurrenceCount, 2);
+  assert.equal(first.cardId, second.cardId);
+  assert.equal(notices[0]?.idempotencyKey, notices[1]?.idempotencyKey);
+  const row = db.raw.prepare('SELECT bundle_path,occurrence_count FROM incident_alerts WHERE fingerprint=?').get(first.fingerprint) as { bundle_path: string; occurrence_count: number };
+  assert.equal(row.occurrence_count, 2);
+  const bundle = await readFile(row.bundle_path, 'utf8');
+  assert.doesNotMatch(bundle, /secret123|sk-abcdefghijklmnop/);
+  minute = 11;
+  const third = await healer.report(input);
+  assert.equal(third.deduplicated, false);
+  assert.equal(third.occurrenceCount, 1);
+  assert.notEqual(notices[2]?.idempotencyKey, notices[1]?.idempotencyKey);
+  db.close();
+});

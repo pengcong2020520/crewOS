@@ -5,10 +5,10 @@
 | 模块 | 层级 | 批次 | 状态 |
 | --- | --- | --- | --- |
 | [01-sqlite-store · SQLite WAL 与持久账本](01-sqlite-store.md) | L5 | M1 | 部分：13 表 DDL、事务与唯一键已测，归档未做。 |
-| [02-graceful-lifecycle · 优雅启停](02-graceful-lifecycle.md) | L5 | M1 | 未开始。 |
-| [03-ontology-fence · 只改团队本体围栏](03-ontology-fence.md) | L5 | M1 | 未开始；现有 access.ts 仅保护运行产物路径。 |
+| [02-graceful-lifecycle · 优雅启停](02-graceful-lifecycle.md) | L5 | M1 | 部分：停收、在途任务排空、25 秒超时、租约释放与刷盘顺序已实现并有单元测试；尚未接真实服务、容器和信号验收。 |
+| [03-ontology-fence · 只改团队本体围栏](03-ontology-fence.md) | L5 | M1 | 部分：已实现本体文件路径白名单与符号链接、越界拦截，并有单元验收；补丁事务、审计和回滚未做。 |
 | [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | 未开始；LocalHarnessExecutor 仅离线替身。 |
-| [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、目录准备和声明输出已测；OS 级隔离未做。 |
+| [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、符号链接祖先检查、目录准备和声明输出已测；OS 级隔离未做。 |
 | [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 未开始。 |
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，压力及取消未测。 |
 | [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：本地 SQLite 书签与关口已测；pi-durable、多实例和外部 outbox 未做。 |
@@ -17,10 +17,10 @@
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 未开始。 |
 | [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 未开始。 |
 | [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 未开始。 |
-| [14-safe-fetch · 公网抓取防 SSRF](14-safe-fetch.md) | L4 | M2 | 未开始。 |
+| [14-safe-fetch · 公网抓取防 SSRF](14-safe-fetch.md) | L4 | M2 | 部分：公网 IP 分类、DNS 答案验证、固定 IP 建连、逐跳重定向核验及大小/超时限制已实现；Fake-IP DoH 与真实网络对抗测试未做。 |
 | [15-feishu-doc-sync · 唯一文档乐观锁同步](15-feishu-doc-sync.md) | L1 | M2 | 未开始。 |
 | [16-board-and-surgery · 公共事实黑板与局部修订](16-board-and-surgery.md) | L4 | M2 | 未开始。 |
-| [17-incident-healer · 线上故障聚合与热修](17-incident-healer.md) | L2 | M2 | 未开始。 |
+| [17-incident-healer · 线上故障聚合与热修](17-incident-healer.md) | L2 | M2 | 部分：故障指纹、十分钟滑窗聚合、去敏黑匣子与通知幂等键已实现并测试；只读诊断、补丁审批、续跑和真实 Bot 通知未做。 |
 | [18-agent-wiki · 角色专属知识库](18-agent-wiki.md) | L4 | M3 | 未开始。 |
 | [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 未开始。 |
-| [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 未开始。 |
+| [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：`environmentContract` 静态 doctor 和反空壳检查已实现并有测试；init/pack/eval/install、跨环境真实验证与 CrewForge 尚未做。 |

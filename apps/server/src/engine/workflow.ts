@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rm, rename, access } from 'node:fs/promises';
 import path from 'node:path';
 import { CrewDb, type ProjectRow } from '../store/db.js';
 import { assertSafePath, prepareRoleWorkspace, type RoleWorkspace } from '../../../../packages/core-guard/src/access.js';
@@ -13,9 +13,18 @@ export interface RoleExecutor {
 }
 
 export class WorkflowRunner {
+  private readonly inFlight = new Map<string, Promise<ProjectRow>>();
   constructor(readonly db: CrewDb, readonly repoRoot: string, readonly pack: CrewPack, readonly executor: RoleExecutor, readonly lanes = new Lanes()) {}
 
-  async resume(projectId: string): Promise<ProjectRow> {
+  resume(projectId: string): Promise<ProjectRow> {
+    const running = this.inFlight.get(projectId);
+    if (running) return running;
+    const task = this.runProject(projectId).finally(() => this.inFlight.delete(projectId));
+    this.inFlight.set(projectId, task);
+    return task;
+  }
+
+  private async runProject(projectId: string): Promise<ProjectRow> {
     const pinnedHash = await hashPack(this.pack.dir);
     for (let iteration = 0; iteration < this.pack.workflow.maxSteps; iteration++) {
       const project = this.db.getProject(projectId);
@@ -41,6 +50,11 @@ export class WorkflowRunner {
     const role = this.pack.manifest.roles.find((item) => item.id === node.role);
     if (!role) throw new Error(`ROLE_NOT_FOUND: ${node.role}`);
     const workspace = await prepareRoleWorkspace(this.repoRoot, project.pack_id, project.id, role.id);
+    for (const id of node.dependsOnArtifacts ?? []) {
+      const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
+      try { await access(await assertSafePath(workspace.artifactsDir, artifact.path)); }
+      catch { throw new Error(`UPSTREAM_ARTIFACT_MISSING: ${id}`); }
+    }
     const lineage = createHash('sha256').update(`${project.demand_raw}\0${node.id}\0${project.pack_hash}`).digest('hex');
     if (this.db.hasCheckpoint(project.id, node.id, lineage)) {
       const next = node.next ?? node.onPass;
@@ -66,6 +80,7 @@ export class WorkflowRunner {
     const paused = this.db.transaction(() => {
       const updated = this.db.addCost(project.id, result.costUsd);
       this.db.emitEvent(project.id, 'telemetry_span', { nodeId: node.id, durationMs: Math.round(performance.now() - started), costUsd: result.costUsd, totalUsd: updated.spent_usd });
+      if (updated.status === 'stopped') return true;
       if (result.costUsd > updated.step_limit_usd || updated.spent_usd >= updated.budget_limit_usd) {
         this.db.setProjectState(project.id, node.id, 'budget_paused', 'BUDGET_CIRCUIT_OPEN');
         this.db.emitEvent(project.id, 'budget_paused', { nodeId: node.id, spentUsd: updated.spent_usd });
@@ -79,8 +94,9 @@ export class WorkflowRunner {
     });
     if (paused) return;
     try {
-      await this.publishArtifacts(node, role.writeDirs, workspace, result.artifacts);
-      await this.validate(node, workspace);
+      const stageDir = await this.stageArtifacts(node, workspace, result.artifacts);
+      await this.validate(node, stageDir);
+      await this.publishArtifacts(node, role.writeDirs, workspace, stageDir);
     } catch (error) {
       this.db.transaction(() => {
         this.db.setProjectState(project.id, node.id, 'failed', String(error));
@@ -97,33 +113,47 @@ export class WorkflowRunner {
     });
   }
 
-  private async publishArtifacts(node: WorkflowNode, writeDirs: string[], workspace: RoleWorkspace, artifacts: Record<string, string>): Promise<void> {
+  private async stageArtifacts(node: WorkflowNode, workspace: RoleWorkspace, artifacts: Record<string, string>): Promise<string> {
+    const stageDir = path.join(workspace.scratchDir, '.staged', node.id);
+    await rm(stageDir, { recursive: true, force: true });
+    await mkdir(stageDir, { recursive: true });
     for (const [id, content] of Object.entries(artifacts)) {
       if (!node.outputs?.includes(id)) throw new Error(`UNDECLARED_OUTPUT: ${id}`);
       const declaration = this.pack.manifest.artifacts.find((item) => item.id === id);
       if (!declaration) throw new Error(`UNKNOWN_ARTIFACT: ${id}`);
+      const target = await assertSafePath(stageDir, declaration.path);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content, 'utf8');
+    }
+    return stageDir;
+  }
+
+  private async publishArtifacts(node: WorkflowNode, writeDirs: string[], workspace: RoleWorkspace, stageDir: string): Promise<void> {
+    for (const id of node.outputs ?? []) {
+      const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
       const rel = declaration.path.replaceAll('\\', '/');
       const allowed = writeDirs.some((dir) => {
         const normalized = dir.replace(/^artifacts\//, '').replace(/\/$/, '');
         return rel === normalized || rel.startsWith(normalized + '/');
       });
       if (!allowed) throw new Error(`ROLE_WRITE_DENIED: ${node.role}:${rel}`);
+      const source = await assertSafePath(stageDir, rel);
       const target = await assertSafePath(workspace.artifactsDir, rel);
       await mkdir(path.dirname(target), { recursive: true });
-      await writeFile(target, content, 'utf8');
+      await rename(source, target);
     }
   }
 
-  private async validate(node: WorkflowNode, workspace: RoleWorkspace): Promise<void> {
+  private async validate(node: WorkflowNode, stageDir: string): Promise<void> {
     for (const name of node.validators ?? []) {
       if (name === 'non_empty_outputs') {
         for (const id of node.outputs ?? []) {
           const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
-          const file = await readFile(await assertSafePath(workspace.artifactsDir, artifact.path), 'utf8');
+          const file = await readFile(await assertSafePath(stageDir, artifact.path), 'utf8');
           if (!file.trim()) throw new Error(`EMPTY_OUTPUT: ${id}`);
         }
       } else if (name === 'max_three_clarify_questions') {
-        const file = path.join(workspace.artifactsDir, 'brief/questions.json');
+        const file = path.join(stageDir, 'brief/questions.json');
         try {
           const questions = JSON.parse(await readFile(file, 'utf8')) as unknown;
           if (!Array.isArray(questions) || questions.length > 3) throw new Error('TOO_MANY_CLARIFY_QUESTIONS');
@@ -133,7 +163,7 @@ export class WorkflowRunner {
       } else if (name === 'contains_mermaid_block') {
         for (const id of node.outputs ?? []) {
           const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
-          if (!(await readFile(await assertSafePath(workspace.artifactsDir, artifact.path), 'utf8')).includes('```mermaid')) throw new Error(`MERMAID_REQUIRED: ${id}`);
+          if (!(await readFile(await assertSafePath(stageDir, artifact.path), 'utf8')).includes('```mermaid')) throw new Error(`MERMAID_REQUIRED: ${id}`);
         }
       } else {
         throw new Error(`VALIDATOR_NOT_IMPLEMENTED: ${name}`);
