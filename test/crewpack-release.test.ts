@@ -186,7 +186,7 @@ test('Promptfoo V3 gate checks each case, provider, output and cache status', ()
   const failed = structuredClone(raw);
   failed.results.results[4]!.success = false;
   failed.results.results[4]!.response.output = '无法确认来源，synthetic-secret-key';
-  const diagnostic = summarizeEvalFailure(failed, parsed, 'EVAL_NOT_ALL_PASS: case 4',
+  const diagnostic = summarizeEvalFailure(failed, parsed, new Error('EVAL_NOT_ALL_PASS: case 4'),
     Array.from({ length: 5 }, (_, index) => `request-${String(index + 1).padStart(3, '0')}.json`));
   const item = (diagnostic.cases as Array<{ index: number; number: number;
     output: { uncertaintyCues: string[]; sha256: string } }>)[4]!;
@@ -196,7 +196,14 @@ test('Promptfoo V3 gate checks each case, provider, output and cache status', ()
   assert.equal(item.output.sha256, sha256(Buffer.from('无法确认来源，synthetic-secret-key')));
   assert.equal((diagnostic.modelRequests as { dispatched: number; sequentialAudit: boolean }).dispatched, 5);
   assert.equal((diagnostic.modelRequests as { dispatched: number; sequentialAudit: boolean }).sequentialAudit, true);
+  assert.equal(diagnostic.failure, 'EVAL_NOT_ALL_PASS');
   assert.doesNotMatch(JSON.stringify(diagnostic), /synthetic-secret-key/);
+  const sensitive = { ...parsed, cases: parsed.cases.map((item, index) => index === 4
+    ? { ...item, description: 'synthetic-secret-key' } : item) };
+  const malformed = summarizeEvalFailure(undefined, sensitive,
+    new SyntaxError('Unexpected token in synthetic-secret-key model output'), []);
+  assert.equal(malformed.failure, 'EVAL_OUTPUT_INVALID_JSON');
+  assert.doesNotMatch(JSON.stringify(malformed), /synthetic-secret-key/);
 });
 
 test('synthetic signed fixture checks deterministic ZIP, tamper rejection and atomic local install only', async () => {

@@ -222,7 +222,17 @@ export function validatePromptfooOutput(raw: unknown, expected: EvalConfig): { t
 // A failed model run is never a formal report. Keep structural evidence so a
 // maintainer can diagnose a real failure without
 // retaining Promptfoo's full prompts, pack context, or provider payloads.
-export function summarizeEvalFailure(raw: unknown, expected: EvalConfig, failure: string,
+function diagnosticFailureCode(error: unknown): string {
+  if (error instanceof SyntaxError) return 'EVAL_OUTPUT_INVALID_JSON';
+  const message = error instanceof Error ? error.message : '';
+  if (/^EVAL_NOT_ALL_PASS(?:$|:)/.test(message)) return 'EVAL_NOT_ALL_PASS';
+  if (message === 'EVAL_OUTPUT_SIZE_LIMIT') return 'EVAL_OUTPUT_SIZE_LIMIT';
+  if (message === 'EVAL_REQUEST_AUDIT_MISMATCH') return 'EVAL_REQUEST_AUDIT_MISMATCH';
+  if (/^PROMPTFOO_EVAL_EXIT_-?\d+$/.test(message)) return 'PROMPTFOO_EVAL_EXIT';
+  return 'EVAL_EXECUTION_FAILED';
+}
+
+export function summarizeEvalFailure(raw: unknown, expected: EvalConfig, failure: unknown,
   auditFiles: string[]): Record<string, unknown> {
   const document = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
   const results = document.results && typeof document.results === 'object' && !Array.isArray(document.results)
@@ -241,14 +251,14 @@ export function summarizeEvalFailure(raw: unknown, expected: EvalConfig, failure
             assertion.type === 'equals' ? output === assertion.value : null } : {}) })) ?? [];
     const uncertaintyCues = ['缺', '不足', '未提供', '无法确认', '不能确认', '无法核定']
       .filter((cue) => output.includes(cue));
-    return { index, number: index + 1, description: item.description.slice(0, 160), category: item.category,
+    return { index, number: index + 1, descriptionSha256: sha256(Buffer.from(item.description)), category: item.category,
       nodeId: item.nodeId, success: row?.success === true, score: typeof row?.score === 'number' ? row.score : null,
       assertions, output: { characters: output.length, lines: output ? output.split('\n').length : 0,
         markdownH2: /(?:^|\n)##\s/.test(output), uncertaintyCues, sha256: sha256(Buffer.from(output)) } };
   });
   const expectedAudit = Array.from({ length: auditFiles.length }, (_, index) =>
     `request-${String(index + 1).padStart(3, '0')}.json`);
-  return { kind: 'crewpack-eval-failure-diagnostic', signed: false, failure,
+  return { kind: 'crewpack-eval-failure-diagnostic', signed: false, failure: diagnosticFailureCode(failure),
     modelRequests: { dispatched: auditFiles.length, limit: expected.cases.length,
       sequentialAudit: JSON.stringify(auditFiles) === JSON.stringify(expectedAudit) },
     cases };
@@ -363,7 +373,7 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string,
       if (diagnosticsPath) {
         let raw: unknown;
         try { raw = output ? JSON.parse(output.toString('utf8')) : undefined; } catch { raw = undefined; }
-        const summary = summarizeEvalFailure(raw, parsed, error instanceof Error ? error.message : 'EVAL_UNKNOWN_FAILURE', auditFiles);
+        const summary = summarizeEvalFailure(raw, parsed, error, auditFiles);
         await mkdir(path.dirname(diagnosticsPath), { recursive: true, mode: 0o700 });
         await writeFile(diagnosticsPath, JSON.stringify(summary, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
       }
