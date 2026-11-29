@@ -15,7 +15,7 @@ import { DailyMaintenanceScheduler, ServiceWorkGate } from './ops/service-work-g
 async function main(): Promise<void> {
   const appId = process.env.FEISHU_APP_ID;
   const appSecret = process.env.FEISHU_APP_SECRET;
-  const chatIds = (process.env.FEISHU_TEST_CHAT_IDS ?? process.env.FEISHU_TEST_CHAT_ID ?? '').split(',').map((id) => id.trim()).filter(Boolean);
+  const chatIds = [...new Set((process.env.FEISHU_TEST_CHAT_IDS ?? process.env.FEISHU_TEST_CHAT_ID ?? '').split(',').map((id) => id.trim()).filter(Boolean))];
   const domain = process.env.FEISHU_DOMAIN === 'lark' ? 'lark' : 'feishu';
   if (!appId || !appSecret || !chatIds.length) throw new Error('FEISHU_APP_ID, FEISHU_APP_SECRET and FEISHU_TEST_CHAT_ID(S) are required');
   const baseUrl = process.env.MODEL_BASE_URL;
@@ -31,10 +31,16 @@ async function main(): Promise<void> {
   const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
   const docSink = new FeishuDocSink(db, appId, appSecret, domain);
   const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, executor, lanes, sandbox, docSink));
-  const seedPack = await loadCrewPack(path.resolve(repoRoot, 'crews', defaultPackId));
+  if (!/^[a-z][a-z0-9-]*$/.test(defaultPackId)) throw new Error('CREWOS_DEFAULT_PACK_ID_INVALID');
+  const unconfigured = chatIds.filter((chatId) => !db.raw.prepare('SELECT 1 FROM channels WHERE chat_id=?').get(chatId));
+  if (unconfigured.length) {
+    const seedPack = await loadCrewPack(path.resolve(repoRoot, 'crews', defaultPackId));
+    for (const chatId of unconfigured) {
+      runtimes.seedChannel(chatId, domain, chatId, defaultPackId,
+        seedPack.manifest.budget.defaultProjectLimitUsd, seedPack.manifest.budget.defaultStepLimitUsd);
+    }
+  }
   for (const chatId of chatIds) {
-    runtimes.seedChannel(chatId, domain, chatId, defaultPackId,
-      seedPack.manifest.budget.defaultProjectLimitUsd, seedPack.manifest.budget.defaultStepLimitUsd);
     if (runtimes.getChannel(chatId).feishu_domain !== domain) throw new Error(`CHANNEL_DOMAIN_MISMATCH: ${chatId}`);
   }
   const initial = await runtimes.forChat(chatIds[0]!);
