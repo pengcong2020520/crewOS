@@ -23,4 +23,4 @@
 | [17-incident-healer · 线上故障聚合与热修](17-incident-healer.md) | L2 | M2 | 部分：故障指纹、十分钟滑窗聚合、去敏黑匣子与通知幂等键已实现并测试；只读诊断、补丁审批、续跑和真实 Bot 通知未做。 |
 | [18-agent-wiki · 角色专属知识库](18-agent-wiki.md) | L4 | M3 | 部分：五角色分别加载声明的 Skill 与私有 Wiki；编译、检索和引用证据未做。 |
 | [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 施工中；本机只读看板和 SSE 已实现，生产授权/预览未完成。 |
-| [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：`environmentContract` 静态 doctor、压缩包大小/路径/hash 预检、反空壳检查和白名单确定性草稿打包已实现并有测试；init/eval/install、正式发版门禁、跨环境真实验证与 CrewForge 尚未做。 |
+| [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：本机 init/doctor、团队包自声明模型用例及离线本体/工作流图评测、正式 pack/install 已验；跨机器信任、CrewForge、卸载和完整团队运行评测未做。 |

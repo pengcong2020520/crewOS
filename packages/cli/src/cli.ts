@@ -4,16 +4,64 @@ import { loadCrewPack } from '../../protocol/src/crew.js';
 import { doctorCheckEnv, doctorCheckExecution, validatePackAssets, type HostEnvironment } from './doctor.js';
 import { packDraft } from './pack.js';
 import { doctorArchive } from './archive-doctor.js';
+import { evalCrewPack } from './eval.js';
+import { initCrewPack, installCrewPack, packRelease } from './release.js';
+
+function options(args: string[]): { positional: string[]; flags: Map<string, string> } {
+  const positional: string[] = [];
+  const flags = new Map<string, string>();
+  for (let index = 0; index < args.length; index++) {
+    const item = args[index]!;
+    if (!item.startsWith('--')) { positional.push(item); continue; }
+    const value = args[++index];
+    if (!value || value.startsWith('--') || flags.has(item)) throw new Error('CREWPACK_OPTIONS_INVALID');
+    flags.set(item, value);
+  }
+  return { positional, flags };
+}
+function requireFlags(flags: Map<string, string>, allowed: string[], required: string[]): void {
+  if ([...flags.keys()].some((flag) => !allowed.includes(flag)) || required.some((flag) => !flags.has(flag))) {
+    throw new Error('CREWPACK_OPTIONS_INVALID');
+  }
+}
+async function hostEnvironment(file: string): Promise<HostEnvironment> {
+  return JSON.parse(await readFile(path.resolve(file), 'utf8')) as HostEnvironment;
+}
 
 async function main(): Promise<void> {
-  const [, , command, packArg, hostArg] = process.argv;
-  if (command === 'pack-draft' && packArg && hostArg) {
-    console.log(JSON.stringify(await packDraft(path.resolve(packArg), path.resolve(hostArg)), null, 2));
+  const [, , command, ...args] = process.argv;
+  const { positional, flags } = options(args);
+  const packArg = positional[0];
+  if (command === 'init' && packArg && positional.length === 1) {
+    requireFlags(flags, ['--template', '--root'], []);
+    console.log(JSON.stringify(await initCrewPack(packArg, flags.get('--root') ?? path.resolve('crews'), flags.get('--template')), null, 2));
     return;
   }
-  if (command !== 'doctor' || !packArg) throw new Error('Usage: npm run doctor -- <pack-directory> [host-environment.json]');
+  if (command === 'eval' && packArg && positional.length === 1) {
+    requireFlags(flags, ['--host', '--report'], ['--host', '--report']);
+    console.log(JSON.stringify(await evalCrewPack(path.resolve(packArg), await hostEnvironment(flags.get('--host')!), flags.get('--report')!), null, 2));
+    return;
+  }
+  if (command === 'pack' && packArg && positional.length === 1) {
+    requireFlags(flags, ['--report', '--out'], ['--report', '--out']);
+    console.log(JSON.stringify(await packRelease(path.resolve(packArg), flags.get('--report')!, flags.get('--out')!), null, 2));
+    return;
+  }
+  if (command === 'install' && packArg && positional.length === 1) {
+    requireFlags(flags, ['--host', '--into'], ['--host', '--into']);
+    console.log(JSON.stringify(await installCrewPack(packArg, await hostEnvironment(flags.get('--host')!), flags.get('--into')!), null, 2));
+    return;
+  }
+  if (command === 'pack-draft' && packArg && positional[1] && positional.length === 2 && flags.size === 0) {
+    console.log(JSON.stringify(await packDraft(path.resolve(packArg), path.resolve(positional[1])), null, 2));
+    return;
+  }
+  if (command !== 'doctor' || !packArg || positional.length > 2 || flags.size) {
+    throw new Error('Usage: npm run crewpack -- init|doctor|eval|pack|install ... (see docs/reference/crewpack-cli.md)');
+  }
+  const hostArg = positional[1];
   if (packArg.endsWith('.zip')) {
-    const host = hostArg ? JSON.parse(await readFile(path.resolve(hostArg), 'utf8')) as HostEnvironment : undefined;
+    const host = hostArg ? await hostEnvironment(hostArg) : undefined;
     const result = await doctorArchive(path.resolve(packArg), host);
     console.log(JSON.stringify(result, null, 2));
     if (!result.ok) process.exitCode = 1;
@@ -23,11 +71,15 @@ async function main(): Promise<void> {
   const assets = await validatePackAssets(pack);
   const execution = doctorCheckExecution(pack);
   const environment = hostArg
-    ? doctorCheckEnv(pack.manifest.environmentContract, JSON.parse(await readFile(path.resolve(hostArg), 'utf8')) as HostEnvironment)
+    ? doctorCheckEnv(pack.manifest.environmentContract, await hostEnvironment(hostArg))
     : { ok: false, issues: ['未提供 host-environment.json；环境能力尚未核验'] };
   const result = { pack: `${pack.manifest.id}@${pack.manifest.version}`, assets, execution, environment, ready: assets.ok && execution.ok && environment.ok };
   console.log(JSON.stringify(result, null, 2));
   if (!result.ready) process.exitCode = 1;
 }
 
-main().catch((error) => { console.error(error); process.exitCode = 1; });
+main().catch((error) => {
+  const message = error instanceof Error ? error.message : '';
+  console.error(/^(?:EVAL_|PACK_|ARCHIVE_|CREWPACK_|PROMPTFOO_|INVALID_CREW_PACK:|Usage:)/.test(message) ? message : 'CREWPACK_UNEXPECTED_ERROR');
+  process.exitCode = 1;
+});

@@ -11,6 +11,16 @@ export interface HostEnvironment {
 }
 export interface DoctorResult { ok: boolean; issues: string[] }
 
+export function skillContentIssues(body: string, rel: string): string[] {
+  const issues: string[] = [];
+  if (body.length < 500) issues.push(`${rel} 少于 500 字符`);
+  for (const heading of ['## 触发条件', '## 执行步骤', '## 正反例对照', '## 交付验收清单']) {
+    if (!body.includes(heading)) issues.push(`${rel} 缺少 ${heading}`);
+  }
+  if (/\bTODO\s*[:：]|待补充/.test(body)) issues.push(`${rel} 含未完成占位`);
+  return issues;
+}
+
 export function doctorCheckExecution(pack: CrewPack): DoctorResult {
   const issues: string[] = [];
   if (pack.manifest.executionMode === 'reference-only') issues.push('reference-only 标杆包不可作为运行时或正式安装包');
@@ -60,11 +70,7 @@ export async function validatePackAssets(pack: CrewPack): Promise<DoctorResult> 
       const rel = `roles/${role.id}/skills/${skill}/SKILL.md`;
       try {
         const body = await readFile(path.join(pack.dir, rel), 'utf8');
-        if (body.length < 500) issues.push(`${rel} 少于 500 字符`);
-        for (const heading of ['## 触发条件', '## 执行步骤', '## 正反例对照', '## 交付验收清单']) {
-          if (!body.includes(heading)) issues.push(`${rel} 缺少 ${heading}`);
-        }
-        if (/\bTODO\s*[:：]|待补充/.test(body)) issues.push(`${rel} 含未完成占位`);
+        issues.push(...skillContentIssues(body, rel));
       } catch { issues.push(`${rel} 缺失`); }
     }
     try {

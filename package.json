@@ -18,6 +18,9 @@
     "service:status": "node scripts/service.mjs status",
     "service:uninstall": "node scripts/service.mjs uninstall",
     "doctor": "npm run build && node dist/packages/cli/src/cli.js doctor",
+    "crewpack": "npm run build && node dist/packages/cli/src/cli.js",
+    "crewpack:preflight": "npm run build && node --env-file=.env.local scripts/crewpack-live-preflight.mjs",
+    "crewpack:acceptance": "npm run build && node --env-file=.env.local scripts/crewpack-pack-acceptance.mjs",
     "pack:draft": "npm run build && node dist/packages/cli/src/cli.js pack-draft",
     "extract:source": "node scripts/extract-source.mjs"
   },
@@ -31,6 +34,7 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/semver": "7.7.1",
+    "promptfoo": "0.126.0",
     "typescript": "^5.9.3"
   }
 }

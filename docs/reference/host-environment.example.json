@@ -1,0 +1,8 @@
+{
+  "crewosVersion": "0.2.0-mvp.1",
+  "modelCapabilities": {
+    "default": ["tool_use", "structured_output"]
+  },
+  "mcpTools": ["docker_no_network", "feishu_docx"],
+  "sandboxProfiles": ["py-node-calc"]
+}
