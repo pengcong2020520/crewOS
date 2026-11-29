@@ -76,6 +76,7 @@ async function main(): Promise<void> {
     appId, appSecret, domain, db, lanes, runner: initial.runner, runtimes, lifecycle, workGate,
     ingress: { allowedGroupChats: new Set(chatIds), pack: initial.pack, packHash: initial.packHash, runner: initial.runner },
     onWorkflowFailure: async (project, error) => {
+      if (db.getProject(project.id)?.status === 'stopped') return;
       const detail = error instanceof Error ? error.stack ?? error.message : String(error);
       const message = error instanceof Error ? error.message : String(error);
       const code = message.match(/^([A-Z][A-Z0-9_]+)/)?.[1] ?? (error instanceof Error ? error.name : 'UNKNOWN');

@@ -258,7 +258,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       if (!inbound || inbound.chatType !== 'group' || !options.ingress.allowedGroupChats.has(inbound.chatId)) return;
       const root = inbound.rootId || inbound.replyToMessageId;
       const project = root ? options.db.getProjectByThread(inbound.chatId, root) : undefined;
-      if (project && options.onWorkflowFailure) {
+      if (project && project.status !== 'stopped' && options.onWorkflowFailure) {
         try { await options.onWorkflowFailure(project, error); }
         catch (reportError) { console.error('CrewOS ingress incident report failed:', reportError); }
       }
