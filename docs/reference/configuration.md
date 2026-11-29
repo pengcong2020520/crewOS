@@ -19,6 +19,7 @@
 | `CREWOS_SANDBOX_IMAGE` | 源码锁定的 `node@sha256` 镜像 | 否 | 无网 Node 沙箱镜像，必须写完整 SHA256 引用。 |
 | `CREWOS_DOCKER_BIN` | `docker` | 否 | Docker CLI 路径；macOS 服务安装脚本会写入找到的绝对路径。 |
 | `CREWOS_INGRESS_TRACE` | 关闭 | 否 | 设为 `1` 时输出 SDK 入站、白名单/话题过滤、装包与入库阶段的元数据，不输出消息正文或 ID；用于联调定位早退。 |
+| `CREWOS_CONSOLE_ENABLED` | 关闭 | 否 | 仅显式设为 `1` 才启动本机 `127.0.0.1:4870` 只读指挥台。尚无登录鉴权，不能向其他用户或公网开放。 |
 
 `channels` 表是现有群的运行时配置来源。服务启动时只给尚未登记的准入群写入初始包及该包预算；后续新项目读取该群当前的 `default_pack_id`、`default_budget_usd` 和 `step_budget_usd`。旧项目继续使用立项时锁定的包版本和哈希。当前没有管理员界面修改这些字段；维护者可在停服务后备份数据库并更新 `channels`，重新启动时服务会验证每个准入群所选包是否可执行。
 

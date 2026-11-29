@@ -5,6 +5,16 @@ interface Waiter { resolve(): void; reject(error: unknown): void; signal?: Abort
 export class Lanes {
   private active: Record<LaneName, number> = { control: 0, standard: 0, heavy_acp: 0 };
   private waiting: Record<LaneName, Waiter[]> = { control: [], standard: [], heavy_acp: [] };
+  private readonly listeners = new Set<() => void>();
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+  private changed(): void {
+    for (const listener of this.listeners) {
+      try { listener(); } catch (error) { console.error('CrewOS lane listener failed:', error); }
+    }
+  }
   snapshot(): Record<LaneName, { active: number; waiting: number; capacity: number }> {
     return Object.fromEntries((Object.keys(capacities) as LaneName[]).map((name) => [name, {
       active: this.active[name], waiting: this.waiting[name].length, capacity: capacities[name],
@@ -17,22 +27,24 @@ export class Lanes {
         const waiter: Waiter = { resolve, reject, signal };
         waiter.onAbort = () => {
           const index = this.waiting[name].indexOf(waiter);
-          if (index >= 0) this.waiting[name].splice(index, 1);
+          if (index >= 0) { this.waiting[name].splice(index, 1); this.changed(); }
           reject(signal?.reason ?? new Error('PROJECT_STOPPED'));
         };
         this.waiting[name].push(waiter);
+        this.changed();
         signal?.addEventListener('abort', waiter.onAbort, { once: true });
         if (signal?.aborted) waiter.onAbort();
       });
-    } else this.active[name]++;
+    } else { this.active[name]++; this.changed(); }
     try { signal?.throwIfAborted(); return await task(); }
     finally {
       const next = this.waiting[name].shift();
       if (next) {
         if (next.signal && next.onAbort) next.signal.removeEventListener('abort', next.onAbort);
+        this.changed();
         next.resolve(); // Transfer the occupied slot directly to the next waiter.
       }
-      else this.active[name]--;
+      else { this.active[name]--; this.changed(); }
     }
   }
 }

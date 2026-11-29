@@ -40,6 +40,7 @@ export interface CreateProject {
 export class CrewDb {
   readonly raw: DatabaseSync;
   private transactionDepth = 0;
+  private readonly eventListeners = new Set<() => void>();
   constructor(file: string) {
     mkdirSync(dirname(file), { recursive: true });
     this.raw = new DatabaseSync(file);
@@ -65,6 +66,10 @@ export class CrewDb {
       ORDER BY p.created_at,p.id`);
   }
   close(): void { this.raw.close(); }
+  subscribeEvents(listener: () => void): () => void {
+    this.eventListeners.add(listener);
+    return () => { this.eventListeners.delete(listener); };
+  }
   transaction<T>(fn: () => T): T {
     const nested = this.transactionDepth > 0;
     const savepoint = `crewos_nested_${this.transactionDepth}`;
@@ -169,6 +174,12 @@ export class CrewDb {
     const result = this.raw.prepare(`INSERT OR IGNORE INTO project_events
       (project_id,dedup_key,kind,actor_name,payload_json,created_at) VALUES (?,?,?,?,?,?)`)
       .run(projectId, dedupKey ?? null, kind, 'crewos', JSON.stringify(payload), new Date().toISOString());
+    // Event listeners query SQLite after the surrounding synchronous transaction commits.
+    if (result.changes > 0) queueMicrotask(() => {
+      for (const listener of this.eventListeners) {
+        try { listener(); } catch (error) { console.error('CrewOS event listener failed:', error); }
+      }
+    });
     return result.changes > 0;
   }
   hasCheckpoint(projectId: string, nodeId: string, lineage: string): boolean {
