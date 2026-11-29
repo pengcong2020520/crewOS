@@ -15,7 +15,7 @@ import { collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/p
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { authorizeAdminCard, authorizeAdminMessage } from '../apps/server/src/gateway/admin-policy.js';
 import { CrewForge, forgeLabel, type ForgeProposal, type VerifiedEval } from '../apps/server/src/ops/crew-forge.js';
-import { AdminIncidentPump } from '../apps/server/src/gateway/admin-channel.js';
+import { AdminIncidentPump, renderForgeReviewCard, renderForgeStageCard } from '../apps/server/src/gateway/admin-channel.js';
 import { IncidentHealer } from '../apps/server/src/ops/incident-healer.js';
 import { HotfixApproval } from '../apps/server/src/ops/hotfix-approval.js';
 import { createForgeReleaseAdapters } from '../apps/server/src/ops/forge-release-adapters.js';
@@ -71,6 +71,7 @@ test('CrewForge persists four-stage evidence and rejects forged or stale release
   assert.equal(forgeLabel(started), 'F-0001');
   assert.equal(forge.get('F-0001', actor).id, started.id);
   assert.equal(forge.start(actor, 'mvp-fullstack-crew', goal, 'message:m1').id, started.id);
+  assert.throws(() => forge.start(actor, 'mvp-fullstack-crew', 'different goal', 'message:m1'), /FORGE_REPLAY_CONFLICT/);
   assert.throws(() => forge.get(started.id, { unionId: 'other', chatId: actor.chatId }), /FORGE_FORBIDDEN/);
   assert.throws(() => forge.recordDeconstruction(started.id, actor, { ...proposal(goal), roles: proposal(goal).roles.slice(0, 2) }), /FORGE_ROLE_TOPOLOGY_INVALID/);
   assert.equal(forge.recordDeconstruction(started.id, actor, proposal(goal)).stage, 'scaffold');
@@ -96,6 +97,116 @@ test('CrewForge persists four-stage evidence and rejects forged or stale release
   const reopened = new CrewDb(path.join(root, 'data/crewos.sqlite'));
   assert.equal(new CrewForge(reopened, root, {}, new Set([actor.unionId])).get('F-0001', actor).stage, 'published');
   reopened.close();
+});
+
+test('offline guided CrewForge builds a new fenced pack, records each diff, and gates stage transitions', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-guided-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const source = await loadCrewPack(path.resolve('crews/mvp-fullstack-crew'));
+  const goal = '组建五角色产品交付团队';
+  const guidedProposal: ForgeProposal = {
+    source: { kind: 'goal', locator: '管理员原始目标', revision: '1', contentSha256: hashText(goal) },
+    roles: source.manifest.roles.map((role) => ({ id: role.id, purpose: `${role.id} 的交付职责`,
+      skills: role.skills ?? [], wikiTopics: ['角色工作约定'],
+      duty: role.id === 'coordinator' ? 'coordinate' : role.id === 'qa-security-auditor' ? 'audit' : 'produce' })),
+    workflow: { nodes: source.workflow.nodes.map((node) => node.id),
+      humanGates: source.workflow.nodes.filter((node) => node.type === 'human_gate').map((node) => node.id) },
+    environmentContract: source.manifest.environmentContract,
+  };
+  let evalReport: VerifiedEval | undefined;
+  const forge = new CrewForge(db, root, { verifyEval: async () => evalReport! }, new Set([actor.unionId]));
+  try {
+    const session = forge.start(actor, 'guided-team', goal, 'guided-message');
+    assert.throws(() => forge.start(actor, 'guided-team', goal, 'second-message'), /FORGE_PACK_IN_USE/);
+    assert.match(JSON.stringify(renderForgeStageCard(session)), /第 1 步：拆解/);
+    forge.recordDeconstruction(session.id, actor, guidedProposal);
+    await assert.rejects(forge.recordScaffold(session.id, actor), { code: 'ENOENT' });
+    await forge.initScaffold(session.id, actor);
+    await assert.rejects(forge.initScaffold(session.id, actor), /CREWPACK_ALREADY_EXISTS/);
+    const packDir = path.join(root, 'crews/guided-team');
+    assert.deepEqual(await readdir(path.join(root, 'crews')), ['guided-team']);
+    const write = async (relativePath: string, content: string | null, key: string) => {
+      let prior: string | null;
+      try { prior = await readFile(path.join(packDir, relativePath), 'utf8'); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; prior = null; }
+      const change = { relativePath, beforeSha256: prior === null ? null : hashText(prior),
+        afterSha256: content === null ? null : hashText(content), content };
+      return forge.applyAssetChange(session.id, actor, change, key);
+    };
+    const manifestBeforeAuditFailure = await readFile(path.join(packDir, 'crew.yaml'), 'utf8');
+    db.raw.exec("CREATE TRIGGER fail_forge_asset_audit BEFORE INSERT ON ontology_tuning_commits BEGIN SELECT RAISE(ABORT,'FORGE_AUDIT_FAIL'); END;");
+    await assert.rejects(write('crew.yaml', manifestBeforeAuditFailure + '\n# edit that must roll back\n', 'failed-audit'), /FORGE_AUDIT_FAIL/);
+    assert.equal(await readFile(path.join(packDir, 'crew.yaml'), 'utf8'), manifestBeforeAuditFailure);
+    assert.equal(db.raw.prepare("SELECT 1 FROM admin_action_receipts WHERE idempotency_key='failed-audit'").get(), undefined);
+    db.raw.exec('DROP TRIGGER fail_forge_asset_audit');
+    await assert.rejects(write('apps/server/README.md', 'bad', 'deny-path'), /ONTOLOGY_FENCE_DENIED/);
+    await assert.rejects(write('../outside.md', 'bad', 'deny-traversal'), /ONTOLOGY_FENCE_DENIED/);
+    await assert.rejects(forge.applyAssetChange(session.id, { unionId: 'other', chatId: actor.chatId },
+      { relativePath: 'crew.yaml', beforeSha256: null, afterSha256: hashText('bad'), content: 'bad' }, 'deny-actor'), /FORGE_FORBIDDEN/);
+    const outside = path.join(root, 'outside.md');
+    await writeFile(outside, 'untouched');
+    await mkdir(path.join(packDir, 'roles/coordinator/wiki'), { recursive: true });
+    await symlink(outside, path.join(packDir, 'roles/coordinator/wiki/link.md'));
+    await assert.rejects(forge.applyAssetChange(session.id, actor,
+      { relativePath: 'roles/coordinator/wiki/link.md', beforeSha256: null,
+        afterSha256: hashText('blocked'), content: 'blocked' }, 'deny-link'), /SYMLINK_PATH/);
+    assert.equal(await readFile(outside, 'utf8'), 'untouched');
+    await rm(path.join(packDir, 'roles/coordinator/wiki/link.md'));
+    const starterSkill = 'roles/coordinator/skills/scope-clarify/SKILL.md';
+    await write(starterSkill, null, 'remove-starter-skill');
+    let first: Awaited<ReturnType<typeof write>> | undefined;
+    for (const file of await collectPackFiles(source.dir)) {
+      if (!/\.(?:md|ya?ml)$/.test(file.path)) continue;
+      let content = Buffer.from(file.bytes).toString('utf8');
+      if (file.path === 'crew.yaml') {
+        const manifest = YAML.parse(content) as Record<string, unknown>;
+        manifest.id = 'guided-team';
+        content = YAML.stringify(manifest);
+      }
+      try { if (await readFile(path.join(packDir, file.path), 'utf8') === content) continue; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      const receipt = await write(file.path, content, `guided-file:${file.path}`);
+      if (!first) first = receipt;
+    }
+    assert.ok(first);
+    const firstBody = await readFile(path.join(packDir, first.relativePath), 'utf8');
+    await assert.rejects(forge.applyAssetChange(session.id, actor,
+      { relativePath: first.relativePath, beforeSha256: hashText('stale'),
+        afterSha256: hashText(firstBody + '\nnew'), content: firstBody + '\nnew' }, 'stale-preimage'), /FORGE_PREIMAGE_CHANGED/);
+    const replay = await forge.applyAssetChange(session.id, actor,
+      { relativePath: first.relativePath, beforeSha256: first.beforeSha256,
+        afterSha256: first.afterSha256, content: firstBody }, `guided-file:${first.relativePath}`);
+    assert.deepEqual(replay, first);
+    const manifestText = await readFile(path.join(packDir, 'crew.yaml'), 'utf8');
+    const wrongManifest = YAML.parse(manifestText) as { environmentContract: { crewosCompat: string } };
+    wrongManifest.environmentContract.crewosCompat = '>=9.0.0';
+    await write('crew.yaml', YAML.stringify(wrongManifest), 'wrong-contract');
+    await assert.rejects(forge.recordScaffold(session.id, actor), /FORGE_PROPOSAL_PACK_MISMATCH/);
+    await write('crew.yaml', manifestText, 'restore-contract');
+    assert.equal((await forge.recordScaffold(session.id, actor)).stage, 'trial');
+    const packHash = packContentHash(await collectPackFiles(packDir));
+    evalReport = { source: 'crewpack-eval', packHash, reportPath: '/synthetic-report.json',
+      reportSha256: 'd'.repeat(64), evaluationScope, total: 5, passed: 5,
+      failures: 0, errors: 0, providerId: 'synthetic-provider', costUsd: null };
+    assert.equal((await forge.recordTrial(session.id, actor, evalReport.reportPath)).stage, 'review');
+    const evidence = await forge.reviewEvidence(session.id, actor);
+    assert.equal(evidence.packId, 'guided-team');
+    assert.ok(evidence.initialFiles.includes('crew.yaml'));
+    assert.ok(evidence.changes.some((change) => change.relativePath === 'workflow.yaml' && change.diff.includes('+++ b/workflow.yaml')));
+    const card = JSON.stringify(renderForgeReviewCard(evidence));
+    assert.match(card, /第 4 步：定型核对/);
+    assert.match(card, /未由评测报告提供/);
+    assert.match(card, /workflow.yaml/);
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM ontology_tuning_commits WHERE pack_id='guided-team'").get() as { n: number }).n,
+      evidence.changes.length + 1);
+    const reopened = new CrewForge(db, root, { verifyEval: async () => evalReport! }, new Set([actor.unionId]));
+    assert.equal((await reopened.reviewEvidence(session.id, actor)).changes.length, evidence.changes.length);
+    const github = forge.start(actor, 'github-team', '参考开源团队', 'github-message');
+    forge.recordDeconstruction(github.id, actor, { ...guidedProposal,
+      source: { kind: 'github', locator: 'https://github.com/oryx-labs/oryxos',
+        revision: 'a'.repeat(40), contentSha256: 'b'.repeat(64) } });
+    await assert.rejects(forge.initScaffold(github.id, actor), /FORGE_GITHUB_SOURCE_UNVERIFIED/);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 test('CrewForge accepts a PR09 signed report and emits a formal archive through the production adapter', async () => {

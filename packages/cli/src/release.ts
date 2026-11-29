@@ -87,6 +87,28 @@ export async function initCrewPack(id: string, crewsRoot: string, templateDir?: 
   } finally { if (await exists(stage)) await rm(stage, { recursive: true, force: true }); }
 }
 
+// The admin runtime may only mutate its own crews/<packId>/ subtree. It uses
+// the same starter files as the CLI, but creates the destination exclusively
+// instead of staging a sibling under crews/.
+export async function initCrewPackLocal(id: string, crewsRoot: string): Promise<{ packDir: string; ready: false }> {
+  if (!packId.test(id)) throw new Error('CREWPACK_ID_INVALID');
+  const root = await crewsDirectory(crewsRoot);
+  const destination = path.join(root, id);
+  try { await mkdir(destination, { mode: 0o700 }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('CREWPACK_ALREADY_EXISTS');
+    throw error;
+  }
+  try {
+    for (const [relative, body] of Object.entries(starterFiles(id))) await writeStage(destination, relative, body);
+    await loadCrewPack(destination);
+    return { packDir: destination, ready: false };
+  } catch (error) {
+    await rm(destination, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 export async function packRelease(packDir: string, reportPath: string, outputPath: string): Promise<{ outputPath: string; archiveSha256: string; evalPassed: true; evaluationScope: typeof evaluationScope }> {
   const pack = await loadCrewPack(path.resolve(packDir));
   const assets = await validatePackAssets(pack);
