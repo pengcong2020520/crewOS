@@ -226,6 +226,11 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       return; // Never authorize with senderId's open_id fallback.
     }
     if (inbound.chatType !== 'group' || !options.ingress.allowedGroupChats.has(inbound.chatId)) return;
+    const text = inbound.text.trim();
+    const root = inbound.rootId || inbound.replyToMessageId || inbound.messageId;
+    if (root !== inbound.messageId && !options.db.getProjectByThread(inbound.chatId, root)) return;
+    if (root === inbound.messageId && !inbound.mentionedBusinessBot
+      && !/^\/(?:status|budget|stop|help|role|approve|reject|retry|new)(?:\s|$)/i.test(text)) return;
     const runtime = await runtimeForInbound(options, inbound);
     const channelSettings = options.runtimes?.getChannel(inbound.chatId);
     const result = ingestBusinessMessage(options.db, options.lanes, {

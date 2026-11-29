@@ -75,6 +75,12 @@ test('transport selects each group default for new roots and pinned runner for p
     assert.ok(resumed.some((run) => run.id === other.id && run.packId === fullId));
     await onMessage(message('chat-a', 'stop-old', `/stop ${old.id}`));
     assert.deepEqual(aborted, [{ id: old.id, packId: briefId }]);
+    db.raw.prepare('UPDATE channels SET default_pack_id=? WHERE chat_id=?').run('missing-pack', 'chat-b');
+    const beforeUnrelated = sent.length;
+    await onMessage({ ...message('chat-b', 'ordinary', '群主屏闲聊'), mentionedBot: false });
+    await onMessage({ ...message('chat-b', 'orphan', '未知话题'), rootId: 'unknown-root', mentionedBot: false });
+    assert.equal(sent.length, beforeUnrelated);
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM projects').get()!.n, 3);
   } finally { await connection.disconnect(); db.close(); }
 });
 
