@@ -16,7 +16,7 @@ CrewOS 是面向飞书 / Lark 业务协作的数字战队平台。它以常驻�
 
 仓库的 **0.2.0-mvp.1 五角色 MVP 已通过真实飞书联调**。已交付 SQLite WAL 数据底座、团队包约束、话题唯一键、角色目录与路径守卫、步骤书签、两道人工关口、预算熔断、三车道信号量、斜杠控制及自动回归。`LocalHarnessExecutor` 仍只是确定性的离线测试替身。
 
-`mvp-fullstack-crew` 把飞书需求接入协调官、架构师、研发、独立审计官和文档官。研发的 Node.js 源码与测试在无网 Docker 沙箱运行；审计官独立复跑并可 BLOCK 返回研发；交付文档由应用写入并读回同一份飞书 Docx；最终发布仍需负责人批准。本地 macOS LaunchAgent 提供常驻、异常重启和单应用长连接切换。真实验收范围和结果记录在[五角色 MVP 联调记录](docs/implementation/full-mvp-live-acceptance-2026-11-29.md)。直接 Messages 工具适配器不代表 OpenClaw / ACP；管理员 Bot、pi-durable、多模态、块级局部修订、Web 指挥台和 CrewForge 仍属于后续里程碑。各模块的规格、实施顺序与 harness 见[施工总计划](docs/implementation/roadmap.md)及[模块目录](docs/modules/README.md)。
+`mvp-fullstack-crew` 把飞书需求接入协调官、架构师、研发、独立审计官和文档官。研发的 Node.js 源码与测试在无网 Docker 沙箱运行；审计官独立复跑并可 BLOCK 返回研发；交付文档由应用写入并读回同一份飞书 Docx；最终发布仍需负责人批准。本地 macOS LaunchAgent 提供常驻、异常重启和单应用长连接切换。真实验收范围和结果记录在[五角色 MVP 联调记录](docs/implementation/full-mvp-live-acceptance-2026-11-29.md)。Docx 章节局部修订已在测试租户预检，图片上传与批注仍待验收；直接 Messages 工具适配器不代表 OpenClaw / ACP，管理员 Bot、pi-durable、多模态、Web 指挥台和 CrewForge 属于后续里程碑。各模块的规格、实施顺序与 harness 见[施工总计划](docs/implementation/roadmap.md)及[模块目录](docs/modules/README.md)。
 
 ## 本地运行
 
