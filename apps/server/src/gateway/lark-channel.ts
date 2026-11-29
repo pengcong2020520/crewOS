@@ -142,9 +142,11 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       let progressQueue = Promise.resolve();
       const sendProgress = () => {
         progressQueue = progressQueue.then(async () => {
+          if (options.db.getProject(projectId)?.status === 'stopped') return;
           const rows = options.db.raw.prepare("SELECT seq,kind,payload_json FROM project_events WHERE project_id=? AND seq>? AND kind IN ('step_completed','audit_blocked') ORDER BY seq")
             .all(projectId, cursor) as Array<{ seq: number; kind: string; payload_json: string }>;
           for (const row of rows) {
+            if (options.db.getProject(projectId)?.status === 'stopped') return;
             const message = workflowProgressText(projectId, row.kind, JSON.parse(row.payload_json) as { nodeId?: string; next?: string; attempt?: number });
             if (message) await channel.send(chatId, { text: message }, reply);
             cursor = row.seq;
@@ -156,10 +158,12 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       timer.unref();
       try { await options.runner.resume(projectId); }
       finally { clearInterval(timer); await sendProgress(); }
+      if (options.db.getProject(projectId)?.status === 'stopped') return;
       await channel.send(chatId, { text: await projectStatusText(projectId) }, reply);
     }).catch(async (error: unknown) => {
-      console.error('CrewOS workflow failed:', error instanceof Error ? error.message : String(error));
       const project = options.db.getProject(projectId);
+      if (project?.status === 'stopped') return;
+      console.error('CrewOS workflow failed:', error instanceof Error ? error.message : String(error));
       const text = project?.status === 'failed' ? await projectStatusText(projectId) : `项目 ${projectId} 的工作流未能继续：${error instanceof Error ? error.message : String(error)}`;
       try { await channel.send(chatId, { text }, reply); }
       catch (sendError) { console.error('CrewOS failure reply failed:', sendError); }

@@ -2,7 +2,8 @@ import type { CrewDb, ProjectRow } from '../store/db.js';
 import type { Lanes } from '../engine/lanes.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
 
-export interface SlashInput { text: string; chatId: string; rootId?: string; actorId: string; currentProject?: ProjectRow; roles?: string[]; runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> }
+export interface SlashInput { text: string; chatId: string; rootId?: string; actorId: string; currentProject?: ProjectRow; roles?: string[];
+  runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> & Partial<Pick<WorkflowRunner, 'abort'>> }
 export interface SlashResponse { handled: boolean; text?: string; resumeProjectId?: string }
 
 const roleAliases: Record<string, string> = {
@@ -86,9 +87,12 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
   const target = match[2] ? db.getProject(match[2]) : current;
   if (!target || target.feishu_chat_id !== input.chatId) return { handled: true, text: '未找到可停止的项目。' };
   if (target.owner_union_id !== input.actorId) return { handled: true, text: '只有项目负责人可以停止该项目。' };
+  if (target.status === 'done') return { handled: true, text: `项目 ${target.id} 已完成。` };
+  if (target.status === 'stopped') return { handled: true, text: `项目 ${target.id} 已停止。` };
   db.transaction(() => {
     db.setProjectState(target.id, target.current_node_id, 'stopped');
     db.emitEvent(target.id, 'project_stopped', { actorId: input.actorId });
   });
+  input.runner?.abort?.(target.id);
   return { handled: true, text: `项目 ${target.id} 已停止。` };
 }

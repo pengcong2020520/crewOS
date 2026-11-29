@@ -6,18 +6,20 @@ import type { CrewDb } from '../store/db.js';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
 import { loadRoleProfile, roleTaskPrompt } from './role-profile.js';
+import { priceOpenCodeGoUsage, type TokenUsage } from './model-pricing.js';
 
 interface ToolBlock { type: 'tool_use'; id: string; name: string; input: unknown }
 interface ModelBody {
   content?: Array<ToolBlock | { type: string; [key: string]: unknown }>;
   stop_reason?: string;
   model?: string;
-  usage?: { input_tokens?: number; output_tokens?: number; cost?: number; opencode?: { list_cost?: number } };
+  usage?: TokenUsage & { cost?: number; opencode?: { list_cost?: number } };
 }
 type Message = { role: 'user' | 'assistant'; content: string | Array<Record<string, unknown>> };
 
 export class ToolExecutionError extends Error {
-  constructor(message: string, readonly incurredCostUsd: number, readonly inputTokens: number, readonly outputTokens: number) {
+  constructor(message: string, readonly incurredCostUsd: number, readonly inputTokens: number, readonly outputTokens: number,
+    readonly cacheReadTokens = 0, readonly modelUsed?: string) {
     super(message);
   }
 }
@@ -95,12 +97,18 @@ export class ModelToolExecutor implements RoleExecutor {
     let costUsd = 0;
     let inputTokens = 0;
     let outputTokens = 0;
+    let cacheReadTokens = 0;
     const selectedModel = this.options.roleModels?.[node.role] ?? this.options.model;
     let modelUsed = selectedModel;
     const sessionId = `crewos-${randomUUID()}`;
+    const failure = (message: string) => new ToolExecutionError(message, costUsd, inputTokens, outputTokens, cacheReadTokens, modelUsed);
     const callModel = async (tool: 'load_skill' | 'write_artifact' | 'submit_questions', schema: Record<string, unknown>): Promise<ToolBlock> => {
-      const response = await (this.options.fetchImpl ?? fetch)(`${this.options.baseUrl.replace(/\/+$/, '')}/v1/messages`, {
-        method: 'POST', signal: AbortSignal.timeout(tool === 'load_skill' ? 90000 : 180000),
+      if (input.signal.aborted) throw failure('MODEL_ABORTED');
+      const timeout = AbortSignal.timeout(tool === 'load_skill' ? 90000 : 180000);
+      let body: ModelBody;
+      try {
+        const response = await (this.options.fetchImpl ?? fetch)(`${this.options.baseUrl.replace(/\/+$/, '')}/v1/messages`, {
+        method: 'POST', signal: AbortSignal.any([input.signal, timeout]),
         headers: {
           'content-type': 'application/json', 'anthropic-version': '2023-06-01',
           authorization: `Bearer ${this.options.apiKey}`, 'x-api-key': this.options.apiKey,
@@ -110,18 +118,31 @@ export class ModelToolExecutor implements RoleExecutor {
         body: JSON.stringify({ model: selectedModel, max_tokens: tool === 'load_skill' ? 1200 : 16000,
           system, messages, tools: [{ name: tool, description: tool === 'load_skill' ? '读取当前节点声明的技能原文' : tool === 'submit_questions' ? '提交有明确选项键和推荐键的澄清题' : '把当前节点声明的产物写入隔离工作区', input_schema: schema }],
           tool_choice: { type: 'tool', name: tool } }),
-      });
-      if (!response.ok) throw new ToolExecutionError(`MODEL_HTTP_${response.status}`, costUsd, inputTokens, outputTokens);
-      const body = await response.json() as ModelBody;
-      inputTokens += body.usage?.input_tokens ?? 0;
-      outputTokens += body.usage?.output_tokens ?? 0;
+        });
+        if (!response.ok) throw failure(`MODEL_HTTP_${response.status}`);
+        body = await response.json() as ModelBody;
+      } catch (error) {
+        if (error instanceof ToolExecutionError) throw error;
+        throw failure(input.signal.aborted ? 'MODEL_ABORTED' : timeout.aborted ? 'MODEL_TIMEOUT' : 'MODEL_REQUEST_FAILED');
+      }
       modelUsed = body.model ?? modelUsed;
-      const price = body.usage?.opencode?.list_cost ?? body.usage?.cost;
-      if (price === undefined || !Number.isFinite(price) || price < 0) throw new ToolExecutionError('MODEL_COST_UNKNOWN', costUsd, inputTokens, outputTokens);
+      const reported = body.usage?.opencode?.list_cost ?? body.usage?.cost;
+      if (reported !== undefined && (!Number.isFinite(reported) || reported < 0)) throw failure('MODEL_COST_INVALID');
+      const priced = priceOpenCodeGoUsage(this.options.baseUrl, modelUsed, body.usage);
+      const token = (value: unknown): number => Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : 0;
+      inputTokens += token(body.usage?.input_tokens);
+      outputTokens += token(body.usage?.output_tokens);
+      cacheReadTokens += token(body.usage?.cache_read_input_tokens);
+      const price = reported ?? priced?.costUsd;
+      if (price === undefined) {
+        this.db.emitEvent(project.id, 'model_cost_unpriced', { nodeId: node.id, model: modelUsed, inputTokens, outputTokens, cacheReadTokens });
+        throw failure('MODEL_COST_UNKNOWN');
+      }
       costUsd += price;
+      if (input.signal.aborted) throw failure('MODEL_ABORTED');
       const blocks = (body.content ?? []).filter((item): item is ToolBlock => item.type === 'tool_use');
       if (body.stop_reason !== 'tool_use' || blocks.length !== 1 || blocks[0]?.name !== tool || !blocks[0].id) {
-        throw new ToolExecutionError(`MODEL_TOOL_REQUIRED: ${tool}:${body.stop_reason ?? 'unknown'}`, costUsd, inputTokens, outputTokens);
+        throw failure(`MODEL_TOOL_REQUIRED: ${tool}:${body.stop_reason ?? 'unknown'}`);
       }
       return blocks[0];
     };
@@ -131,9 +152,9 @@ export class ModelToolExecutor implements RoleExecutor {
         type: 'object', additionalProperties: false,
         properties: { skill: { type: 'string', enum: [skillId] } }, required: ['skill'],
       });
-      if (!isRecord(call.input) || call.input.skill !== skillId) throw new ToolExecutionError('SKILL_NOT_DECLARED', costUsd, inputTokens, outputTokens);
+      if (!isRecord(call.input) || call.input.skill !== skillId) throw failure('SKILL_NOT_DECLARED');
       const skill = profile.skills.find((item) => item.id === skillId);
-      if (!skill) throw new ToolExecutionError('SKILL_NOT_FOUND', costUsd, inputTokens, outputTokens);
+      if (!skill) throw failure('SKILL_NOT_FOUND');
       this.db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, roleId: node.role, tool: 'load_skill', skillId, status: 'succeeded' });
       messages.push({ role: 'assistant', content: [{ type: 'tool_use', id: call.id, name: call.name, input: call.input }] });
       messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: call.id, content: skill.content }] });
@@ -182,7 +203,7 @@ export class ModelToolExecutor implements RoleExecutor {
             contentBytes: typeof content === 'string' ? Buffer.byteLength(content, 'utf8') : undefined, attempt: attempt + 1 });
           messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: write.id, is_error: true,
             content: `产物 ${artifact.id} 未写入：${reason}。请仅重交 ${artifact.id}，内容必须非空且不超过 60000 字节。` }] });
-          if (attempt === 1) throw new ToolExecutionError(`ARTIFACT_CONTENT_INVALID: ${artifact.id}:${reason}`, costUsd, inputTokens, outputTokens);
+          if (attempt === 1) throw failure(`ARTIFACT_CONTENT_INVALID: ${artifact.id}:${reason}`);
           continue;
         }
         const validContent = content as string;
@@ -196,7 +217,7 @@ export class ModelToolExecutor implements RoleExecutor {
         break;
       }
     }
-    this.db.emitEvent(project.id, 'agent_execution', { nodeId: node.id, roleId: node.role, model: modelUsed, inputTokens, outputTokens, costUsd });
-    return { artifacts, costUsd, modelUsed };
+    this.db.emitEvent(project.id, 'agent_execution', { nodeId: node.id, roleId: node.role, model: modelUsed, inputTokens, outputTokens, cacheReadTokens, costUsd });
+    return { artifacts, costUsd, modelUsed, inputTokens, outputTokens, cacheReadTokens };
   }
 }

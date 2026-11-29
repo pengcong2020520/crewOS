@@ -8,14 +8,16 @@ import { nodeById, type CrewPack, type WorkflowNode } from '../../../../packages
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { Lanes } from './lanes.js';
+import { Publication, publicationCommitKey, recoverProjectPublications } from './artifact-publication.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 
-export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string }
+export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
+  inputTokens?: number; outputTokens?: number; cacheReadTokens?: number }
 export interface RoleExecutor {
-  execute(input: { project: ProjectRow; node: WorkflowNode; workspace: RoleWorkspace; pack: CrewPack; idempotencyKey: string }): Promise<ExecutionResult>;
+  execute(input: { project: ProjectRow; node: WorkflowNode; workspace: RoleWorkspace; pack: CrewPack; idempotencyKey: string; signal: AbortSignal }): Promise<ExecutionResult>;
 }
 export interface DeliveryDocSink {
-  sync(project: ProjectRow, artifactId: string, markdown: string, contentHash: string): Promise<{ docId: string; url: string; revision: number }>;
+  sync(project: ProjectRow, artifactId: string, markdown: string, contentHash: string, signal?: AbortSignal): Promise<{ docId: string; url: string; revision: number }>;
 }
 
 function sandboxFailureSummary(output: string, timedOut: boolean): string {
@@ -26,6 +28,7 @@ function sandboxFailureSummary(output: string, timedOut: boolean): string {
 
 export class WorkflowRunner {
   private readonly inFlight = new Map<string, Promise<ProjectRow>>();
+  private readonly controllers = new Map<string, AbortController>();
   constructor(readonly db: CrewDb, readonly repoRoot: string, readonly pack: CrewPack, readonly executor: RoleExecutor,
     readonly lanes = new Lanes(), readonly sandbox?: NodeSandbox, readonly docSink?: DeliveryDocSink) {}
 
@@ -44,13 +47,37 @@ export class WorkflowRunner {
   resume(projectId: string): Promise<ProjectRow> {
     const running = this.inFlight.get(projectId);
     if (running) return running;
-    const task = this.runProject(projectId).finally(() => this.inFlight.delete(projectId));
+    const controller = new AbortController();
+    this.controllers.set(projectId, controller);
+    const task = this.runProject(projectId, controller.signal).finally(() => {
+      this.inFlight.delete(projectId);
+      this.controllers.delete(projectId);
+    });
     this.inFlight.set(projectId, task);
     return task;
   }
 
-  private async runProject(projectId: string): Promise<ProjectRow> {
+  abort(projectId: string): void { this.controllers.get(projectId)?.abort(new Error('PROJECT_STOPPED')); }
+
+  async recoverPendingPublications(): Promise<void> {
+    const projects = this.db.raw.prepare('SELECT id FROM projects').all() as Array<{ id: string }>;
+    for (const project of projects) await this.recoverProjectPublication(project.id);
+  }
+
+  private async recoverProjectPublication(projectId: string): Promise<void> {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(projectId)) throw new Error('PROJECT_ID_UNSAFE');
+    await recoverProjectPublications(this.db, path.join(this.repoRoot, 'workspace', projectId, 'artifacts'), projectId);
+  }
+
+  private assertRunning(projectId: string, signal: AbortSignal): void {
+    signal.throwIfAborted();
+    if (this.db.getProject(projectId)?.status === 'stopped') throw new Error('PROJECT_STOPPED');
+  }
+
+  private async runProject(projectId: string, signal: AbortSignal): Promise<ProjectRow> {
     if (this.pack.manifest.executionMode === 'reference-only') throw new Error('REFERENCE_PACK_NOT_EXECUTABLE');
+    if (!this.db.getProject(projectId)) throw new Error('PROJECT_NOT_FOUND');
+    await this.recoverProjectPublication(projectId);
     const pinnedHash = await hashPack(this.pack.dir);
     for (let iteration = 0; iteration < this.pack.workflow.maxSteps; iteration++) {
       const project = this.db.getProject(projectId);
@@ -66,16 +93,19 @@ export class WorkflowRunner {
         this.db.transaction(() => { this.db.setProjectState(projectId, node.id, 'waiting_gate'); this.db.emitEvent(projectId, 'gate_waiting', { nodeId: node.id }, `gate:${projectId}:${node.id}:waiting`); });
         return this.db.getProject(projectId)!;
       }
-      await this.runTask(project, node);
+      await this.runTask(project, node, signal);
     }
+    if (signal.aborted || this.db.getProject(projectId)?.status === 'stopped') return this.db.getProject(projectId)!;
     this.db.setProjectState(projectId, this.db.getProject(projectId)!.current_node_id, 'failed', 'MAX_STEPS_EXCEEDED');
     return this.db.getProject(projectId)!;
   }
 
-  private async runTask(project: ProjectRow, node: WorkflowNode): Promise<void> {
+  private async runTask(project: ProjectRow, node: WorkflowNode, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
     const role = this.pack.manifest.roles.find((item) => item.id === node.role);
     if (!role) throw new Error(`ROLE_NOT_FOUND: ${node.role}`);
     const workspace = await prepareRoleWorkspace(this.repoRoot, project.pack_id, project.id, role.id);
+    signal.throwIfAborted();
     const upstreamHasher = createHash('sha256');
     for (const id of node.dependsOnArtifacts ?? []) {
       const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
@@ -88,6 +118,7 @@ export class WorkflowRunner {
       catch { throw new Error(`UPSTREAM_ARTIFACT_MISSING: ${id}`); }
     }
     const lineage = createHash('sha256').update(`${project.demand_raw}\0${node.id}\0${project.pack_hash}\0${upstreamHasher.digest('hex')}`).digest('hex');
+    signal.throwIfAborted();
     let reusableCheckpoint = this.db.hasCheckpoint(project.id, node.id, lineage);
     const auditConfig = node.validatorConfig?.auditor_verified_real_files;
     if (reusableCheckpoint && auditConfig) {
@@ -102,6 +133,7 @@ export class WorkflowRunner {
     if (reusableCheckpoint) {
       const next = node.next ?? node.onPass;
       if (!next) throw new Error(`NO_NEXT_NODE: ${node.id}`);
+      signal.throwIfAborted();
       this.db.setProjectState(project.id, next, 'queued');
       return;
     }
@@ -114,21 +146,29 @@ export class WorkflowRunner {
         const sourceHash = await this.codeSourceHash(workspace.artifactsDir, this.sourceArtifacts(node, 'auditor_verified_real_files'));
         const sourceNode = nodeById(this.pack, auditConfig.sourceNodeId!);
         const command = sourceNode.validatorConfig?.sandbox_unit_tests_exit_zero?.testCommand;
-        const tested = await this.sandbox.runTests(workspace.artifactsDir, command);
+        const tested = await this.sandbox.runTests(workspace.artifactsDir, command, signal);
+        signal.throwIfAborted();
         this.db.emitEvent(project.id, 'audit_sandbox_test', { nodeId: node.id, sourceHash, ...tested });
         if (tested.exitCode !== 0 || tested.timedOut) throw new Error(`AUDIT_SANDBOX_TEST_FAILED: ${sandboxFailureSummary(tested.output, tested.timedOut)}`);
       }
       result = await this.lanes.runInLane(lane, () => this.executor.execute({
-        project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`,
-      }));
+        project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`, signal,
+      }), signal);
       if (!Number.isFinite(result.costUsd) || result.costUsd < 0) throw new Error('INVALID_COST');
     } catch (error) {
       this.db.transaction(() => {
         const billed = error && typeof error === 'object' && 'incurredCostUsd' in error ? Number(error.incurredCostUsd) : 0;
         if (Number.isFinite(billed) && billed > 0) this.db.addCost(project.id, billed);
+        const cancelled = signal.aborted || this.db.getProject(project.id)?.status === 'stopped';
         if (error && typeof error === 'object' && 'inputTokens' in error && 'outputTokens' in error) {
-          this.db.emitEvent(project.id, 'agent_execution_failed', { nodeId: node.id, roleId: role.id,
-            inputTokens: Number(error.inputTokens) || 0, outputTokens: Number(error.outputTokens) || 0, costUsd: billed });
+          this.db.emitEvent(project.id, cancelled ? 'agent_execution_cancelled' : 'agent_execution_failed', { nodeId: node.id, roleId: role.id,
+            inputTokens: Number(error.inputTokens) || 0, outputTokens: Number(error.outputTokens) || 0,
+            cacheReadTokens: 'cacheReadTokens' in error ? Number(error.cacheReadTokens) || 0 : 0,
+            model: 'modelUsed' in error ? error.modelUsed : undefined, costUsd: billed });
+        }
+        if (cancelled) {
+          this.db.emitEvent(project.id, 'step_cancelled', { nodeId: node.id, incurredCostUsd: billed });
+          return;
         }
         this.db.setProjectState(project.id, node.id, 'failed', String(error));
         this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(error), incurredCostUsd: billed });
@@ -137,7 +177,9 @@ export class WorkflowRunner {
     }
     const paused = this.db.transaction(() => {
       const updated = this.db.addCost(project.id, result.costUsd);
-      this.db.emitEvent(project.id, 'telemetry_span', { nodeId: node.id, durationMs: Math.round(performance.now() - started), costUsd: result.costUsd, totalUsd: updated.spent_usd });
+      this.db.emitEvent(project.id, 'telemetry_span', { nodeId: node.id, durationMs: Math.round(performance.now() - started),
+        model: result.modelUsed, inputTokens: result.inputTokens ?? 0, outputTokens: result.outputTokens ?? 0,
+        cacheReadTokens: result.cacheReadTokens ?? 0, costUsd: result.costUsd, totalUsd: updated.spent_usd });
       if (updated.status === 'stopped') return true;
       if (result.costUsd > updated.step_limit_usd || updated.spent_usd >= updated.budget_limit_usd) {
         this.db.setProjectState(project.id, node.id, 'budget_paused', 'BUDGET_CIRCUIT_OPEN');
@@ -151,52 +193,84 @@ export class WorkflowRunner {
       return false;
     });
     if (paused) return;
+    let publication: Publication | undefined;
     try {
+      this.assertRunning(project.id, signal);
       const stageDir = await this.stageArtifacts(node, workspace, result.artifacts);
-      await this.validate(project, node, stageDir);
-      await this.publishArtifacts(node, role.writeDirs, workspace, stageDir);
+      this.assertRunning(project.id, signal);
+      await this.validate(project, node, stageDir, signal);
+      this.assertRunning(project.id, signal);
+      publication = await this.preparePublication(project, node, role.writeDirs, workspace, stageDir);
+      await publication.publish(signal, (file) => {
+        this.db.emitEvent(project.id, 'artifact_publish_pending', { nodeId: node.id, publicationId: publication!.id, path: file.relativePath });
+      });
+      this.assertRunning(project.id, signal);
       for (const id of node.outputs ?? []) {
+        this.assertRunning(project.id, signal);
         const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
         if (!declaration.syncFeishuDoc) continue;
         if (!this.docSink) throw new Error('FEISHU_DOC_SINK_NOT_CONFIGURED');
         const markdown = result.artifacts[id];
         if (typeof markdown !== 'string') throw new Error(`DOC_ARTIFACT_MISSING: ${id}`);
         const hash = createHash('sha256').update(markdown).digest('hex');
-        const synced = await this.docSink.sync(project, id, markdown, hash);
+        const synced = await this.docSink.sync(project, id, markdown, hash, signal);
+        this.assertRunning(project.id, signal);
         this.db.emitEvent(project.id, 'feishu_doc_synced', { nodeId: node.id, artifactId: id, ...synced, contentHash: hash });
       }
-    } catch (error) {
-      this.db.transaction(() => {
-        this.db.setProjectState(project.id, node.id, 'failed', String(error));
-        this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(error) });
-      });
-      throw error;
-    }
-    this.db.transaction(() => {
-      let next = node.next ?? node.onPass;
-      let auditBlocked = false;
-      const verdictId = node.validatorConfig?.audit_verdict_pass?.artifactId;
-      if (node.type === 'review' && verdictId) {
-        const report = result.artifacts[verdictId] ?? '';
-        if (report.startsWith('VERDICT: BLOCK')) {
-          auditBlocked = true;
-          const prior = this.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='audit_blocked' AND seq>coalesce((SELECT max(seq) FROM project_events WHERE project_id=? AND kind='audit_manual_repair'),0)")
-            .get(project.id, project.id) as { n: number };
-          if (prior.n >= (node.maxAutoRetries ?? 0)) {
-            this.db.setProjectState(project.id, node.id, 'failed', 'AUDIT_RETRY_EXHAUSTED');
-            this.db.emitEvent(project.id, 'audit_retry_exhausted', { nodeId: node.id });
-            return;
+      this.assertRunning(project.id, signal);
+      const committed = this.db.transaction(() => {
+        if (signal.aborted || this.db.getProject(project.id)?.status === 'stopped') return false;
+        let next = node.next ?? node.onPass;
+        let auditBlocked = false;
+        const verdictId = node.validatorConfig?.audit_verdict_pass?.artifactId;
+        if (node.type === 'review' && verdictId) {
+          const report = result.artifacts[verdictId] ?? '';
+          if (report.startsWith('VERDICT: BLOCK')) {
+            auditBlocked = true;
+            const prior = this.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='audit_blocked' AND seq>coalesce((SELECT max(seq) FROM project_events WHERE project_id=? AND kind='audit_manual_repair'),0)")
+              .get(project.id, project.id) as { n: number };
+            if (prior.n >= (node.maxAutoRetries ?? 0)) {
+              this.db.setProjectState(project.id, node.id, 'failed', 'AUDIT_RETRY_EXHAUSTED');
+              this.db.emitEvent(project.id, 'audit_retry_exhausted', { nodeId: node.id });
+              this.markPublicationCommitted(project.id, node.id, publication!);
+              return true;
+            }
+            next = node.onFailRetry;
+            if (next) this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, next);
+            this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, node.id);
+            this.db.emitEvent(project.id, 'audit_blocked', { nodeId: node.id, retryNode: next, attempt: prior.n + 1 });
           }
-          next = node.onFailRetry;
-          if (next) this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, next);
-          this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, node.id);
-          this.db.emitEvent(project.id, 'audit_blocked', { nodeId: node.id, retryNode: next, attempt: prior.n + 1 });
+        }
+        if (!next) throw new Error(`NO_NEXT_NODE: ${node.id}`);
+        if (!auditBlocked) this.db.saveCheckpoint(project.id, node.id, lineage, role.id, role.runtime,
+          result.costUsd, Math.round(performance.now() - started), result);
+        this.db.setProjectState(project.id, next, 'queued');
+        this.db.emitEvent(project.id, 'step_completed', { nodeId: node.id, next });
+        this.markPublicationCommitted(project.id, node.id, publication!);
+        return true;
+      });
+      if (!committed) throw new Error('PROJECT_STOPPED');
+    } catch (error) {
+      let failure: unknown = error;
+      if (publication) {
+        try { await publication.rollback(); }
+        catch (rollbackError) {
+          this.db.emitEvent(project.id, 'artifact_rollback_failed', { nodeId: node.id, message: String(rollbackError) });
+          failure = new AggregateError([error, rollbackError], 'PUBLICATION_ROLLBACK_FAILED');
         }
       }
-      if (!next) throw new Error(`NO_NEXT_NODE: ${node.id}`);
-      if (!auditBlocked) this.db.saveCheckpoint(project.id, node.id, lineage, role.id, role.runtime, result.costUsd, Math.round(performance.now() - started));
-      this.db.setProjectState(project.id, next, 'queued');
-      this.db.emitEvent(project.id, 'step_completed', { nodeId: node.id, next });
+      this.db.transaction(() => {
+        if (signal.aborted || this.db.getProject(project.id)?.status === 'stopped') {
+          this.db.emitEvent(project.id, 'step_cancelled', { nodeId: node.id, incurredCostUsd: result.costUsd });
+          return;
+        }
+        this.db.setProjectState(project.id, node.id, 'failed', String(failure));
+        this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(failure) });
+      });
+      throw failure;
+    }
+    await publication.cleanup().catch((error) => {
+      this.db.emitEvent(project.id, 'artifact_publish_cleanup_pending', { nodeId: node.id, message: String(error) });
     });
   }
 
@@ -215,7 +289,8 @@ export class WorkflowRunner {
     return stageDir;
   }
 
-  private async publishArtifacts(node: WorkflowNode, writeDirs: string[], workspace: RoleWorkspace, stageDir: string): Promise<void> {
+  private async preparePublication(project: ProjectRow, node: WorkflowNode, writeDirs: string[], workspace: RoleWorkspace,
+    stageDir: string): Promise<Publication> {
     const files = [];
     for (const id of node.outputs ?? []) {
       const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
@@ -223,16 +298,21 @@ export class WorkflowRunner {
       if (!roleAllowsArtifact(writeDirs, rel)) throw new Error(`ROLE_WRITE_DENIED: ${node.role}:${rel}`);
       const source = await assertSafePath(stageDir, rel);
       const target = await assertSafePath(workspace.artifactsDir, rel);
-      files.push({ source, target });
+      files.push({ relativePath: rel, source, target });
     }
-    for (const { source, target } of files) {
-      await mkdir(path.dirname(target), { recursive: true });
-      await rename(source, target);
-    }
+    return Publication.prepare(workspace.artifactsDir, project.id, node.id, files);
   }
 
-  private async validate(project: ProjectRow, node: WorkflowNode, stageDir: string): Promise<void> {
+  private markPublicationCommitted(projectId: string, nodeId: string, publication: Publication): void {
+    const key = publicationCommitKey(projectId, publication.id);
+    this.db.raw.prepare(`INSERT INTO idempotent_hooks(idempotency_key,project_id,hook_name,result_json,executed_at)
+      VALUES (?,?,?,?,?)`).run(key, projectId, 'artifact_publish_committed', JSON.stringify({ nodeId }), new Date().toISOString());
+    this.db.emitEvent(projectId, 'artifact_publish_committed', { nodeId, publicationId: publication.id }, key);
+  }
+
+  private async validate(project: ProjectRow, node: WorkflowNode, stageDir: string, signal: AbortSignal): Promise<void> {
     for (const name of node.validators ?? []) {
+      signal.throwIfAborted();
       if (name === 'non_empty_outputs') {
         for (const id of node.outputs ?? []) {
           const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
@@ -270,7 +350,8 @@ export class WorkflowRunner {
       } else if (name === 'sandbox_unit_tests_exit_zero') {
         if (!this.sandbox) throw new Error('SANDBOX_NOT_CONFIGURED');
         const sourceHash = await this.codeSourceHash(stageDir, this.sourceArtifacts(node, name));
-        const tested = await this.sandbox.runTests(stageDir, node.validatorConfig?.[name]?.testCommand);
+        const tested = await this.sandbox.runTests(stageDir, node.validatorConfig?.[name]?.testCommand, signal);
+        signal.throwIfAborted();
         this.db.emitEvent(project.id, 'sandbox_test', { nodeId: node.id, sourceHash, ...tested });
         if (tested.exitCode !== 0 || tested.timedOut) throw new Error(`SANDBOX_TEST_FAILED: ${sandboxFailureSummary(tested.output, tested.timedOut)}`);
         const minTests = node.validatorConfig?.[name]?.minTests;

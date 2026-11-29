@@ -26,6 +26,7 @@ async function main(): Promise<void> {
   const roleModels = process.env.MODEL_BUILDER_NAME ? { 'fullstack-builder': process.env.MODEL_BUILDER_NAME } : undefined;
   const runner = new WorkflowRunner(db, repoRoot, pack, new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels }), lanes,
     new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE), new FeishuDocSink(db, appId, appSecret, domain));
+  await runner.recoverPendingPublications();
   const packHash = await hashPack(pack.dir);
   const channel = await connectBusinessChannel({
     appId, appSecret, domain, db, lanes, runner,
