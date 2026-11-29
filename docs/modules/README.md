@@ -14,7 +14,7 @@
 | [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：五角色真实飞书链、SQLite 书签、两道关口、失败重试和最终完成已测；pi-durable、多实例和外部 outbox 未做。 |
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型用量/估算费用入账、群内 `/budget` 回执及发布前熔断已测；服务商账单对账未做。 |
 | [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：Card 2.0 确认与非默认选项、虚拟角色讨论、短编号、主屏预算/问答已在测试群实测；管理员 Bot 和独立角色账号未做。 |
-| [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 未开始。 |
+| [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 部分：版本化 PDF/Word/Excel 解析与飞书附件主链接线已完成离线回归；图片无视觉 provider 时只入 `needs_vision`，真实飞书四类附件待验收。 |
 | [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 未开始。 |
 | [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 部分：研发及独立审计在真实无网、只读、非 root Docker 中测试通过；预览容器与更广泛语言运行时未做。 |
 | [14-safe-fetch · 公网抓取防 SSRF](14-safe-fetch.md) | L4 | M2 | 部分：公网 IP 分类、DNS 答案验证、固定 IP 建连、逐跳重定向核验及大小/超时限制已实现；Fake-IP DoH 与真实网络对抗测试未做。 |

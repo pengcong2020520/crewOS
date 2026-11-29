@@ -74,7 +74,7 @@ export class CrewDb {
       ORDER BY p.created_at,p.id`);
     const ledgerColumns = new Set((this.raw.prepare('PRAGMA table_info(source_ledger)').all() as Array<{ name: string }>).map((column) => column.name));
     const additions: Record<string, string> = {
-      message_id: 'TEXT', resource_key: 'TEXT', original_name: 'TEXT', declared_mime: 'TEXT',
+      message_id: 'TEXT', resource_key: 'TEXT', resource_type: 'TEXT', original_name: 'TEXT', declared_mime: 'TEXT',
       detected_mime: 'TEXT', cache_key: 'TEXT', status: "TEXT NOT NULL DEFAULT 'ready'",
       locator_json: "TEXT NOT NULL DEFAULT '[]'", error_code: 'TEXT', updated_at: 'TEXT',
     };
@@ -174,12 +174,12 @@ export class CrewDb {
   projectSourceContext(id: string, includeImages = false, maxChars = 20_000): string {
     const rows = this.raw.prepare(`SELECT l.source_id,l.original_name,l.detected_mime,c.parsed_markdown
       FROM source_ledger l JOIN media_parse_cache c ON c.cache_key=l.cache_key
-      WHERE l.project_id=? AND l.status='ready' ORDER BY l.fetched_at DESC LIMIT 8`)
-      .all(id) as Array<{ source_id: string; original_name: string | null; detected_mime: string | null; parsed_markdown: string }>;
+      WHERE l.project_id=? AND l.status='ready' AND (?=1 OR l.detected_mime NOT LIKE 'image/%')
+      ORDER BY l.fetched_at DESC LIMIT 8`)
+      .all(id, includeImages ? 1 : 0) as Array<{ source_id: string; original_name: string | null; detected_mime: string | null; parsed_markdown: string }>;
     let remaining = maxChars;
     const parts: string[] = [];
     for (const row of rows) {
-      if (row.detected_mime?.startsWith('image/') && !includeImages) continue;
       const label = (row.original_name ?? '附件').replace(/[\r\n]/g, ' ').slice(0, 120);
       const header = `来源 [ref:${row.source_id}] · ${label}\n`;
       if (remaining <= header.length) break;

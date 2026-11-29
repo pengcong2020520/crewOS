@@ -21,6 +21,7 @@ export interface IntakeInput {
   messageId: string;
   resourceKey: string;
   fileName: string;
+  resourceType?: 'image' | 'file';
   declaredMimeType?: string;
   bytes?: Buffer;
   loadBytes?: (signal?: AbortSignal) => Promise<Buffer>;
@@ -66,10 +67,10 @@ export class IntakeParser {
     const now = new Date().toISOString();
     this.db.raw.prepare(`INSERT OR IGNORE INTO source_ledger
       (source_id,project_id,kind,locator,content_sha256,snapshot_path,fetched_at,
-       message_id,resource_key,original_name,declared_mime,status,locator_json,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+       message_id,resource_key,resource_type,original_name,declared_mime,status,locator_json,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
         `src_${randomUUID().replaceAll('-', '')}`, input.projectId, 'attachment', `feishu:${input.messageId}:${input.resourceKey}`,
-        '', '', now, input.messageId, input.resourceKey, path.basename(input.fileName).slice(0, 256),
+        '', '', now, input.messageId, input.resourceKey, input.resourceType ?? null, path.basename(input.fileName).slice(0, 256),
         input.declaredMimeType ?? null, 'pending', '[]', now,
       );
     const row = this.db.raw.prepare('SELECT * FROM source_ledger WHERE project_id=? AND message_id=? AND resource_key=?')
@@ -116,6 +117,16 @@ export class IntakeParser {
       throw new IntakeError('INTAKE_INVALID_IDENTITY');
     }
     const ledger = this.ledger(input);
+    if (input.signal?.aborted || this.db.getProject(input.projectId)?.status === 'stopped') {
+      if (ledger.status !== 'ready' && ledger.status !== 'needs_vision') {
+        this.setStatus(ledger.source_id, { status: 'cancelled', errorCode: 'INTAKE_CANCELLED' });
+      }
+      return { sourceId: ledger.source_id, status: 'cancelled', errorCode: 'INTAKE_CANCELLED', reusedCache: false };
+    }
+    if (ledger.status === 'needs_vision' && (!input.visionAuthorized || !this.options.vision)) {
+      return { sourceId: ledger.source_id, status: 'needs_vision', fileSha256: ledger.content_sha256,
+        errorCode: !input.visionAuthorized ? 'INTAKE_VISION_FORBIDDEN' : 'INTAKE_VISION_UNAVAILABLE', reusedCache: true };
+    }
     if (ledger.status === 'ready' && ledger.cache_key) {
       if (ledger.detected_mime?.startsWith('image/') && !input.visionAuthorized) {
         return { sourceId: ledger.source_id, status: 'needs_vision', fileSha256: ledger.content_sha256,
@@ -135,7 +146,8 @@ export class IntakeParser {
       const raw = input.bytes ?? await input.loadBytes?.(input.signal);
       if (!raw) throw new IntakeError('INTAKE_RESOURCE_MISSING');
       checkAbort(input.signal);
-      const validated = validateAttachment({ fileName: input.fileName, declaredMimeType: input.declaredMimeType, bytes: raw });
+      const validated = validateAttachment({ fileName: input.fileName, declaredMimeType: input.declaredMimeType,
+        bytes: raw, allowNamelessImage: input.resourceType === 'image' && input.fileName === 'image' });
       mimeType = validated.mimeType;
       fileSha256 = sha256(raw);
       snapshotPath = await this.snapshot(input.projectId, fileSha256, validated.kind, raw);

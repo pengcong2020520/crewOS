@@ -118,7 +118,11 @@ export class WorkflowRunner {
       }
       catch { throw new Error(`UPSTREAM_ARTIFACT_MISSING: ${id}`); }
     }
-    const lineage = createHash('sha256').update(`${project.demand_raw}\0${node.id}\0${project.pack_hash}\0${upstreamHasher.digest('hex')}`).digest('hex');
+    const sources = this.db.raw.prepare(`SELECT source_id,content_sha256,cache_key FROM source_ledger
+      WHERE project_id=? AND status='ready' AND (?=1 OR detected_mime NOT LIKE 'image/%') ORDER BY source_id`)
+      .all(project.id, role.visionAccess === true ? 1 : 0);
+    const sourcePart = sources.length ? `\0${JSON.stringify(sources)}` : '';
+    const lineage = createHash('sha256').update(`${project.demand_raw}\0${node.id}\0${project.pack_hash}\0${upstreamHasher.digest('hex')}${sourcePart}`).digest('hex');
     signal.throwIfAborted();
     let reusableCheckpoint = this.db.hasCheckpoint(project.id, node.id, lineage);
     const auditConfig = node.validatorConfig?.auditor_verified_real_files;

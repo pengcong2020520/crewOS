@@ -102,15 +102,16 @@ function jpegDimensions(bytes: Buffer): [number, number] {
   throw new IntakeError('INTAKE_CORRUPT_IMAGE');
 }
 
-export function validateAttachment(input: { fileName: string; declaredMimeType?: string; bytes: Buffer }): ValidatedAttachment {
+export function validateAttachment(input: { fileName: string; declaredMimeType?: string; bytes: Buffer;
+  allowNamelessImage?: boolean }): ValidatedAttachment {
   const { bytes } = input;
   const extension = path.extname(input.fileName).toLowerCase();
   const expected = EXT[extension];
-  if (!expected) throw new IntakeError(['.doc', '.xls', '.docm', '.xlsm'].includes(extension) ? 'INTAKE_LEGACY_OR_MACRO' : 'INTAKE_UNSUPPORTED_TYPE');
-  if (!bytes.length || bytes.length > (expected === 'png' || expected === 'jpeg' ? MAX_IMAGE_BYTES : MAX_DOCUMENT_BYTES)) {
+  if (!expected && !input.allowNamelessImage) throw new IntakeError(['.doc', '.xls', '.docm', '.xlsm'].includes(extension) ? 'INTAKE_LEGACY_OR_MACRO' : 'INTAKE_UNSUPPORTED_TYPE');
+  if (!bytes.length || bytes.length > (expected === 'png' || expected === 'jpeg' || input.allowNamelessImage ? MAX_IMAGE_BYTES : MAX_DOCUMENT_BYTES)) {
     throw new IntakeError('INTAKE_SIZE_LIMIT');
   }
-  if (input.declaredMimeType && !['application/octet-stream', MIME[expected]].includes(input.declaredMimeType.toLowerCase())) {
+  if (input.declaredMimeType && !['application/octet-stream', ...(expected ? [MIME[expected]] : ['image/png', 'image/jpeg'])].includes(input.declaredMimeType.toLowerCase())) {
     throw new IntakeError('INTAKE_MIME_MISMATCH');
   }
   let kind: AttachmentKind;
@@ -131,6 +132,8 @@ export function validateAttachment(input: { fileName: string; declaredMimeType?:
     if (!width || !height || width * height > 50_000_000) throw new IntakeError('INTAKE_IMAGE_LIMIT');
     kind = 'jpeg';
   } else throw new IntakeError('INTAKE_UNSUPPORTED_TYPE');
-  if (kind !== expected) throw new IntakeError('INTAKE_MIME_MISMATCH');
+  if (kind !== expected && !(input.allowNamelessImage && !expected && (kind === 'png' || kind === 'jpeg'))) {
+    throw new IntakeError('INTAKE_MIME_MISMATCH');
+  }
   return { kind, mimeType: MIME[kind], bytes };
 }

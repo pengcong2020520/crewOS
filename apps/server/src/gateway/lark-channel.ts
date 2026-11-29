@@ -1,4 +1,5 @@
-import { createLarkChannel, Domain, type CardActionEvent, type NormalizedMessage, type SendOptions } from '@larksuiteoapi/node-sdk';
+import { createLarkChannel, Domain, type CardActionEvent, type NormalizedMessage, type ResourceDescriptor, type SendOptions } from '@larksuiteoapi/node-sdk';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { CrewDb, ProjectRow } from '../store/db.js';
@@ -13,6 +14,41 @@ import { parseRoleChat, resolveRole, type RoleDiscussion } from '../agents/role-
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import { ingestBusinessMessage, type InboundGroupMessage, type IngressConfig } from './feishu-ingress.js';
 import { publicFailureSummary } from './public-error.js';
+import { IntakeParser } from './intake/intake-parser.js';
+import { downloadFeishuMessageResource } from './intake/feishu-resource.js';
+import { IntakeError, type IntakeResult } from './intake/types.js';
+
+const MAX_MESSAGE_ATTACHMENTS = 8;
+
+export function messageTextWithoutResources(message: NormalizedMessage): string {
+  if (['image', 'file', 'audio', 'video', 'sticker'].includes(message.rawContentType)) return '';
+  let text = message.content;
+  for (const resource of message.resources ?? []) {
+    const escaped = resource.fileKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (resource.type === 'image') text = text.replace(new RegExp(`!\\[image\\]\\(${escaped}\\)`, 'g'), ' ');
+    if (resource.type === 'file') text = text.replace(new RegExp(`<file\\s+key="${escaped}"[^>]*\\/?>`, 'g'), ' ');
+  }
+  return text.trim();
+}
+
+function intakeResources(message: NormalizedMessage): ResourceDescriptor[] {
+  return (message.resources ?? []).filter((resource) => (resource.type === 'image' || resource.type === 'file')
+    && Boolean(resource.fileKey) && resource.fileKey.length <= 512);
+}
+
+function safeAttachmentName(resource: ResourceDescriptor): string {
+  const value = resource.type === 'image' && !resource.fileName ? '图片'
+    : path.posix.basename((resource.fileName || '未命名文件').replaceAll('\\', '/'));
+  return value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) || '附件';
+}
+
+function intakeResultLine(resource: ResourceDescriptor, result: IntakeResult): string {
+  const name = safeAttachmentName(resource);
+  if (result.status === 'ready') return `${name}：已解析，后续节点可引用。`;
+  if (result.status === 'needs_vision') return `${name}：已保存；当前没有图像理解结果，图片内容未纳入分析。`;
+  if (result.status === 'cancelled') return `${name}：已停止处理。`;
+  return `${name}：未能解析（${result.errorCode ?? 'INTAKE_FAILED'}），请检查类型和文件大小。`;
+}
 
 export function fromLarkMessage(message: NormalizedMessage, domain: 'feishu' | 'lark'): InboundGroupMessage | undefined {
   const raw = message.raw;
@@ -32,7 +68,7 @@ export function fromLarkMessage(message: NormalizedMessage, domain: 'feishu' | '
     senderUnionId: ids.union_id,
     ...(typeof openId === 'string' ? { senderOpenId: openId } : {}),
     mentionedBusinessBot: message.mentionedBot,
-    text: message.content,
+    text: messageTextWithoutResources(message),
   };
 }
 
@@ -51,6 +87,8 @@ export interface BusinessChannelOptions {
   onIngressTrace?: (event: IngressTrace) => void;
   gateCardsEnabled?: boolean;
   roleDiscussion?: RoleDiscussion;
+  intake?: IntakeParser;
+  resourceLoader?: (messageId: string, resource: ResourceDescriptor, signal: AbortSignal) => Promise<Buffer>;
   channelFactory?: typeof createLarkChannel;
 }
 export interface IngressTrace {
@@ -120,6 +158,9 @@ export function commandReplyOptions(db: CrewDb, inbound: InboundGroupMessage): S
 // its in-memory duplicate filter. SQLite remains the durable idempotency layer.
 export async function connectBusinessChannel(options: BusinessChannelOptions): Promise<BusinessChannelConnection> {
   const active = new Map<string, Promise<void>>();
+  const intakeTasks = new Map<string, Promise<void>>();
+  const intakeTails = new Map<string, Promise<void>>();
+  const intakeControllers = new Map<string, Set<AbortController>>();
   const gateCards = options.gateCardsEnabled ? new FeishuGateCards(options.db, options.appId, options.runner.repoRoot) : undefined;
   let stopping = false;
   const trace = (event: IngressTrace) => {
@@ -199,6 +240,74 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       respondToMentionAll: false,
     },
   });
+  const abortIntakes = (projectId: string) => {
+    for (const controller of intakeControllers.get(projectId) ?? []) controller.abort();
+  };
+  const loadResource = (messageId: string, resource: ResourceDescriptor, signal: AbortSignal): Promise<Buffer> => {
+    if (options.resourceLoader) return options.resourceLoader(messageId, resource, signal);
+    if (!channel.rawClient) throw new IntakeError('INTAKE_RESOURCE_UNAVAILABLE');
+    return downloadFeishuMessageResource(channel.rawClient.im.messageResource,
+      { messageId, fileKey: resource.fileKey, type: resource.type as 'image' | 'file', signal });
+  };
+  const processIntake = async (projectId: string, chatId: string, messageId: string,
+    resources: ResourceDescriptor[], signal: AbortSignal): Promise<void> => {
+    if (!options.intake) return;
+    const outcomes: Array<{ resource: ResourceDescriptor; result: IntakeResult }> = [];
+    for (const [index, resource] of resources.entries()) {
+      if (signal.aborted || options.db.getProject(projectId)?.status === 'stopped') break;
+      const fileName = resource.fileName
+        ? path.posix.basename(resource.fileName.replaceAll('\\', '/'))
+        : resource.type === 'image' ? 'image' : 'unnamed.bin';
+      const result = await options.intake.ingest({ projectId, messageId, resourceKey: resource.fileKey,
+        resourceType: resource.type as 'image' | 'file', fileName,
+        signal, loadBytes: index < MAX_MESSAGE_ATTACHMENTS
+          ? (currentSignal) => loadResource(messageId, resource, currentSignal ?? signal)
+          : async () => { throw new IntakeError('INTAKE_RESOURCE_COUNT_LIMIT'); } });
+      outcomes.push({ resource, result });
+    }
+    if (!outcomes.length || signal.aborted || options.db.getProject(projectId)?.status === 'stopped') return;
+    const fingerprint = createHash('sha256').update(JSON.stringify(outcomes.map(({ result }) =>
+      [result.sourceId, result.status, result.cacheKey, result.errorCode]))).digest('hex');
+    const dedupKey = `attachment-report:${messageId}:${fingerprint}`;
+    if (options.db.raw.prepare('SELECT 1 FROM project_events WHERE project_id=? AND dedup_key=?').get(projectId, dedupKey)) return;
+    const project = options.db.getProject(projectId);
+    if (!project) return;
+    const lines = outcomes.slice(0, MAX_MESSAGE_ATTACHMENTS).map(({ resource, result }) => intakeResultLine(resource, result));
+    if (outcomes.length > MAX_MESSAGE_ATTACHMENTS) lines.push(`另有 ${outcomes.length - MAX_MESSAGE_ATTACHMENTS} 项超出单条消息上限，未下载。`);
+    await channel.send(chatId, { text: `${options.db.projectLabel(project)}：附件处理结果\n${lines.join('\n')}` },
+      projectReplyOptions(options.db, chatId, projectId));
+    options.db.emitEvent(projectId, 'attachment_reported', { messageId, statuses: outcomes.map(({ result }) =>
+      ({ sourceId: result.sourceId, status: result.status, code: result.errorCode })) }, dedupKey);
+  };
+  const queueIntake = (projectId: string, chatId: string, messageId: string,
+    resources: ResourceDescriptor[]): Promise<void> => {
+    const key = `${projectId}:${messageId}`;
+    const existing = intakeTasks.get(key);
+    if (existing) return existing;
+    const controller = new AbortController();
+    const controllers = intakeControllers.get(projectId) ?? new Set<AbortController>();
+    controllers.add(controller);
+    intakeControllers.set(projectId, controllers);
+    const prior = intakeTails.get(projectId) ?? Promise.resolve();
+    const run = () => processIntake(projectId, chatId, messageId, resources, controller.signal);
+    const task = prior.catch(() => {}).then(() => options.workGate ? options.workGate.runWork(run) : run())
+      .catch(() => { console.error('CrewOS attachment intake failed: INTAKE_PIPELINE_FAILED'); })
+      .finally(() => {
+        intakeTasks.delete(key);
+        controllers.delete(controller);
+        if (!controllers.size) intakeControllers.delete(projectId);
+        if (intakeTails.get(projectId) === task) {
+          intakeTails.delete(projectId);
+          if (!stopping && options.db.getProject(projectId)?.status === 'queued' && !active.has(projectId)) {
+            schedule(projectId, chatId);
+          }
+        }
+      });
+    intakeTasks.set(key, task);
+    intakeTails.set(projectId, task);
+    options.lifecycle?.track(task);
+    return task;
+  };
   const schedule = (projectId: string, chatId: string) => {
     if (stopping) return;
     const reply = projectReplyOptions(options.db, chatId, projectId);
@@ -227,6 +336,13 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       const timer = setInterval(() => { void sendProgress(); }, 2000);
       timer.unref();
       try {
+        let pending = intakeTails.get(projectId);
+        while (pending) {
+          await pending;
+          const latest = intakeTails.get(projectId);
+          if (latest === pending) break;
+          pending = latest;
+        }
         await options.roleDiscussion?.abortAndDrain(projectId);
         const finished = await (options.runtimes ? (await options.runtimes.forProject(projectId)).runner : options.runner).resume(projectId);
         if (finished?.status === 'stopped' || options.db.getProject(projectId)?.status === 'stopped') return;
@@ -279,12 +395,23 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       return;
     }
     gateCards?.rememberIdentity(inbound.senderOpenId, inbound.senderUnionId);
-    const text = inbound.text.trim();
+    const resources = intakeResources(message);
     const root = inbound.rootId || inbound.replyToMessageId || inbound.messageId;
     if (root !== inbound.messageId && !options.db.getProjectByThread(inbound.chatId, root)) {
       trace({ stage: 'filtered', reason: 'UNKNOWN_THREAD' });
       return;
     }
+    if (!inbound.text.trim() && resources.length) {
+      if (root === inbound.messageId) {
+        trace({ stage: 'filtered', reason: 'ATTACHMENT_WITHOUT_DEMAND' });
+        if (inbound.mentionedBusinessBot) await channel.send(inbound.chatId,
+          { text: '请先用文字描述需求，再在项目话题发送附件；纯附件不会自动立项。' },
+          { replyTo: inbound.messageId, replyInThread: false });
+        return;
+      }
+      inbound.text = `[附件 ${resources.length} 项]`;
+    }
+    const text = inbound.text.trim();
     if (root === inbound.messageId && !inbound.mentionedBusinessBot
       && !/^\/(?:status|budget|stop|help|role|approve|reject|retry|new|ask)(?:\s|$)/i.test(text)) {
       trace({ stage: 'filtered', reason: 'BOT_NOT_MENTIONED_OR_COMMAND' });
@@ -355,7 +482,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         const gateId = text.match(/^\/(?:approve|reject)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
         const target = explicit || gateId ? options.db.resolveProjectRef((explicit ?? gateId)!)
           : root !== inbound.messageId ? options.db.getProjectByThread(inbound.chatId, root) : undefined;
-        if (target?.status === 'stopped') options.roleDiscussion?.abort(target.id);
+        if (target?.status === 'stopped') { options.roleDiscussion?.abort(target.id); abortIntakes(target.id); }
         if (target && target.feishu_chat_id === inbound.chatId && gateCards) {
           closeProject = target;
           cardClosing = gateCards.closeAfterSlash(target.id,
@@ -369,15 +496,23 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
           projectReplyOptions(options.db, closeProject.feishu_chat_id, closeProject.id));
       }
       if (result.resumeProjectId) schedule(result.resumeProjectId, message.chatId);
-    } else if (result.kind === 'project' && result.shouldReply) {
+    } else if (result.kind === 'project') {
       if (result.isRoot) {
-        await channel.send(message.chatId, { text: `${options.db.projectLabel(result.project)} 已接收。正在整理范围；后续进展会回到此话题。` },
+        if (result.shouldReply) await channel.send(message.chatId,
+          { text: `${options.db.projectLabel(result.project)} 已接收。${resources.length ? '附件处理中；' : '正在整理范围；'}后续进展会回到此话题。` },
           projectReplyOptions(options.db, message.chatId, result.project.id));
-        schedule(result.project.id, message.chatId);
       } else {
-        await channel.send(message.chatId, { text: `已记入 ${options.db.projectLabel(result.project)}。` },
+        if (result.shouldReply || resources.length) await channel.send(message.chatId,
+          { text: `已记入 ${options.db.projectLabel(result.project)}${resources.length ? '，附件处理中；当前步骤若已开始，附件供后续步骤引用。' : '。'}` },
           projectReplyOptions(options.db, message.chatId, result.project.id));
-        if (!active.has(result.project.id) && result.project.status === 'queued') schedule(result.project.id, message.chatId);
+      }
+      if (resources.length && options.intake) queueIntake(result.project.id, message.chatId, inbound.messageId, resources);
+      else {
+        if (resources.length) await channel.send(message.chatId, { text: '附件解析尚未启用；本次只处理文字需求。' },
+          projectReplyOptions(options.db, message.chatId, result.project.id));
+        if ((result.isRoot || result.project.status === 'queued') && !active.has(result.project.id)) {
+          schedule(result.project.id, message.chatId);
+        }
       }
     }
   };
@@ -458,6 +593,37 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   const closureRecovery = gateCards?.reconcileClosures(channel, options.ingress.allowedGroupChats)
     .catch((error: unknown) => { console.error('CrewOS card close recovery failed:', error instanceof Error ? error.message : String(error)); });
   if (closureRecovery) options.lifecycle?.track(closureRecovery);
+  const intakeRecovery = options.intake ? (async () => {
+    const chats = [...options.ingress.allowedGroupChats];
+    if (!chats.length) return;
+    const placeholders = chats.map(() => '?').join(',');
+    let cursor = '';
+    while (!stopping) {
+      const rows = options.db.raw.prepare(`SELECT l.source_id,l.project_id,l.message_id,l.resource_key,l.resource_type,l.original_name,
+        p.feishu_chat_id FROM source_ledger l JOIN projects p ON p.id=l.project_id
+        WHERE l.status='pending' AND p.status!='stopped' AND p.feishu_chat_id IN (${placeholders})
+          AND l.source_id>? ORDER BY l.source_id LIMIT 100`).all(...chats, cursor) as Array<{
+        source_id: string; project_id: string; message_id: string | null; resource_key: string | null;
+        resource_type: string | null; original_name: string | null; feishu_chat_id: string;
+      }>;
+      if (!rows.length) return;
+      const groups = new Map<string, { projectId: string; chatId: string; messageId: string; resources: ResourceDescriptor[] }>();
+      for (const row of rows) {
+        if (!row.message_id || !row.resource_key) continue;
+        const key = `${row.project_id}:${row.message_id}`;
+        const group = groups.get(key) ?? { projectId: row.project_id, chatId: row.feishu_chat_id,
+          messageId: row.message_id, resources: [] };
+        group.resources.push({ type: row.resource_type === 'image' || (!row.resource_type && row.original_name === 'image') ? 'image' : 'file',
+          fileKey: row.resource_key, ...(row.original_name ? { fileName: row.original_name } : {}) });
+        groups.set(key, group);
+      }
+      await Promise.allSettled([...groups.values()].map((group) =>
+        queueIntake(group.projectId, group.chatId, group.messageId, group.resources)));
+      cursor = rows.at(-1)!.source_id;
+      if (rows.length < 100) return;
+    }
+  })().catch(() => { console.error('CrewOS attachment recovery failed: INTAKE_RECOVERY_FAILED'); }) : undefined;
+  if (intakeRecovery) options.lifecycle?.track(intakeRecovery);
   for (const chatId of options.ingress.allowedGroupChats) {
     for (const project of options.db.listActiveProjects(chatId)) {
       if (project.status === 'queued' && (options.runtimes ||
@@ -471,7 +637,11 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   }
   let closing: Promise<void> | undefined;
   const stopAccepting = () => { stopping = true; };
-  const drain = async () => { await Promise.allSettled([...active.values(), ...(closureRecovery ? [closureRecovery] : [])]); };
+  const drain = async () => {
+    if (intakeRecovery) await intakeRecovery;
+    while (active.size || intakeTasks.size) await Promise.allSettled([...active.values(), ...intakeTasks.values()]);
+    if (closureRecovery) await closureRecovery;
+  };
   const closeTransport = () => { closing ??= channel.disconnect(); return closing; };
   return { stopAccepting, drain, closeTransport, disconnect: async () => {
     stopAccepting();

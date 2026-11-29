@@ -1,0 +1,307 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { zipSync } from 'fflate';
+import type { LarkChannel, NormalizedMessage, ResourceDescriptor } from '@larksuiteoapi/node-sdk';
+import { CrewDb } from '../apps/server/src/store/db.js';
+import { Lanes } from '../apps/server/src/engine/lanes.js';
+import { WorkflowRunner, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
+import { connectBusinessChannel, messageTextWithoutResources } from '../apps/server/src/gateway/lark-channel.js';
+import { IntakeParser } from '../apps/server/src/gateway/intake/intake-parser.js';
+import { IntakeError, type AttachmentKind, type ParsedAttachment } from '../apps/server/src/gateway/intake/types.js';
+import { RoleDiscussion } from '../apps/server/src/agents/role-discussion.js';
+import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { hashPack } from '../packages/protocol/src/hash.js';
+
+const pdf = Buffer.from('%PDF-1.4\nsynthetic integration fixture');
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==', 'base64');
+const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x07, 0x08, 0x00, 0x01, 0x00, 0x01, 0xff, 0xd9]);
+const contentTypes = Buffer.from('<Types/>');
+const office = (entry: string) => Buffer.from(zipSync({ '[Content_Types].xml': contentTypes,
+  [entry]: Buffer.from('<root/>') }));
+
+function message(messageId: string, content: string, resources: ResourceDescriptor[] = [],
+  overrides: Partial<NormalizedMessage> = {}): NormalizedMessage {
+  return { messageId, chatId: 'oc_group', chatType: 'group', senderId: 'ou_owner',
+    content, rawContentType: resources.length ? 'post' : 'text', resources, mentions: [], mentionAll: false,
+    mentionedBot: true, createTime: Date.now(), raw: { sender: { sender_id: { union_id: 'on_owner', open_id: 'ou_owner' } } },
+    ...overrides };
+}
+
+async function fixture(loader: (messageId: string, resource: ResourceDescriptor, signal: AbortSignal) => Promise<Buffer>) {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-mainline-intake-'));
+  const db = new CrewDb(path.join(root, 'crewos.sqlite'));
+  const pack = await loadCrewPack(path.resolve('crews/harness-crew'));
+  const packHash = await hashPack(pack.dir);
+  const sent: Array<{ text: string; reply: unknown }> = [];
+  let onMessage!: (input: NormalizedMessage) => Promise<void>;
+  let parseCalls = 0;
+  const parse = async (kind: AttachmentKind): Promise<ParsedAttachment> => {
+    parseCalls++;
+    return { kind, mimeType: kind === 'pdf' ? 'application/pdf' : 'application/octet-stream',
+      markdown: `PARSED_${kind}`, blocks: [{ kind: 'page', locator: { page: 1 }, text: `PARSED_${kind}` }], warnings: [] };
+  };
+  const intake = new IntakeParser(db, { snapshotRoot: path.join(root, 'data/intake'), parse });
+  const seenAtResume: string[] = [];
+  const runner = { repoRoot: root, abort: () => {}, resume: async (id: string) => {
+    seenAtResume.push(db.projectSourceContext(id));
+    db.setProjectState(id, 'done', 'done');
+    return db.getProject(id)!;
+  } } as unknown as WorkflowRunner;
+  const fake = { on: (name: string, handler: typeof onMessage) => { if (name === 'message') onMessage = handler; return () => {}; },
+    connect: async () => {}, disconnect: async () => {},
+    send: async (_chat: string, input: { text?: string }, reply: unknown) => {
+      sent.push({ text: input.text ?? '', reply }); return { messageId: `om_bot_${sent.length}` };
+    } } as unknown as LarkChannel;
+  const connect = () => connectBusinessChannel({ appId: 'cli_test', appSecret: 'secret', domain: 'feishu',
+    db, lanes: new Lanes(), runner, intake, resourceLoader: loader,
+    ingress: { allowedGroupChats: new Set(['oc_group']), pack, packHash },
+    channelFactory: (() => fake) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+  return { root, db, pack, packHash, sent, connect, receive: (input: NormalizedMessage) => onMessage(input),
+    seenAtResume, get parseCalls() { return parseCalls; } };
+}
+
+test('root demand ACK precedes PDF download and first workflow node sees the parsed source', async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  let downloads = 0;
+  const h = await fixture(async (_id, resource) => {
+    downloads++;
+    if (resource.fileKey === 'file_word') return office('word/document.xml');
+    if (resource.fileKey === 'file_sheet') return office('xl/workbook.xml');
+    assert.equal(resource.fileKey, 'file_pdf'); entered(); await held; return pdf;
+  });
+  const connection = await h.connect();
+  try {
+    const resource: ResourceDescriptor = { type: 'file', fileKey: 'file_pdf', fileName: 'brief.pdf' };
+    const root = message('om_root', '请做活动范围 <file key="file_pdf" name="brief.pdf"/>', [resource]);
+    assert.equal(messageTextWithoutResources(root), '请做活动范围');
+    await h.receive(root);
+    await started;
+    assert.match(h.sent[0]!.text, /已接收.*附件处理中/);
+    assert.equal(h.seenAtResume.length, 0);
+    release();
+    await connection.drain();
+    const project = h.db.getProjectByThread('oc_group', 'om_root')!;
+    assert.equal(project.demand_raw, '请做活动范围');
+    assert.equal(project.status, 'done');
+    assert.equal(downloads, 1);
+    assert.match(h.seenAtResume[0]!, /\[ref:src_/);
+    assert.match(h.seenAtResume[0]!, /PARSED_pdf/);
+    assert.ok(h.sent.some((item) => item.text.includes('brief.pdf：已解析')));
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM source_ledger WHERE project_id=? AND status='ready'").get(project.id)!.n, 1);
+    const replies = h.sent.length;
+    await h.receive(root);
+    await connection.drain();
+    assert.equal(downloads, 1);
+    assert.equal(h.sent.length, replies);
+    assert.equal(h.db.raw.prepare('SELECT count(*) AS n FROM source_ledger').get()!.n, 1);
+    const docx: ResourceDescriptor = { type: 'file', fileKey: 'file_word', fileName: 'scope.docx' };
+    const xlsx: ResourceDescriptor = { type: 'file', fileKey: 'file_sheet', fileName: 'budget.xlsx' };
+    const topic = message('om_topic', '<file key="file_word"/><file key="file_sheet"/>', [docx, xlsx],
+      { rootId: 'om_root', mentionedBot: false });
+    await h.receive(topic);
+    await connection.drain();
+    assert.equal(h.db.raw.prepare('SELECT count(*) AS n FROM source_ledger WHERE project_id=?').get(project.id)!.n, 3);
+    assert.equal(h.parseCalls, 3);
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM source_ledger WHERE status='ready'").get()!.n, 3);
+    assert.ok(h.sent.some((item) => item.text.includes('scope.docx：已解析') && item.text.includes('budget.xlsx：已解析')));
+    assert.equal(h.db.getProject(project.id)?.status, 'done');
+  } finally { await connection.disconnect(); h.db.close(); }
+});
+
+test('pure root image cannot create a project; known topic image records needs_vision without invented content', async () => {
+  let downloads = 0;
+  const h = await fixture(async (_id, resource) => { downloads++; return resource.fileKey === 'jpeg_key' ? jpeg : png; });
+  const connection = await h.connect();
+  try {
+    const image: ResourceDescriptor = { type: 'image', fileKey: 'img_key' };
+    const pure = message('om_pure', '![image](img_key)', [image], { rawContentType: 'image' });
+    await h.receive(pure);
+    assert.equal(h.db.raw.prepare('SELECT count(*) AS n FROM projects').get()!.n, 0);
+    assert.equal(downloads, 0);
+    assert.match(h.sent[0]!.text, /纯附件不会自动立项/);
+    const project = h.db.createProject({ title: '有文字的项目', demand: '有文字的项目', chatId: 'oc_group', rootId: 'om_root',
+      ownerId: 'on_owner', packId: h.pack.manifest.id, packVersion: h.pack.manifest.version,
+      packHash: h.packHash, entryNodeId: h.pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+    h.db.setProjectState(project.id, 'gate_scope_confirm', 'waiting_gate');
+    await h.receive({ ...pure, messageId: 'om_orphan', rootId: 'unknown' });
+    await h.receive({ ...pure, messageId: 'om_foreign', chatId: 'foreign', rootId: 'om_root' });
+    assert.equal(downloads, 0);
+    await h.receive({ ...pure, messageId: 'om_topic_image', rootId: 'om_root', mentionedBot: false });
+    await connection.drain();
+    assert.equal(downloads, 1);
+    const row = h.db.raw.prepare('SELECT status,resource_type,original_name FROM source_ledger WHERE project_id=?').get(project.id)!;
+    assert.equal(row.status, 'needs_vision');
+    assert.equal(row.resource_type, 'image');
+    assert.equal(row.original_name, 'image');
+    assert.equal(h.db.projectSourceContext(project.id), '');
+    assert.ok(h.sent.some((item) => item.text.includes('图片内容未纳入分析')));
+    assert.ok(!h.sent.some((item) => item.text.includes('img_key')));
+    await h.receive({ ...pure, messageId: 'om_topic_jpeg', rootId: 'om_root', mentionedBot: false,
+      content: '![image](jpeg_key)', resources: [{ type: 'image', fileKey: 'jpeg_key' }] });
+    await connection.drain();
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM source_ledger WHERE project_id=? AND detected_mime='image/jpeg' AND status='needs_vision'").get(project.id)!.n, 1);
+  } finally { await connection.disconnect(); h.db.close(); }
+});
+
+test('/stop cancels an in-flight Feishu resource and never schedules its first node', async () => {
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  let aborted = false;
+  const h = await fixture(async (_id, _resource, signal) => {
+    entered();
+    return new Promise<Buffer>((_resolve, reject) => {
+      signal.addEventListener('abort', () => { aborted = true; reject(new IntakeError('INTAKE_CANCELLED')); }, { once: true });
+    });
+  });
+  const connection = await h.connect();
+  try {
+    await h.receive(message('om_root', '请做范围 <file key="file_pdf"/>',
+      [{ type: 'file', fileKey: 'file_pdf', fileName: 'brief.pdf' }]));
+    await started;
+    await h.receive(message('om_stop', '/stop P-0001', [], { mentionedBot: false }));
+    await connection.drain();
+    const project = h.db.getProjectByThread('oc_group', 'om_root')!;
+    assert.equal(project.status, 'stopped');
+    assert.equal(aborted, true);
+    assert.equal(h.seenAtResume.length, 0);
+    assert.equal(h.db.raw.prepare('SELECT status FROM source_ledger WHERE project_id=?').get(project.id)!.status, 'cancelled');
+    assert.ok(!h.sent.some((item) => item.text.includes('brief.pdf：已解析')));
+  } finally { await connection.disconnect(); h.db.close(); }
+});
+
+test('startup retries a pending source before resuming its queued project', async () => {
+  const h = await fixture(async () => pdf);
+  const project = h.db.createProject({ title: '待恢复附件', demand: '待恢复附件', chatId: 'oc_group', rootId: 'om_root',
+    ownerId: 'on_owner', packId: h.pack.manifest.id, packVersion: h.pack.manifest.version,
+    packHash: h.packHash, entryNodeId: h.pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+  h.db.raw.prepare(`INSERT INTO source_ledger
+    (source_id,project_id,kind,locator,content_sha256,snapshot_path,fetched_at,message_id,resource_key,resource_type,
+     original_name,status,locator_json,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    'src_pending', project.id, 'attachment', 'feishu:om_root:file_pdf', '', '', new Date().toISOString(),
+    'om_root', 'file_pdf', 'file', 'brief.pdf', 'pending', '[]', new Date().toISOString());
+  const connection = await h.connect();
+  try {
+    await connection.drain();
+    assert.equal(h.db.raw.prepare("SELECT status FROM source_ledger WHERE source_id='src_pending'").get()!.status, 'ready');
+    assert.match(h.seenAtResume[0]!, /\[ref:src_pending\]/);
+    assert.equal(h.db.getProject(project.id)?.status, 'done');
+  } finally { await connection.disconnect(); h.db.close(); }
+});
+
+test('Office resources reach the parser with their detected types', async () => {
+  const types: AttachmentKind[] = [];
+  const bytes: Record<string, Buffer> = { word: office('word/document.xml'), sheet: office('xl/workbook.xml') };
+  const h = await fixture(async (_id, resource) => bytes[resource.fileKey]!);
+  const connection = await h.connect();
+  try {
+    const project = h.db.createProject({ title: 'Office', demand: 'Office', chatId: 'oc_group', rootId: 'om_root',
+      ownerId: 'on_owner', packId: h.pack.manifest.id, packVersion: h.pack.manifest.version,
+      packHash: h.packHash, entryNodeId: h.pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+    h.db.setProjectState(project.id, 'done', 'done');
+    const topic = message('om_office', '<file key="word"/><file key="sheet"/>', [
+      { type: 'file', fileKey: 'word', fileName: 'scope.docx' },
+      { type: 'file', fileKey: 'sheet', fileName: 'budget.xlsx' },
+    ], { rootId: 'om_root', mentionedBot: false });
+    await h.receive(topic);
+    await connection.drain();
+    for (const row of h.db.raw.prepare('SELECT detected_mime,status FROM source_ledger ORDER BY original_name').all() as
+      Array<{ detected_mime: string; status: string }>) {
+      assert.equal(row.status, 'ready');
+      types.push(row.detected_mime.includes('spreadsheet') ? 'xlsx' : 'docx');
+    }
+    assert.deepEqual(types, ['xlsx', 'docx']);
+  } finally { await connection.disconnect(); h.db.close(); }
+});
+
+test('one message caps downloads at eight and records extra resources as isolated failures', async () => {
+  let downloads = 0;
+  const h = await fixture(async () => { downloads++; return pdf; });
+  const project = h.db.createProject({ title: '数量限制', demand: '数量限制', chatId: 'oc_group', rootId: 'om_root',
+    ownerId: 'on_owner', packId: h.pack.manifest.id, packVersion: h.pack.manifest.version,
+    packHash: h.packHash, entryNodeId: h.pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+  h.db.setProjectState(project.id, 'done', 'done');
+  const connection = await h.connect();
+  try {
+    const resources: ResourceDescriptor[] = Array.from({ length: 9 }, (_, index) =>
+      ({ type: 'file', fileKey: `key_${index}`, fileName: `item-${index}.pdf` }));
+    await h.receive(message('om_nine', resources.map((item) => `<file key="${item.fileKey}"/>`).join(''), resources,
+      { rootId: 'om_root', mentionedBot: false }));
+    await connection.drain();
+    assert.equal(downloads, 8);
+    assert.equal(h.db.raw.prepare('SELECT count(*) AS n FROM source_ledger WHERE project_id=?').get(project.id)!.n, 9);
+    assert.equal(h.db.raw.prepare("SELECT count(*) AS n FROM source_ledger WHERE project_id=? AND status='failed' AND error_code='INTAKE_RESOURCE_COUNT_LIMIT'").get(project.id)!.n, 1);
+    assert.ok(h.sent.some((item) => item.text.includes('另有 1 项超出单条消息上限')));
+  } finally { await connection.disconnect(); h.db.close(); }
+});
+
+test('completed role discussion receives only this project parsed source with a stable reference', async () => {
+  const h = await fixture(async () => pdf);
+  const pack = await loadCrewPack(path.resolve('crews/mvp-brief-spec-crew'));
+  const pinnedHash = await hashPack(pack.dir);
+  const create = (rootId: string) => h.db.createProject({ title: rootId, demand: '讨论附件', chatId: 'oc_group',
+    rootId, ownerId: 'on_owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
+    packHash: pinnedHash, entryNodeId: pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+  const project = create('om_role');
+  const other = create('om_other');
+  const intake = new IntakeParser(h.db, { snapshotRoot: path.join(h.root, 'data/intake'), parse: async (_kind, bytes) => {
+    const content = bytes.includes(Buffer.from('other secret')) ? 'OTHER_PROJECT_SECRET' : '本项目附件结论：可用合成名单。';
+    return { kind: 'pdf', mimeType: 'application/pdf', markdown: content,
+      blocks: [{ kind: 'page', locator: { page: 1 }, text: content }], warnings: [] };
+  } });
+  const source = await intake.ingest({ projectId: project.id, messageId: 'om_pdf', resourceKey: 'k_pdf',
+    fileName: 'scope.pdf', bytes: pdf });
+  await intake.ingest({ projectId: other.id, messageId: 'om_other_pdf', resourceKey: 'k_other',
+    fileName: 'private.pdf', bytes: Buffer.from('%PDF-1.4\nother secret') });
+  h.db.setProjectState(project.id, 'done', 'done');
+  const discussion = new RoleDiscussion(h.db, { baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'test',
+    model: 'gpt-6-luna', repoRoot: h.root, execute: async (_profile, turns) => {
+      const context = turns.map((turn) => turn.content).join('\n');
+      assert.match(context, new RegExp(`\\[ref:${source.sourceId}\\]`));
+      assert.match(context, /本项目附件结论/);
+      assert.doesNotMatch(context, /OTHER_PROJECT_SECRET|private\.pdf/);
+      return { text: '已引用当前项目附件。', inputTokens: 100, outputTokens: 20,
+        cacheReadTokens: 0, model: 'gpt-6-luna', estimatedCostUsd: .0001 };
+    } });
+  try {
+    await discussion.ask({ project: h.db.getProject(project.id)!, pack, roleId: 'coordinator',
+      question: '附件怎么说？', messageId: 'om_ask', actorUnionId: 'on_owner' });
+  } finally { h.db.close(); }
+});
+
+test('a newly ready source invalidates an old workflow checkpoint without changing source-free lineage', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-source-lineage-'));
+  const db = new CrewDb(path.join(root, 'test.sqlite'));
+  const pack = await loadCrewPack(path.resolve('crews/harness-crew'));
+  const project = db.createProject({ title: '来源血缘', demand: '来源血缘', chatId: 'oc_group', rootId: 'om_root',
+    ownerId: 'on_owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
+    packHash: await hashPack(pack.dir), entryNodeId: pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .5 });
+  let calls = 0;
+  const executor = { execute: async () => {
+    calls++;
+    return { costUsd: 0, artifacts: { scope_brief: `第 ${calls} 次范围` } };
+  } } as RoleExecutor;
+  const runner = new WorkflowRunner(db, root, pack, executor);
+  try {
+    await runner.resume(project.id);
+    assert.equal(calls, 1);
+    const original = db.raw.prepare('SELECT input_lineage_sha FROM step_checkpoints WHERE project_id=?').get(project.id)!.input_lineage_sha;
+    db.setProjectState(project.id, pack.workflow.entry, 'queued');
+    await runner.resume(project.id);
+    assert.equal(calls, 1);
+    assert.equal(db.raw.prepare('SELECT input_lineage_sha FROM step_checkpoints WHERE project_id=?').get(project.id)!.input_lineage_sha, original);
+    db.raw.prepare(`INSERT INTO source_ledger (source_id,project_id,kind,locator,content_sha256,snapshot_path,fetched_at,
+      status,cache_key,detected_mime) VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
+      'src_new', project.id, 'attachment', 'feishu:om_pdf:k_pdf', 'sha-new', '/private/snapshot',
+      new Date().toISOString(), 'ready', 'parser-version-1', 'application/pdf');
+    db.setProjectState(project.id, pack.workflow.entry, 'queued');
+    await runner.resume(project.id);
+    assert.equal(calls, 2);
+    assert.notEqual(db.raw.prepare('SELECT input_lineage_sha FROM step_checkpoints WHERE project_id=?').get(project.id)!.input_lineage_sha, original);
+  } finally { db.close(); }
+});
