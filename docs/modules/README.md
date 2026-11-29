@@ -4,7 +4,7 @@
 
 | 模块 | 层级 | 批次 | 状态 |
 | --- | --- | --- | --- |
-| [01-sqlite-store · SQLite WAL 与持久账本](01-sqlite-store.md) | L5 | M1 | 部分：19 张现行表、事务、复合唯一键、事件归档与 WAL 回收已测；文档投递 outbox 和同项目跨连接执行租约已测，完整迁移版本与多实例运维未做。 |
+| [01-sqlite-store · SQLite WAL 与持久账本](01-sqlite-store.md) | L5 | M1 | 部分：18 张现行表、事务、复合唯一键、事件归档与 WAL 回收已测；文档投递 outbox 已离线测，迁移版本和多实例维护锁未做。 |
 | [02-graceful-lifecycle · 优雅启停](02-graceful-lifecycle.md) | L5 | M1 | 部分：停收、排空、租约释放与刷盘已测；macOS LaunchAgent 常驻和杀进程恢复通过真实飞书续测；跨平台服务管理未做。 |
 | [03-ontology-fence · 只改团队本体围栏](03-ontology-fence.md) | L5 | M1 | 部分：已实现本体文件路径白名单与符号链接、越界拦截，并有单元验收；补丁事务、审计和回滚未做。 |
 | [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | OpenClaw 未开始；开发期直接 Messages 工具适配器完成五角色真实项目，不等于 OpenClaw 验收。 |
@@ -22,5 +22,5 @@
 | [16-board-and-surgery · 公共事实黑板与局部修订](16-board-and-surgery.md) | L4 | M2 | 未开始。 |
 | [17-incident-healer · 线上故障聚合与热修](17-incident-healer.md) | L2 | M2 | 部分：故障指纹、十分钟滑窗聚合、去敏黑匣子与通知幂等键已实现并测试；只读诊断、补丁审批、续跑和真实 Bot 通知未做。 |
 | [18-agent-wiki · 角色专属知识库](18-agent-wiki.md) | L4 | M3 | 部分：五角色分别加载声明的 Skill 与私有 Wiki；编译、检索和引用证据未做。 |
-| [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 施工中；本机只读看板、SSE 与新增正式产物快照/逐行 Diff 已实现；来源引用、生产授权/预览未完成。 |
+| [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 施工中；本机只读看板、SSE、正式产物快照与受限 API 已合并，逐行 Diff 候选待浏览器验收；来源引用、生产授权/预览未完成。 |
 | [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：本机 init/doctor、团队包自声明模型用例及离线本体/工作流图评测、正式 pack/install 已验；跨机器信任、CrewForge、卸载和完整团队运行评测未做。 |

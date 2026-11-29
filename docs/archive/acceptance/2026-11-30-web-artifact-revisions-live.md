@@ -1,6 +1,6 @@
 # W-06 两轮飞书原位修订验收
 
-日期：2026-11-30。候选分支 `codex/web-artifact-revisions-outbox`，独立数据库 `data/crewos-w06-accept.sqlite`。该数据库从既有 PR18 文档项目备份；主线常驻服务在候选测试期间暂停，避免同一飞书应用双长连接。消息与文档内容均为合成的志愿活动报名场景。
+日期：2026-11-30。正式产物版本后端已通过 PR #24 合并；本记录供 PR #17 的指挥台双版本 Diff 使用。候选分支 `codex/web-artifact-revisions-outbox`，独立数据库 `data/crewos-w06-accept.sqlite`。该数据库从既有 PR18 文档项目备份；主线常驻服务在候选测试期间暂停，避免同一飞书应用双长连接。消息与文档内容均为合成的志愿活动报名场景。
 
 ## 链路与结果
 
