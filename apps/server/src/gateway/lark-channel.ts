@@ -7,7 +7,8 @@ import type { WorkflowRunner } from '../engine/workflow.js';
 import type { PackRuntime, PackRuntimeRegistry } from '../engine/pack-runtime-registry.js';
 import type { GracefulLifecycle } from '../ops/graceful-lifecycle.js';
 import type { ServiceWorkGate } from '../ops/service-work-gate.js';
-import { FeishuGateCards } from './feishu-gate-cards.js';
+import type { CrewPack } from '../../../../packages/protocol/src/crew.js';
+import { FeishuGateCards, loadRoleVisual } from './feishu-gate-cards.js';
 import { parseRoleChat, resolveRole, type RoleDiscussion } from '../agents/role-discussion.js';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import { ingestBusinessMessage, type InboundGroupMessage, type IngressConfig } from './feishu-ingress.js';
@@ -86,13 +87,22 @@ export function projectFailureSummary(error: string | null): string {
   return compact.length > 240 ? `${compact.slice(0, 240)}…` : compact;
 }
 
-export function workflowProgressText(projectLabel: string, kind: string, payload: { nodeId?: string; next?: string; attempt?: number }): string | undefined {
-  if (kind === 'audit_blocked') return `${projectLabel}：审计未通过，研发按意见修复（第 ${payload.attempt ?? 1} 次）。`;
-  if (kind !== 'step_completed') return undefined;
-  if (payload.nodeId === 'design_contract') return `${projectLabel}：架构师契约已发布，研发开始。`;
-  if (payload.nodeId === 'implement_app') return `${projectLabel}：源码和自动测试已通过无网沙箱，开始独立审计。`;
-  if (payload.nodeId === 'independent_audit' && payload.next !== 'implement_app') return `${projectLabel}：独立审计通过，正在同步交付文档。`;
-  return undefined;
+export async function workflowProgressText(projectLabel: string, kind: string,
+  payload: { nodeId?: string; next?: string; retryNode?: string; attempt?: number }, pack: CrewPack): Promise<string | undefined> {
+  const node = pack.workflow.nodes.find((item) => item.id === payload.nodeId);
+  const next = pack.workflow.nodes.find((item) => item.id === (kind === 'audit_blocked' ? payload.retryNode : payload.next));
+  if (!node || !next?.role || !node.role) return undefined;
+  if (kind === 'step_completed') {
+    if (next.type === 'human_gate' || next.type === 'done' || next.role === node.role
+      || (node.type === 'review' && next.id === node.onFailRetry)) return undefined;
+  } else if (kind !== 'audit_blocked') return undefined;
+  const [currentRole, nextRole] = await Promise.all([
+    loadRoleVisual(pack, node.role), loadRoleVisual(pack, next.role),
+  ]);
+  if (kind === 'audit_blocked') {
+    return `${projectLabel}：${currentRole.name}提出返工，${nextRole.name}继续处理（第 ${payload.attempt ?? 1} 次）。`;
+  }
+  return `${projectLabel}：${currentRole.name}已完成当前阶段，${nextRole.name}继续处理。`;
 }
 
 export function projectReplyOptions(db: CrewDb, chatId: string, projectId: string): SendOptions {
@@ -209,8 +219,9 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
           for (const row of rows) {
             if (options.db.getProject(projectId)?.status === 'stopped') return;
             const project = options.db.getProject(projectId);
-            const message = project ? workflowProgressText(options.db.projectLabel(project), row.kind,
-              JSON.parse(row.payload_json) as { nodeId?: string; next?: string; attempt?: number }) : undefined;
+            const pack = project ? (options.runtimes ? (await options.runtimes.forProject(projectId)).pack : options.ingress.pack) : undefined;
+            const message = project && pack ? await workflowProgressText(options.db.projectLabel(project), row.kind,
+              JSON.parse(row.payload_json) as { nodeId?: string; next?: string; retryNode?: string; attempt?: number }, pack) : undefined;
             if (message) await channel.send(chatId, { text: message }, reply);
             cursor = row.seq;
           }

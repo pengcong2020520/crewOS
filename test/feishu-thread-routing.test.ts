@@ -14,7 +14,7 @@ import { hashPack } from '../packages/protocol/src/hash.js';
 test('new projects, progress, commands and thread followups reply under their own root', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-thread-route-'));
   const db = new CrewDb(path.join(root, 'db.sqlite'));
-  const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
+  const pack = await loadCrewPack(path.join(process.cwd(), 'crews/mvp-fullstack-crew'));
   const sent: Array<{ chatId: string; text: string; options?: SendOptions }> = [];
   let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
   const fakeChannel = {
