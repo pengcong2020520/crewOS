@@ -8,6 +8,7 @@ import { nodeById, type CrewPack, type WorkflowNode } from '../../../../packages
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
 import { contentValidationFailure, docDeliveryClaimFailure } from '../../../../packages/protocol/src/content-validator.js';
 import { hashPack, hashPackSync } from '../../../../packages/protocol/src/hash.js';
+import { hashSourceArtifacts } from '../../../../packages/protocol/src/source-hash.js';
 import { Lanes } from './lanes.js';
 import { Publication, publicationCommitKey, recoverProjectPublications } from './artifact-publication.js';
 import { deliverPendingDocs, enqueueDocDeliveries } from './doc-delivery-outbox.js';
@@ -438,11 +439,10 @@ export class WorkflowRunner {
   }
 
   private async codeSourceHash(root: string, ids: string[]): Promise<string> {
-    const hash = createHash('sha256');
-    for (const id of ids) {
-      hash.update(id).update(await readFile(await assertSafePath(root, this.artifact(id).path)));
-    }
-    return hash.digest('hex');
+    const artifacts = await Promise.all(ids.map(async (id) => ({ id,
+      bytes: await readFile(await assertSafePath(root, this.artifact(id).path)),
+    })));
+    return hashSourceArtifacts(artifacts);
   }
 
   submitGate(projectId: string, actorId: string, decision: 'approve' | 'reject', answers: Record<string, string> = {}): ProjectRow {
@@ -486,9 +486,10 @@ export class WorkflowRunner {
         if (release) {
           const auditTest = this.db.raw.prepare("SELECT json_extract(payload_json,'$.exitCode') AS code, json_extract(payload_json,'$.sourceHash') AS hash FROM project_events WHERE project_id=? AND kind='audit_sandbox_test' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1")
             .get(projectId, release.auditNodeId) as { code: number; hash: string } | undefined;
-          const sourceHash = createHash('sha256');
-          for (const id of release.sourceArtifacts) sourceHash.update(id).update(readFileSync(safePublished(this.artifact(id).path)));
-          if (auditTest?.code !== 0 || auditTest.hash !== sourceHash.digest('hex')) throw new Error('RELEASE_AUDIT_SANDBOX_MISSING');
+          const sourceHash = hashSourceArtifacts(release.sourceArtifacts.map((id) => ({ id,
+            bytes: readFileSync(safePublished(this.artifact(id).path)),
+          })));
+          if (auditTest?.code !== 0 || auditTest.hash !== sourceHash) throw new Error('RELEASE_AUDIT_SANDBOX_MISSING');
           const binding = this.db.raw.prepare('SELECT feishu_doc_id,last_synced_ver FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
             .get(projectId, release.documentArtifactId) as { feishu_doc_id: string; last_synced_ver: number } | undefined;
           if (!binding?.feishu_doc_id || binding.last_synced_ver < 1) throw new Error('RELEASE_DOC_NOT_SYNCED');

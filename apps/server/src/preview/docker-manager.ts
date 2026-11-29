@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import type { CrewPack } from '../../../../packages/protocol/src/crew.js';
 import type { CrewDb } from '../store/db.js';
 import { DEFAULT_NODE_IMAGE } from '../sandbox/docker-node.js';
+import { hashSourceArtifacts } from '../../../../packages/protocol/src/source-hash.js';
 import { PreviewLeaseStore, type PreviewLease } from './lease-store.js';
 
 const exec = promisify(execFile);
@@ -84,11 +85,8 @@ export class DockerPreviewManager {
     const root = path.join(this.repoRoot, 'workspace', projectId, 'artifacts');
     const sourceBytes = await Promise.all(approved.sourceArtifacts.map((id) => publishedFile(root,
       artifactPath(pack, id), id === 'app_server' ? 256 * 1024 : 1024 * 1024)));
-    const sourceHash = createHash('sha256');
-    for (let index = 0; index < approved.sourceArtifacts.length; index++) {
-      sourceHash.update(approved.sourceArtifacts[index]!).update(sourceBytes[index]!);
-    }
-    if (sourceHash.digest('hex') !== approved.sourceHash) throw new Error('PREVIEW_APPROVED_SOURCE_CHANGED');
+    const sourceHash = hashSourceArtifacts(approved.sourceArtifacts.map((id, index) => ({ id, bytes: sourceBytes[index]! })));
+    if (sourceHash !== approved.sourceHash) throw new Error('PREVIEW_APPROVED_SOURCE_CHANGED');
     const server = sourceBytes[approved.sourceArtifacts.indexOf('app_server')]!;
     const html = sourceBytes[approved.sourceArtifacts.indexOf('app_html')]!;
     const artifactHash = createHash('sha256').update('app_server\0').update(server).update('\0app_html\0').update(html).digest('hex');

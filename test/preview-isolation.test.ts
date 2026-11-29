@@ -11,6 +11,7 @@ import { pathToFileURL } from 'node:url';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
+import { hashSourceArtifacts } from '../packages/protocol/src/source-hash.js';
 import { DockerPreviewManager, type PreviewDockerCommand } from '../apps/server/src/preview/docker-manager.js';
 import { createPreviewGateway } from '../apps/server/src/preview/gateway.js';
 import { PreviewLeaseStore } from '../apps/server/src/preview/lease-store.js';
@@ -185,9 +186,12 @@ test('preview manager accepts only approved release and rootless gateway, using 
   db.raw.prepare('UPDATE projects SET pack_hash=? WHERE id=?').run(await hashPack(packDir), projectId);
   const artifactRoot = path.join(dir, 'workspace', projectId, 'artifacts', 'app');
   await mkdir(path.join(artifactRoot, 'public'), { recursive: true });
-  const approvedServer = 'import http from "node:http"; http.createServer((_,r)=>r.end("ok")).listen(8080)';
+  const approvedServer = 'const app_html=0;\nimport http from "node:http"; http.createServer((_,r)=>r.end("ok")).listen(8080);\n';
+  const transferredCode = ';globalThis.__unapprovedPreview=true;\n';
+  const safeHtml = '<!doctype html><title>test</title>';
+  const approvedHtml = `${transferredCode}app_html${safeHtml}`;
   await writeFile(path.join(artifactRoot, 'server.mjs'), approvedServer);
-  await writeFile(path.join(artifactRoot, 'public', 'index.html'), '<!doctype html><title>test</title>');
+  await writeFile(path.join(artifactRoot, 'public', 'index.html'), approvedHtml);
   const testsRoot = path.join(dir, 'workspace', projectId, 'artifacts', 'tests');
   await mkdir(testsRoot, { recursive: true });
   const approvedTests = 'test("approved", () => {})';
@@ -198,12 +202,19 @@ test('preview manager accepts only approved release and rootless gateway, using 
     await assert.rejects(manager.launch(projectId, pack), /PREVIEW_RELEASE_NOT_APPROVED/);
     db.emitEvent(projectId, 'gate_decision', { nodeId: 'gate_release_accept', decision: 'approve', actorId: 'owner', answers: {} });
     await assert.rejects(manager.launch(projectId, pack), /PREVIEW_APPROVED_AUDIT_MISSING/);
-    const sourceHash = createHash('sha256');
-    for (const id of ['app_server', 'app_html', 'app_tests']) {
+    const sourcePairs = async () => Promise.all(['app_server', 'app_html', 'app_tests'].map(async (id) => {
       const declaration = pack.manifest.artifacts.find((artifact) => artifact.id === id)!;
-      sourceHash.update(id).update(await readFile(path.join(dir, 'workspace', projectId, 'artifacts', declaration.path)));
-    }
-    db.emitEvent(projectId, 'audit_sandbox_test', { nodeId: 'independent_audit', sourceHash: sourceHash.digest('hex'), exitCode: 0 });
+      return { id, bytes: await readFile(path.join(dir, 'workspace', projectId, 'artifacts', declaration.path)) };
+    }));
+    const approvedSources = await sourcePairs();
+    const legacySourceHash = (sources: Awaited<ReturnType<typeof sourcePairs>>) => {
+      const hash = createHash('sha256');
+      for (const source of sources) hash.update(source.id).update(source.bytes);
+      return hash.digest('hex');
+    };
+    db.emitEvent(projectId, 'audit_sandbox_test', { nodeId: 'independent_audit', sourceHash: legacySourceHash(approvedSources), exitCode: 0 });
+    await assert.rejects(manager.launch(projectId, pack), /PREVIEW_APPROVED_AUDIT_MISSING/);
+    db.emitEvent(projectId, 'audit_sandbox_test', { nodeId: 'independent_audit', sourceHash: hashSourceArtifacts(approvedSources), exitCode: 0 });
     await assert.rejects(manager.launch(projectId, pack), /PREVIEW_APPROVED_AUDIT_MISSING/);
     db.emitEvent(projectId, 'gate_decision', { nodeId: 'gate_release_accept', decision: 'approve', actorId: 'owner', answers: {} });
     await writeFile(path.join(artifactRoot, 'server.mjs'), `${approvedServer}\n// changed after approval`);
@@ -213,6 +224,14 @@ test('preview manager accepts only approved release and rootless gateway, using 
     await writeFile(path.join(testsRoot, 'server.test.mjs'), `${approvedTests}\n// changed after approval`);
     await assert.rejects(manager.launch(projectId, pack), /PREVIEW_APPROVED_SOURCE_CHANGED/);
     await writeFile(path.join(testsRoot, 'server.test.mjs'), approvedTests);
+    await writeFile(path.join(artifactRoot, 'server.mjs'), `${approvedServer}app_html${transferredCode}`);
+    await writeFile(path.join(artifactRoot, 'public', 'index.html'), safeHtml);
+    const movedBoundary = await sourcePairs();
+    assert.equal(legacySourceHash(movedBoundary), legacySourceHash(approvedSources));
+    assert.notEqual(hashSourceArtifacts(movedBoundary), hashSourceArtifacts(approvedSources));
+    await assert.rejects(manager.launch(projectId, pack), /PREVIEW_APPROVED_SOURCE_CHANGED/);
+    await writeFile(path.join(artifactRoot, 'server.mjs'), approvedServer);
+    await writeFile(path.join(artifactRoot, 'public', 'index.html'), approvedHtml);
     docker.rootless = false;
     await assert.rejects(manager.launch(projectId, pack), /PREVIEW_ROOTLESS_DAEMON_REQUIRED/);
     docker.rootless = true;

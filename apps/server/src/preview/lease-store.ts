@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { CrewDb } from '../store/db.js';
 import type { CrewPack } from '../../../../packages/protocol/src/crew.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
+import { isCurrentSourceHash } from '../../../../packages/protocol/src/source-hash.js';
 
 export interface PreviewLease {
   lease_id: string;
@@ -44,7 +45,7 @@ export class PreviewLeaseStore {
       WHERE project_id=? AND kind='audit_sandbox_test' AND json_extract(payload_json,'$.nodeId')=?
       AND seq<? ORDER BY seq DESC LIMIT 1`)
       .get(projectId, evidence.auditNodeId, decision.seq) as { exit_code: number; source_hash: string } | undefined;
-    if (audit?.exit_code !== 0 || !hashPattern.test(audit.source_hash)) {
+    if (audit?.exit_code !== 0 || !isCurrentSourceHash(audit.source_hash)) {
       throw new Error('PREVIEW_APPROVED_AUDIT_MISSING');
     }
     return { sourceArtifacts: evidence.sourceArtifacts, sourceHash: audit.source_hash };
