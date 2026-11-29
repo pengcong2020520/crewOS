@@ -66,7 +66,7 @@ export function renderForgeStartCard(label: string, packId: string, goal: string
 export function renderForgeStageCard(session: ForgeSession): object {
   const stage = {
     deconstruct: ['第 1 步：拆解', `用 /forge template ${forgeLabel(session)} 获取示例，编辑后以 /forge propose ${forgeLabel(session)} <JSON> 提交角色、Skill、Workflow、Wiki 与环境契约。`],
-    scaffold: ['第 2 步：搭建', `用 /forge init ${forgeLabel(session)} 创建草稿；/forge files、/forge show 查看文件；/forge put、/forge delete 逐项审计修改；/forge ready 运行静态门禁。`],
+    scaffold: ['第 2 步：搭建', `用 /forge generate ${forgeLabel(session)} 按提案生成多角色草稿；/forge init 可改用九文件空白 starter。两者互斥。/forge files、/forge show 查看文件；/forge put、/forge delete 逐项审计修改；/forge ready 运行静态门禁。`],
     trial: ['第 3 步：试跑', `维护者在隔离环境运行真实模型评测，再用 /forge trial ${forgeLabel(session)} <报告文件名.json> 导入签名报告；失败后可 /forge rework ${forgeLabel(session)} <原因>。`],
     review: ['第 4 步：定型', `用 /forge changes、/forge diff 核对全部资产差异、环境契约与评测，再用 /forge review ${forgeLabel(session)} 创建审批卡。`],
     publishing: ['发布中', `已审批，系统会重试同一包；需要立即重试可用 /forge retry ${forgeLabel(session)}。`],
@@ -357,6 +357,22 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
         await sendInSession(updated, { text: `草稿 ${updated.pack_id} 已创建并写入审计。使用 /forge files ${forgeLabel(updated)} 查看文件与旧哈希。` });
         return;
       }
+      const generate = text.match(/^\/forge\s+generate\s+(F-\d{4,}|[a-f0-9-]{36})$/i);
+      if (generate) {
+        const session = activeSession = options.forge.get(generate[1]!, actor);
+        const updated = await options.forge.generateScaffold(session.id, actor);
+        const assets = await options.forge.listScaffoldAssets(updated.id, actor);
+        await sendInSession(updated, { text: `已从提案生成 ${assets.length} 个受审计的多角色草稿文件；这是待校准草稿，未运行模型或发布。用 /forge files ${forgeLabel(updated)} 查看文件；用 /forge samples ${forgeLabel(updated)} 获取两条试跑输入，完成校准后用 /forge ready ${forgeLabel(updated)} 检查。` });
+        return;
+      }
+      const samples = text.match(/^\/forge\s+samples\s+(F-\d{4,}|[a-f0-9-]{36})$/i);
+      if (samples) {
+        const session = activeSession = options.forge.get(samples[1]!, actor);
+        const prompts = options.forge.samplePrompts(session.id, actor);
+        await sendInSession(session, { text: `两条可复制的试跑输入（尚未自动执行）：\n\n${prompts.map((sample) =>
+          `${sample.label}\n${sample.demand}`).join('\n\n')}\n\n实际模型评测仍须在隔离环境运行，不能把本提示当作已通过回执。` });
+        return;
+      }
       const files = text.match(/^\/forge\s+files\s+(F-\d{4,}|[a-f0-9-]{36})(?:\s+(\d{1,3}))?$/i);
       if (files) {
         const session = activeSession = options.forge.get(files[1]!, actor);
@@ -472,7 +488,7 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
         await channel.updateCard(sent.messageId, renderHotfixReviewCard(proposal, { token }));
         return;
       }
-      await channel.send(identity.chatId, { text: '管家命令：\n/forge new <pack-id> <目标>\n/forge status|template|init|files|ready|review|retry <会话号>\n/forge propose <会话号> 后换行输入 JSON\n/forge show <会话号> <路径>\n/forge put <会话号> <路径> <旧SHA|new> 后换行输入完整文件\n/forge delete <会话号> <路径> <旧SHA>\n/forge trial <会话号> <已签名报告文件名.json>\n/forge changes <会话号> [页码]\n/forge diff <会话号> <变更序号> [页码]\n/forge rework <会话号> <返工原因>\n/incident review <故障指纹>\n正式评测由维护者在隔离环境运行。' },
+      await channel.send(identity.chatId, { text: '管家命令：\n/forge new <pack-id> <目标>\n/forge status|template|init|generate|samples|files|ready|review|retry <会话号>\n/forge propose <会话号> 后换行输入 JSON\n/forge show <会话号> <路径>\n/forge put <会话号> <路径> <旧SHA|new> 后换行输入完整文件\n/forge delete <会话号> <路径> <旧SHA>\n/forge trial <会话号> <已签名报告文件名.json>\n/forge changes <会话号> [页码]\n/forge diff <会话号> <变更序号> [页码]\n/forge rework <会话号> <返工原因>\n/incident review <故障指纹>\n正式评测由维护者在隔离环境运行。' },
         { replyTo: identity.messageId, replyInThread: message.chatType === 'group' });
     } catch (error) {
       const code = error instanceof Error && /^[A-Z][A-Z0-9_]+/.test(error.message) ? error.message.match(/^[A-Z][A-Z0-9_]+/)![0] : 'ADMIN_ACTION_FAILED';

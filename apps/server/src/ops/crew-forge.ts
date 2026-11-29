@@ -8,6 +8,8 @@ import { doctorCheckExecution, validatePackAssets } from '../../../../packages/c
 import { evaluationScope } from '../../../../packages/cli/src/eval.js';
 import { collectPackFiles, packContentHash, type PackFile } from '../../../../packages/cli/src/pack.js';
 import { initCrewPackLocal, starterPackFiles } from '../../../../packages/cli/src/release.js';
+import { runPackHarness } from '../../../../packages/cli/src/pack-harness.js';
+import { generatedPackFiles, proposalSamples, type ForgeSample } from './forge-generator.js';
 import type { CrewDb } from '../store/db.js';
 
 export type ForgeStage = 'deconstruct' | 'scaffold' | 'trial' | 'review' | 'publishing' | 'published';
@@ -43,7 +45,8 @@ interface MutationIntentRow {
   idempotency_key: string; session_id: string; actor_union_id: string; chat_id: string;
   kind: 'init' | 'asset'; payload_json: string; created_at: string;
 }
-interface InitIntentPayload { files: Record<string, string>; packHash: string; commitId: string }
+interface InitIntentPayload { files: Record<string, string>; packHash: string; commitId: string;
+  variant?: 'starter' | 'generated' }
 interface AssetIntentPayload {
   requestHash: string; change: ForgeAssetChange; beforeContent: string | null;
   previousPackHash: string; nextPackHash: string; commitId: string;
@@ -251,7 +254,8 @@ export class CrewForge {
     });
   }
 
-  async initScaffold(id: string, actor: ForgeActor): Promise<ForgeSession> {
+  async initScaffold(id: string, actor: ForgeActor,
+    variant: 'starter' | 'generated' = 'starter'): Promise<ForgeSession> {
     const row = this.get(id, actor);
     if (row.stage !== 'scaffold' || !row.proposal_json) throw new Error('FORGE_STAGE_CONFLICT');
     if ((JSON.parse(row.proposal_json) as ForgeProposal).source.kind === 'github') {
@@ -263,11 +267,17 @@ export class CrewForge {
       if (pending.kind !== 'init' || pending.actor_union_id !== actor.unionId || pending.chat_id !== actor.chatId) {
         throw new Error('FORGE_MUTATION_PENDING');
       }
+      if (((JSON.parse(pending.payload_json) as InitIntentPayload).variant ?? 'starter') !== variant) {
+        throw new Error('FORGE_DRAFT_VARIANT_CONFLICT');
+      }
       return this.finishInitIntent(pending, actor);
     }
-    const prior = this.db.raw.prepare("SELECT 1 FROM admin_action_receipts WHERE idempotency_key=? AND action_kind='forge_init'")
-      .get(`forge:init:${row.id}`);
+    const prior = this.db.raw.prepare("SELECT result_json FROM admin_action_receipts WHERE idempotency_key=? AND action_kind='forge_init'")
+      .get(`forge:init:${row.id}`) as { result_json: string } | undefined;
     if (prior) {
+      if (((JSON.parse(prior.result_json) as { variant?: string }).variant ?? 'starter') !== variant) {
+        throw new Error('FORGE_DRAFT_VARIANT_CONFLICT');
+      }
       if (!equalHash(await releaseContentHash(packDir), this.auditedPackHash(row.id, actor))) {
         throw new Error('FORGE_AUDIT_CHAIN_MISMATCH');
       }
@@ -275,16 +285,28 @@ export class CrewForge {
     }
     try { await lstat(packDir); throw new Error('CREWPACK_ALREADY_EXISTS'); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    const files = starterPackFiles(row.pack_id);
+    const files = variant === 'generated'
+      ? generatedPackFiles(row.pack_id, row.goal, JSON.parse(row.proposal_json) as ForgeProposal)
+      : starterPackFiles(row.pack_id);
     const contents = Object.entries(files).map(([name, body]) =>
       ({ path: name, bytes: Buffer.from(body), sha256: hash(body) }));
     contents.sort((a, b) => a.path.localeCompare(b.path, 'en'));
-    const payload: InitIntentPayload = { files, packHash: packContentHash(contents), commitId: randomUUID() };
+    const payload: InitIntentPayload = { files, packHash: packContentHash(contents), commitId: randomUUID(), variant };
     const intent: MutationIntentRow = { idempotency_key: `forge:init:${id}`, session_id: id,
       actor_union_id: actor.unionId, chat_id: actor.chatId, kind: 'init',
       payload_json: JSON.stringify(payload), created_at: this.now().toISOString() };
     this.reserveIntent(intent);
     return this.finishInitIntent(intent, actor);
+  }
+
+  async generateScaffold(id: string, actor: ForgeActor): Promise<ForgeSession> {
+    return this.initScaffold(id, actor, 'generated');
+  }
+
+  samplePrompts(id: string, actor: ForgeActor): [ForgeSample, ForgeSample] {
+    const row = this.get(id, actor);
+    if (!row.proposal_json) throw new Error('FORGE_PROPOSAL_NOT_READY');
+    return proposalSamples(row.goal, JSON.parse(row.proposal_json) as ForgeProposal);
   }
 
   private async scaffoldSnapshot(id: string, actor: ForgeActor): Promise<PackFile[]> {
@@ -361,8 +383,14 @@ export class CrewForge {
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       // The creation intent was committed before mkdir. Retrying after a crash
-      // can therefore create the same starter without adopting another pack.
-      await initCrewPackLocal(row.pack_id, path.join(this.repoRoot, 'crews'));
+      // can therefore create the same files without adopting another pack.
+      if ((payload.variant ?? 'starter') === 'generated') {
+        const crewsDir = path.join(this.repoRoot, 'crews');
+        await mkdir(crewsDir, { recursive: true, mode: 0o700 });
+        const crewsInfo = await lstat(crewsDir);
+        if (!crewsInfo.isDirectory() || crewsInfo.isSymbolicLink()) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
+        await mkdir(packDir, { mode: 0o700 });
+      } else await initCrewPackLocal(row.pack_id, path.join(this.repoRoot, 'crews'));
     }
     const info = await lstat(packDir);
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
@@ -383,6 +411,13 @@ export class CrewForge {
     if (!equalHash(packContentHash(files), payload.packHash) || files.length !== Object.keys(payload.files).length) {
       throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
     }
+    if ((payload.variant ?? 'starter') === 'generated') {
+      const pack = await loadCrewPack(packDir);
+      const assets = await validatePackAssets(pack);
+      const execution = doctorCheckExecution(pack);
+      if (!assets.ok || !execution.ok) throw new Error(`FORGE_GENERATOR_STATIC_FAILED: ${[...assets.issues, ...execution.issues].join('; ')}`);
+      await runPackHarness(pack);
+    }
     this.db.transaction(() => {
       const active = this.intentForSession(row.id);
       if (!active || active.idempotency_key !== intent.idempotency_key || active.payload_json !== intent.payload_json) {
@@ -397,6 +432,7 @@ export class CrewForge {
         (idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at) VALUES(?,?,?,?,?,?)`)
         .run(intent.idempotency_key, actor.unionId, actor.chatId, 'forge_init',
           JSON.stringify({ sessionId: row.id, files: files.map((file) => file.path), packHash: payload.packHash,
+            variant: payload.variant ?? 'starter',
             commitId: payload.commitId }), intent.created_at);
       this.db.raw.prepare('DELETE FROM forge_mutation_intents WHERE idempotency_key=?').run(intent.idempotency_key);
     });
