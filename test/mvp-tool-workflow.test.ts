@@ -209,6 +209,8 @@ test('/stop aborts an in-flight model request and cannot be overwritten by failu
     assert.equal(db.getProject(project.id)?.status, 'stopped');
     assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?').get(project.id)!.n, 0);
     assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='step_cancelled'").get(project.id)!.n, 1);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_cancelled'").get(project.id)!.n, 1);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_failed'").get(project.id)!.n, 0);
     await assert.rejects(access(path.join(root, 'workspace', project.id, 'artifacts/brief/scope-brief.md')));
   } finally { db.close(); }
 });
@@ -234,5 +236,7 @@ test('/stop keeps fees from a completed model call when the next call is cancell
     assert.equal(db.getProject(project.id)?.status, 'stopped');
     assert.equal(db.getProject(project.id)?.spent_usd, .001);
     assert.deepEqual(db.modelUsage(project.id), { inputTokens: 10, outputTokens: 20, replies: 1 });
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_cancelled'").get(project.id)!.n, 1);
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_failed'").get(project.id)!.n, 0);
   } finally { db.close(); }
 });

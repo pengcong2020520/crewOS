@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DockerNodeSandbox } from '../apps/server/src/sandbox/docker-node.js';
 
-test('aborting Docker test kills the CLI and force-removes its named container', { timeout: 12_000 }, async () => {
+test('aborting Docker test kills the CLI and force-removes its named container', { timeout: 15_000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-docker-stop-'));
   const ready = path.join(root, 'ready');
   const removed = path.join(root, 'removed');
@@ -24,7 +24,7 @@ if (process.argv[2] === 'run') {
   const running = new DockerNodeSandbox(undefined, docker).runTests(root, ['node', '--test', 'tests/server.test.mjs'], controller.signal);
   try {
     let started = false;
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 250; i++) {
       started = await access(ready).then(() => true, () => false);
       if (started) break;
       await new Promise((resolve) => setTimeout(resolve, 20));

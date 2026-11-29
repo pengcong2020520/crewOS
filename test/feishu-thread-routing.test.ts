@@ -80,3 +80,58 @@ test('normalized direct replies preserve their parent ID for deterministic routi
   } as NormalizedMessage;
   assert.equal(fromLarkMessage(event, 'feishu')?.replyToMessageId, 'root');
 });
+
+test('stopped workflow sends only the slash acknowledgement; genuine failure still gets a reply', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-stop-reply-'));
+  const db = new CrewDb(path.join(root, 'db.sqlite'));
+  const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
+  const sent: Array<{ text: string; options?: SendOptions }> = [];
+  let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
+  let rejectRunning!: (error: Error) => void;
+  let started!: () => void;
+  const runningStarted = new Promise<void>((resolve) => { started = resolve; });
+  const fakeChannel = {
+    on: (_name: string, handler: typeof onMessage) => { onMessage = handler; return () => {}; },
+    connect: async () => {}, disconnect: async () => {},
+    send: async (_chatId: string, input: { text: string }, options?: SendOptions) => {
+      sent.push({ text: input.text, options });
+      return { messageId: `bot-${sent.length}` };
+    },
+  } as unknown as LarkChannel;
+  const runner = {
+    repoRoot: root,
+    resume: async (id: string) => {
+      const project = db.getProject(id)!;
+      if (project.feishu_root_id === 'failed-root') {
+        db.setProjectState(id, 'clarify_scope', 'failed', 'MODEL_HTTP_500');
+        throw new Error('MODEL_HTTP_500');
+      }
+      started();
+      return new Promise<never>((_resolve, reject) => { rejectRunning = reject; });
+    },
+    abort: () => rejectRunning(new Error('MODEL_ABORTED')),
+  } as unknown as WorkflowRunner;
+  const connection = await connectBusinessChannel({ appId: 'app', appSecret: 'secret', domain: 'feishu', db, lanes: new Lanes(), runner,
+    ingress: { allowedGroupChats: new Set(['chat']), pack, packHash: await hashPack(pack.dir), runner },
+    channelFactory: (() => fakeChannel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+  const message = (messageId: string, content: string, mentionedBot: boolean, rootId?: string): NormalizedMessage => ({
+    messageId, chatId: 'chat', chatType: 'group', senderId: 'open-owner', content, rawContentType: 'text',
+    resources: [], mentions: [], mentionAll: false, mentionedBot, rootId, createTime: Date.now(),
+    raw: { sender: { sender_id: { union_id: 'owner' } } },
+  });
+  try {
+    assert.ok(onMessage);
+    await onMessage(message('stop-root', '测试急停需求', true));
+    await runningStarted;
+    await onMessage(message('stop-command', '/stop', false, 'stop-root'));
+    await onMessage(message('failed-root', '测试真实失败', true));
+    await connection.disconnect();
+    assert.equal(sent.length, 4);
+    assert.match(sent[0]!.text, /已接收/);
+    assert.match(sent[1]!.text, /已停止/);
+    assert.ok(sent.slice(0, 2).every((reply) => reply.options?.replyTo === 'stop-root' && reply.options.replyInThread));
+    assert.ok(sent.slice(0, 2).every((reply) => !/MODEL_ABORTED|工作流未能继续/.test(reply.text)));
+    assert.match(sent[3]!.text, /执行失败：MODEL_HTTP_500/);
+    assert.ok(sent.slice(2).every((reply) => reply.options?.replyTo === 'failed-root' && reply.options.replyInThread));
+  } finally { await connection.disconnect(); db.close(); }
+});

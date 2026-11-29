@@ -112,7 +112,7 @@ export class CrewDb {
     return row ? (JSON.parse(row.payload_json) as { roleId: string }).roleId : fallback;
   }
   modelUsage(id: string): { inputTokens: number; outputTokens: number; replies: number } {
-    const rows = this.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind IN ('agent_reply','agent_execution','agent_execution_failed')").all(id) as Array<{ payload_json: string }>;
+    const rows = this.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind IN ('agent_reply','agent_execution','agent_execution_failed','agent_execution_cancelled')").all(id) as Array<{ payload_json: string }>;
     return rows.reduce((usage, row) => {
       const payload = JSON.parse(row.payload_json) as { inputTokens?: number; outputTokens?: number };
       usage.inputTokens += payload.inputTokens ?? 0;
