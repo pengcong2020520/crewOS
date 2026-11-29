@@ -20,4 +20,6 @@
 
 ## 未决边界
 
-原始规范的 `Promptfoo` 示例与当前 CLI 不是可直接执行契约。实现前锁定版本并在测试模型接口跑通；没有模型凭据时 `eval` 应显式失败，不能用 `LocalHarnessExecutor` 冒充正式门禁。默认 `init` 只产生草稿，本体内容由 CrewForge 或作者补齐。
+原始规范的 `Promptfoo` 示例与当前 CLI 不是可直接执行契约。固定 `promptfoo@0.126.0`，使用其[CLI 参数](https://www.promptfoo.dev/docs/usage/command-line/)和[JSON V3 输出契约](https://github.com/promptfoo/promptfoo/blob/main/site/docs/integrations/ci-cd.md)，同时检查逐题 `success`、汇总 `successes/failures/errors`、零缓存、题目/配置/provider 一致性；不能只看退出码。没有模型凭据时 `eval` 应显式失败，不能用 `LocalHarnessExecutor` 冒充正式门禁。默认 `init` 只产生草稿，本体内容由 CrewForge 或作者补齐。
+
+本地发布链路的[可复制命令](../reference/crewpack-cli.md)和[真实 provider 验收](../archive/acceptance/2026-11-30-crewpack-real-provider-eval.md)已记录。当前签名密钥仅在评测机器本地；跨机器分发需重新评测签发或后续引入可信发布者公钥。现有五题验证网络模型调用及 CLI 门禁，不代表团队角色在真实飞书项目中的端到端表现。
