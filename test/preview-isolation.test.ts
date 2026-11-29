@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createServer, request as httpRequest, type Server } from 'node:http';
+import { createServer as createUnixServer } from 'node:net';
+import { spawnSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
@@ -39,6 +42,45 @@ function rawGet(port: number, route: string, host?: string): Promise<{ status: n
     req.end();
   });
 }
+
+test('preview Compose rejects macOS forwarding and uses one guest socket for CLI and bind', async () => {
+  const dir = await mkdtemp(path.join(process.platform === 'darwin' ? '/private/tmp' : tmpdir(), 'crpv-'));
+  const socket = path.join(dir, 'docker.sock');
+  const fakeDocker = path.join(dir, 'docker');
+  const log = path.join(dir, 'docker-calls.jsonl');
+  const unix = createUnixServer();
+  await new Promise<void>((resolve, reject) => { unix.once('error', reject); unix.listen(socket, resolve); });
+  await writeFile(fakeDocker, `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(process.env.CREWOS_FAKE_DOCKER_LOG, JSON.stringify({ args,
+  socket: process.env.CREWOS_PREVIEW_ROOTLESS_SOCKET }) + '\\n');
+if (args.includes('{{json .SecurityOptions}}')) process.stdout.write('["name=rootless"]');
+else if (args.includes('{{json .Labels}}')) process.stdout.write('["crewos.preview.dedicated=true"]');
+`, { mode: 0o700 });
+  const entry = pathToFileURL(path.resolve('scripts/preview-compose.mjs')).href;
+  const env = { ...process.env, CREWOS_PREVIEW_ROOTLESS_SOCKET: socket,
+    CREWOS_RUNTIME_ROOT: dir, CREWOS_PREVIEW_DOCKER_BIN: fakeDocker, CREWOS_FAKE_DOCKER_LOG: log };
+  const run = (platform: string) => spawnSync(process.execPath, ['--input-type=module', '--eval',
+    `Object.defineProperty(process,'platform',{value:${JSON.stringify(platform)}}); process.argv[2]='config'; await import(${JSON.stringify(entry)});`],
+  { cwd: process.cwd(), env, encoding: 'utf8' });
+  try {
+    const mac = run('darwin');
+    assert.equal(mac.status, 1);
+    assert.match(mac.stderr, /PREVIEW_COMPOSE_LINUX_HOST_REQUIRED/);
+    await assert.rejects(readFile(log, 'utf8'), { code: 'ENOENT' });
+    const linux = run('linux');
+    assert.equal(linux.status, 0, linux.stderr);
+    const calls = (await readFile(log, 'utf8')).trim().split('\n').map((line) =>
+      JSON.parse(line) as { args: string[]; socket: string });
+    assert.equal(calls.length, 3);
+    for (const call of calls) {
+      assert.deepEqual(call.args.slice(0, 2), ['--host', `unix://${socket}`]);
+      assert.equal(call.socket, socket);
+    }
+    assert.deepEqual(calls[2]!.args.slice(2, 5), ['compose', '-f', path.resolve('deploy/preview.compose.yaml')]);
+  } finally { await new Promise<void>((resolve) => unix.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
+});
 
 test('preview gateway requires a live lease, strips cookies and blocks traversal and external redirects', async () => {
   const { dir, db, projectId } = await fixture();

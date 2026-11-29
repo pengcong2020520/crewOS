@@ -11,7 +11,7 @@
 
 1. 完成 `:4871` 独立源静态/代理网关：严格 project ID、租约与路径检查，禁止目录穿越、软链接和超限文件，设置 CSP、`X-Content-Type-Options`、`Referrer-Policy`、无 Cookie 与无 CORS。
 2. 增加预览租约表、批准关口校验、终止/重启回收及 `/stop` 取消语义；每个容器只有固定的 `crewos.managed/kind/project_id/lease_id` 标签和随机不可猜的租约 ID。自动触发启动仍待接线。
-3. 增加固定模板的容器控制器与 Compose 拆分网络，要求专用 daemon socket。每租约网络只连接其预览容器和网关；socket proxy 只在控制网络。无外联、非 root、只读、限资源，提供健康检查与超时回收。
+3. 增加固定模板的容器控制器与 Compose 拆分网络，要求专用 daemon socket。预览部署命令只允许在 Linux daemon 所在主机或同一 VM 执行；同一 socket 路径必须同时供 CLI 连接和容器 bind，拒绝把 macOS 的转发路径当作 daemon 内路径。Lima 烟测需去掉模板默认的 HOME 挂载，仅映射干净代码及必要运行目录；生产仍需独立 OS 账户和原生文件系统。每租约网络只连接其预览容器和网关；socket proxy 只在控制网络。无外联、非 root、只读、限资源，提供健康检查与超时回收。
 4. 验证跨源隔离、XSS 负向用例、代理非法 API/容器逃逸请求、过期租约、重启恢复、数据库备份恢复。只有真实 Docker 与浏览器证据齐全才解 Draft 并合并。
 
 ## 依赖与验收状态

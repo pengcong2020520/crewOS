@@ -23,4 +23,8 @@ Docker 控制器只接受服务端固定的 Node 镜像与参数。它把受限�
 
 本机没有**独立 OS 账户下的专用 rootless daemon**，因此没有在目标拓扑上完成 Compose 正向启动、代理 API 越权请求负向测试、主业务密钥目录不可达验证、真实项目完整启动与超时清理、跨租约并发、浏览器 W-07/iframe/CSP 视觉检查、故障重启和数据库备份恢复。`launch` 目前是显式 CLI 操作，尚未由飞书最终批准回执或指挥台自动触发。此 PR 保持 Draft；上述缺口完成前不得把预览或“生产安全编排”标为真实验收通过。
 
+## PR16 本机 rootless 前置修复
+
+本机 Lima `template:docker` 可提供 Linux 客机内的 rootless daemon，但 macOS 转发 socket 的宿主路径不是 daemon 可挂载的客机路径。预览入口现只允许在 Linux 客机或 Linux daemon 主机执行，确保 CLI `--host` 与 socket proxy 的 bind source 使用同一客机 socket；macOS 在任何 Docker 调用前拒绝。回归用真实临时 Unix socket 与假 Docker CLI 验证拒绝顺序和路径一致性。`npm test` 为 190/190 通过；用示例变量执行的 `docker compose -f deploy/preview.compose.yaml config -q` 通过。Lima 示例显式覆盖默认 HOME 挂载，只传干净代码和空的 `data/workspace`；本次没有创建 VM 或启动预览服务，因此上述发布门禁仍未通过。
+
 部署说明见[独立预览部署](../reference/preview.md)，设计约束见[PR13 计划](preview-compose-plan.md)。

@@ -5,10 +5,17 @@ import path from 'node:path';
 const command = process.argv[2];
 const allowed = new Set(['up', 'down', 'ps', 'logs', 'config', 'launch', 'release', 'sweep']);
 if (!allowed.has(command)) throw new Error('PREVIEW_COMPOSE_COMMAND_INVALID');
+// Docker resolves bind sources on the daemon host. A macOS Lima-forwarded
+// socket is not the guest socket path mounted into socket-proxy.
+if (process.platform !== 'linux') throw new Error('PREVIEW_COMPOSE_LINUX_HOST_REQUIRED');
 
 const socket = process.env.CREWOS_PREVIEW_ROOTLESS_SOCKET;
-if (!socket || !path.isAbsolute(socket) || socket === '/var/run/docker.sock' ||
-  !lstatSync(socket).isSocket() || realpathSync(socket) !== socket) {
+let validSocket = false;
+if (socket && path.isAbsolute(socket) && socket !== '/var/run/docker.sock') {
+  try { validSocket = lstatSync(socket).isSocket() && realpathSync(socket) === socket; }
+  catch { /* A missing or unreadable path is not a dedicated socket. */ }
+}
+if (!validSocket) {
   throw new Error('PREVIEW_DEDICATED_SOCKET_REQUIRED');
 }
 const runtimeRoot = process.env.CREWOS_RUNTIME_ROOT;

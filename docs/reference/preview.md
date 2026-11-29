@@ -10,10 +10,10 @@
 
 ## 启动与查看
 
-在仓库根目录设置以下环境变量；路径示例只表达格式，应替换为实际专用 daemon 与运行目录：
+以下命令只能在 **Linux daemon 所在主机或同一 Linux VM** 的仓库根目录执行。macOS 上 Lima 转发到 `~/.lima/.../docker.sock` 的路径只供宿主 CLI 连接，Docker daemon 无法把它作为容器 bind source；`preview:compose` 在 macOS 会先报 `PREVIEW_COMPOSE_LINUX_HOST_REQUIRED`。路径示例应替换为该 Linux 环境中的专用 socket 与运行目录：
 
 ```bash
-export CREWOS_PREVIEW_ROOTLESS_SOCKET=/run/user/1000/crewos-preview/docker.sock
+export CREWOS_PREVIEW_ROOTLESS_SOCKET="/run/user/$(id -u)/docker.sock"
 export CREWOS_RUNTIME_ROOT=/srv/crewos
 export CREWOS_PREVIEW_DOCKER_BIN=/usr/bin/docker
 npm run preview:compose -- up
@@ -22,6 +22,45 @@ curl -f http://127.0.0.1:4871/healthz
 ```
 
 部署入口先检查 socket 与 rootless 状态，拉取固定 digest 的 Node 镜像，然后在**同一个专用 daemon**上构建并启动 Compose。网关只向宿主回环地址发布 `4871`；socket proxy 不发布宿主端口。预览容器没有宿主端口，只连接自己的内部网络；网关临时接入该网络。网关镜像包含已锁定的 Docker CLI；容器内不挂 Docker socket。
+
+### macOS 上的 Lima 隔离烟测
+
+Lima 自带 `template:docker`，其 daemon 在 Linux 客户机内以 rootless 模式运行，但模板默认挂载整个用户主目录。下面的 `--mount-only` 覆盖默认挂载：只提供来自已提交代码的干净构建目录，以及**全新、无业务数据**的测试 `data/workspace`。不要把主线 `.env.local`、生产 SQLite 或整个 HOME 挂进 VM。在 macOS 终端准备目录并创建 VM（将源码路径改成 PR 分支的真实路径）：
+
+```bash
+export CREWOS_PREVIEW_SOURCE_TREE=/absolute/path/to/crewOS-pr16
+export CREWOS_PREVIEW_SOURCE_DIR="$(mktemp -d /private/tmp/crewos-preview-source.XXXXXX)"
+export CREWOS_PREVIEW_RUNTIME_DIR="$(mktemp -d /private/tmp/crewos-preview-runtime.XXXXXX)"
+mkdir -p "$CREWOS_PREVIEW_RUNTIME_DIR/data" "$CREWOS_PREVIEW_RUNTIME_DIR/workspace"
+git -C "$CREWOS_PREVIEW_SOURCE_TREE" archive HEAD | tar -x -C "$CREWOS_PREVIEW_SOURCE_DIR"
+limactl create --name crewos-preview --cpus 4 --memory 4 --disk 30 \
+  --mount-only "$CREWOS_PREVIEW_SOURCE_DIR" \
+  --mount-only "$CREWOS_PREVIEW_RUNTIME_DIR/data:w" \
+  --mount-only "$CREWOS_PREVIEW_RUNTIME_DIR/workspace" template:docker
+limactl start crewos-preview
+```
+
+在 VM 内安装 Node.js 24，保留模板已有的 rootless Docker 配置，并给该 daemon 的 `~/.config/docker/daemon.json` 增加 `"labels": ["crewos.preview.dedicated=true"]` 后重启其 user service。以下命令由 **Mac 终端**传入刚生成的目录变量，但实际在 **VM 内**执行；`CREWOS_PREVIEW_ROOTLESS_SOCKET` 是客机自身的 socket，不能填 macOS 转发路径：
+
+```bash
+limactl shell crewos-preview env \
+  CREWOS_PREVIEW_SOURCE_DIR="$CREWOS_PREVIEW_SOURCE_DIR" \
+  CREWOS_PREVIEW_RUNTIME_DIR="$CREWOS_PREVIEW_RUNTIME_DIR" bash -lc '
+  guest_source="$(mktemp -d /tmp/crewos-preview-build.XXXXXX)"
+  cp -a "$CREWOS_PREVIEW_SOURCE_DIR/." "$guest_source/"
+  cd "$guest_source"
+  export CREWOS_RUNTIME_ROOT="$CREWOS_PREVIEW_RUNTIME_DIR"
+  export CREWOS_PREVIEW_ROOTLESS_SOCKET="/run/user/$(id -u)/docker.sock"
+  export CREWOS_PREVIEW_DOCKER_BIN=/usr/bin/docker
+  test ! -e "$CREWOS_RUNTIME_ROOT/.env.local"
+  npm ci && npm run build
+  npm run preview:compose -- config
+  npm run preview:compose -- up
+  curl -f http://127.0.0.1:4871/healthz
+'
+```
+
+这仅验证专用 rootless daemon 的 Compose 启动和无业务数据的健康检查。Mac 宿主上仍由同一用户拥有 VM 的转发 socket；共享目录上的 SQLite WAL 锁语义也未作为生产拓扑验证。生产验收仍需独立 Linux OS 账户、原生文件系统、真实租约与浏览器隔离测试。
 
 ## 创建与回收预览
 
