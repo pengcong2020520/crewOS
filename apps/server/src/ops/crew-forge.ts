@@ -56,7 +56,8 @@ export interface ForgeAdapters {
   publish?(packDir: string, reportPath: string, sessionId: string): Promise<ForgeRelease>;
 }
 export interface ForgeSession {
-  id: string; display_no: number; actor_union_id: string; chat_id: string; pack_id: string; goal: string; stage: ForgeStage;
+  id: string; display_no: number; actor_union_id: string; chat_id: string; origin_root_id: string | null;
+  pack_id: string; goal: string; stage: ForgeStage;
   proposal_json: string | null; pack_hash: string | null; eval_json: string | null; release_json: string | null;
   approval_token_sha: string | null; approval_card_id: string | null; created_at: string; updated_at: string;
 }
@@ -160,9 +161,11 @@ export class CrewForge {
     return row;
   }
 
-  start(actor: ForgeActor, packId: string, goal: string, idempotencyKey: string): ForgeSession {
+  start(actor: ForgeActor, packId: string, goal: string, idempotencyKey: string,
+    originRootId?: string): ForgeSession {
     if (!this.allowedAdminUnionIds.has(actor.unionId)) throw new Error('FORGE_FORBIDDEN');
-    if (!actor.unionId || !actor.chatId || !packIdPattern.test(packId) || !goal.trim() || goal.length > 4000 || !idempotencyKey) {
+    if (!actor.unionId || !actor.chatId || !packIdPattern.test(packId) || !goal.trim() || goal.length > 4000 ||
+      !idempotencyKey || (originRootId !== undefined && !originRootId.trim())) {
       throw new Error('FORGE_START_INVALID');
     }
     const at = this.now().toISOString();
@@ -175,14 +178,16 @@ export class CrewForge {
           throw new Error('FORGE_REPLAY_IDENTITY_CONFLICT');
         }
         const previous = this.get((JSON.parse(prior.result_json) as { sessionId: string }).sessionId, actor);
-        if (previous.pack_id !== packId || previous.goal !== goal.trim()) throw new Error('FORGE_REPLAY_CONFLICT');
+        if (previous.pack_id !== packId || previous.goal !== goal.trim() ||
+          (originRootId !== undefined && previous.origin_root_id !== originRootId)) throw new Error('FORGE_REPLAY_CONFLICT');
         return previous;
       }
       if (this.db.raw.prepare("SELECT 1 FROM crewforge_sessions WHERE pack_id=? AND stage NOT IN ('published','publish_failed')")
         .get(packId)) throw new Error('FORGE_PACK_IN_USE');
       const nextNo = (this.db.raw.prepare('SELECT coalesce(max(display_no),0)+1 AS n FROM crewforge_sessions').get() as { n: number }).n;
-      this.db.raw.prepare(`INSERT INTO crewforge_sessions(id,display_no,actor_union_id,chat_id,pack_id,goal,stage,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,'deconstruct',?,?)`).run(id, nextNo, actor.unionId, actor.chatId, packId, goal.trim(), at, at);
+      this.db.raw.prepare(`INSERT INTO crewforge_sessions(id,display_no,actor_union_id,chat_id,origin_root_id,pack_id,goal,stage,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,'deconstruct',?,?)`).run(id, nextNo, actor.unionId, actor.chatId,
+          originRootId ?? null, packId, goal.trim(), at, at);
       this.db.raw.prepare(`INSERT INTO admin_action_receipts(idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at)
         VALUES(?,?,?,?,?,?)`).run(idempotencyKey, actor.unionId, actor.chatId, 'forge_start', JSON.stringify({ sessionId: id }), at);
       return this.get(id, actor);

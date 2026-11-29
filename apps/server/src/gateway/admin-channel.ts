@@ -246,7 +246,10 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
     try {
       const match = text.match(/^\/forge\s+new\s+([a-z][a-z0-9-]*)\s+([\s\S]+)$/i);
       if (match) {
-        const session = options.forge.start(actor, match[1]!, match[2]!, `${options.appId}:message:${identity.messageId}`);
+        const originRootId = message.chatType === 'group'
+          ? message.rootId || message.replyToMessageId || identity.messageId : undefined;
+        const session = options.forge.start(actor, match[1]!, match[2]!,
+          `${options.appId}:message:${identity.messageId}`, originRootId);
         await channel.send(identity.chatId, { card: renderForgeStartCard(forgeLabel(session), session.pack_id, session.goal) },
           { replyTo: identity.messageId, replyInThread: message.chatType === 'group' });
         return;
@@ -258,7 +261,8 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
           ? renderForgeReviewCard(await options.forge.reviewEvidence(session.id, actor))
           : renderForgeStageCard(session);
         await channel.send(identity.chatId, { card },
-          { replyTo: identity.messageId, replyInThread: message.chatType === 'group' });
+          { replyTo: message.chatType === 'group' ? session.origin_root_id ?? identity.messageId : identity.messageId,
+            replyInThread: message.chatType === 'group' });
         return;
       }
       await channel.send(identity.chatId, { text: '管家命令：/forge new <pack-id> <目标>；/forge status <会话ID>。后续搭建、评测与发布需等待独立能力接线。' },

@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import YAML from 'yaml';
-import type { CardActionEvent, NormalizedMessage } from '@larksuiteoapi/node-sdk';
+import type { CardActionEvent, LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
@@ -17,7 +18,7 @@ import { collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/p
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { authorizeAdminCard, authorizeAdminMessage } from '../apps/server/src/gateway/admin-policy.js';
 import { CrewForge, forgeLabel, type ForgeProposal, type VerifiedEval } from '../apps/server/src/ops/crew-forge.js';
-import { AdminIncidentPump, renderForgeReviewCard, renderForgeStageCard } from '../apps/server/src/gateway/admin-channel.js';
+import { AdminIncidentPump, connectAdminChannel, renderForgeReviewCard, renderForgeStageCard } from '../apps/server/src/gateway/admin-channel.js';
 import { IncidentHealer } from '../apps/server/src/ops/incident-healer.js';
 import { HotfixApproval } from '../apps/server/src/ops/hotfix-approval.js';
 import { createForgeReleaseAdapters } from '../apps/server/src/ops/forge-release-adapters.js';
@@ -54,6 +55,61 @@ test('admin ingress requires raw union identity and the right DM or operations g
   assert.equal(authorizeAdminCard(card(undefined), policy, 'ops-chat'), undefined);
   assert.equal(authorizeAdminCard(card('admin-union'), policy, 'wrong-chat'), undefined);
   assert.equal(authorizeAdminCard(card('admin-union'), policy, 'ops-chat')?.unionId, 'admin-union');
+});
+
+test('admin status cards return to the original Forge thread and legacy sessions remain readable', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-thread-'));
+  const dbFile = path.join(root, 'crewos.sqlite');
+  const old = new DatabaseSync(dbFile);
+  old.exec(`CREATE TABLE crewforge_sessions (
+    id TEXT PRIMARY KEY, display_no INTEGER NOT NULL UNIQUE, actor_union_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL, pack_id TEXT NOT NULL, goal TEXT NOT NULL, stage TEXT NOT NULL,
+    proposal_json TEXT, pack_hash TEXT, eval_json TEXT, release_json TEXT,
+    approval_token_sha TEXT, approval_card_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+  old.prepare(`INSERT INTO crewforge_sessions
+    (id,display_no,actor_union_id,chat_id,pack_id,goal,stage,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,'deconstruct',?,?)`).run('legacy', 1, 'admin-union', 'ops-chat', '旧会话',
+      '旧目标', new Date().toISOString(), new Date().toISOString());
+  old.close();
+  const db = new CrewDb(dbFile);
+  const forge = new CrewForge(db, root, {}, new Set(['admin-union']));
+  assert.equal(forge.get('F-0001', actor).origin_root_id, null);
+  let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
+  const sent: Array<{ replyTo?: string; replyInThread?: boolean; card?: object }> = [];
+  const channel = { on: (name: string, handler: (message: NormalizedMessage) => Promise<void>) => {
+    if (name === 'message') onMessage = handler;
+    return () => {};
+  }, connect: async () => {}, disconnect: async () => {},
+  send: async (_chat: string, input: { card?: object }, options: { replyTo?: string; replyInThread?: boolean }) => {
+    sent.push({ ...options, card: input.card }); return { messageId: `bot-${sent.length}` };
+  } } as unknown as LarkChannel;
+  const connection = await connectAdminChannel({ appId: 'admin-app', appSecret: 'secret', domain: 'feishu',
+    db, forge, policy: { unionIds: new Set(['admin-union']), opsChatIds: new Set(['ops-chat']) },
+    notifyChatId: 'ops-chat', channelFactory: (() => channel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+  const inbound = (messageId: string, content: string, chatId = 'ops-chat'): NormalizedMessage => ({
+    messageId, chatId, chatType: 'group', senderId: 'admin-open', content, rawContentType: 'text',
+    resources: [], mentions: [], mentionAll: false, mentionedBot: true, createTime: Date.now(),
+    raw: { sender: { sender_id: { union_id: 'admin-union' } } },
+  });
+  try {
+    assert.ok(onMessage);
+    await onMessage(inbound('new-root', '/forge new thread-team 新团队'));
+    const session = forge.get('F-0002', actor);
+    assert.equal(session.origin_root_id, 'new-root');
+    assert.equal(sent[0]?.replyTo, 'new-root');
+    await onMessage(inbound('status-other-root', '/forge status F-0002'));
+    assert.equal(sent[1]?.replyTo, 'new-root');
+    assert.equal(sent[1]?.replyInThread, true);
+    assert.match(JSON.stringify(sent[1]?.card), /第 1 步：拆解/);
+    await onMessage(inbound('legacy-status-root', '/forge status F-0001'));
+    assert.equal(sent[2]?.replyTo, 'legacy-status-root');
+    await onMessage(inbound('wrong-chat', '/forge status F-0002', 'business-chat'));
+    assert.equal(sent.length, 3);
+    assert.throws(() => forge.start(actor, 'thread-team', '新团队', 'admin-app:message:new-root',
+      'wrong-root'), /FORGE_REPLAY_CONFLICT/);
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM crewforge_sessions').get()!.n, 2);
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM ontology_tuning_commits').get()!.n, 0);
+  } finally { connection.stopAccepting(); await connection.closeTransport(); db.close(); }
 });
 
 test('CrewForge persists four-stage evidence and rejects forged or stale release approval', async () => {

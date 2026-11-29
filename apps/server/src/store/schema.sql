@@ -265,6 +265,7 @@ CREATE TABLE IF NOT EXISTS crewforge_sessions (
   display_no         INTEGER NOT NULL UNIQUE,
   actor_union_id     TEXT NOT NULL,
   chat_id            TEXT NOT NULL,
+  origin_root_id     TEXT,
   pack_id            TEXT NOT NULL,
   goal               TEXT NOT NULL,
   stage              TEXT NOT NULL,

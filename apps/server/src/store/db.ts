@@ -61,6 +61,10 @@ export class CrewDb {
     if (!cardColumns.some((column) => column.name === 'close_attempts')) {
       this.raw.exec('ALTER TABLE feishu_gate_cards ADD COLUMN close_attempts INTEGER NOT NULL DEFAULT 0');
     }
+    const forgeColumns = this.raw.prepare('PRAGMA table_info(crewforge_sessions)').all() as Array<{ name: string }>;
+    if (!forgeColumns.some((column) => column.name === 'origin_root_id')) {
+      this.raw.exec('ALTER TABLE crewforge_sessions ADD COLUMN origin_root_id TEXT');
+    }
     this.raw.exec(`INSERT INTO project_refs(project_id)
       SELECT p.id FROM projects p
       WHERE NOT EXISTS (SELECT 1 FROM project_refs r WHERE r.project_id=p.id)
