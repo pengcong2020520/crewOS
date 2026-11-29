@@ -77,6 +77,7 @@ export class PackRuntimeRegistry<T> {
     await assertSafePath(this.repoRoot, path.relative(this.repoRoot, storageDir));
     const pack = await loadCrewPack(storageDir).catch(() => { throw new Error('PACK_SNAPSHOT_MISSING'); });
     await this.verifyPinned(pack, project);
+    await this.requireAssets(pack);
     return this.runtime(pack, project.pack_hash);
   }
 
@@ -104,6 +105,11 @@ export class PackRuntimeRegistry<T> {
     if (!execution.ok) throw new Error(`PACK_NOT_EXECUTABLE: ${execution.issues.join('; ')}`);
   }
 
+  private async requireAssets(pack: CrewPack): Promise<void> {
+    const assets = await validatePackAssets(pack);
+    if (!assets.ok) throw new Error(`PACK_ASSETS_INVALID: ${assets.issues.join('; ')}`);
+  }
+
   private async installCanonical(packId: string): Promise<PackRuntime<T>> {
     if (!packIdPattern.test(packId)) throw new Error('PACK_ID_INVALID');
     const sourceDir = await assertSafePath(this.repoRoot, path.join('crews', packId));
@@ -111,8 +117,7 @@ export class PackRuntimeRegistry<T> {
     const source = await loadCrewPack(sourceDir);
     if (source.manifest.id !== packId) throw new Error('PACK_ID_MISMATCH');
     this.requireRunnable(source);
-    const assets = await validatePackAssets(source);
-    if (!assets.ok) throw new Error(`PACK_ASSETS_INVALID: ${assets.issues.join('; ')}`);
+    await this.requireAssets(source);
     const packHash = await hashPack(sourceDir);
     if (!hashPattern.test(packHash)) throw new Error('PACK_HASH_INVALID');
     const base = path.resolve(this.repoRoot, 'data', 'pack-snapshots', packId);
@@ -141,6 +146,8 @@ export class PackRuntimeRegistry<T> {
     const pack = await loadCrewPack(snapshotDir);
     if (pack.manifest.id !== source.manifest.id || pack.manifest.version !== source.manifest.version
       || await hashPack(snapshotDir) !== packHash) throw new Error('PACK_SNAPSHOT_MISMATCH');
+    this.requireRunnable(pack);
+    await this.requireAssets(pack);
     this.db.raw.prepare(`INSERT OR IGNORE INTO crew_packs
       (pack_id,version,pack_hash,storage_dir,manifest_json,env_contract_json,anti_hollow_passed,eval_passed,status)
       VALUES (?,?,?,?,?,?,1,0,'canary')`).run(
