@@ -51,6 +51,6 @@ PR04 群配置：白名单群在 `channels` 落库，保留现有 `default_pack_
 
 急停回归另断言：模型请求取消后，话题中只有 `/stop` 的一条停机确认，没有 `MODEL_ABORTED` 失败回执或重复停机回执；真实失败仍发送一次可操作错误摘要。
 
-PR04 harness：`test/dynamic-feishu-pack-routing.test.ts` 以假 SDK 通道验证两个群不同默认包、改默认后的新根项目、旧项目按锁定 Runner 续跑、停收与失败回执；即使默认包缺失，无关主屏普通消息和未知话题仍零装包、零回执；主动 `/stop` 只产生停止回执，不产生 P1 告警。[单消费者前置检查](../implementation/service-guard-pack-routing-acceptance.md)已记录。全量 `npm test` 77 项通过；多群真实飞书联调仍待执行。
+PR04 harness：`test/dynamic-feishu-pack-routing.test.ts` 以假 SDK 通道验证两个群不同默认包、改默认后的新根项目、旧项目按锁定 Runner 续跑、停收与失败回执；即使默认包缺失，无关主屏普通消息和未知话题仍零装包、零回执；主动 `/stop` 只产生停止回执，不产生 P1 告警。[单消费者与真实切包记录](../implementation/service-guard-pack-routing-acceptance.md)证明同一测试群主屏无 @ `/new` 按临时默认包立项，范围书、预算和候选进程重启后的旧项目预算均有飞书回执。全量 `npm test` 77 项通过；第二个真实群及 PR04 版本 LaunchAgent 部署仍待验收。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
