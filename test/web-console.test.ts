@@ -53,6 +53,9 @@ test('console isolates allowlisted chats and serves a read-only real database sn
     const coordinatorAsset = await fetch(`${consoleServer.address}/refresh-coordinator.js`);
     assert.equal(coordinatorAsset.status, 200);
     assert.match(await coordinatorAsset.text(), /createRefreshCoordinator/);
+    const selectionAsset = await fetch(`${consoleServer.address}/revision-selection.js`);
+    assert.equal(selectionAsset.status, 200);
+    assert.match(await selectionAsset.text(), /groupArtifactRevisions/);
   } finally { await consoleServer.close(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -181,4 +184,26 @@ test('verified revision comparison marks changed lines and bounds large files', 
   assert.equal(module.diffLines('x\n'.repeat(801), 'y').kind, 'too_large');
   assert.equal(module.diffLines('', 'x\n'.repeat(801)).kind, 'too_large', 'first-version view is bounded too');
   assert.deepEqual(module.diffLines('', '第一行').lines, [{ type: 'added', text: '第一行' }]);
+});
+
+test('artifact revision selection supports nonadjacent and same-version comparison without crossing artifacts', async () => {
+  const url = pathToFileURL(path.resolve('apps/server/src/web/public/revision-selection.js')).href;
+  const module = await import(url) as {
+    groupArtifactRevisions: (items: Array<{ artifact_id: string; version: number }>) =>
+      Array<{ artifactId: string; revisions: Array<{ artifact_id: string; version: number }> }>;
+    revisionPair: (group: { artifactId: string; revisions: Array<{ version: number }> }, base: number, target: number) =>
+      { artifactId: string; baseVersion: number; targetVersion: number } | null;
+  };
+  const groups = module.groupArtifactRevisions([
+    { artifact_id: 'scope_brief', version: 3 }, { artifact_id: 'qa_report', version: 1 },
+    { artifact_id: 'scope_brief', version: 1 }, { artifact_id: 'scope_brief', version: 2 },
+  ]);
+  assert.deepEqual(groups.map((group) => [group.artifactId, group.revisions.map((item) => item.version)]),
+    [['scope_brief', [1, 2, 3]], ['qa_report', [1]]]);
+  assert.deepEqual(module.revisionPair(groups[0]!, 1, 3),
+    { artifactId: 'scope_brief', baseVersion: 1, targetVersion: 3 });
+  assert.deepEqual(module.revisionPair(groups[0]!, 3, 3),
+    { artifactId: 'scope_brief', baseVersion: 3, targetVersion: 3 });
+  assert.equal(module.revisionPair(groups[1]!, 1, 3), null, 'a version from another artifact is unavailable');
+  assert.equal(module.revisionPair(groups[0]!, 0, 1), null);
 });
