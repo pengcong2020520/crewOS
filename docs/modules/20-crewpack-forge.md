@@ -20,6 +20,8 @@
 
 固定 `promptfoo@0.126.0`：CLI 使用 `eval -c <config> -o <json> --no-cache --no-share --safe-mode`；以该版本的 `OutputFile.results.version=3`、`results.results[]` 与 `results.stats` 校验逐题结果，不能只凭进程退出码。正式配置使用固定的团队包上下文 prompt；每题声明 `nodeId`，并覆盖工作流全部可达 task/review 节点、角色和技能，同时覆盖 normal/format/refusal/unauthorized。只允许一个经白名单验证的真实网络 provider，拒绝 `providerOutput`、skip、mock、配置任意字段中的 `file://`/脚本引用和无凭据运行。Promptfoo 子进程只继承必要的运行环境及选定模型凭据，强制禁用 `env.*` 模板；配置出现环境变量模板即拒绝。结果报告只保存脱敏统计、节点证据及包内容哈希。旧标杆包的 `automated-mock` 配置仍是原始参考资产，不得用于正式评测。
 
+PR10 的线上造队入口、四步交互和管理员审批见[管家与热修计划](../implementation/admin-bot-crewforge-plan.md)。PR09 的 CLI 评测与发布门禁已合入；CLI 草稿和离线测试不能代替线上造队验收。
+
 已发布的 `0.2.0-mvp.1` 仍是 MVP 预发布。`doctor` 的 `crewosCompat: ">=0.1.0"` 应接受高于最低稳定版本的预发布号，同时继续拒绝低于最低版本的预发布号；这只修复环境契约版本比较，不代表 CrewForge 的正式安装门禁完成。
 
 PR1 声明式契约修复：团队包解析阶段核对节点类型、角色运行时、validator 名称及其所需产物声明。`validatorConfig` 显式绑定澄清题、源码、测试下限、审计报告与文档，不允许 validator 在执行时依赖未声明文件或固定产物 ID。最终关口的 `releaseEvidence` 绑定源码、审计和文档证据。解析阶段验证这些引用存在且方向正确，`doctor` 对只供参考的旧包报告 `reference-only`，不得把缺失的 OpenClaw/ACP 宿主能力静默表示为可运行。标杆旧包保留本体原意，但补全其缺失的澄清题和研发产物声明；`docs/source/` 保持原文。
