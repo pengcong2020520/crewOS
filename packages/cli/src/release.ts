@@ -109,14 +109,15 @@ export async function initCrewPackLocal(id: string, crewsRoot: string): Promise<
   }
 }
 
-export async function packRelease(packDir: string, reportPath: string, outputPath: string): Promise<{ outputPath: string; archiveSha256: string; evalPassed: true; evaluationScope: typeof evaluationScope }> {
+export async function packRelease(packDir: string, reportPath: string, outputPath: string,
+  options?: { allowExpiredReport?: boolean }): Promise<{ outputPath: string; archiveSha256: string; evalPassed: true; evaluationScope: typeof evaluationScope }> {
   const pack = await loadCrewPack(path.resolve(packDir));
   const assets = await validatePackAssets(pack);
   const execution = doctorCheckExecution(pack);
   if (!assets.ok || !execution.ok) throw new Error(`PACK_NOT_READY: ${[...assets.issues, ...execution.issues].join('; ')}`);
   const files = await collectPackFiles(pack.dir);
   const report = JSON.parse(await readFile(path.resolve(reportPath), 'utf8')) as EvalReport;
-  await verifyEvalReport(report);
+  await verifyEvalReport(report, !options?.allowExpiredReport);
   const contentHash = packContentHash(files);
   const evalFile = files.find((file) => file.path === 'evals/promptfooconfig.yaml');
   if (!evalFile || report.packHash !== contentHash || report.configHash !== evalFile.sha256 ||

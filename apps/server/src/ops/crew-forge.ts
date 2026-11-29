@@ -10,7 +10,7 @@ import { collectPackFiles, packContentHash, type PackFile } from '../../../../pa
 import { initCrewPackLocal, starterPackFiles } from '../../../../packages/cli/src/release.js';
 import type { CrewDb } from '../store/db.js';
 
-export type ForgeStage = 'deconstruct' | 'scaffold' | 'trial' | 'review' | 'publishing' | 'published' | 'publish_failed';
+export type ForgeStage = 'deconstruct' | 'scaffold' | 'trial' | 'review' | 'publishing' | 'published';
 export interface ForgeActor { unionId: string; chatId: string }
 export interface ForgeRole { id: string; purpose: string; skills: string[]; wikiTopics: string[]; duty: 'coordinate' | 'produce' | 'audit' }
 export interface ForgeProposal {
@@ -54,8 +54,9 @@ interface ForgeAuditRow {
 }
 export interface ForgeAdapters {
   // The evaluator must verify the signed PR09 report, not accept values from chat.
-  verifyEval?(reportPath: string): Promise<VerifiedEval>;
-  publish?(packDir: string, reportPath: string, sessionId: string): Promise<ForgeRelease>;
+  verifyEval?(reportPath: string, options?: { allowExpiredReport?: boolean }): Promise<VerifiedEval>;
+  publish?(packDir: string, reportPath: string, sessionId: string,
+    options?: { allowExpiredReport?: boolean }): Promise<ForgeRelease>;
 }
 export interface ForgeSession {
   id: string; display_no: number; actor_union_id: string; chat_id: string; origin_root_id: string | null;
@@ -160,6 +161,7 @@ function validateProposal(proposal: ForgeProposal): void {
 }
 
 export class CrewForge {
+  private readonly publishingInFlight = new Set<string>();
   constructor(private readonly db: CrewDb, private readonly repoRoot: string, private readonly adapters: ForgeAdapters = {},
     private readonly allowedAdminUnionIds: ReadonlySet<string> = new Set(),
     private readonly now: () => Date = () => new Date(),
@@ -197,7 +199,7 @@ export class CrewForge {
           (originRootId !== undefined && previous.origin_root_id !== originRootId)) throw new Error('FORGE_REPLAY_CONFLICT');
         return previous;
       }
-      if (this.db.raw.prepare("SELECT 1 FROM crewforge_sessions WHERE pack_id=? AND stage NOT IN ('published','publish_failed')")
+      if (this.db.raw.prepare("SELECT 1 FROM crewforge_sessions WHERE pack_id=? AND stage!='published'")
         .get(packId)) throw new Error('FORGE_PACK_IN_USE');
       const nextNo = (this.db.raw.prepare('SELECT coalesce(max(display_no),0)+1 AS n FROM crewforge_sessions').get() as { n: number }).n;
       this.db.raw.prepare(`INSERT INTO crewforge_sessions(id,display_no,actor_union_id,chat_id,origin_root_id,pack_id,goal,stage,created_at,updated_at)
@@ -794,16 +796,27 @@ export class CrewForge {
   }
 
   private async finalizePublication(row: ForgeSession): Promise<ForgeSession> {
+    if (this.publishingInFlight.has(row.id)) throw new Error('FORGE_PUBLICATION_IN_PROGRESS');
+    this.publishingInFlight.add(row.id);
+    try { return await this.finalizePublicationOnce(row); }
+    finally { this.publishingInFlight.delete(row.id); }
+  }
+
+  private async finalizePublicationOnce(row: ForgeSession): Promise<ForgeSession> {
     if (!this.allowedAdminUnionIds.has(row.actor_union_id)) throw new Error('FORGE_FORBIDDEN');
     if (row.stage !== 'publishing' || !row.pack_hash || !row.eval_json ||
       !this.adapters.verifyEval || !this.adapters.publish) throw new Error('FORGE_PUBLICATION_NOT_READY');
     const packDir = path.join(this.repoRoot, 'crews', row.pack_id);
     const prior = JSON.parse(row.eval_json) as VerifiedEval;
     if (!equalHash(await releaseContentHash(packDir), row.pack_hash)) throw new Error('FORGE_PACK_CHANGED');
-    const fresh = await this.adapters.verifyEval(prior.reportPath);
+    // The report was checked while fresh before the approval token was spent.
+    // A later retry must still authenticate its signature and exact content,
+    // but age alone must not strand an already-approved publication forever.
+    const fresh = await this.adapters.verifyEval(prior.reportPath, { allowExpiredReport: true });
     if (!equalHash(fresh.reportSha256, prior.reportSha256) || !equalHash(fresh.packHash, row.pack_hash)
       || fresh.evaluationScope !== evaluationScope) throw new Error('FORGE_EVAL_CHANGED');
-    const release = await this.adapters.publish(packDir, prior.reportPath, row.id);
+    const release = await this.adapters.publish(packDir, prior.reportPath, row.id,
+      { allowExpiredReport: true });
     if (!release.evalPassed || release.evaluationScope !== evaluationScope ||
       !shaPattern.test(release.archiveSha256) || !release.archivePath) throw new Error('FORGE_RELEASE_INVALID');
     this.db.transaction(() => {
@@ -820,12 +833,19 @@ export class CrewForge {
     return published;
   }
 
+  async retryPublication(id: string, actor: ForgeActor): Promise<ForgeSession> {
+    const row = this.get(id, actor);
+    if (row.stage !== 'publishing') throw new Error('FORGE_STAGE_CONFLICT');
+    return this.finalizePublication(row);
+  }
+
   async recoverPublishing(): Promise<{ recovered: number; failed: number }> {
     const rows = this.db.raw.prepare("SELECT * FROM crewforge_sessions WHERE stage='publishing' ORDER BY updated_at LIMIT 100")
       .all() as unknown as ForgeSession[];
     let recovered = 0;
     let failed = 0;
     for (const row of rows) {
+      if (this.publishingInFlight.has(row.id)) continue;
       try { await this.finalizePublication(row); recovered++; }
       catch { failed++; }
     }

@@ -807,6 +807,13 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     assert.equal((await forge.recordTrialReportName(session.id, actor, 'formal.json', 'report-message')).stage, 'review');
     assert.equal((db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='forge_trial_report'").get() as { n: number }).n, 1);
     const { token } = await forge.armReview(session.id, actor, 'formal-card');
+    const originalNow = Date.now;
+    const afterExpiry = originalNow() + 25 * 60 * 60 * 1000;
+    try {
+      Date.now = () => afterExpiry;
+      await assert.rejects(forge.publish(session.id, actor, 'formal-card', token), /EVAL_REPORT_EXPIRED/);
+      assert.equal(forge.get(session.id, actor).stage, 'review');
+    } finally { Date.now = originalNow; }
     db.raw.exec("CREATE TRIGGER forced_forge_audit BEFORE INSERT ON ontology_tuning_commits BEGIN SELECT RAISE(ABORT,'FORGE_AUDIT_FAIL'); END;");
     await assert.rejects(forge.publish(session.id, actor, 'formal-card', token), /FORGE_AUDIT_FAIL/);
     assert.equal(forge.get(session.id, actor).stage, 'publishing');
@@ -814,7 +821,13 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     db.raw.exec('DROP TRIGGER forced_forge_audit');
     assert.deepEqual(await new CrewForge(db, root, adapters, new Set()).recoverPublishing(), { recovered: 0, failed: 1 });
     assert.equal(forge.get(session.id, actor).stage, 'publishing');
-    assert.deepEqual(await forge.recoverPublishing(), { recovered: 1, failed: 0 });
+    try {
+      Date.now = () => afterExpiry;
+      await assert.rejects(adapters.verifyEval(reportPath), /EVAL_REPORT_EXPIRED/);
+      await assert.rejects(adapters.publish(packDir, reportPath, '00000000-0000-4000-8000-000000000002'),
+        /EVAL_REPORT_EXPIRED/);
+      assert.deepEqual(await forge.recoverPublishing(), { recovered: 1, failed: 0 });
+    } finally { Date.now = originalNow; }
     const released = forge.get(session.id, actor);
     assert.equal(released.stage, 'published');
     const archive = JSON.parse(released.release_json!) as { archivePath: string; evalPassed: boolean };
@@ -826,6 +839,60 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     db.close();
     if (prior === undefined) delete process.env.CREWOS_EVAL_STATE_DIR;
     else process.env.CREWOS_EVAL_STATE_DIR = prior;
+  }
+});
+
+test('resident admin channel retries a transient approved release without restarting or spending another token', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-resident-retry-'));
+  const packDir = path.join(root, 'crews/mvp-fullstack-crew');
+  await cp(path.resolve('crews/mvp-fullstack-crew'), packDir, { recursive: true });
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const packHash = packContentHash(await collectPackFiles(packDir));
+  const evalReport: VerifiedEval = { source: 'crewpack-eval', packHash,
+    reportPath: path.join(root, 'data/forge-reports/resident.json'), reportSha256: 'a'.repeat(64),
+    evaluationScope, total: 5, passed: 5, failures: 0, errors: 0,
+    providerId: 'synthetic-provider', costUsd: null };
+  let attempts = 0;
+  const verificationOptions: Array<{ allowExpiredReport?: boolean } | undefined> = [];
+  const forge = new CrewForge(db, root, {
+    verifyEval: async (_file, options) => { verificationOptions.push(options); return evalReport; },
+    publish: async (_pack, _report, _session, options) => {
+      assert.equal(options?.allowExpiredReport, true);
+      attempts++;
+      if (attempts === 1) throw new Error('TRANSIENT_RELEASE_FAULT');
+      return { archivePath: path.join(root, 'data/forge-releases/resident.crew.zip'),
+        archiveSha256: 'b'.repeat(64), evalPassed: true, evaluationScope };
+    },
+  }, new Set([actor.unionId]), undefined, true);
+  let connection: Awaited<ReturnType<typeof connectAdminChannel>> | undefined;
+  try {
+    const goal = '验证常驻管理员服务自动恢复已审批发布';
+    const session = forge.start(actor, 'mvp-fullstack-crew', goal, 'resident-start');
+    forge.recordDeconstruction(session.id, actor, proposal(goal));
+    await forge.recordScaffold(session.id, actor);
+    await forge.recordTrial(session.id, actor, evalReport.reportPath);
+    const { token } = await forge.armReview(session.id, actor, 'resident-card');
+    await assert.rejects(forge.publish(session.id, actor, 'resident-card', token), /TRANSIENT_RELEASE_FAULT/);
+    assert.equal(forge.get(session.id, actor).stage, 'publishing');
+    const channel = { on: () => () => {}, connect: async () => {}, disconnect: async () => {},
+      send: async () => ({ messageId: 'unused' }), updateCard: async () => {} } as unknown as LarkChannel;
+    connection = await connectAdminChannel({ appId: 'admin-app', appSecret: 'secret', domain: 'feishu', db, forge,
+      policy: { unionIds: new Set([actor.unionId]), opsChatIds: new Set([actor.chatId]) }, notifyChatId: actor.chatId,
+      publicationRecoveryIntervalMs: 20,
+      channelFactory: (() => channel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+    const deadline = Date.now() + 1000;
+    while (forge.get(session.id, actor).stage !== 'published' && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(forge.get(session.id, actor).stage, 'published');
+    assert.equal(attempts, 2);
+    assert.ok(verificationOptions.some((item) => item?.allowExpiredReport === true));
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM ontology_tuning_commits WHERE pack_id='mvp-fullstack-crew'").get() as { n: number }).n, 1);
+    await assert.rejects(forge.publish(session.id, actor, 'resident-card', token), /FORGE_APPROVAL_INVALID/);
+  } finally {
+    connection?.stopAccepting();
+    if (connection) await connection.closeTransport();
+    db.close(); await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -961,6 +1028,7 @@ test('hotfix approval checks fenced preimages, actor, card, token, and keeps pin
   let onCardAction: ((event: CardActionEvent) => Promise<void>) | undefined;
   const sent: Array<{ messageId: string; card?: object }> = [];
   const updated: Array<{ messageId: string; card: object }> = [];
+  let failFirstApprovalUpdate = true;
   const channel = { on: (name: string, handler: (event: unknown) => Promise<void>) => {
     if (name === 'message') onMessage = handler as (message: NormalizedMessage) => Promise<void>;
     if (name === 'cardAction') onCardAction = handler as (event: CardActionEvent) => Promise<void>;
@@ -969,7 +1037,13 @@ test('hotfix approval checks fenced preimages, actor, card, token, and keeps pin
   send: async (_chat: string, input: { card?: object }) => {
     const messageId = `admin-card-${sent.length + 1}`;
     sent.push({ messageId, ...input }); return { messageId };
-  }, updateCard: async (messageId: string, card: object) => { updated.push({ messageId, card }); },
+  }, updateCard: async (messageId: string, card: object) => {
+    updated.push({ messageId, card });
+    if (failFirstApprovalUpdate && JSON.stringify(card).includes('hotfix_approve_pending')) {
+      failFirstApprovalUpdate = false;
+      throw new Error('SYNTHETIC_CARD_UPDATE_FAILED');
+    }
+  },
   } as unknown as LarkChannel;
   const connection = await connectAdminChannel({ appId: 'admin-app', appSecret: 'secret', domain: 'feishu',
     db, forge: new CrewForge(db, root, {}, new Set([actor.unionId])), hotfix,
@@ -981,10 +1055,22 @@ test('hotfix approval checks fenced preimages, actor, card, token, and keeps pin
     mentionAll: false, mentionedBot: true, createTime: Date.now(),
     raw: { sender: { sender_id: { union_id: 'admin-union' } } },
   } as NormalizedMessage);
-  const cardId = sent[0]!.messageId;
+  const staleCardId = sent[0]!.messageId;
+  const staleCard = updated.find((item) => item.messageId === staleCardId)!.card as {
+    body: { elements: Array<{ tag: string; behaviors?: Array<{ value: { token: string } }> }> } };
+  const staleToken = staleCard.body.elements.find((item) => item.tag === 'button')!.behaviors![0]!.value.token;
+  await onMessage({ messageId: 'review-command-retry', chatId: 'ops-chat', chatType: 'group', senderId: 'admin-open',
+    content: `/incident review ${report.fingerprint}`, rawContentType: 'text', resources: [], mentions: [],
+    mentionAll: false, mentionedBot: true, createTime: Date.now(),
+    raw: { sender: { sender_id: { union_id: 'admin-union' } } },
+  } as NormalizedMessage);
+  const cardId = [...sent].reverse().find((item) => item.card)!.messageId;
   const approvalCard = updated.find((item) => item.messageId === cardId)!.card as {
     body: { elements: Array<{ tag: string; behaviors?: Array<{ value: { token: string } }> }> } };
   const token = approvalCard.body.elements.find((item) => item.tag === 'button')!.behaviors![0]!.value.token;
+  assert.notEqual(token, staleToken);
+  await assert.rejects(hotfix.approve(report.fingerprint, row.window_start_at, actor, staleCardId, staleToken),
+    /HOTFIX_APPROVAL_INVALID/);
   await assert.rejects(hotfix.approve(report.fingerprint, row.window_start_at, { unionId: 'other', chatId: actor.chatId }, cardId, token),
     /HOTFIX_FORBIDDEN/);
   await assert.rejects(hotfix.approve(report.fingerprint, row.window_start_at, actor, 'different-card', token),

@@ -112,10 +112,25 @@ export class HotfixApproval {
       throw new Error('HOTFIX_APPROVAL_NOT_READY');
     }
     const token = randomBytes(24).toString('base64url');
-    const inserted = this.db.raw.prepare(`INSERT OR IGNORE INTO incident_hotfix_approvals
-      (fingerprint,window_start_at,actor_union_id,chat_id,card_id,token_sha256,state) VALUES(?,?,?,?,?,?,'open')`)
-      .run(fingerprint, windowStartAt, actor.unionId, actor.chatId, cardId, digest(token));
-    if (!inserted.changes) throw new Error('HOTFIX_APPROVAL_ALREADY_ARMED');
+    this.db.transaction(() => {
+      const prior = this.db.raw.prepare(`SELECT actor_union_id,chat_id,state FROM incident_hotfix_approvals
+        WHERE fingerprint=? AND window_start_at=?`).get(fingerprint, windowStartAt) as {
+        actor_union_id: string; chat_id: string; state: string;
+      } | undefined;
+      if (prior) {
+        if (prior.state !== 'open' || prior.actor_union_id !== actor.unionId || prior.chat_id !== actor.chatId) {
+          throw new Error('HOTFIX_APPROVAL_ALREADY_ARMED');
+        }
+        const changed = this.db.raw.prepare(`UPDATE incident_hotfix_approvals SET card_id=?,token_sha256=?
+          WHERE fingerprint=? AND window_start_at=? AND actor_union_id=? AND chat_id=? AND state='open'`)
+          .run(cardId, digest(token), fingerprint, windowStartAt, actor.unionId, actor.chatId);
+        if (!changed.changes) throw new Error('HOTFIX_APPROVAL_ALREADY_ARMED');
+      } else {
+        this.db.raw.prepare(`INSERT INTO incident_hotfix_approvals
+          (fingerprint,window_start_at,actor_union_id,chat_id,card_id,token_sha256,state) VALUES(?,?,?,?,?,?,'open')`)
+          .run(fingerprint, windowStartAt, actor.unionId, actor.chatId, cardId, digest(token));
+      }
+    });
     return token;
   }
 

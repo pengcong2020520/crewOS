@@ -15,7 +15,8 @@ export function createForgeReleaseAdapters(repoRoot: string): Required<ForgeAdap
   const reportsRoot = path.join(root, 'data', 'forge-reports');
   const releasesRoot = path.join(root, 'data', 'forge-releases');
 
-  const verifyEval = async (reportPath: string): Promise<VerifiedEval> => {
+  const verifyEval = async (reportPath: string,
+    options?: { allowExpiredReport?: boolean }): Promise<VerifiedEval> => {
     await mkdir(reportsRoot, { recursive: true, mode: 0o700 });
     const file = await assertSafePath(reportsRoot, path.relative(reportsRoot, path.resolve(reportPath)));
     const stat = await lstat(file);
@@ -23,7 +24,7 @@ export function createForgeReleaseAdapters(repoRoot: string): Required<ForgeAdap
     const bytes = await readFile(file);
     if (bytes.length > maxReportBytes) throw new Error('FORGE_REPORT_FILE_INVALID');
     const report = JSON.parse(bytes.toString('utf8')) as EvalReport;
-    await verifyEvalReport(report);
+    await verifyEvalReport(report, !options?.allowExpiredReport);
     if (report.evaluationScope !== evaluationScope) throw new Error('FORGE_REPORT_SCOPE_INVALID');
     return { source: 'crewpack-eval', evaluationScope, packHash: report.packHash,
       reportPath: path.resolve(reportPath), reportSha256: sha256(bytes), total: report.total, passed: report.passed,
@@ -31,13 +32,13 @@ export function createForgeReleaseAdapters(repoRoot: string): Required<ForgeAdap
       costUsd: null }; // PR09's signed report has no usage or cost field.
   };
 
-  const publish: Required<ForgeAdapters>['publish'] = async (packDir, reportPath, sessionId) => {
+  const publish: Required<ForgeAdapters>['publish'] = async (packDir, reportPath, sessionId, options) => {
     if (!/^[a-f0-9-]{36}$/.test(sessionId)) throw new Error('FORGE_SESSION_ID_INVALID');
     const pack = await loadCrewPack(path.resolve(packDir));
     const canonical = path.join(root, 'crews', pack.manifest.id);
     if (pack.dir !== canonical) throw new Error('FORGE_PACK_PATH_INVALID');
     await assertSafePath(root, path.join('crews', pack.manifest.id, 'crew.yaml'));
-    const verified = await verifyEval(reportPath);
+    const verified = await verifyEval(reportPath, options);
     await mkdir(releasesRoot, { recursive: true, mode: 0o700 });
     if ((await lstat(releasesRoot)).isSymbolicLink()) throw new Error('FORGE_RELEASE_PATH_INVALID');
     const output = path.join(releasesRoot, `${sessionId}.crew.zip`);
@@ -45,7 +46,7 @@ export function createForgeReleaseAdapters(repoRoot: string): Required<ForgeAdap
     await assertSafePath(root, path.relative(root, output));
     await assertSafePath(root, path.relative(root, temporary));
     try {
-      const result = await packRelease(pack.dir, verified.reportPath, temporary);
+      const result = await packRelease(pack.dir, verified.reportPath, temporary, options);
       if ((await lstat(temporary)).size > 10_000_000) throw new Error('FORGE_RELEASE_SIZE_LIMIT');
       let linked = false;
       try { await link(temporary, output); linked = true; }

@@ -34,6 +34,7 @@ interface AlertRow { fingerprint: string; severity: string; pack_id: string | nu
 export interface AdminChannelOptions {
   appId: string; appSecret: string; domain: 'feishu' | 'lark'; db: CrewDb; forge: CrewForge;
   policy: AdminPolicy; notifyChatId: string; hotfix?: HotfixApproval; channelFactory?: typeof createLarkChannel;
+  publicationRecoveryIntervalMs?: number;
 }
 export interface AdminChannelConnection { stopAccepting(): void; closeTransport(): Promise<void> }
 
@@ -68,9 +69,8 @@ export function renderForgeStageCard(session: ForgeSession): object {
     scaffold: ['第 2 步：搭建', `用 /forge init ${forgeLabel(session)} 创建草稿；/forge files、/forge show 查看文件；/forge put、/forge delete 逐项审计修改；/forge ready 运行静态门禁。`],
     trial: ['第 3 步：试跑', `维护者在隔离环境运行真实模型评测，再用 /forge trial ${forgeLabel(session)} <报告文件名.json> 导入签名报告；失败后可 /forge rework ${forgeLabel(session)} <原因>。`],
     review: ['第 4 步：定型', `用 /forge changes、/forge diff 核对全部资产差异、环境契约与评测，再用 /forge review ${forgeLabel(session)} 创建审批卡。`],
-    publishing: ['发布中', '正在按会话固定路径核验并签发正式包。'],
+    publishing: ['发布中', `已审批，系统会重试同一包；需要立即重试可用 /forge retry ${forgeLabel(session)}。`],
     published: ['已定型', '正式包已写入，发布审计已提交。'],
-    publish_failed: ['发布失败', '检查失败证据并恢复，不能重复签发不同内容。'],
   }[session.stage];
   return { schema: '2.0', config: { update_multi: true },
     header: { title: { tag: 'plain_text', content: `🧰 CrewForge · ${stage[0]}` }, template: 'blue' },
@@ -277,6 +277,8 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
     || !options.appId || !options.appSecret) {
     throw new Error('ADMIN_CHANNEL_CONFIG_INVALID');
   }
+  const recoveryInterval = options.publicationRecoveryIntervalMs ?? 30_000;
+  if (!Number.isSafeInteger(recoveryInterval) || recoveryInterval < 10) throw new Error('ADMIN_RECOVERY_INTERVAL_INVALID');
   const channel = (options.channelFactory ?? createLarkChannel)({
     appId: options.appId, appSecret: options.appSecret,
     domain: options.domain === 'feishu' ? Domain.Feishu : Domain.Lark,
@@ -453,6 +455,13 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
           { sessionId: session.id, token: armed.token }));
         return;
       }
+      const retry = text.match(/^\/forge\s+retry\s+(F-\d{4,}|[a-f0-9-]{36})$/i);
+      if (retry) {
+        const session = activeSession = options.forge.get(retry[1]!, actor);
+        const updated = await options.forge.retryPublication(session.id, actor);
+        await sendInSession(updated, { card: renderForgeStageCard(updated) });
+        return;
+      }
       const incidentReview = text.match(/^\/incident\s+review\s+([a-f0-9]{16})$/i);
       if (incidentReview) {
         if (!options.hotfix || identity.chatId !== options.notifyChatId) throw new Error('HOTFIX_APPROVAL_NOT_READY');
@@ -463,7 +472,7 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
         await channel.updateCard(sent.messageId, renderHotfixReviewCard(proposal, { token }));
         return;
       }
-      await channel.send(identity.chatId, { text: '管家命令：\n/forge new <pack-id> <目标>\n/forge status|template|init|files|ready|review <会话号>\n/forge propose <会话号> 后换行输入 JSON\n/forge show <会话号> <路径>\n/forge put <会话号> <路径> <旧SHA|new> 后换行输入完整文件\n/forge delete <会话号> <路径> <旧SHA>\n/forge trial <会话号> <已签名报告文件名.json>\n/forge changes <会话号> [页码]\n/forge diff <会话号> <变更序号> [页码]\n/forge rework <会话号> <返工原因>\n/incident review <故障指纹>\n正式评测由维护者在隔离环境运行。' },
+      await channel.send(identity.chatId, { text: '管家命令：\n/forge new <pack-id> <目标>\n/forge status|template|init|files|ready|review|retry <会话号>\n/forge propose <会话号> 后换行输入 JSON\n/forge show <会话号> <路径>\n/forge put <会话号> <路径> <旧SHA|new> 后换行输入完整文件\n/forge delete <会话号> <路径> <旧SHA>\n/forge trial <会话号> <已签名报告文件名.json>\n/forge changes <会话号> [页码]\n/forge diff <会话号> <变更序号> [页码]\n/forge rework <会话号> <返工原因>\n/incident review <故障指纹>\n正式评测由维护者在隔离环境运行。' },
         { replyTo: identity.messageId, replyInThread: message.chatType === 'group' });
     } catch (error) {
       const code = error instanceof Error && /^[A-Z][A-Z0-9_]+/.test(error.message) ? error.message.match(/^[A-Z][A-Z0-9_]+/)![0] : 'ADMIN_ACTION_FAILED';
@@ -526,7 +535,23 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
     console.error('CrewOS admin incident delivery failed:', error instanceof Error ? error.message : String(error));
   }); }, 5000);
   timer.unref();
-  return { stopAccepting: () => { stopping = true; clearInterval(timer); }, closeTransport: async () => {
-    stopping = true; clearInterval(timer); await channel.disconnect();
+  let recoveryInFlight: Promise<void> | undefined;
+  const recover = (): Promise<void> => {
+    if (stopping) return Promise.resolve();
+    if (recoveryInFlight) return recoveryInFlight;
+    const work = options.forge.recoverPublishing().then((result) => {
+      if (result.failed) console.error(`CrewOS admin release recovery pending: ${result.failed} session(s).`);
+    });
+    recoveryInFlight = work.finally(() => { recoveryInFlight = undefined; });
+    return recoveryInFlight;
+  };
+  const publicationTimer = setInterval(() => { void recover().catch((error) => {
+    console.error('CrewOS admin release recovery failed:', error instanceof Error ? error.message : String(error));
+  }); }, recoveryInterval);
+  publicationTimer.unref();
+  return { stopAccepting: () => { stopping = true; clearInterval(timer); clearInterval(publicationTimer); }, closeTransport: async () => {
+    stopping = true; clearInterval(timer); clearInterval(publicationTimer);
+    if (recoveryInFlight) await recoveryInFlight;
+    await channel.disconnect();
   } };
 }
