@@ -11,7 +11,7 @@ import { RoleToolWorkspace } from '../apps/server/src/agents/role-tool-workspace
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
 import { projectCompletionText } from '../apps/server/src/gateway/lark-channel.js';
-import { FeishuGateCards } from '../apps/server/src/gateway/feishu-gate-cards.js';
+import { FeishuGateCards, loadRoleVisual, renderGateCard } from '../apps/server/src/gateway/feishu-gate-cards.js';
 import { handleSlash } from '../apps/server/src/gateway/slash.js';
 import { finalReleaseGateIds, ingestBusinessMessage } from '../apps/server/src/gateway/feishu-ingress.js';
 import { generatedPackFiles, proposalSamples } from '../apps/server/src/ops/forge-generator.js';
@@ -39,6 +39,47 @@ const scope = '# 范围说明\n仅审阅合成活动的文档设计；尚未实�
 const build = '# 执行方案\n依据范围说明编写合成步骤；尚无执行记录。';
 const pass = 'VERDICT: PASS\n仅文档设计通过：范围说明与执行方案一致。活动未执行，实际效果未验证。';
 const block = 'VERDICT: BLOCK\n请求验收活动执行，但缺少实际运行记录；文档方案不能证明演练已完成。';
+
+test('generated three-to-five role identities render distinct readable gate-card headers without changing role IDs', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-role-visual-'));
+  try {
+    const variants: Array<{ id: string; proposal: ForgeProposal; expected: string[] }> = [
+      { id: 'visual-three-team', proposal, expected: ['团队协调官', '方案执行官', '独立审计官'] },
+      { id: 'visual-five-team', proposal: {
+        ...proposal,
+        roles: [proposal.roles[0]!, proposal.roles[1]!,
+          { id: 'writer', purpose: '编写文档', duty: 'produce', skills: ['write'], wikiTopics: ['文档'] },
+          { id: 'reviewer', purpose: '整理材料', duty: 'produce', skills: ['summarize'], wikiTopics: ['来源'] },
+          proposal.roles[2]!],
+        workflow: { nodes: ['scope', 'gate', 'build', 'write', 'summarize', 'audit', 'release_gate', 'done'],
+          humanGates: ['gate', 'release_gate'] },
+      }, expected: ['团队协调官', '方案执行官 1', '方案执行官 2', '方案执行官 3', '独立审计官'] },
+    ];
+    for (const variant of variants) {
+      const packDir = path.join(root, 'crews', variant.id);
+      for (const [relative, content] of Object.entries(generatedPackFiles(variant.id, goal, variant.proposal))) {
+        const file = path.join(packDir, relative);
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, content);
+      }
+      const pack = await loadCrewPack(packDir);
+      assert.deepEqual(pack.manifest.roles.map((role) => role.id), variant.proposal.roles.map((role) => role.id));
+      const visuals = await Promise.all(pack.manifest.roles.map((role) => loadRoleVisual(pack, role.id)));
+      assert.deepEqual(visuals.map((visual) => visual.name), variant.expected);
+      assert.equal(new Set(visuals.map((visual) => visual.emoji)).size, visuals.length);
+      assert.equal(new Set(visuals.map((visual) => visual.color)).size, visuals.length);
+      for (const visual of visuals) {
+        assert.notEqual(visual.emoji, '🤖');
+        assert.notEqual(visual.name, visual.roleId);
+        const card = renderGateCard({ project: { id: 'synthetic-project', current_node_id: 'gate' } as
+          Parameters<typeof renderGateCard>[0]['project'], projectLabel: 'P-TEST', summary: '范围待确认',
+          visual, token: 'synthetic-token', questions: [] }) as { header: { title: { content: string }; template: string } };
+        assert.equal(card.header.title.content, `${visual.emoji} ${visual.name} · 待确认`);
+        assert.equal(card.header.template, visual.color);
+      }
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 async function setup(verdict: 'pass' | 'block', twoGates = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-workflow-'));

@@ -44,6 +44,20 @@ function skillBody(role: ForgeRole, skill: string, goal: string, assignedNodes: 
       `不得把方案完整、负责人关口通过或模型评测通过当成实际执行证据。\n` : '');
 }
 
+function roleVisual(role: ForgeRole, producerIndex: number, producerCount: number): {
+  name: string; emoji: string; color: string
+} {
+  if (role.duty === 'coordinate') return { name: '团队协调官', emoji: '🟦', color: 'blue' };
+  if (role.duty === 'audit') return { name: '独立审计官', emoji: '🟥', color: 'red' };
+  const palette = [
+    { emoji: '🟪', color: 'purple' },
+    { emoji: '🟩', color: 'green' },
+    { emoji: '🟧', color: 'orange' },
+  ];
+  return { name: producerCount === 1 ? '方案执行官' : `方案执行官 ${producerIndex + 1}`,
+    ...palette[producerIndex]! };
+}
+
 export interface ForgeSample { label: string; demand: string }
 
 export function proposalSamples(goal: string, proposal: ForgeProposal): [ForgeSample, ForgeSample] {
@@ -154,7 +168,8 @@ export function generatedPackFiles(id: string, goal: string, proposal: ForgeProp
   for (const role of proposal.roles) {
     const base = `roles/${role.id}`;
     const owned = actions.filter((nodeId) => assigned.get(nodeId)?.id === role.id);
-    files[`${base}/IDENTITY.md`] = `# ${role.id}\nname: ${role.id}\n\n职责：${role.purpose}\n\n所属团队目标：${goal}\n\n负责节点：${owned.join('、')}。本角色仅负责自己的声明产物，不代替负责人或审计角色确认其他阶段。\n`;
+    const visual = roleVisual(role, producers.findIndex((item) => item.id === role.id), producers.length);
+    files[`${base}/IDENTITY.md`] = `name: "${visual.name}"\nemoji: "${visual.emoji}"\ntheme_color: "${visual.color}"\n\n# ${visual.name}\n\n角色 ID：${role.id}\n\n职责：${role.purpose}\n\n所属团队目标：${goal}\n\n负责节点：${owned.join('、')}。本角色仅负责自己的声明产物，不代替负责人或审计角色确认其他阶段。\n`;
     files[`${base}/SOUL.md`] = `# ${role.id} · 工作立场\n\n先核对输入、证据和适用范围，再给出结论；对缺失条件明确提出问题。角色职责是${role.purpose}。\n\n提案指定知识主题：${role.wikiTopics.join('、')}。这些主题是资料组织线索，不是已核实事实。对来源不明的数字、外部系统状态和未获批选择保持保留。\n`;
     files[`${base}/AGENTS.md`] = `# ${role.id} · 工作约定\n\n- 只读取 inputs 与 outputs 中已经声明、授权的上游产物。\n- 只向当前节点的 outputs 目录写入声明产物；草稿留在本角色 scratch。\n- 先加载当前节点技能与本角色 Wiki，按回执修正失败项。\n- 不执行任意 shell、不修改平台内核、不代替负责人审批；真实模型评测与飞书投递以系统回执为准。\n`;
     files[`${base}/wiki/WIKI.md`] = `# ${role.id} · 专属 Wiki\n\n本页来自管理员当前造队提案。主题为 ${role.wikiTopics.join('、')}。这些是整理问题与来源的目录，正式项目仍须读取实际资料并核对时间、口径和权限。\n`;
