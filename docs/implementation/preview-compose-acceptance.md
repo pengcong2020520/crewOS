@@ -35,6 +35,12 @@ Docker 控制器只接受服务端固定的 Node 镜像与参数。它把受限�
 
 这证明隔离 VM 的入口脚本、镜像构建、Compose、健康探针及部分代理禁用端点可运行；不证明独立生产账户、其他代理 API 无越权、真实项目租约、跨 VM SQLite WAL 或备份恢复。以上门禁仍保持未通过。代码复核另发现预览原先只检查历史批准事件，未核对当前源码。现已在启动前将全部发布源码与该关口之前的同项目审计回执 `sourceHash` 比对；回归确认实际 `WorkflowRunner.submitGate` 批准后更改源码、或数据库夹具中更改服务源码和测试文件，均会拒绝启动，未修改的批准产物仍可启动。此项是离线回归，不替代真实项目预览验收。
 
+### 第二次隔离客机准备（未完成真实租约）
+
+为验证剩余租约门禁，新建独立 `crewos-preview-pr16` Lima 客机：从 PR16 HEAD 的 `git archive` 复制干净源码，只挂该源码及全新空 `data/workspace`；客机 `findmnt -t virtiofs` 仅列出这三项任务挂载。没有挂主项目 `.env.local`、数据库或 HOME。`scripts/preview-live-fixture.mjs` 已在宿主的独立 `/tmp/crewos-preview-live-host-smoke-20261130` 生成两项合成 `done` 项目，均具有当前团队包哈希、v2 源码审计哈希和其后的终审批准事件；它只准备测试数据，不证明预览容器能启动。
+
+这次客机的 `template:docker` 首次引导在 `get.docker.com` 脚本的 Ubuntu `apt-get -qq update` 下载索引阶段耗时超过 `limactl start` 等待上限，命令返回失败；检查时客机仍为 `Running`，`docker` 命令尚不存在，未执行 Compose、`launch`、浏览器预览、双租约、超时回收或备份恢复。该客机随后停止并删除。后续接手者可按[独立预览部署](../reference/preview.md)重建无凭据客机，等待 Docker 完整安装，再把仓库源码复制到客机原生文件系统、`npm ci && npm run build`，以 `node scripts/preview-live-fixture.mjs /tmp/crewos-preview-live-<标记>` 建立两项目夹具；仅在专用 rootless daemon 与标签检查通过后运行 `preview:compose up/launch`。本记录不能作为真实租约验收通过证据。
+
 后续独立复查发现旧式源码集合哈希没有文件边界编码。现已统一使用带版本号、数量和逐文件长度的 `v2:<sha256>`，旧审计回执不能用于批准或预览。回归构造了两组不同文件但旧摘要相同的产物，确认新版摘要不同且审批后替换被拒；`npm test` 为 190/190 通过。历史项目需重新审计并由负责人重新批准。此项仍属于离线门禁，不改变上述真实环境缺口。
 
 ### W-07 合成浏览器验收

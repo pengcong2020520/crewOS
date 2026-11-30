@@ -24,6 +24,8 @@ PR08 合并后的短编号契约：`GET /api/snapshot` 的每个项目和 `GET /
 
 PR13 的 W-07 增量只读取当前项目的健康、未过期预览租约，返回服务端固定构造的 `<租约ID>.localhost:4871` URL。前端只在有效租约存在时创建带 `sandbox="allow-scripts allow-forms allow-same-origin"` 的 iframe；无租约时展示启动说明。每个租约有独立浏览器源，使应用的绝对路径与同源 `fetch` 可用，且不同租约不共享浏览器存储。指挥台 CSP 只允许 `*.localhost:4871` 成为子框架来源，预览响应另设 CSP sandbox 和拒绝 Cookie；W-07 不增加写 API、Docker 控制权或指挥台公网访问。
 
+PR16 真实预览租约门禁：在全新无凭据的 Linux 客机、专用 rootless daemon 和客机原生文件系统中，使用锁定团队包与两项合成已完成项目构造 `audit_sandbox_test` 源码哈希及其后的终审批准；`launch` 必须实际创建加载器、只读具名卷、每租约内部网络与预览容器，网关经不同 `<租约ID>.localhost:4871` Host 返回对应内容。浏览器打开 W-07 iframe 并检查租约间存储隔离。再验过期、重启、项目停止后的拒绝及回收、代理禁用端点、SQLite 备份恢复；任何外部条件未达标应保持 Draft 并记录事实。
+
 ## Harness 验收
 
 断线用 Last-Event-ID 补齐无重复；静置不轮询；预览脚本不能读取控制台 Cookie；未经授权不可改预算。
