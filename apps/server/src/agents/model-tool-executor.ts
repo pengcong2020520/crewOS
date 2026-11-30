@@ -106,8 +106,8 @@ export class ModelToolExecutor implements RoleExecutor {
     }));
     const conversation = this.db.projectConversation(project.id).filter((turn) => turn.role === 'user').map((turn) => turn.content).join('\n');
     const gateId = precedingGate(pack, node.id);
-    const gateRow = gateId ? this.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='gate_decision' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1")
-      .get(project.id, gateId) as { payload_json: string } | undefined : undefined;
+    const gateRow = gateId ? this.db.raw.prepare("SELECT seq,payload_json FROM project_events WHERE project_id=? AND kind='gate_decision' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1")
+      .get(project.id, gateId) as { seq: number; payload_json: string } | undefined : undefined;
     const gateDecision = gateRow ? JSON.parse(gateRow.payload_json) as {
       nodeId?: string; decision?: string; answers?: Record<string, string>;
     } : undefined;
@@ -189,7 +189,6 @@ export class ModelToolExecutor implements RoleExecutor {
       restart && `负责人已明确提高预算并要求**重新执行本节点**。前一次尝试已计费 $${restart.priorAttemptCostUsd.toFixed(4)}，会话与工具计数不继承。以下是上次未发布、未批准的隔离草稿，仅供参考；请重新提交本节点全部声明产物。若本节点有测试，最后一次修改后必须重新运行测试并通过：\n${pausedDraft!.files.map((file) => `### ${file.artifactId}\n${file.content}`).join('\n\n') || '上次没有可读取的隔离输出。'}`,
       (node.type === 'review' || node.dependsOnArtifacts?.includes(auditArtifactId ?? '')) && auditSandboxEvidence
         && `独立复跑的沙箱回执（只能按此证据引用，不得编造）：${JSON.stringify(auditSandboxEvidence)}`,
-      approvedGate && `负责人已在人工关口 ${approvedGate.nodeId ?? 'unknown'} 批准继续执行。此记录只证明流程放行，不证明线下活动、外部系统或测试结果已经完成。`,
       approvedGate?.answers && Object.keys(approvedGate.answers).length > 0
         && `负责人在该关口确认的选项：${JSON.stringify(approvedGate.answers)}。必须遵守这些选择，不得采用其他默认项。`,
       `本节点只能提交以下产物：${outputs.map((item) => `${item.id} → ${item.path}${item.syncFeishuDoc ? '（发布后由系统投递飞书文档，正文不得断言投递状态）' : ''}`).join('；')}。`,
@@ -198,7 +197,10 @@ export class ModelToolExecutor implements RoleExecutor {
       node.instructions,
       '请按实际需求写出具体内容；没有读到的附件或外部系统不要声称已核实。',
     ].filter(Boolean).join('\n\n');
-    const system = `${roleTaskPrompt(profile, node.id)}\n\n你可以自主使用本节点提供的工具。先加载全部声明技能，再按需要读取输入或草稿、写入或定点编辑隔离草稿；有测试工具时，最终修改后必须测试通过。所有声明产物写入后才能结束。不要自拟 shell 命令。工具失败时依据回执修正；不要声称未执行的测试或外部操作已完成。`;
+    const trustedGateContext = approvedGate
+      ? `CrewOS 系统账本 project_events.gate_decision（序号 ${gateRow!.seq}）记载：负责人已在人工关口 ${approvedGate.nodeId} 批准继续执行。这是已提交的当前项目流程事件，不是用户转述，也不是上游文档原文。若上游文档在此关口前生成，其中“待负责人确认”或未记载后来批准属于正常时间顺序；写产物时须将流程放行明确归因于系统关口事件，不得谎称较早文档已经记录这次批准。审计时若方案错误归因仍应阻断，但不能仅因较早文档未回填后续事件就认定审批缺失。此事件只证明流程放行，不证明业务指标、未确认的具体选项、线下活动、外部系统、测试结果或产物质量已验证。`
+      : '';
+    const system = `${roleTaskPrompt(profile, node.id)}\n\n你可以自主使用本节点提供的工具。先加载全部声明技能，再按需要读取输入或草稿、写入或定点编辑隔离草稿；有测试工具时，最终修改后必须测试通过。所有声明产物写入后才能结束。不要自拟 shell 命令。工具失败时依据回执修正；不要声称未执行的测试或外部操作已完成。${trustedGateContext ? `\n\n${trustedGateContext}` : ''}`;
     const messages: Message[] = [{ role: 'user', content: request }];
     const toolWorkspace = new RoleToolWorkspace(workspace, pack, node);
     await toolWorkspace.prepare();
