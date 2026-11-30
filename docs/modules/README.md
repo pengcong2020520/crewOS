@@ -11,16 +11,16 @@
 | [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、符号链接祖先检查、目录准备和声明产物读写校验已测；OS 级隔离未做。 |
 | [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 部分：真实工具调用、角色模型覆盖、用量费用入账与预算熔断已测；网关级多提供商治理未做。 |
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，压力及取消未测。 |
-| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：五角色真实飞书链、SQLite 书签、两道关口、失败重试和最终完成已测；范围关口两次打回自动续跑已实测。Docx outbox 已离线及单项目租户测，重叠进程修复与真实重启恢复仍待现场复测；pi-durable、完整多实例和其他外部 outbox 未验收。 |
+| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：五角色与生成三角色包均完成真实飞书项目；生成包两道人审、终审打回、失败后 `/retry`、三文档原位修订与最终完成已测。重叠进程修复与真实重启恢复仍待现场复测；pi-durable、完整多实例和其他外部 outbox 未验收。 |
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型费用入账、群内 `/budget`、发布前熔断及负责人预算重启后的五角色交付已在测试群实测；服务商账单对账未做。 |
-| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：Card 2.0、虚拟角色讨论、主屏预算/问答、打回自动修订及负责人预算重启后的五角色交付已在测试群实测；管理员 Bot 和独立角色账号未做。 |
+| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：业务 Bot 的 Card 2.0、虚拟角色讨论、主屏预算/问答及五角色交付已实测；第二管理员应用在隔离群完成造队与审批。管理员独立常驻、真实故障告警和独立角色账号仍待验收。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 部分：PDF/Word/Excel/图片在真实飞书原话题完成下载、账本及角色引用验收；图片无视觉 provider 时只入 `needs_vision`。现场故障恢复与生产无网隔离待验。 |
 | [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 未开始。 |
 | [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 部分：研发及独立审计在真实无网、只读、非 root Docker 中测试通过；预览容器与更广泛语言运行时未做。 |
 | [14-safe-fetch · 公网抓取防 SSRF](14-safe-fetch.md) | L4 | M2 | 部分：公网 IP 分类、DNS 答案验证、固定 IP 建连、逐跳重定向核验及大小/超时限制已实现；Fake-IP DoH 与真实网络对抗测试未做。 |
-| [15-feishu-doc-sync · 唯一文档乐观锁同步](15-feishu-doc-sync.md) | L1 | M2 | 部分：局部修订、revision 冲突、Mermaid PNG、旧文档原位清标记与新文档无标记外观已在测试租户实测；无标记新文档的完整工作流、旧稿迁移与批注锚点未验收。 |
+| [15-feishu-doc-sync · 唯一文档乐观锁同步](15-feishu-doc-sync.md) | L1 | M2 | 部分：局部修订、revision 冲突、Mermaid PNG 已在测试租户实测；生成团队的新项目完成三份 Docx 创建、同话题展示、打回后各按原 ID 更新。旧稿迁移与批注锚点仍待验收。 |
 | [16-board-and-surgery · 公共事实黑板与局部修订](16-board-and-surgery.md) | L4 | M2 | 未开始。 |
-| [17-incident-healer · 线上故障聚合与热修](17-incident-healer.md) | L2 | M2 | 部分：故障指纹、十分钟滑窗聚合、去敏黑匣子与通知幂等键已实现并测试；只读诊断、补丁审批、续跑和真实 Bot 通知未做。 |
+| [17-incident-healer · 线上故障聚合与热修](17-incident-healer.md) | L2 | M2 | 部分：故障聚合、去敏黑匣子、通知幂等与管理员热修“批准待发布”入口已测，隔离群实证告警卡、审阅和一次性批准；自动补丁评测、版本发布和续跑未完成。 |
 | [18-agent-wiki · 角色专属知识库](18-agent-wiki.md) | L4 | M3 | 部分：五角色分别加载声明的 Skill 与私有 Wiki；编译、检索和引用证据未做。 |
 | [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 施工中；本机只读看板和 SSE 已实现，生产授权/预览未完成。 |
-| [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：本机 init/doctor、团队包自声明模型用例及离线本体/工作流图评测、正式 pack/install 已验；跨机器信任、CrewForge、卸载和完整团队运行评测未做。 |
+| [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：本机 CLI 发布链和隔离飞书 CrewForge 四步已验；F-0003 的 6/6 基础模型评测、正式包发布及生成团队三文档/两关口真实业务链已验。自动语义造队、跨机器信任、卸载及真实热修仍未完成。 |

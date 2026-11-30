@@ -42,6 +42,10 @@ async function fixture(fetchImpl: typeof fetch, options: { withTest?: boolean; s
   const project = db.createProject({ title: '范围测试', demand: '编写范围与澄清问题', chatId: 'chat', rootId: 'root', ownerId: 'owner', packId: pack.manifest.id,
     packVersion: pack.manifest.version, packHash: await hashPack(pack.dir), entryNodeId: node.id,
     budgetLimitUsd: 2, stepLimitUsd: .5 });
+  // Direct node tests skip WorkflowRunner's human gate; provide the event that
+  // a real run would have persisted before design_contract becomes runnable.
+  if (node.id === 'design_contract') db.emitEvent(project.id, 'gate_decision',
+    { nodeId: 'gate_kickoff', decision: 'approve', actorId: 'owner', answers: {} });
   const workspace = await prepareRoleWorkspace(root, pack.manifest.id, project.id, node.role!);
   for (const id of node.dependsOnArtifacts ?? []) {
     const artifact = pack.manifest.artifacts.find((item) => item.id === id)!;

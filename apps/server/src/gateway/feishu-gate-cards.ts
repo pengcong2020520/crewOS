@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { CardActionEvent, LarkChannel } from '@larksuiteoapi/node-sdk';
@@ -39,13 +39,15 @@ function cardContainsToken(value: unknown, token: string, depth = 0): boolean {
 }
 
 export function renderGateCard(input: { project: ProjectRow; summary: string; visual: RoleVisual; questions: Question[];
-  token: string; projectLabel: string; avatarImageKey?: string }): object {
+  token: string; projectLabel: string; finalReview?: boolean; avatarImageKey?: string;
+  documentLinks?: Array<{ label: string; url: string }> }): object {
   const { project, summary, visual, questions, token } = input;
   const summaryBody = summary.startsWith(input.projectLabel)
     ? summary.slice(input.projectLabel.length).replace(/^[:：]\s*/, '') : summary;
   const bodyWithoutFallback = summaryBody.split(/\n(?:澄清题：|确认：|等待负责人验收：)/)[0]!.trim();
-  const excerpt = bodyWithoutFallback.length > 260
-    ? `${bodyWithoutFallback.slice(0, 259).trimEnd()}…` : bodyWithoutFallback;
+  const limit = input.finalReview ? 2000 : 260;
+  const excerpt = bodyWithoutFallback.length > limit
+    ? `${bodyWithoutFallback.slice(0, limit - 1).trimEnd()}…` : bodyWithoutFallback;
   if (questions.length > 3 || questions.some((q) => !q.options.some((option) => option.key === q.default_option))) {
     throw new Error('GATE_CARD_QUESTIONS_INVALID');
   }
@@ -65,13 +67,19 @@ export function renderGateCard(input: { project: ProjectRow; summary: string; vi
   const approval = questions.length
     ? { tag: 'form', name: 'gate_answers', elements: [...questionElements, button('确认并继续', 'approve', true)] }
     : button('确认并继续', 'approve');
+  const rejection = input.finalReview
+    ? { tag: 'markdown', content: '需要修改时，请在本话题发送 `/reject 具体修改意见`；系统会重新整理范围、方案和审计。' }
+    : button('打回修改', 'reject');
   return { schema: '2.0', config: { update_multi: true },
     header: { title: { tag: 'plain_text', content: `${rolePrefix(visual)} · 待确认` }, template: visual.color,
       ...(input.avatarImageKey ? { icon: { tag: 'custom_icon', img_key: input.avatarImageKey } } : {}) },
     body: { elements: [
       { tag: 'markdown', content: `${safeMarkdown(input.projectLabel)}\n\n${safeMarkdown(excerpt)}` },
+      ...(input.documentLinks?.length ? [{ tag: 'markdown',
+        content: `**${input.finalReview ? '待验收工作文档' : '待确认范围文档'}**\n${input.documentLinks.map((item) =>
+          `- [${safeMarkdown(item.label)}](${item.url})`).join('\n')}` }] : []),
       approval,
-      button('打回修改', 'reject'),
+      rejection,
     ] },
   };
 }
@@ -108,6 +116,31 @@ export class FeishuGateCards {
     const dir = path.join(this.repoRoot, 'workspace', project.id, 'artifacts');
     return assertSafePath(dir, artifact.path).then((file) => readFile(file, 'utf8'))
       .then((file) => JSON.parse(file) as Question[]);
+  }
+
+  private async verifiedDocumentLink(project: ProjectRow, artifact: CrewPack['manifest']['artifacts'][number],
+    allowLegacy = false):
+    Promise<{ label: string; url: string }> {
+    const root = path.join(this.repoRoot, 'workspace', project.id, 'artifacts');
+    const content = await readFile(await assertSafePath(root, artifact.path));
+    const currentHash = createHash('sha256').update(content).digest('hex');
+    const binding = this.db.raw.prepare('SELECT feishu_doc_id,last_synced_ver FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
+      .get(project.id, artifact.id) as { feishu_doc_id: string; last_synced_ver: number } | undefined;
+    const delivery = this.db.raw.prepare('SELECT publication_id,status,content_sha256 FROM doc_delivery_outbox WHERE project_id=? AND artifact_id=? ORDER BY rowid DESC LIMIT 1')
+      .get(project.id, artifact.id) as { publication_id: string; status: string; content_sha256: string } | undefined;
+    const synced = this.db.raw.prepare("SELECT json_extract(payload_json,'$.contentHash') AS sha,json_extract(payload_json,'$.publicationId') AS publication_id,json_extract(payload_json,'$.docId') AS doc_id FROM project_events WHERE project_id=? AND kind='feishu_doc_synced' AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
+      .get(project.id, artifact.id) as { sha: string; publication_id: string; doc_id: string } | undefined;
+    const currentSync = binding?.feishu_doc_id && synced?.sha === currentHash &&
+      synced.doc_id === binding.feishu_doc_id;
+    const outboxProof = delivery?.status === 'delivered' && delivery.content_sha256 === currentHash &&
+      synced?.publication_id === delivery.publication_id;
+    const legacyProof = allowLegacy && project.status === 'waiting_gate' && !delivery &&
+      binding?.last_synced_ver && !synced?.publication_id;
+    if (!currentSync || (!outboxProof && !legacyProof)) {
+      throw new Error('GATE_CARD_DOCUMENT_NOT_SYNCED');
+    }
+    const domain = project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn';
+    return { label: path.basename(artifact.path), url: `https://${domain}/docx/${binding.feishu_doc_id}` };
   }
 
   private async reconcileSending(project: ProjectRow, row: GateCardRow,
@@ -182,9 +215,29 @@ export class FeishuGateCards {
     try {
       const node = pack.workflow.nodes.find((item) => item.id === project.current_node_id);
       if (node?.type !== 'human_gate') throw new Error('GATE_CARD_NODE_INVALID');
-      const predecessor = pack.workflow.nodes.find((item) => item.type === 'task' && item.next === node.id);
+      const predecessor = pack.workflow.nodes.find((item) => (item.type === 'task' && item.next === node.id)
+        || (item.type === 'review' && item.onPass === node.id));
       if (!predecessor || !this.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'")
         .get(project.id, predecessor.id)) throw new Error('GATE_CARD_EVIDENCE_MISSING');
+      let documentLinks: Array<{ label: string; url: string }> = [];
+      if (predecessor.type === 'review') {
+        const verdictId = predecessor.validatorConfig?.audit_verdict_pass?.artifactId;
+        const artifact = pack.manifest.artifacts.find((item) => item.id === verdictId);
+        if (!verdictId) throw new Error('GATE_CARD_REVIEW_NOT_PASSED');
+        const artifactRoot = path.join(this.repoRoot, 'workspace', project.id, 'artifacts');
+        const verdict = artifact ? await readFile(await assertSafePath(artifactRoot, artifact.path)) : undefined;
+        if (!verdict?.toString('utf8').startsWith('VERDICT: PASS')) throw new Error('GATE_CARD_REVIEW_NOT_PASSED');
+        const verdictHash = createHash('sha256').update(verdict).digest('hex');
+        const auditEvidence = this.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
+          .get(project.id, predecessor.id, verdictId) as { sha: string } | undefined;
+        if (auditEvidence?.sha !== verdictHash) throw new Error('GATE_CARD_REVIEW_TAMPERED');
+        documentLinks = await Promise.all(pack.manifest.artifacts.filter((item) => item.syncFeishuDoc)
+          .map((item) => this.verifiedDocumentLink(project, item)));
+      } else {
+        documentLinks = await Promise.all((predecessor.outputs ?? []).map((id) =>
+          pack.manifest.artifacts.find((item) => item.id === id)).filter((item) => item?.syncFeishuDoc)
+          .map((item) => this.verifiedDocumentLink(project, item!, true)));
+      }
       const visual = await loadRoleVisual(pack, predecessor?.role ?? pack.manifest.roles[0]!.id);
       let avatarImageKey: string | undefined;
       if (channel.rawClient) {
@@ -193,7 +246,8 @@ export class FeishuGateCards {
         catch { console.warn('CrewOS role avatar upload failed; using the role emoji.'); }
       }
       const card = renderGateCard({ project, projectLabel: this.db.projectLabel(project), summary, visual,
-        questions: await this.questions(project, pack), token,
+        finalReview: predecessor.type === 'review',
+        questions: await this.questions(project, pack), token, documentLinks,
         ...(avatarImageKey ? { avatarImageKey } : {}) });
       attemptedSend = true;
       const sent = await channel.send(project.feishu_chat_id, { card }, reply);

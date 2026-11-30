@@ -461,17 +461,23 @@ export class WorkflowRunner {
       const node = nodeById(this.pack, project.current_node_id);
       if (node.type !== 'human_gate') throw new Error('NODE_NOT_GATE');
       const predecessor = this.pack.workflow.nodes.find((item) => item.next === node.id && item.type === 'task');
+      const reviewPredecessor = this.pack.workflow.nodes.find((item) => item.onPass === node.id && item.type === 'review');
+      const feedback = decision === 'reject' && reviewPredecessor && typeof answers.feedback === 'string'
+        ? answers.feedback.trim() : undefined;
+      if (decision === 'reject' && reviewPredecessor &&
+        (!feedback || feedback.length > 500 || Object.keys(answers).some((key) => key !== 'feedback'))) {
+        throw new Error('GATE_FEEDBACK_REQUIRED');
+      }
+      const artifactRoot = path.join(this.repoRoot, 'workspace', projectId, 'artifacts');
+      const safePublished = (relative: string): string => {
+        const realRoot = realpathSync(artifactRoot);
+        const realFile = realpathSync(path.join(artifactRoot, relative));
+        if (!realFile.startsWith(realRoot + path.sep)) throw new Error('GATE_ARTIFACT_PATH_INVALID');
+        return realFile;
+      };
       if (decision === 'approve' && predecessor) {
         const checkpoint = this.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'").get(projectId, predecessor.id);
         if (!checkpoint) throw new Error('GATE_UPSTREAM_NOT_COMPLETE');
-        const artifactRoot = path.join(this.repoRoot, 'workspace', projectId, 'artifacts');
-        const realRoot = realpathSync(artifactRoot);
-        const safePublished = (relative: string): string => {
-          const file = path.join(artifactRoot, relative);
-          const realFile = realpathSync(file);
-          if (!realFile.startsWith(realRoot + path.sep)) throw new Error('GATE_ARTIFACT_PATH_INVALID');
-          return realFile;
-        };
         if (this.pack.manifest.roles.find((role) => role.id === predecessor.role)?.runtime === 'messages-tool-use') {
           for (const id of predecessor.outputs ?? []) {
             const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
@@ -510,9 +516,55 @@ export class WorkflowRunner {
           if (!synced?.sha || synced.sha !== createHash('sha256').update(doc).digest('hex')) throw new Error('RELEASE_DOC_TAMPERED');
         }
       }
+      if (decision === 'approve' && reviewPredecessor) {
+        const checkpoint = this.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'")
+          .get(projectId, reviewPredecessor.id);
+        if (!checkpoint) throw new Error('GATE_REVIEW_NOT_COMPLETE');
+        const verdictId = reviewPredecessor.validatorConfig?.audit_verdict_pass?.artifactId;
+        if (!verdictId) throw new Error('GATE_REVIEW_VERDICT_UNDECLARED');
+        const verdict = readFileSync(safePublished(this.artifact(verdictId).path), 'utf8');
+        if (!verdict.startsWith('VERDICT: PASS')) throw new Error('GATE_REVIEW_NOT_PASSED');
+        const evidence = this.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
+          .get(projectId, reviewPredecessor.id, verdictId) as { sha: string } | undefined;
+        if (!evidence?.sha || evidence.sha !== createHash('sha256').update(verdict).digest('hex')) {
+          throw new Error('GATE_REVIEW_ARTIFACT_TAMPERED');
+        }
+        for (const artifact of this.pack.manifest.artifacts.filter((item) => item.syncFeishuDoc)) {
+          const currentHash = createHash('sha256').update(readFileSync(safePublished(artifact.path))).digest('hex');
+          const binding = this.db.raw.prepare('SELECT feishu_doc_id FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
+            .get(projectId, artifact.id) as { feishu_doc_id: string } | undefined;
+          const delivery = this.db.raw.prepare('SELECT publication_id,status,content_sha256 FROM doc_delivery_outbox WHERE project_id=? AND artifact_id=? ORDER BY rowid DESC LIMIT 1')
+            .get(projectId, artifact.id) as { publication_id: string; status: string; content_sha256: string } | undefined;
+          const synced = this.db.raw.prepare("SELECT json_extract(payload_json,'$.contentHash') AS sha,json_extract(payload_json,'$.publicationId') AS publication_id,json_extract(payload_json,'$.docId') AS doc_id FROM project_events WHERE project_id=? AND kind='feishu_doc_synced' AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
+            .get(projectId, artifact.id) as { sha: string; publication_id: string; doc_id: string } | undefined;
+          if (!binding?.feishu_doc_id || delivery?.status !== 'delivered' ||
+            delivery.content_sha256 !== currentHash || synced?.sha !== currentHash ||
+            synced.publication_id !== delivery.publication_id || synced.doc_id !== binding.feishu_doc_id) {
+            throw new Error(`GATE_DOCUMENT_NOT_SYNCED: ${artifact.id}`);
+          }
+        }
+      }
       const next = decision === 'approve' ? node.next : node.rejectTarget;
       if (!next) throw new Error(`NO_GATE_TARGET: ${node.id}`);
-      if (decision === 'reject') this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(projectId, next);
+      if (decision === 'reject') {
+        if (reviewPredecessor) {
+          let cursor: string | undefined = next;
+          const visited = new Set<string>();
+          while (cursor !== node.id) {
+            if (!cursor || visited.has(cursor)) throw new Error('GATE_REPAIR_PATH_INVALID');
+            visited.add(cursor);
+            const repairNode = nodeById(this.pack, cursor);
+            if (repairNode.type === 'done') throw new Error('GATE_REPAIR_PATH_INVALID');
+            this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(projectId, cursor);
+            cursor = repairNode.next ?? repairNode.onPass;
+          }
+          if (!visited.has(reviewPredecessor.id)) throw new Error('GATE_REPAIR_PATH_INVALID');
+          this.db.emitEvent(projectId, 'audit_manual_repair',
+            { nodeId: reviewPredecessor.id, sourceGateId: node.id, reason: 'owner_final_review_rejected' });
+        } else {
+          this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(projectId, next);
+        }
+      }
       this.db.setProjectState(projectId, next, 'queued');
       this.db.emitEvent(projectId, 'gate_decision', { nodeId: node.id, decision, actorId, answers });
       return this.db.getProject(projectId)!;

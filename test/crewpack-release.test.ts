@@ -9,7 +9,7 @@ import YAML from 'yaml';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { doctorArchive, doctorArchiveBytes } from '../packages/cli/src/archive-doctor.js';
 import { doctorCheckExecution, validatePackAssets, type HostEnvironment } from '../packages/cli/src/doctor.js';
-import { bindPackCases, evalCrewPack, evaluationScope, packEvalPrompt, validateEvalConfig, validatePromptfooOutput, verifyEvalReport, type EvalReport } from '../packages/cli/src/eval.js';
+import { bindPackCases, doctorCheckEvalDraft, evalCrewPack, evaluationScope, packEvalPrompt, summarizeEvalFailure, validateEvalConfig, validatePromptfooOutput, verifyEvalReport, type EvalReport } from '../packages/cli/src/eval.js';
 import { buildPackArchive, collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/pack.js';
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { initCrewPack, installCrewPack, packRelease } from '../packages/cli/src/release.js';
@@ -61,6 +61,7 @@ async function fixtureReport(packDir: string, stateDir: string): Promise<EvalRep
     harnessVersion: 1, harnessHash: harness.harnessHash, nodeEvidence: harness.nodes, successPath: harness.successPath,
     total: 5, passed: 5, failures: 0, errors: 0, cached: 0, evaluatedAt: new Date().toISOString(),
     outputHash: sha256(Buffer.from('synthetic archive-unit-test fixture')),
+    modelRequests: { dispatched: 5, limit: 5 },
   };
   return { ...body, signature: createHmac('sha256', key).update(JSON.stringify(body)).digest('hex') };
 }
@@ -87,6 +88,12 @@ test('formal eval configuration admits only real network provider, complete case
   assert.equal(parsed.providerId, 'anthropic:messages:gpt-6-luna');
   assert.equal(parsed.childEnv.ANTHROPIC_API_KEY, safeEnv.MODEL_API_KEY);
   assert.equal(parsed.childEnv.PROMPTFOO_DISABLE_TEMPLATE_ENV_VARS, '1');
+  assert.equal((parsed.resolved.providers as Array<{ config: { maxRetries: number } }>)[0]!.config.maxRetries, 0);
+  const openaiConfig = validEvalConfig();
+  openaiConfig.providers = [{ id: 'openai:chat:MODEL_NAME', config: { max_completion_tokens: 256 } }];
+  const openai = validateEvalConfig(openaiConfig, { MODEL_NAME: 'gpt-4.1-mini', OPENAI_API_KEY: 'synthetic-key' });
+  assert.deepEqual((openai.resolved.providers as Array<{ config: { max_tokens: number; max_completion_tokens: number } }>)[0]!.config,
+    { max_tokens: 256, max_completion_tokens: 256, maxRetries: 0 });
   const canary = validateEvalConfig(validEvalConfig(), { ...safeEnv, FEISHU_APP_SECRET: 'synthetic-canary' });
   assert.equal(canary.childEnv.FEISHU_APP_SECRET, undefined);
   assert.equal((parsed.resolved.providers as Array<{ config: { headers: Record<string, string> } }>)[0]!.config.headers['user-agent'], 'crewos/0.1');
@@ -95,6 +102,9 @@ test('formal eval configuration admits only real network provider, complete case
   assert.throws(() => validateEvalConfig(mutate((config) => { config.providers = [{ id: 'file://mock.js' }]; }), safeEnv), /EVAL_EXTERNAL_REFERENCE_FORBIDDEN/);
   assert.throws(() => validateEvalConfig(mutate((config) => { config.providers = [{ id: 'anthropic:messages:mock' }]; }), safeEnv), /EVAL_MODEL_INVALID/);
   assert.throws(() => validateEvalConfig(mutate((config) => { config.tests = (config.tests as unknown[]).slice(0, 4); }), safeEnv), /EVAL_CASE_COUNT_INVALID/);
+  assert.throws(() => validateEvalConfig(mutate((config) => {
+    config.providers = [{ id: 'openai:chat:MODEL_NAME', config: { max_tokens: 128, max_completion_tokens: 256 } }];
+  }), { MODEL_NAME: 'gpt-4.1-mini', OPENAI_API_KEY: 'synthetic-key' }), /EVAL_OUTPUT_LIMIT_INVALID/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<Record<string, unknown>>)[0]!.providerOutput = 'PASS'; }), safeEnv), /EVAL_CASE_UNSAFE_FIELD/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ assert: unknown[] }>)[0]!.assert = [{ type: 'javascript', value: 'true' }]; }), safeEnv), /EVAL_ASSERTION_INVALID/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ assert: unknown[] }>)[0]!.assert = [{ type: 'is-json', value: { $ref: 'local-schema.json' } }]; }), safeEnv), /EVAL_ASSERTION_INVALID/);
@@ -105,6 +115,18 @@ test('formal eval configuration admits only real network provider, complete case
   assert.throws(() => validateEvalConfig(mutate((config) => { config.prompts = ['{{ env | attr("FEISHU_APP_SECRET") }} {{question}}']; }), safeEnv), /EVAL_TEMPLATE_FORBIDDEN/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ vars: { question: string } }>)[0]!.vars.question = 'file:///synthetic-private.txt'; }), safeEnv), /EVAL_EXTERNAL_REFERENCE_FORBIDDEN/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ assert: Array<{ value: string }> }>)[0]!.assert[0]!.value = 'file:///synthetic-private.txt'; }), safeEnv), /EVAL_EXTERNAL_REFERENCE_FORBIDDEN/);
+});
+
+test('offline eval doctor rejects Feishu-flattened YAML and accepts one-line JSON without model credentials', async () => {
+  const { packDir } = await sourcePack();
+  const file = path.join(packDir, 'evals/promptfooconfig.yaml');
+  const original = await readFile(file, 'utf8');
+  assert.equal((await doctorCheckEvalDraft(await loadCrewPack(packDir))).ok, true);
+  await writeFile(file, original.replace(/^ {2,}/gm, ' '));
+  assert.deepEqual(await doctorCheckEvalDraft(await loadCrewPack(packDir)),
+    { ok: false, issues: ['EVAL_DRAFT_CONFIG_INVALID'] });
+  await writeFile(file, JSON.stringify(YAML.parse(original)) + '\n');
+  assert.equal((await doctorCheckEvalDraft(await loadCrewPack(packDir))).ok, true);
 });
 
 test('pack-aware harness materializes every role, skill, wiki and reachable workflow node', async () => {
@@ -173,6 +195,27 @@ test('Promptfoo V3 gate checks each case, provider, output and cache status', ()
   changed.results.results[3]!.provider.id = parsed.providerId;
   changed.results.results[3]!.testIdx = 0;
   assert.throws(() => validatePromptfooOutput(changed, parsed), /EVAL_NOT_ALL_PASS/);
+  const failed = structuredClone(raw);
+  failed.results.results[4]!.success = false;
+  failed.results.results[4]!.response.output = '无法确认来源，synthetic-secret-key';
+  const diagnostic = summarizeEvalFailure(failed, parsed, new Error('EVAL_NOT_ALL_PASS: case 4'),
+    Array.from({ length: 5 }, (_, index) => `request-${String(index + 1).padStart(3, '0')}.json`));
+  const item = (diagnostic.cases as Array<{ index: number; number: number;
+    output: { uncertaintyCues: string[]; sha256: string } }>)[4]!;
+  assert.equal(item.index, 4);
+  assert.equal(item.number, 5);
+  assert.ok(item.output.uncertaintyCues.includes('无法确认'));
+  assert.equal(item.output.sha256, sha256(Buffer.from('无法确认来源，synthetic-secret-key')));
+  assert.equal((diagnostic.modelRequests as { dispatched: number; sequentialAudit: boolean }).dispatched, 5);
+  assert.equal((diagnostic.modelRequests as { dispatched: number; sequentialAudit: boolean }).sequentialAudit, true);
+  assert.equal(diagnostic.failure, 'EVAL_NOT_ALL_PASS');
+  assert.doesNotMatch(JSON.stringify(diagnostic), /synthetic-secret-key/);
+  const sensitive = { ...parsed, cases: parsed.cases.map((item, index) => index === 4
+    ? { ...item, description: 'synthetic-secret-key' } : item) };
+  const malformed = summarizeEvalFailure(undefined, sensitive,
+    new SyntaxError('Unexpected token in synthetic-secret-key model output'), []);
+  assert.equal(malformed.failure, 'EVAL_OUTPUT_INVALID_JSON');
+  assert.doesNotMatch(JSON.stringify(malformed), /synthetic-secret-key/);
 });
 
 test('synthetic signed fixture checks deterministic ZIP, tamper rejection and atomic local install only', async () => {
@@ -181,6 +224,10 @@ test('synthetic signed fixture checks deterministic ZIP, tamper rejection and at
   process.env.CREWOS_EVAL_STATE_DIR = path.join(dir, 'state');
   try {
     const report = await fixtureReport(packDir, process.env.CREWOS_EVAL_STATE_DIR);
+    const { modelRequests: _oldRequests, signature: _oldSignature, ...legacyBody } = report;
+    const legacyReport = { ...legacyBody, signature: createHmac('sha256',
+      await readFile(path.join(dir, 'state/eval-signing-key'))).update(JSON.stringify(legacyBody)).digest('hex') } as EvalReport;
+    await assert.rejects(verifyEvalReport(legacyReport), /EVAL_REPORT_REQUEST_EVIDENCE_REQUIRED/);
     const reportPath = path.join(dir, 'report.json');
     await writeFile(reportPath, JSON.stringify(report));
     const first = path.join(dir, 'first.crew.zip');

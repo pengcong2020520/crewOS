@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { CrewDb } from './store/db.js';
 import { Lanes } from './engine/lanes.js';
 import { WorkflowRunner } from './engine/workflow.js';
@@ -6,8 +7,8 @@ import { ModelToolExecutor } from './agents/model-tool-executor.js';
 import { DockerNodeSandbox } from './sandbox/docker-node.js';
 import { FeishuDocSink } from './gateway/feishu-doc-sink.js';
 import { connectBusinessChannel, type BusinessChannelConnection } from './gateway/lark-channel.js';
-import { loadCrewPack } from '../../../packages/protocol/src/crew.js';
 import { PackRuntimeRegistry } from './engine/pack-runtime-registry.js';
+import type { HostEnvironment } from '../../../packages/cli/src/doctor.js';
 import { GracefulLifecycle } from './ops/graceful-lifecycle.js';
 import { IncidentHealer } from './ops/incident-healer.js';
 import { DailyMaintenanceScheduler, ServiceWorkGate } from './ops/service-work-gate.js';
@@ -26,6 +27,19 @@ async function main(): Promise<void> {
   const model = process.env.MODEL_NAME;
   if (!baseUrl || !apiKey || !model) throw new Error('MODEL_BASE_URL, MODEL_API_KEY and MODEL_NAME are required for the real workflow');
   const repoRoot = process.cwd();
+  const hostFile = process.env.CREWOS_HOST_ENVIRONMENT_FILE?.trim();
+  let host: HostEnvironment | undefined;
+  if (hostFile) {
+    const candidate = JSON.parse(await readFile(path.resolve(repoRoot, hostFile), 'utf8')) as HostEnvironment;
+    if (!candidate || typeof candidate !== 'object' || typeof candidate.crewosVersion !== 'string' || !candidate.modelCapabilities ||
+      typeof candidate.modelCapabilities !== 'object' || Array.isArray(candidate.modelCapabilities) ||
+      Object.values(candidate.modelCapabilities).some((value) => !Array.isArray(value) || value.some((item) => typeof item !== 'string')) ||
+      !Array.isArray(candidate.mcpTools) || candidate.mcpTools.some((item) => typeof item !== 'string') ||
+      !Array.isArray(candidate.sandboxProfiles) || candidate.sandboxProfiles.some((item) => typeof item !== 'string')) {
+      throw new Error('CREWOS_HOST_ENVIRONMENT_INVALID');
+    }
+    host = candidate;
+  }
   const defaultPackId = process.env.CREWOS_DEFAULT_PACK_ID ?? path.basename(process.env.CREWOS_PACK_DIR ?? 'crews/mvp-fullstack-crew');
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
   const lanes = new Lanes();
@@ -35,11 +49,11 @@ async function main(): Promise<void> {
   const roleDiscussion = new RoleDiscussion(db, { baseUrl, apiKey, model, repoRoot });
   const intake = new IntakeParser(db, { snapshotRoot: path.join(repoRoot, 'data', 'intake') });
   const docSink = new FeishuDocSink(db, appId, appSecret, domain);
-  const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, executor, lanes, sandbox, docSink));
+  const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, executor, lanes, sandbox, docSink), host);
   if (!/^[a-z][a-z0-9-]*$/.test(defaultPackId)) throw new Error('CREWOS_DEFAULT_PACK_ID_INVALID');
   const unconfigured = chatIds.filter((chatId) => !db.raw.prepare('SELECT 1 FROM channels WHERE chat_id=?').get(chatId));
   if (unconfigured.length) {
-    const seedPack = await loadCrewPack(path.resolve(repoRoot, 'crews', defaultPackId));
+    const seedPack = (await runtimes.forPackId(defaultPackId)).pack;
     for (const chatId of unconfigured) {
       runtimes.seedChannel(chatId, domain, chatId, defaultPackId,
         seedPack.manifest.budget.defaultProjectLimitUsd, seedPack.manifest.budget.defaultStepLimitUsd);

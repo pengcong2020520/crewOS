@@ -33,6 +33,14 @@ export interface IngressConfig {
   runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> & Partial<Pick<WorkflowRunner, 'abort' | 'restartBudgetPaused'>>;
 }
 
+export function finalReleaseGateIds(pack: CrewPack): ReadonlySet<string> {
+  return new Set(pack.workflow.nodes.filter((node) => node.type === 'human_gate' &&
+    pack.workflow.nodes.find((next) => next.id === node.next)?.type === 'done' &&
+    (Boolean(node.releaseEvidence) ||
+      pack.workflow.nodes.some((review) => review.type === 'review' && review.onPass === node.id)))
+    .map((node) => node.id));
+}
+
 // Persist the request before a separate worker resumes the workflow. The event
 // callback does not wait for role/model work, which may exceed Feishu's ACK time.
 export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressConfig, message: InboundGroupMessage): IngressResult {
@@ -54,7 +62,7 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
   const slash = (message.mentionedBusinessBot || text.startsWith('/') || Boolean(inThread && current))
     ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: inThread ? threadRoot : undefined, messageId: message.messageId,
       actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id),
-      releaseGateIds: new Set(config.pack.workflow.nodes.filter((node) => node.releaseEvidence).map((node) => node.id)), runner: config.runner })
+      releaseGateIds: finalReleaseGateIds(config.pack), runner: config.runner })
     : { handled: false as const };
   if (slash.handled) return { kind: 'slash', text: slash.text ?? '', ...(slash.resumeProjectId ? { resumeProjectId: slash.resumeProjectId } : {}) };
   if (!text) return { kind: 'ignored', reason: 'EMPTY_DEMAND' };

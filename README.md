@@ -16,7 +16,9 @@ CrewOS 是面向飞书 / Lark 业务协作的数字战队平台。它以常驻�
 
 仓库的 **0.2.0-mvp.1 五角色 MVP 已通过真实飞书联调**。已交付 SQLite WAL 数据底座、团队包约束、话题唯一键、角色目录与路径守卫、步骤书签、两道人工关口、预算熔断、三车道信号量、斜杠控制及自动回归。`LocalHarnessExecutor` 仍只是确定性的离线测试替身。
 
-`mvp-fullstack-crew` 把飞书需求接入协调官、架构师、研发、独立审计官和文档官。研发的 Node.js 源码与测试在无网 Docker 沙箱运行；审计官独立复跑并可 BLOCK 返回研发；交付文档原位更新同一份飞书 Docx，Mermaid 以 PNG 图片显示；最终发布仍需负责人批准。本地 macOS LaunchAgent 提供常驻和异常重启，本地只读 Web 指挥台已能查看项目事件。CrewPack 已具备建包、包自声明模型用例与离线本体/工作流图评测、正式打包和安装流程。直接 Messages 工具适配器不代表 OpenClaw / ACP；管理员 Bot、pi-durable、多模态、指挥台生产授权与 CrewForge 仍在后续里程碑。[当前模块状态](docs/modules/README.md)区分已验能力与未完成部分。
+`mvp-fullstack-crew` 把飞书需求接入协调官、架构师、研发、独立审计官和文档官。研发的 Node.js 源码与测试在无网 Docker 沙箱运行；审计官独立复跑并可 BLOCK 返回研发；交付文档原位更新同一份飞书 Docx，Mermaid 以 PNG 图片显示；最终发布仍需负责人批准。业务 Bot 的 macOS LaunchAgent 已常驻运行，本地只读 Web 指挥台可查看项目事件。飞书原话题的 PDF、Word、Excel 和图片入站已实测；无视觉能力时，图片只登记为待视觉解析。
+
+第二管理员应用已在隔离群完成 CrewForge 四步造队、真实模型基础评测、一次性审批和正式包发布。生成的三角色团队也在隔离业务群完成 `/new`、两道人审、三份飞书文档原位修订与最终验收；本轮只验文档设计，没有实际举办活动。管理员独立常驻、自动热修、OpenClaw / ACP、跨机器包信任和指挥台生产授权仍待验收。详见[当前模块状态](docs/modules/README.md)和[这次造队验收记录](docs/archive/acceptance/2026-11-30-f0003-crewforge-live.md)。
 
 ## 本地运行
 
