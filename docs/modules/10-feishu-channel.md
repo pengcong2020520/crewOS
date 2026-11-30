@@ -1,6 +1,6 @@
 # 10-feishu-channel · 飞书双 Bot 入站
 
-状态：部分：官方 SDK 长连接、五角色交付与两道关口已有历史实测；同群双项目、话题补充、预算和服务重启路由已真实复测。PR08 Card 2.0 真实点击、非默认选项、角色轻讨论、可读短编号和主屏预算/问答，PR19 卡片和 `/reject` 打回自动修订，以及 PR21 负责人预算重启后的五角色交付已在测试群验收。PR10 候选已有独立管理员入口及白名单离线测试；第二应用、管理员卡片回调和跨账号角色头像未真实验收。
+状态：部分：业务 Bot 的官方 SDK 长连接、五角色交付与两道关口已有真实验收。PR08 Card 2.0、角色轻讨论、主屏预算/问答、PR19 打回续跑和 PR21 预算重启后的五角色交付已在测试群验收。PR15 第二管理员应用已在隔离群完成 CrewForge F-0003 四步、真实评测报告导入与卡片发布；管理员独立常驻、真实故障告警、跨账号角色头像仍待验收。
 
 ## Spec
 
@@ -13,6 +13,8 @@
 1. 固定输入输出类型、失败语义和持久化字段，并补对应测试夹具。
 2. 接飞书/Lark SDK 与事件签名验证；入站去重；卡片回调权限与线程映射。
 3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
+
+PR15 管家常驻计划：管理员 Bot 使用独立于业务 Bot 的 macOS LaunchAgent label 与长连接进程，两个进程读取同一配置文件和 `CREWOS_DB_PATH`。安装与启动在替换进程前检查私有 `.env.local`、编译入口、独立 App ID、管理员 `union_id`、运维群白名单，以及告警群属于该白名单；失败时保留原进程。管理员服务停止与卸载只操作管理员 label，不触碰业务 Bot。异常退出自动重启，正常停机关闭长连接并刷盘。离线 harness 验证配置围栏、plist 入口、独立 label、无密钥输出和命令边界；真实验收还须检查第二应用只有一个消费者、杀进程后恢复及告警回帖，不能用脚本测试替代。
 
 PR08 的[关口卡与虚拟角色讨论计划](../implementation/feishu-card-role-chat-plan.md)进一步限定 Card JSON 2.0、回调操作者 `union_id`、一次性卡片 token、锁定包角色身份、只读讨论和真实飞书点击 harness。卡片 UI 与群内讨论必须保留既有根话题路由；[PR08 测试群实测记录](../implementation/feishu-card-role-chat-acceptance-2026-11-30.md)列出两条完整链与未覆盖项。
 
@@ -58,7 +60,7 @@ PR04 群配置：白名单群在 `channels` 落库，保留现有 `default_pack_
 
 - `npm test` 的入站和运输测试覆盖同群同负责人双根需求独立立项、无 @ 主屏消息忽略、明确 `/new`、原话题补充、白名单、负责人停止、SDK `union_id` 映射以及首回/进度/命令回帖锚点。
 - `npm run feishu:dev` 通过官方 `@larksuiteoapi/node-sdk@1.77.0` 长连接仅接一个测试群；本地 `.env.local` 提供飞书和模型配置。
-- 默认开发命令运行五角色真实模型工具工作流；PR08 卡片审批与显式角色讨论已在两角色 brief pack 的测试群实测，管理员 Bot 仍待实现。
+- 默认开发命令运行五角色真实模型工具工作流；PR08 卡片审批与显式角色讨论已在两角色 brief pack 的测试群实测。PR15 管家 Bot 已在隔离群完成 F-0003 造队发布，独立常驻和故障告警待真实验收。
 - 2026-11-29 真实群联调发现：用户在已绑定话题的补充消息没有结构化 @Bot；根消息仍要求 @，已知项目的话题补充改为不要求重复 @，并对其他群消息维持拒绝。
 - [首轮真实联调](../implementation/feishu-live-acceptance-2026-11-29.md)证明同群两根消息、Bot 同话题回执及无 @ 的项目话题补充；[历史讨论会话续测](../implementation/feishu-role-chat-live-2026-11-29.md)证明群内对话与手动角色讨论；[五角色工具工作流联调](../implementation/full-mvp-live-acceptance-2026-11-29.md)证明真实交付链。[本次话题路由复测](../implementation/feishu-thread-routing-pr2-acceptance.md)证明同群 A/B 双项目的真实首回、补充及预算回帖归属。[PR08 现场记录](../implementation/feishu-card-role-chat-acceptance-2026-11-30.md)证明真实 Card 2.0 点击与原位关闭。当前正式工作流不接受手动 `/role`。
 - [PR19 打回续跑现场记录](../archive/acceptance/2026-11-30-feishu-gate-reject-resume-live.md)证明同一合成项目中卡片打回与话题内 `/reject` 均无需重启即可生成呈现修订要求的下一张同话题关口卡；本轮未复测五角色完整交付。

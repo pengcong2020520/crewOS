@@ -1,6 +1,6 @@
 # 配置参考
 
-本页对应当前 `npm run feishu:dev` 和 macOS `npm run service:install` 服务入口。先复制仓库根目录的 `.env.local.example` 为 `.env.local`，填写当前测试应用和模型的值。`.env.local` 被 Git 忽略。
+本页对应业务 `npm run feishu:dev`、管理员 `npm run admin:dev` 与两套 macOS 常驻服务入口。先复制仓库根目录的 `.env.local.example` 为 `.env.local`，填写当前测试应用和模型的值。`.env.local` 被 Git 忽略，常驻安装前须属于当前用户且权限为 `600`。
 
 | 变量 | 默认值 | 必填 | 作用 |
 | --- | --- | --- | --- |
@@ -29,9 +29,9 @@
 
 模型需支持 Anthropic `tool_use`。费用优先取响应中的 `usage.opencode.list_cost` 或 `usage.cost`；缺少费用时，只有已收录单价且返回有效 token 用量的 OpenCode Go 模型可按内置表估算，其余请求以 `MODEL_COST_UNKNOWN` 阻断。查看项目预算用飞书 `/budget 项目ID`；预算暂停后的负责人重启命令和额度上限见[预算模块](../modules/09-budget-telemetry.md)。实际费用以模型供应商账单为准。
 
-## 独立管理员应用候选
+## 独立管理员应用
 
-`npm run admin:dev` 是单独的飞书长连接进程，使用与业务 Bot 不同的应用。当前接收白名单管理员私聊或指定运维群中的 `/forge new <pack-id> <目标>`、`/forge status F-0001`；同一数据库中的聚合故障会向通知会话发送一张 A-04 卡并更新计数。后端发布适配器已接 PR09 的签名报告校验和正式打包，但群内尚无拆解、搭建、试跑与发布审批命令或回调，热修仍止于“批准待发布”；此入口只用于受控测试，不能作为生产管家运行。
+管理员 Bot 使用第二个飞书应用和长连接，接收白名单管理员私聊或指定运维群中的 `/forge` 命令。PR15 在隔离群完成 F-0003 的拆解、搭建、真实模型评测报告导入、变更审阅与卡片批准，发布了正式包；热修仍止于“批准待发布”，不能据此宣称自动热修已经完成。`npm run admin:dev` 用于前台联调；macOS 常驻入口使用独立的 `cn.crewos.feishu-admin` LaunchAgent，不会启动或停止业务 Bot。
 
 | 变量 | 默认值 | 必填 | 作用 |
 | --- | --- | --- | --- |
@@ -42,3 +42,5 @@
 | `FEISHU_ADMIN_NOTIFY_CHAT_ID` | 无 | 启动管理员入口时是 | 接收聚合告警卡的运维群 ID；必须包含于 `FEISHU_ADMIN_OPS_CHAT_IDS`。管理员私聊仍可使用 `/forge`。 |
 
 管理员入口与业务入口使用同一个 `CREWOS_DB_PATH`，但各自只有一个对应应用的长连接消费者。告警卡投递后落库消息 ID，进程重启可继续更新；远端发送成功而本地事务尚未提交的极短故障窗口仍需外部消息核对，因此不宣称跨进程“恰好一次”。
+
+常驻安装前先停掉同一管理员应用的前台 `admin:dev` 进程，避免两个消费者抢收。执行 `npm run admin:service:check` 验证编译入口、私有配置、独立 App ID、管理员与运维群白名单，以及告警群属于运维群；再运行 `npm run admin:service:install` 安装并启动。运行状态用 `npm run admin:service:status` 查看；后续 `start`、`stop`、`uninstall` 分别有对应的 `admin:service:*` 命令。`start` 会重新检查配置与 plist，发现失配时要求重新安装。异常退出自动重启；退出、重启与真实告警投递须在测试租户分别验收，脚本测试只证明本机配置和服务隔离。
