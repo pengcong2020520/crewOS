@@ -118,20 +118,25 @@ export class FeishuGateCards {
       .then((file) => JSON.parse(file) as Question[]);
   }
 
-  private async verifiedDocumentLink(project: ProjectRow, artifact: CrewPack['manifest']['artifacts'][number]):
+  private async verifiedDocumentLink(project: ProjectRow, artifact: CrewPack['manifest']['artifacts'][number],
+    allowLegacy = false):
     Promise<{ label: string; url: string }> {
     const root = path.join(this.repoRoot, 'workspace', project.id, 'artifacts');
     const content = await readFile(await assertSafePath(root, artifact.path));
     const currentHash = createHash('sha256').update(content).digest('hex');
-    const binding = this.db.raw.prepare('SELECT feishu_doc_id FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
-      .get(project.id, artifact.id) as { feishu_doc_id: string } | undefined;
+    const binding = this.db.raw.prepare('SELECT feishu_doc_id,last_synced_ver FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
+      .get(project.id, artifact.id) as { feishu_doc_id: string; last_synced_ver: number } | undefined;
     const delivery = this.db.raw.prepare('SELECT publication_id,status,content_sha256 FROM doc_delivery_outbox WHERE project_id=? AND artifact_id=? ORDER BY rowid DESC LIMIT 1')
       .get(project.id, artifact.id) as { publication_id: string; status: string; content_sha256: string } | undefined;
     const synced = this.db.raw.prepare("SELECT json_extract(payload_json,'$.contentHash') AS sha,json_extract(payload_json,'$.publicationId') AS publication_id,json_extract(payload_json,'$.docId') AS doc_id FROM project_events WHERE project_id=? AND kind='feishu_doc_synced' AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
       .get(project.id, artifact.id) as { sha: string; publication_id: string; doc_id: string } | undefined;
-    if (!binding?.feishu_doc_id || delivery?.status !== 'delivered' ||
-      delivery.content_sha256 !== currentHash || synced?.sha !== currentHash ||
-      synced.publication_id !== delivery.publication_id || synced.doc_id !== binding.feishu_doc_id) {
+    const currentSync = binding?.feishu_doc_id && synced?.sha === currentHash &&
+      synced.doc_id === binding.feishu_doc_id;
+    const outboxProof = delivery?.status === 'delivered' && delivery.content_sha256 === currentHash &&
+      synced?.publication_id === delivery.publication_id;
+    const legacyProof = allowLegacy && project.status === 'waiting_gate' && !delivery &&
+      binding?.last_synced_ver && !synced?.publication_id;
+    if (!currentSync || (!outboxProof && !legacyProof)) {
       throw new Error('GATE_CARD_DOCUMENT_NOT_SYNCED');
     }
     const domain = project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn';
@@ -231,7 +236,7 @@ export class FeishuGateCards {
       } else {
         documentLinks = await Promise.all((predecessor.outputs ?? []).map((id) =>
           pack.manifest.artifacts.find((item) => item.id === id)).filter((item) => item?.syncFeishuDoc)
-          .map((item) => this.verifiedDocumentLink(project, item!)));
+          .map((item) => this.verifiedDocumentLink(project, item!, true)));
       }
       const visual = await loadRoleVisual(pack, predecessor?.role ?? pack.manifest.roles[0]!.id);
       let avatarImageKey: string | undefined;

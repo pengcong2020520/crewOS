@@ -21,7 +21,7 @@ const statusLabel: Record<string, string> = { queued: '执行中', waiting_gate:
 
 // Synchronous database/control path. It does not call a model or queue a task.
 export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashResponse {
-  const match = input.text.trim().match(/^\/(status|budget|stop|help|role|approve|reject|retry)(?:\s+(.+))?$/i);
+  const match = input.text.trim().match(/^\/(status|budget|stop|help|role|approve|reject|retry)(?:\s+([\s\S]+))?$/i);
   if (!match) return { handled: false };
   const cmd = match[1]!.toLowerCase();
   const current = input.rootId ? db.getProjectByThread(input.chatId, input.rootId) : input.currentProject;
@@ -87,13 +87,15 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
   }
   if (cmd === 'approve' || cmd === 'reject') {
     const arg = match[2]?.trim() ?? '';
-    const parts = arg.split(/\s+/).filter(Boolean);
-    const explicitId = parts[0] && projectRef.test(parts[0]) ? parts.shift() : undefined;
+    const first = arg.match(/^(\S+)(?:\s|$)/)?.[1];
+    const explicitId = first && projectRef.test(first) ? first : undefined;
+    const remainder = explicitId ? arg.slice(explicitId.length).trim() : arg;
+    const parts = remainder.split(/\s+/).filter(Boolean);
     const target = explicitId ? db.resolveProjectRef(explicitId) : current;
     if (!target || target.feishu_chat_id !== input.chatId) return { handled: true, text: '未找到待确认项目。' };
     if (!input.runner) return { handled: true, text: '正式工作流尚未连接，不能批准。' };
     try {
-      const answers = cmd === 'reject' ? { ...(parts.length ? { feedback: parts.join(' ') } : {}) }
+      const answers = cmd === 'reject' ? { ...(remainder ? { feedback: remainder } : {}) }
         : Object.fromEntries(parts.length
         ? parts.join(' ').split(/[,，\s]+/).filter(Boolean).map((part) => {
           const choice = part.match(/^([A-Za-z0-9_-]+)=([A-Za-z0-9_-]+)$/);

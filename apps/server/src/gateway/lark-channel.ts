@@ -91,14 +91,15 @@ export function projectFailureSummary(error: string | null): string {
   return publicFailureSummary(error);
 }
 
-function verifiedDocumentId(db: CrewDb, project: ProjectRow, artifact: CrewPack['manifest']['artifacts'][number], repoRoot: string): string | undefined {
-  const binding = db.raw.prepare('SELECT feishu_doc_id FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
-    .get(project.id, artifact.id) as { feishu_doc_id: string } | undefined;
+function verifiedDocumentId(db: CrewDb, project: ProjectRow, artifact: CrewPack['manifest']['artifacts'][number],
+  repoRoot: string, allowLegacyWaiting = false): string | undefined {
+  const binding = db.raw.prepare('SELECT feishu_doc_id,last_synced_ver FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
+    .get(project.id, artifact.id) as { feishu_doc_id: string; last_synced_ver: number } | undefined;
   const delivery = db.raw.prepare('SELECT publication_id,status,content_sha256 FROM doc_delivery_outbox WHERE project_id=? AND artifact_id=? ORDER BY rowid DESC LIMIT 1')
     .get(project.id, artifact.id) as { publication_id: string; status: string; content_sha256: string } | undefined;
   const synced = db.raw.prepare("SELECT json_extract(payload_json,'$.contentHash') AS sha,json_extract(payload_json,'$.publicationId') AS publication_id,json_extract(payload_json,'$.docId') AS doc_id FROM project_events WHERE project_id=? AND kind='feishu_doc_synced' AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
     .get(project.id, artifact.id) as { sha: string; publication_id: string; doc_id: string } | undefined;
-  if (!binding?.feishu_doc_id || delivery?.status !== 'delivered') return undefined;
+  if (!binding?.feishu_doc_id) return undefined;
   let hash: string;
   try {
     const root = realpathSync(path.join(repoRoot, 'workspace', project.id, 'artifacts'));
@@ -106,9 +107,15 @@ function verifiedDocumentId(db: CrewDb, project: ProjectRow, artifact: CrewPack[
     if (!file.startsWith(root + path.sep)) return undefined;
     hash = createHash('sha256').update(readFileSync(file)).digest('hex');
   } catch { return undefined; }
-  return delivery.content_sha256 === hash && synced?.sha === hash &&
-    synced.publication_id === delivery.publication_id && synced.doc_id === binding.feishu_doc_id
-    ? binding.feishu_doc_id : undefined;
+  if (synced?.sha !== hash || synced.doc_id !== binding.feishu_doc_id) return undefined;
+  if (delivery?.status === 'delivered' && delivery.content_sha256 === hash &&
+    synced.publication_id === delivery.publication_id) return binding.feishu_doc_id;
+  // Pre-outbox projects already marked done have a binding and a direct-sync
+  // event, but no publication ID. This is display-only compatibility.
+  if (!delivery && (project.status === 'done' || (allowLegacyWaiting && project.status === 'waiting_gate')) &&
+    binding.last_synced_ver >= 1 &&
+    !synced.publication_id) return binding.feishu_doc_id;
+  return undefined;
 }
 
 export function projectCompletionText(db: CrewDb, project: ProjectRow, pack: CrewPack, repoRoot: string): string {
@@ -230,7 +237,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       const briefPath = briefId ? artifactPath(briefId) : undefined;
       const briefArtifact = pack.manifest.artifacts.find((artifact) => artifact.id === briefId);
       const briefDocId = briefArtifact?.syncFeishuDoc
-        ? verifiedDocumentId(options.db, project, briefArtifact, options.runner.repoRoot) : undefined;
+        ? verifiedDocumentId(options.db, project, briefArtifact, options.runner.repoRoot, true) : undefined;
       if (briefArtifact?.syncFeishuDoc && !briefDocId) {
         return `${label}：范围文档尚未确认同步，请勿批准。`;
       }

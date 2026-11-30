@@ -13,7 +13,7 @@ import { Lanes } from '../apps/server/src/engine/lanes.js';
 import { projectCompletionText } from '../apps/server/src/gateway/lark-channel.js';
 import { FeishuGateCards } from '../apps/server/src/gateway/feishu-gate-cards.js';
 import { handleSlash } from '../apps/server/src/gateway/slash.js';
-import { finalReleaseGateIds } from '../apps/server/src/gateway/feishu-ingress.js';
+import { finalReleaseGateIds, ingestBusinessMessage } from '../apps/server/src/gateway/feishu-ingress.js';
 import { generatedPackFiles, proposalSamples } from '../apps/server/src/ops/forge-generator.js';
 import type { ForgeProposal } from '../apps/server/src/ops/crew-forge.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
@@ -199,6 +199,53 @@ test('generated document delivery fails closed when no real sink is connected', 
   } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
 });
 
+test('pre-outbox completed projects retain a verified historical document link without unlocking a new gate', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-legacy-doc-proof-'));
+  const pack = await loadCrewPack(path.resolve('crews/mvp-fullstack-crew'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  try {
+    const project = db.createProject({ title: '历史合成项目', demand: '只读历史文档',
+      chatId: 'legacy-chat', rootId: 'legacy-root', ownerId: 'legacy-owner',
+      packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir),
+      entryNodeId: pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: 1 });
+    db.setProjectState(project.id, 'done', 'done');
+    const document = '# 历史交付手册\n仅做只读兼容测试。';
+    const artifact = pack.manifest.artifacts.find((item) => item.id === 'delivery_handbook')!;
+    const file = path.join(root, 'workspace', project.id, 'artifacts', artifact.path);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, document);
+    const hash = createHash('sha256').update(document).digest('hex');
+    db.raw.prepare('INSERT INTO feishu_doc_bindings(project_id,artifact_id,feishu_doc_id,last_synced_ver) VALUES (?,?,?,1)')
+      .run(project.id, artifact.id, 'legacy-doc');
+    db.emitEvent(project.id, 'feishu_doc_synced', { artifactId: artifact.id, docId: 'legacy-doc', contentHash: hash });
+    db.emitEvent(project.id, 'gate_decision', { nodeId: 'gate_release_accept', decision: 'approve', answers: {} });
+    const completed = db.getProject(project.id)!;
+    assert.match(projectCompletionText(db, completed, pack, root), /https:\/\/feishu.cn\/docx\/legacy-doc/);
+    assert.match(projectCompletionText(db, completed, pack, root), /已获负责人验收/);
+    await writeFile(file, '# 未经审计的改动');
+    assert.match(projectCompletionText(db, completed, pack, root), /云文档同步证据未核实/);
+    await writeFile(file, document);
+    db.raw.prepare(`INSERT INTO doc_delivery_outbox
+      (publication_id,project_id,node_id,artifact_id,content_sha256,markdown,created_at)
+      VALUES (?,?,?,?,?,?,?)`).run('new-pending', project.id, 'compose_delivery_doc', artifact.id,
+      hash, document, new Date().toISOString());
+    assert.match(projectCompletionText(db, completed, pack, root), /云文档同步证据未核实/,
+      'the historical fallback must not override a newer unconfirmed delivery');
+    db.raw.prepare("DELETE FROM doc_delivery_outbox WHERE publication_id='new-pending'").run();
+    db.setProjectState(project.id, 'gate_release_accept', 'waiting_gate');
+    db.saveCheckpoint(project.id, 'compose_delivery_doc', 'legacy-lineage',
+      'docs-growth-specialist', 'messages-tool-use', 0, 1);
+    const cards = new FeishuGateCards(db, 'legacy-business-app', root);
+    let card: object | undefined;
+    const channel = { send: async (_chatId: string, payload: { card: object }) => {
+      card = payload.card; return { messageId: 'legacy-card' };
+    } } as unknown as Pick<LarkChannel, 'send'>;
+    assert.equal(await cards.publish(project.id, pack, '历史文档待负责人确认', channel,
+      { replyTo: 'legacy-root', replyInThread: true }), 'sent');
+    assert.match(JSON.stringify(card), /https:\/\/feishu.cn\/docx\/legacy-doc/);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test('scope and final cards expose verified document links; slash rejection revises all three in place', async () => {
   const ctx = await setup('pass');
   try {
@@ -247,15 +294,22 @@ test('scope and final cards expose verified document links; slash rejection revi
     assert.equal(ctx.db.getProject(ctx.project.id)?.current_node_id, 'release_gate');
     ctx.setScope('# 修订范围说明\n增加合成项目的边界与风险说明，活动仍未演练。');
     ctx.setBuild('# 修订执行方案\n依据修订范围补充风险应对与验收标准，尚无执行记录。');
-    assert.equal(reject('请补充范围边界、风险应对与验收标准。').resumeProjectId, ctx.project.id);
+    const routed = ingestBusinessMessage(ctx.db, new Lanes(), { allowedGroupChats: new Set(['local-chat']),
+      pack: ctx.pack, packHash: ctx.project.pack_hash, runner: ctx.runner },
+    { domain: 'feishu', chatId: 'local-chat', chatType: 'group', messageId: 'multi-line-reject',
+      rootId: 'local-root', senderUnionId: 'local-owner', mentionedBusinessBot: false,
+      text: '/reject 请补充范围边界、\n风险应对与验收标准。' });
+    assert.equal(routed.kind, 'slash');
+    if (routed.kind !== 'slash') throw new Error('EXPECTED_SLASH');
+    assert.equal(routed.resumeProjectId, ctx.project.id);
     assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'gate');
     assert.equal(ctx.docCalls.filter((id) => id === 'result_scope').length, 2);
-    assert.match(ctx.rolePrompts.scope![3]!, /请补充范围边界、风险应对与验收标准/);
+    assert.match(ctx.rolePrompts.scope![3]!, /请补充范围边界、\n风险应对与验收标准/);
     ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
     assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
     assert.equal(ctx.docCalls.filter((id) => id === 'result_build').length, 2);
     assert.equal(ctx.docCalls.filter((id) => id === 'result_audit').length, 2);
-    assert.match(ctx.rolePrompts.build![4]!, /请补充范围边界、风险应对与验收标准/);
+    assert.match(ctx.rolePrompts.build![4]!, /请补充范围边界、\n风险应对与验收标准/);
     assert.doesNotMatch(ctx.rolePrompts.build![4]!, /独立审计上次阻断意见.*VERDICT: PASS/s);
     assert.match(await readFile(path.join(ctx.root, 'workspace', ctx.project.id, 'artifacts/outputs/scope.md'), 'utf8'),
       /修订范围说明/);
@@ -268,11 +322,11 @@ test('scope and final cards expose verified document links; slash rejection revi
     reject('请把方案中的交付术语统一。');
     assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'gate');
     assert.match(ctx.rolePrompts.scope![6]!, /请把方案中的交付术语统一/);
-    assert.doesNotMatch(ctx.rolePrompts.scope![6]!, /请补充范围边界、风险应对与验收标准/);
+    assert.doesNotMatch(ctx.rolePrompts.scope![6]!, /请补充范围边界、\n风险应对与验收标准/);
     ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
     assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
     assert.match(ctx.rolePrompts.build![8]!, /请把方案中的交付术语统一/);
-    assert.doesNotMatch(ctx.rolePrompts.build![8]!, /请补充范围边界、风险应对与验收标准/);
+    assert.doesNotMatch(ctx.rolePrompts.build![8]!, /请补充范围边界、\n风险应对与验收标准/);
     ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
     assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'done');
   } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
