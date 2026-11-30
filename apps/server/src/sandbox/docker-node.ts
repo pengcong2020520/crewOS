@@ -12,6 +12,8 @@ export interface SandboxResult {
   durationMs: number;
   image: string;
   timedOut: boolean;
+  /** Forced diagnostic run after a timeout. Its result never counts as a passing test. */
+  timeoutDiagnostic?: { exitCode: number; output: string };
 }
 export interface NodeSandbox { runTests(sourceDir: string, command?: readonly string[], signal?: AbortSignal): Promise<SandboxResult> }
 
@@ -49,6 +51,7 @@ export class DockerNodeSandbox implements NodeSandbox {
         throw signal.reason ?? new Error('PROJECT_STOPPED');
       }
       let diagnostic = '';
+      let timeoutDiagnostic: SandboxResult['timeoutDiagnostic'];
       if (failed.killed) {
         try { await runFile(this.dockerBin, ['rm', '-f', name], { timeout: 10_000 }); } catch { /* already removed */ }
         const diagnosticArgs = [...args];
@@ -57,19 +60,26 @@ export class DockerNodeSandbox implements NodeSandbox {
         try {
           const details = await runFile(this.dockerBin, diagnosticArgs, { timeout: 15_000, maxBuffer: 1_000_000, signal });
           diagnostic = `${details.stdout}\n${details.stderr}`;
+          timeoutDiagnostic = { exitCode: 0, output: details.stdout.slice(-16_000) };
         } catch (diagnosticError) {
           if (signal?.aborted) {
             try { await runFile(this.dockerBin, ['rm', '-f', `${name}-diag`], { timeout: 10_000 }); } catch { /* container already gone */ }
             throw signal.reason ?? new Error('PROJECT_STOPPED');
           }
-          const details = diagnosticError as Error & { stdout?: string; stderr?: string };
+          const details = diagnosticError as Error & {
+            code?: number | string; killed?: boolean; stdout?: string; stderr?: string };
           diagnostic = `${details.stdout ?? ''}\n${details.stderr ?? ''}`;
+          if (!details.killed && typeof details.code === 'number' && details.code > 0
+            && details.code <= 124 && typeof details.stdout === 'string') {
+            timeoutDiagnostic = { exitCode: details.code, output: details.stdout.slice(-16_000) };
+          }
         }
       }
       if (failed.code === 'ENOENT') throw new Error('DOCKER_UNAVAILABLE');
       return { exitCode: typeof failed.code === 'number' ? failed.code : -1,
         output: `${failed.stdout ?? ''}\n${failed.stderr ?? failed.message}${diagnostic ? `\nDiagnostic only (forced test exit; never counts as pass):\n${diagnostic}` : ''}`.slice(-16_000),
-        durationMs: Math.round(performance.now() - started), image: this.image, timedOut: Boolean(failed.killed) };
+        durationMs: Math.round(performance.now() - started), image: this.image, timedOut: Boolean(failed.killed),
+        ...(timeoutDiagnostic ? { timeoutDiagnostic } : {}) };
     }
   }
 }

@@ -6,7 +6,7 @@ import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager
   type AgentSession, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { RoleExecutor, ExecutionResult } from '../engine/workflow.js';
 import type { CrewDb } from '../store/db.js';
-import type { NodeSandbox } from '../sandbox/docker-node.js';
+import type { NodeSandbox, SandboxResult } from '../sandbox/docker-node.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import { hashPackSync } from '../../../../packages/protocol/src/hash.js';
@@ -70,7 +70,24 @@ function testCounts(output: string): string {
   return total && passed && failed ? `tests=${total}, pass=${passed}, fail=${failed}` : 'test counts unavailable';
 }
 
-export function safePiTimeoutDiagnostic(output: string): string {
+export function safePiTimeoutDiagnostic(diagnostic: SandboxResult['timeoutDiagnostic']): string | undefined {
+  if (!diagnostic || !Number.isSafeInteger(diagnostic.exitCode) || diagnostic.exitCode < 0
+    || diagnostic.exitCode > 124 || typeof diagnostic.output !== 'string'
+    || diagnostic.output.length > 16_000) return undefined;
+  const output = diagnostic.output;
+  const count = (name: string): number | undefined => {
+    const matches = [...output.matchAll(new RegExp(`(?:^|\\n)(?:ℹ|#) ${name} (\\d+)(?=\\r?\\n|$)`, 'g'))];
+    const value = matches.at(-1)?.[1];
+    return value === undefined ? undefined : Number(value);
+  };
+  const total = count('tests');
+  const passed = count('pass');
+  const failed = count('fail');
+  if (!Number.isSafeInteger(total) || !Number.isSafeInteger(passed) || !Number.isSafeInteger(failed)
+    || total! < 1 || total! > 10_000 || passed! < 0 || failed! < 0
+    || passed! + failed! !== total!
+    || (diagnostic.exitCode === 0 && failed! > 0)
+    || (diagnostic.exitCode !== 0 && failed === 0)) return undefined;
   const classes = ['ERR_HTTP_HEADERS_SENT', 'ERR_MODULE_NOT_FOUND', 'ERR_ASSERTION',
     'ERR_TEST_FAILURE', 'AssertionError', 'SyntaxError', 'ReferenceError', 'TypeError',
     'EACCES', 'ENOENT'].filter((code) => output.includes(code));
@@ -78,7 +95,7 @@ export function safePiTimeoutDiagnostic(output: string): string {
     .map(([found]) => found)
     .filter((found) => !found.split('/').includes('..'));
   const uniqueLocations = [...new Set(locations)].slice(0, 3);
-  return `${testCounts(output)}; classes=${classes.join(',') || 'unavailable'}; locations=${uniqueLocations.join(',') || 'unavailable'}`;
+  return `tests=${total}, pass=${passed}, fail=${failed}; classes=${classes.join(',') || 'unavailable'}; locations=${uniqueLocations.join(',') || 'unavailable'}`;
 }
 
 /** Independent Pi SDK loop. Its only filesystem tools are CrewOS RoleToolWorkspace operations. */
@@ -171,8 +188,11 @@ export class PiAgentExecutor implements RoleExecutor {
           abortWith(code);
           throw error;
         }
-        if (name === 'test' && code === 'TOOL_TEST_FAILED') {
+        if (name === 'test' && (code === 'TOOL_TEST_FAILED' || code === 'PI_TEST_TIMEOUT')) {
           if (++testFailures > maxRecoverableTestFailures) abortWith('PI_TEST_REPAIR_LIMIT');
+        } else if (name === 'test' && (code === 'PI_TEST_SANDBOX_UNAVAILABLE'
+          || code === 'PI_TEST_TIMEOUT_UNDIAGNOSED')) {
+          abortWith(code);
         } else if (++recoverableFailures > maxRecoverableToolFailures) {
           abortWith('PI_TOOL_REJECTION_LIMIT');
         }
@@ -254,7 +274,9 @@ export class PiAgentExecutor implements RoleExecutor {
             throw new Error('PI_TEST_SANDBOX_UNAVAILABLE');
           }
           if (tested.timedOut) {
-            throw new Error(`PI_TEST_TIMEOUT: 受限测试未在时限内退出；定位摘要（不计为通过）：${safePiTimeoutDiagnostic(tested.output)}`);
+            const diagnostic = safePiTimeoutDiagnostic(tested.timeoutDiagnostic);
+            if (!diagnostic) throw new Error('PI_TEST_TIMEOUT_UNDIAGNOSED');
+            throw new Error(`PI_TEST_TIMEOUT: 受限测试未在时限内退出；定位摘要（不计为通过）：${diagnostic}`);
           }
           // Docker reserves 125-127 for CLI/command failures. Signal exits are
           // also not trustworthy test assertions, so never forward their output.

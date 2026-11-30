@@ -52,3 +52,5 @@ Pi 候选当前固定一个 `modelId`，没有按角色模型覆盖；未将其�
 用更新后的合成需求启动一轮真实 `kimi-k3.1-pro` 本地预检：协调和架构节点通过，研发首次容器测试缺少已声明源码模块，后续测试进入 10 例但只有 1 例通过，出现四次超时和一次编辑锚点冲突；该节点以 `PI_TOOL_REJECTION_LIMIT` 失败，项目已知费用约 `$0.505104`，没有研发书签、独立审计、文档或第二关口。旧 Pi 工具对 `timedOut=true` 只返回 `PI_TEST_TIMEOUT`，没有把 Docker 已执行的诊断重跑中的可用错误类别传给模型，导致重复盲改。
 
 已将超时反馈收窄为固定错误类别、TAP 测试计数和 `/work/app|tests` 下受限行号。用本轮保留草稿在固定无网 Docker 中零模型复跑，仍为 `exitCode=-1, timedOut=true`，但新摘要为 `tests=10, pass=1, fail=9; classes=ERR_HTTP_HEADERS_SENT; locations=/work/app/server.mjs:233:12,/work/app/server.mjs:273:7,/work/app/server.mjs:235:19`。摘要不包含原始 Docker CLI 异常、宿主路径或凭据，诊断强制退出不算通过。定向回归验证对恶意路径和凭据样本的过滤；完整 `npm test` 为 **239/239**。这证明超时原因现在可定位，不证明模型已修复该生成应用或五角色全链通过；PR13 仍保持 Draft。
+
+增量复核进一步发现：原实现虽把摘要返回模型，却把所有 `PI_TEST_TIMEOUT` 计入四次普通工具拒绝；而 Docker 启动失败、CLI 保留退出码和没有可信测试摘要的超时也在同一普通重试池中。现在只有诊断重跑从受限容器 stdout 返回一致的 TAP 汇总，才允许按最多八次测试修复尝试继续；其他三类结果一次即以固定错误码停止。保留的同一草稿零模型、同镜像复测得到正式运行 `exitCode=-1/timedOut=true`、诊断重跑退出码 `1`、TAP `10/1/9` 和上述受限错误位置，因此落在可返修类别，`testPassed` 仍为 false。假 Pi 会话验证超时后绿测才发布、连续第九次超时停止、无 TAP/启动/CLI 故障一次停止且零正式产物。`npm test` **242/242**，`npm run check` 和 `git diff --check` 通过；未再次调用模型或切换飞书服务。该分类修复尚不证明生成应用或五角色全链通过。

@@ -133,16 +133,36 @@ class FakePiSession {
         this.charge();
         return;
       }
-      if (['builder_infra', 'builder_invalid_exit', 'builder_docker_cli_exit', 'builder_timeout']
+      if (this.scenario === 'builder_timeout_exhaustion') {
+        for (let n = 2; n <= 9; n++) {
+          await assert.rejects(this.call('test', `builder-timeout-${n}`, {}), /PI_TEST_TIMEOUT/);
+          assert.equal(this.aborted, n === 9);
+        }
+        this.charge();
+        return;
+      }
+      if (this.scenario === 'builder_timeout_then_fix') {
+        assert.match(this.lastTestError, /PI_TEST_TIMEOUT:.*ERR_HTTP_HEADERS_SENT/);
+        assert.equal(this.aborted, false);
+        await this.call('edit_file', 'builder-timeout-fix', { scope: 'output', artifact_id: 'app_server',
+          before: 'return 503', after: 'return 200' });
+        await this.call('test', 'builder-timeout-green', {});
+        this.charge();
+        return;
+      }
+      if (['builder_infra', 'builder_invalid_exit', 'builder_docker_cli_exit',
+        'builder_timeout', 'builder_timeout_no_tap']
         .includes(this.scenario)) {
         assert.match(this.lastTestError, this.scenario === 'builder_timeout'
-          ? /PI_TEST_TIMEOUT/ : /PI_TEST_SANDBOX_UNAVAILABLE/);
+          ? /PI_TEST_TIMEOUT/ : this.scenario === 'builder_timeout_no_tap'
+            ? /PI_TEST_TIMEOUT_UNDIAGNOSED/ : /PI_TEST_SANDBOX_UNAVAILABLE/);
         if (this.scenario === 'builder_timeout') {
           assert.match(this.lastTestError, /tests=10, pass=1, fail=9/);
           assert.match(this.lastTestError, /ERR_HTTP_HEADERS_SENT/);
           assert.match(this.lastTestError, /\/work\/app\/server\.mjs:233:12/);
           assert.doesNotMatch(this.lastTestError, /private-token|fixture-api-key-for-pi|Users\/private|app\/\.\.\/secret/);
-        }
+          assert.equal(this.aborted, false);
+        } else assert.equal(this.aborted, true);
         this.charge();
         return;
       }
@@ -251,7 +271,8 @@ async function setup(scenario: string | string[] = 'success', nodeId = 'clarify_
 
 async function setupFullstack(scenario: 'builder_fix' | 'builder_asset_repair' | 'builder_no_retest' | 'builder_many_retests'
   | 'builder_repair_exhaustion' | 'builder_infra'
-  | 'builder_invalid_exit' | 'builder_docker_cli_exit' | 'builder_timeout' | 'audit_receipt'
+  | 'builder_invalid_exit' | 'builder_docker_cli_exit' | 'builder_timeout'
+  | 'builder_timeout_then_fix' | 'builder_timeout_exhaustion' | 'builder_timeout_no_tap' | 'audit_receipt'
   | 'audit_block_then_builder_repair', options: { maxAutoRetries?: number } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-fullstack-test-'));
   const packDir = path.join(root, 'crews/mvp-fullstack-crew');
@@ -312,14 +333,24 @@ async function setupFullstack(scenario: 'builder_fix' | 'builder_asset_repair' |
         durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64), timedOut: false };
     }
     if (scenario === 'builder_infra') throw new Error('MODEL_API_KEY=raw-secret /Users/private/.env.local');
-    if (scenario === 'builder_invalid_exit' || scenario === 'builder_docker_cli_exit' || scenario === 'builder_timeout') {
-      return { exitCode: scenario === 'builder_invalid_exit' ? -1 : scenario === 'builder_docker_cli_exit' ? 125 : 1,
-        output: scenario === 'builder_timeout'
+    if (scenario === 'builder_invalid_exit' || scenario === 'builder_docker_cli_exit'
+      || scenario === 'builder_timeout' || scenario === 'builder_timeout_then_fix'
+      || scenario === 'builder_timeout_exhaustion' || scenario === 'builder_timeout_no_tap') {
+      const timedOut = scenario.startsWith('builder_timeout')
+        && !(scenario === 'builder_timeout_then_fix' && sandboxCalls > 1);
+      return { exitCode: scenario === 'builder_invalid_exit' ? -1
+        : scenario === 'builder_docker_cli_exit' ? 125 : timedOut ? -1 : 0,
+        output: timedOut
           ? `${failureOutput}\nDiagnostic only (forced exit; not a pass):\nERR_HTTP_HEADERS_SENT\n`
             + 'at file:///work/app/server.mjs:233:12\nat /work/app/../secret.mjs:10:1\n'
             + 'ℹ tests 10\nℹ pass 1\nℹ fail 9\n'
-          : failureOutput, durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64),
-        timedOut: scenario === 'builder_timeout' };
+          : passOutput, durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64),
+        timedOut,
+        ...(timedOut ? { timeoutDiagnostic: { exitCode: 1,
+          output: scenario === 'builder_timeout_no_tap'
+            ? `Docker CLI failed\n${failureOutput}`
+            : 'ERR_HTTP_HEADERS_SENT\nat file:///work/app/server.mjs:233:12\n'
+              + 'at /work/app/../secret.mjs:10:1\nℹ tests 10\nℹ pass 1\nℹ fail 9\n' } } : {}) };
     }
     const failingTests = scenario === 'builder_many_retests' ? 5
       : scenario === 'builder_repair_exhaustion' ? 9 : 1;
@@ -669,8 +700,9 @@ test('Pi suppresses raw Docker startup exceptions and keeps the test gate closed
   try {
     const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
       state.executor.options.sandbox);
-    await assert.rejects(runner.resume(state.project.id), /PI_REQUIRED_WORK_MISSING/);
+    await assert.rejects(runner.resume(state.project.id), /PI_TEST_SANDBOX_UNAVAILABLE/);
     assert.equal(state.sandboxCalls(), 1);
+    assert.equal(state.sessions[0]!.aborted, true);
     assert.match(state.sessions[0]!.lastTestError, /PI_TEST_SANDBOX_UNAVAILABLE/);
     assert.doesNotMatch(state.sessions[0]!.lastTestError, /raw-secret|\/Users\/private/);
     assert.equal((state.db.raw.prepare('SELECT COUNT(*) AS n FROM step_checkpoints WHERE project_id=?')
@@ -678,21 +710,64 @@ test('Pi suppresses raw Docker startup exceptions and keeps the test gate closed
   } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });
 
-test('Pi hides host output for invalid Docker exits and timeouts', async () => {
-  for (const scenario of ['builder_invalid_exit', 'builder_docker_cli_exit', 'builder_timeout'] as const) {
+test('Pi fails closed on Docker CLI exits and timeouts without trusted TAP evidence', async () => {
+  for (const scenario of ['builder_invalid_exit', 'builder_docker_cli_exit', 'builder_timeout_no_tap'] as const) {
     const state = await setupFullstack(scenario);
     try {
       const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
         state.executor.options.sandbox);
-      await assert.rejects(runner.resume(state.project.id), /PI_REQUIRED_WORK_MISSING/);
+      await assert.rejects(runner.resume(state.project.id), scenario === 'builder_timeout_no_tap'
+        ? /PI_TEST_TIMEOUT_UNDIAGNOSED/ : /PI_TEST_SANDBOX_UNAVAILABLE/);
       assert.equal(state.sandboxCalls(), 1);
+      assert.equal(state.sessions[0]!.aborted, true);
       const message = state.sessions[0]!.lastTestError;
-      assert.match(message, scenario === 'builder_timeout' ? /PI_TEST_TIMEOUT/ : /PI_TEST_SANDBOX_UNAVAILABLE/);
+      assert.match(message, scenario === 'builder_timeout_no_tap'
+        ? /PI_TEST_TIMEOUT_UNDIAGNOSED/ : /PI_TEST_SANDBOX_UNAVAILABLE/);
       assert.doesNotMatch(message, /expected 200|fixture-api-key-for-pi|private-token|another-secret|\/Users\/private/);
       assert.equal((state.db.raw.prepare('SELECT COUNT(*) AS n FROM step_checkpoints WHERE project_id=?')
         .get(state.project.id) as { n: number }).n, 0);
+      assert.equal((state.db.raw.prepare('SELECT COUNT(*) AS n FROM artifact_revisions WHERE project_id=?')
+        .get(state.project.id) as { n: number }).n, 0);
     } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
   }
+});
+
+test('Pi returns bounded timeout evidence but keeps an un-retested draft unpublished', async () => {
+  const state = await setupFullstack('builder_timeout');
+  try {
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
+      state.executor.options.sandbox);
+    await assert.rejects(runner.resume(state.project.id), /PI_REQUIRED_WORK_MISSING/);
+    assert.equal(state.sandboxCalls(), 1);
+    assert.equal((state.db.raw.prepare('SELECT COUNT(*) AS n FROM artifact_revisions WHERE project_id=?')
+      .get(state.project.id) as { n: number }).n, 0);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi can repair one diagnostic-backed timeout and publish only after a fresh green test', async () => {
+  const state = await setupFullstack('builder_timeout_then_fix');
+  try {
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
+      state.executor.options.sandbox);
+    assert.equal((await runner.resume(state.project.id)).status, 'done');
+    assert.equal(state.sandboxCalls(), 3); // model timeout, model retest, independent workflow test
+    assert.match(await readFile(path.join(state.workspace.artifactsDir, 'app/server.mjs'), 'utf8'), /return 200/);
+    assert.equal((state.db.raw.prepare('SELECT COUNT(*) AS n FROM artifact_revisions WHERE project_id=?')
+      .get(state.project.id) as { n: number }).n, 3);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi caps repeated diagnostic-backed timeouts at the ninth failed test', async () => {
+  const state = await setupFullstack('builder_timeout_exhaustion');
+  try {
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor, undefined,
+      state.executor.options.sandbox);
+    await assert.rejects(runner.resume(state.project.id), /PI_TEST_REPAIR_LIMIT/);
+    assert.equal(state.sandboxCalls(), 9);
+    assert.equal(state.sessions[0]!.aborted, true);
+    assert.equal((state.db.raw.prepare('SELECT COUNT(*) AS n FROM artifact_revisions WHERE project_id=?')
+      .get(state.project.id) as { n: number }).n, 0);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });
 
 test('Pi audit prompt receives only a hash-checked sandbox summary and approved answers', async () => {
