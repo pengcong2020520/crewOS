@@ -7,9 +7,9 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import YAML from 'yaml';
-import { loadCrewPack } from '../../protocol/src/crew.js';
+import { loadCrewPack, type CrewPack } from '../../protocol/src/crew.js';
 import { collectPackFiles, packContentHash, sha256 } from './pack.js';
-import { doctorCheckEnv, doctorCheckExecution, validatePackAssets, type HostEnvironment } from './doctor.js';
+import { doctorCheckEnv, doctorCheckExecution, validatePackAssets, type DoctorResult, type HostEnvironment } from './doctor.js';
 import { runPackHarness, type NodeEvidence, type PackHarnessResult } from './pack-harness.js';
 
 const run = promisify(execFile);
@@ -189,6 +189,25 @@ export function bindPackCases(config: EvalConfig, harness: PackHarnessResult): E
     return { ...test, vars: { ...vars, packContext: harness.contexts.get(cases[index]!.nodeId!) } };
   });
   return { ...config, cases, resolved: { ...config.resolved, tests } };
+}
+
+// This gate intentionally uses synthetic credentials only to validate the
+// candidate configuration. It cannot dispatch a model request or attest that
+// the selected provider will work in the actual host environment.
+export async function doctorCheckEvalDraft(pack: CrewPack): Promise<DoctorResult> {
+  let source: string;
+  try { source = await readFile(path.join(pack.dir, 'evals/promptfooconfig.yaml'), 'utf8'); }
+  catch (error) { return { ok: false, issues: [(error as NodeJS.ErrnoException).code === 'ENOENT'
+    ? 'EVAL_CONFIG_MISSING' : 'EVAL_DRAFT_CONFIG_INVALID'] }; }
+  try {
+    const parsed = validateEvalConfig(YAML.parse(source), { MODEL_NAME: 'crewos-static-check',
+      ANTHROPIC_API_KEY: 'static-check-only', OPENAI_API_KEY: 'static-check-only' });
+    bindPackCases(parsed, await runPackHarness(pack));
+    return { ok: true, issues: [] };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '';
+    return { ok: false, issues: [/^EVAL_[A-Z0-9_]+$/.test(message) ? message : 'EVAL_DRAFT_CONFIG_INVALID'] };
+  }
 }
 
 export function validatePromptfooOutput(raw: unknown, expected: EvalConfig): { total: number; passed: number; cached: 0 } {

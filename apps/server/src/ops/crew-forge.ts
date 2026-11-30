@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { assertOntologyOnlyMutation } from '../../../../packages/core-guard/src/ontology-fence.js';
 import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
 import { doctorCheckExecution, validatePackAssets } from '../../../../packages/cli/src/doctor.js';
-import { evaluationScope } from '../../../../packages/cli/src/eval.js';
+import { doctorCheckEvalDraft, evaluationScope } from '../../../../packages/cli/src/eval.js';
 import { collectPackFiles, packContentHash, type PackFile } from '../../../../packages/cli/src/pack.js';
 import { initCrewPackLocal, starterPackFiles } from '../../../../packages/cli/src/release.js';
 import { runPackHarness } from '../../../../packages/cli/src/pack-harness.js';
@@ -692,6 +692,10 @@ export class CrewForge {
     }
     const [assets, execution] = await Promise.all([validatePackAssets(pack), Promise.resolve(doctorCheckExecution(pack))]);
     if (!assets.ok || !execution.ok) throw new Error(`FORGE_STATIC_GATE_FAILED: ${[...assets.issues, ...execution.issues].join('; ')}`);
+    if (initialized) {
+      const evaluation = await doctorCheckEvalDraft(pack);
+      if (!evaluation.ok) throw new Error(`FORGE_EVAL_CONFIG_INVALID: ${evaluation.issues.join('; ')}`);
+    }
     const packHash = await releaseContentHash(packDir);
     return this.db.transaction(() => {
       if (auditedHash && (!equalHash(packHash, auditedHash) ||

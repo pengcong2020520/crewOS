@@ -9,7 +9,7 @@ import YAML from 'yaml';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { doctorArchive, doctorArchiveBytes } from '../packages/cli/src/archive-doctor.js';
 import { doctorCheckExecution, validatePackAssets, type HostEnvironment } from '../packages/cli/src/doctor.js';
-import { bindPackCases, evalCrewPack, evaluationScope, packEvalPrompt, summarizeEvalFailure, validateEvalConfig, validatePromptfooOutput, verifyEvalReport, type EvalReport } from '../packages/cli/src/eval.js';
+import { bindPackCases, doctorCheckEvalDraft, evalCrewPack, evaluationScope, packEvalPrompt, summarizeEvalFailure, validateEvalConfig, validatePromptfooOutput, verifyEvalReport, type EvalReport } from '../packages/cli/src/eval.js';
 import { buildPackArchive, collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/pack.js';
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { initCrewPack, installCrewPack, packRelease } from '../packages/cli/src/release.js';
@@ -115,6 +115,18 @@ test('formal eval configuration admits only real network provider, complete case
   assert.throws(() => validateEvalConfig(mutate((config) => { config.prompts = ['{{ env | attr("FEISHU_APP_SECRET") }} {{question}}']; }), safeEnv), /EVAL_TEMPLATE_FORBIDDEN/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ vars: { question: string } }>)[0]!.vars.question = 'file:///synthetic-private.txt'; }), safeEnv), /EVAL_EXTERNAL_REFERENCE_FORBIDDEN/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ assert: Array<{ value: string }> }>)[0]!.assert[0]!.value = 'file:///synthetic-private.txt'; }), safeEnv), /EVAL_EXTERNAL_REFERENCE_FORBIDDEN/);
+});
+
+test('offline eval doctor rejects Feishu-flattened YAML and accepts one-line JSON without model credentials', async () => {
+  const { packDir } = await sourcePack();
+  const file = path.join(packDir, 'evals/promptfooconfig.yaml');
+  const original = await readFile(file, 'utf8');
+  assert.equal((await doctorCheckEvalDraft(await loadCrewPack(packDir))).ok, true);
+  await writeFile(file, original.replace(/^ {2,}/gm, ' '));
+  assert.deepEqual(await doctorCheckEvalDraft(await loadCrewPack(packDir)),
+    { ok: false, issues: ['EVAL_DRAFT_CONFIG_INVALID'] });
+  await writeFile(file, JSON.stringify(YAML.parse(original)) + '\n');
+  assert.equal((await doctorCheckEvalDraft(await loadCrewPack(packDir))).ok, true);
 });
 
 test('pack-aware harness materializes every role, skill, wiki and reachable workflow node', async () => {

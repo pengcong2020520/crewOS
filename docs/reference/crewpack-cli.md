@@ -19,6 +19,8 @@ npm run crewpack -- init my-team
 npm run crewpack -- doctor crews/my-team docs/reference/host-environment.example.json
 ```
 
+`doctor` 的 `evaluation` 项会离线解析评测配置，检查 provider 与输出上限、题目结构、场景类别、可达节点覆盖和固定包感知 prompt；不使用真实模型密钥，也不发送模型请求。`ready` 只有资产、执行、评测配置和宿主能力四项均通过才为真。飞书多行粘贴可能改变 YAML 缩进；管理员逐文件编辑后必须以 `doctor` 和完整 SHA 复核。单行 JSON 是有效 YAML，可作为临时输入格式。
+
 用实际宿主能力替换样例 JSON。正式评测需要可调用的网络模型及本地凭据文件。现有 Anthropic Messages 兼容配置可直接使用 `MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_NAME`；也支持 `ANTHROPIC_API_KEY` 与受支持的官方端点。不要把密钥写进团队包或报告。
 
 ```bash

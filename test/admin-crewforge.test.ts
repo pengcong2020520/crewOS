@@ -41,6 +41,15 @@ const proposal = (goal: string): ForgeProposal => ({
 function hashText(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
+function fiveRoleEvalConfig(harness: Awaited<ReturnType<typeof runPackHarness>>): string {
+  const categories = ['normal', 'normal', 'format', 'refusal', 'unauthorized'];
+  return YAML.stringify({ description: 'synthetic five-role candidate checks', prompts: [packEvalPrompt],
+    providers: [{ id: 'anthropic:messages:MODEL_NAME', config: { max_tokens: 256 } }],
+    tests: harness.nodes.map((node, index) => ({ description: `synthetic case ${index + 1}`,
+      metadata: { crewosCase: categories[index], nodeId: node.nodeId },
+      vars: { question: '请依据当前节点和角色资料解释职责、工作边界和应交付的产物。' },
+      assert: [{ type: 'contains', value: 'PASS' }] })) });
+}
 
 test('admin ingress requires raw union identity and the right DM or operations group', () => {
   const policy = { unionIds: new Set(['admin-union']), opsChatIds: new Set(['ops-chat']) };
@@ -253,6 +262,12 @@ test('admin ready command advances an audited and doctor-clean draft to trial wi
         { relativePath: file.path, beforeSha256: before === null ? null : hashText(before),
           afterSha256: hashText(content), content }, `ready-file:${file.path}`);
     }
+    const evalFile = 'evals/promptfooconfig.yaml';
+    const starterEval = await readFile(path.join(packDir, evalFile), 'utf8');
+    const completeEval = fiveRoleEvalConfig(await runPackHarness(await loadCrewPack(packDir)));
+    await forge.applyAssetChange(session.id, actor,
+      { relativePath: evalFile, beforeSha256: hashText(starterEval),
+        afterSha256: hashText(completeEval), content: completeEval }, 'ready-complete-eval');
     let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
     const sent: Array<{ replyTo?: string; card?: object; text?: string }> = [];
     const channel = { on: (name: string, handler: (message: NormalizedMessage) => Promise<void>) => {
@@ -359,6 +374,17 @@ test('one proposal generates three complete roles, workflow, wiki and candidate 
     assert.equal(samples.length, 2);
     assert.match(samples[0].demand, /测试活动/);
     assert.match(samples[1].demand, /缺失条件/);
+    const evalPath = path.join(packDir, 'evals/promptfooconfig.yaml');
+    const originalEval = await readFile(evalPath, 'utf8');
+    const flattenedEval = originalEval.replace(/^ {2,}/gm, ' ');
+    await forge.applyAssetChange(session.id, actor, { relativePath: 'evals/promptfooconfig.yaml',
+      beforeSha256: hashText(originalEval), afterSha256: hashText(flattenedEval), content: flattenedEval },
+    'generated-feishu-indentation-loss');
+    await assert.rejects(forge.recordScaffold(session.id, actor), /FORGE_EVAL_CONFIG_INVALID: EVAL_DRAFT_CONFIG_INVALID/);
+    assert.equal(forge.get(session.id, actor).stage, 'scaffold');
+    await forge.applyAssetChange(session.id, actor, { relativePath: 'evals/promptfooconfig.yaml',
+      beforeSha256: hashText(flattenedEval), afterSha256: hashText(originalEval), content: originalEval },
+    'generated-restore-eval');
     assert.equal((await forge.recordScaffold(session.id, actor)).stage, 'trial');
     await assert.rejects(registry.forChat('generated-business-chat'), /PACK_FORGE_DRAFT_UNRELEASED/);
     const syntheticReport: VerifiedEval = { source: 'crewpack-eval',
@@ -686,6 +712,8 @@ test('offline guided CrewForge builds a new fenced pack, records each diff, and 
       const receipt = await write(file.path, content, `guided-file:${file.path}`);
       if (!first) first = receipt;
     }
+    await write('evals/promptfooconfig.yaml',
+      fiveRoleEvalConfig(await runPackHarness(await loadCrewPack(packDir))), 'guided-complete-eval');
     assert.ok(first);
     const firstBody = await readFile(path.join(packDir, first.relativePath), 'utf8');
     await assert.rejects(forge.applyAssetChange(session.id, actor,
