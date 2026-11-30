@@ -379,6 +379,92 @@ test('scope and final cards expose verified document links; slash rejection revi
   } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
 });
 
+test('a later owner rejection sets the current document baseline through audit retries', async () => {
+  const feedback = '请把拟议时长从 30 分钟改为 20 分钟，方案议程各段合计 20 分钟；只修改文档，不举办活动。';
+  const initialScope = '# 范围说明\n原拟议时长 30 分钟，仅作文档设计。';
+  const initialBuild = '# 执行方案\n原议程合计 30 分钟，仅作文档设计。';
+  const revisedScope = '# 范围说明\n本轮拟议时长 20 分钟；原 30 分钟是历史输入。';
+  const revisedBuild = '# 执行方案\n本轮议程 4+4+8+2+2=20 分钟；原 30 分钟不再是当前基线。';
+  const reject = (ctx: Awaited<ReturnType<typeof setup>>) => handleSlash(ctx.db, new Lanes(), {
+    text: `/reject ${feedback}`, chatId: 'local-chat', rootId: 'local-root', actorId: 'local-owner',
+    runner: ctx.runner, releaseGateIds: finalReleaseGateIds(ctx.pack),
+  });
+  const accepted = await setup('pass');
+  try {
+    accepted.db.raw.prepare('UPDATE projects SET demand_raw=? WHERE id=?')
+      .run('为合成活动编写 30 分钟范围和议程；只做文档设计。', accepted.project.id);
+    accepted.setScope(initialScope);
+    accepted.setBuild(initialBuild);
+    assert.equal((await accepted.runner.resume(accepted.project.id)).current_node_id, 'gate');
+    accepted.runner.submitGate(accepted.project.id, 'local-owner', 'approve');
+    assert.equal((await accepted.runner.resume(accepted.project.id)).current_node_id, 'release_gate');
+    assert.equal(reject(accepted).resumeProjectId, accepted.project.id);
+    const decision = accepted.db.raw.prepare(`SELECT seq FROM project_events WHERE project_id=? AND kind='gate_decision'
+      AND json_extract(payload_json,'$.nodeId')='release_gate' ORDER BY seq DESC LIMIT 1`)
+      .get(accepted.project.id) as { seq: number };
+    accepted.setScope(revisedScope);
+    accepted.setBuild(revisedBuild);
+    assert.equal((await accepted.runner.resume(accepted.project.id)).current_node_id, 'gate');
+    assert.match(accepted.roleSystems.scope!.at(-1)!, new RegExp(`project_events\\.gate_decision（序号 ${decision.seq}）`));
+    assert.match(accepted.roleSystems.scope!.at(-1)!, /最终交付关口 release_gate 打回/);
+    assert.match(accepted.roleSystems.scope!.at(-1)!, /较晚的负责人意见作为本轮文档基线/);
+    assert.doesNotMatch(accepted.roleSystems.scope!.at(-1)!, /20 分钟/);
+    assert.match(accepted.rolePrompts.scope!.at(-1)!, /拟议时长从 30 分钟改为 20 分钟/);
+    accepted.runner.submitGate(accepted.project.id, 'local-owner', 'approve');
+    assert.equal((await accepted.runner.resume(accepted.project.id)).current_node_id, 'release_gate');
+    assert.match(accepted.roleSystems.build!.at(-1)!, new RegExp(`project_events\\.gate_decision（序号 ${decision.seq}）`));
+    assert.match(accepted.rolePrompts.build!.at(-1)!, /议程各段合计 20 分钟/);
+    assert.equal(await readFile(path.join(accepted.root, 'workspace', accepted.project.id,
+      'artifacts/outputs/build.md'), 'utf8'), revisedBuild);
+    assert.match(await readFile(path.join(accepted.root, 'workspace', accepted.project.id,
+      'artifacts/outputs/audit.md'), 'utf8'), /^VERDICT: PASS/);
+  } finally { accepted.db.close(); await rm(accepted.root, { recursive: true, force: true }); }
+
+  const inconsistent = await setup('pass');
+  try {
+    inconsistent.db.raw.prepare('UPDATE projects SET demand_raw=? WHERE id=?')
+      .run('为合成活动编写 30 分钟范围和议程；只做文档设计。', inconsistent.project.id);
+    inconsistent.setScope(initialScope);
+    inconsistent.setBuild(initialBuild);
+    assert.equal((await inconsistent.runner.resume(inconsistent.project.id)).current_node_id, 'gate');
+    inconsistent.runner.submitGate(inconsistent.project.id, 'local-owner', 'approve');
+    assert.equal((await inconsistent.runner.resume(inconsistent.project.id)).current_node_id, 'release_gate');
+    reject(inconsistent);
+    const decision = inconsistent.db.raw.prepare(`SELECT seq FROM project_events WHERE project_id=? AND kind='gate_decision'
+      AND json_extract(payload_json,'$.nodeId')='release_gate' ORDER BY seq DESC LIMIT 1`)
+      .get(inconsistent.project.id) as { seq: number };
+    inconsistent.setScope(revisedScope);
+    inconsistent.setBuild('# 执行方案\n仍按原始需求编排 30 分钟议程，与本轮范围 20 分钟冲突。');
+    inconsistent.setAuditText('VERDICT: BLOCK\n范围为 20 分钟，方案仍是 30 分钟；本轮负责人修改意见未落实。');
+    assert.equal((await inconsistent.runner.resume(inconsistent.project.id)).current_node_id, 'gate');
+    inconsistent.runner.submitGate(inconsistent.project.id, 'local-owner', 'approve');
+    assert.equal((await inconsistent.runner.resume(inconsistent.project.id)).status, 'failed');
+    assert.equal(inconsistent.db.getProject(inconsistent.project.id)?.error_message, 'AUDIT_RETRY_EXHAUSTED');
+    assert.match(inconsistent.roleSystems.build!.at(-1)!,
+      new RegExp(`project_events\\.gate_decision（序号 ${decision.seq}）`));
+    assert.match(inconsistent.rolePrompts.build!.at(-1)!, /议程各段合计 20 分钟/);
+    assert.match(await readFile(path.join(inconsistent.root, 'workspace', inconsistent.project.id,
+      'artifacts/outputs/audit.md'), 'utf8'), /^VERDICT: BLOCK.*20 分钟.*30 分钟/s);
+  } finally { inconsistent.db.close(); await rm(inconsistent.root, { recursive: true, force: true }); }
+});
+
+test('a forged final rejection actor cannot become trusted model context', async () => {
+  const ctx = await setup('pass');
+  try {
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'gate');
+    ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
+    handleSlash(ctx.db, new Lanes(), { text: '/reject 修改当前文档。', chatId: 'local-chat',
+      rootId: 'local-root', actorId: 'local-owner', runner: ctx.runner,
+      releaseGateIds: finalReleaseGateIds(ctx.pack) });
+    ctx.db.raw.prepare(`UPDATE project_events SET payload_json=json_set(payload_json,'$.actorId','intruder')
+      WHERE project_id=? AND kind='gate_decision' AND json_extract(payload_json,'$.nodeId')='release_gate'`)
+      .run(ctx.project.id);
+    await assert.rejects(ctx.runner.resume(ctx.project.id), /RETURN_GATE_CONTEXT_INVALID/);
+    assert.doesNotMatch(ctx.roleSystems.scope!.at(-1)!, /最终交付关口 release_gate 打回/);
+  } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
+});
+
 test('final review rejection starts a fresh audit retry window', async () => {
   const ctx = await setup('pass');
   try {

@@ -11,7 +11,9 @@ async function main(): Promise<void> {
   const notifyChatId = process.env.FEISHU_ADMIN_NOTIFY_CHAT_ID;
   const unionIds = new Set((process.env.FEISHU_ADMIN_UNION_IDS ?? '').split(',').map((value) => value.trim()).filter(Boolean));
   const opsChatIds = new Set((process.env.FEISHU_ADMIN_OPS_CHAT_IDS ?? '').split(',').map((value) => value.trim()).filter(Boolean));
-  if (!appId || !appSecret || !notifyChatId || !unionIds.size) throw new Error('ADMIN_CHANNEL_CONFIG_INVALID');
+  if (!appId || !appSecret || !notifyChatId || !unionIds.size || !opsChatIds.has(notifyChatId)) {
+    throw new Error('ADMIN_CHANNEL_CONFIG_INVALID');
+  }
   if (appId === process.env.FEISHU_APP_ID) throw new Error('ADMIN_APP_MUST_BE_INDEPENDENT');
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
   const forge = new CrewForge(db, process.cwd(), createForgeReleaseAdapters(process.cwd()), unionIds);
