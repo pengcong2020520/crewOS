@@ -430,6 +430,16 @@ export class ModelToolExecutor implements RoleExecutor {
           inputTokens, outputTokens, cacheReadTokens, costUsd, rounds: round + 1, toolCalls });
         return { artifacts, costUsd, modelUsed, inputTokens, outputTokens, cacheReadTokens };
       }
+      if (body.stop_reason === 'max_tokens') {
+        // A cut-off reply may carry partial tool input; drop it rather than execute an incomplete write.
+        this.db.emitEvent(project.id, 'agent_output_truncated', { nodeId: node.id, roleId: node.role, round: round + 1 });
+        if (++recoverableFailures > 4) throw failure('AGENT_OUTPUT_TRUNCATED_LIMIT');
+        const last = messages.at(-1)!;
+        const guidance = { type: 'text', text: '上一轮回复超过单次输出上限被截断，其中的工具调用均未执行。请缩小每次输出：'
+          + '大文件先用 write_file 写入前一部分并以唯一占位注释结尾，再用 edit_file 把占位替换为下一部分加新占位，最后去掉占位；每轮只写一段。' };
+        last.content = typeof last.content === 'string' ? [{ type: 'text', text: last.content }, guidance] : [...last.content, guidance];
+        continue;
+      }
       if (body.stop_reason !== 'tool_use') throw failure(`MODEL_STOP_UNSUPPORTED: ${body.stop_reason ?? 'unknown'}`);
       const calls = blocks.filter((block): block is Record<string, unknown> & ToolBlock => block.type === 'tool_use');
       if (!calls.length) throw failure('MODEL_TOOL_REQUIRED: empty tool_use');

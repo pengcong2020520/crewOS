@@ -41,3 +41,5 @@ PR06 定向 harness 覆盖多轮读、写、改、测，越权路径、未声明
 预检首先暴露 `read_file` 的声明缺口：没有上游产物的 `clarify_scope` 仍向模型展示 `scope=input`，真实模型尝试读取后被守卫以 `TOOL_INPUT_NOT_DECLARED` 拒绝。现按 `dependsOnArtifacts` 生成可用 scope；节点无上游时不展示 input，同时保留执行时的越权拒绝。定向测试核对请求 Schema，真实复跑结果见[预检记录](../implementation/model-tool-loop-live-preflight-2026-11-29.md)。
 
 PR08 现场又发现架构师把当前输出 `system_spec` 作为 `read_file(scope=input)` 读取：工具的 `artifact_id` 枚举同时列出输入与输出，执行守卫拒绝正确，但它被当作不可恢复越权，节点立即失败。已声明的本节点 output 错用 input scope 时应返回可修正的 `TOOL_SCOPE_MISMATCH`，指出先 `write_file(scope=output)` 后才能读；真正未声明的 artifact 仍立即拒绝。已声明 output 在隔离草稿尚未写入时也要返回可修正的缺文件指引。模型最多得到既有 4 次纠错机会，权限边界保持不变。
+
+PR16 飞书实测中，研发角色读完较长契约后，第一次回复就触到单次 `max_tokens: 16000`；执行器原本只接受 `end_turn` 与 `tool_use`，直接以 `MODEL_STOP_UNSUPPORTED: max_tokens` 让节点失败（已计费 $0.199）。截断回复里的工具输入可能不完整，不能执行。现改为：丢弃该轮且不回放，记录 `agent_output_truncated`，在最后一条 user 消息后附加拆分写入指引（`write_file` 写前一部分并以唯一占位结尾，再用 `edit_file` 逐段替换），计入同一组 4 次可恢复失败，超过后以 `AGENT_OUTPUT_TRUNCATED_LIMIT` 失败并保留费用。回归覆盖：截断轮的写入不落盘、后续请求消息角色序列不变、指引出现在最后一条 user 消息、连续截断达到上限。

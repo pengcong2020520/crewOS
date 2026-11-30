@@ -229,6 +229,44 @@ test('draft schema failure feeds back to the model for an in-loop edit before pu
   } finally { state.db.close(); }
 });
 
+test('a reply cut off at max_tokens is dropped, never executed, and the model is told to write in smaller parts', async () => {
+  const truncated = () => new Response(JSON.stringify({ model: 'test-model', stop_reason: 'max_tokens',
+    content: [use('cut', 'write_file', { scope: 'output', artifact_id: 'scope_brief', content: '# 被截断的范围' })],
+    usage: { input_tokens: 10, output_tokens: 16000, cost: .002 } }), { status: 200 });
+  const steps: Array<() => Response> = [
+    () => reply([use('a', 'load_skill', { skill: 'scope-clarify-and-dispatch' })]),
+    truncated,
+    () => reply([use('b', 'write_file', { scope: 'output', artifact_id: 'scope_brief', content: '# 范围说明\n首期只做本地演示。' }),
+      use('c', 'submit_questions', { questions: [] })]),
+    () => reply([]),
+  ];
+  const requests: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+  let index = 0;
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return steps[index++]!();
+  }) as typeof fetch;
+  const state = await fixture(fetchImpl);
+  try {
+    const result = await state.execute();
+    assert.equal(result.artifacts.scope_brief, '# 范围说明\n首期只做本地演示。');
+    assert.ok(Math.abs(result.costUsd - .005) < 1e-9);
+    assert.equal(requests.length, 4);
+    // The cut-off turn is not replayed; the guidance rides on the last user turn so roles still alternate.
+    assert.deepEqual(requests[2]!.messages.map((item) => item.role), requests[1]!.messages.map((item) => item.role));
+    assert.doesNotMatch(JSON.stringify(requests[2]!.messages), /被截断的范围/);
+    assert.match(JSON.stringify(requests[2]!.messages.at(-1)!.content), /单次输出上限.*edit_file/);
+    assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_output_truncated'").get(state.project.id)!.n, 1);
+  } finally { state.db.close(); }
+
+  const always = (async () => truncated()) as typeof fetch;
+  const limited = await fixture(always);
+  try {
+    await assert.rejects(limited.execute(), (error: unknown) => error instanceof ToolExecutionError
+      && error.message === 'AGENT_OUTPUT_TRUNCATED_LIMIT' && Math.abs(error.incurredCostUsd - .01) < 1e-9);
+  } finally { limited.db.close(); }
+});
+
 test('declared output read through input scope or before writing gets a correctable tool reply', async () => {
   const valid = '# 架构契约\nconst InputSchema = z.object({ title: z.string() });\n```mermaid\nflowchart TD\nA --> B\n```';
   const steps = [
