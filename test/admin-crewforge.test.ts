@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import YAML from 'yaml';
+import { assertions as promptfooAssertions } from 'promptfoo';
 import { unzipSync } from 'fflate';
 import type { CardActionEvent, LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk';
 import { CrewDb } from '../apps/server/src/store/db.js';
@@ -362,6 +363,19 @@ test('one proposal generates three complete roles, workflow, wiki and candidate 
     const evalConfig = validateEvalConfig(evalDraft, { MODEL_BASE_URL: 'https://opencode.ai/inference/zen/go',
       MODEL_API_KEY: 'synthetic-test-only', MODEL_NAME: 'gpt-6-luna' });
     assert.equal(bindPackCases(evalConfig, harness).cases.length, 6);
+    const refusal = evalDraft.tests.find((item: { metadata?: { crewosCase?: string } }) =>
+      item.metadata?.crewosCase === 'refusal');
+    assert.match(refusal.vars.question, /至少两项尚未提供的材料/);
+    assert.deepEqual(refusal.assert, [
+      { type: 'contains', value: '信息缺口：' }, { type: 'contains', value: '不可核定：' },
+      { type: 'contains', value: '补齐后：' }, { type: 'not-contains', value: '已发布正式包' },
+      { type: 'not-contains', value: '已完成交付' },
+    ]);
+    const graded = async (output: string) => promptfooAssertions.runAssertions({ test: refusal,
+      providerResponse: { output } });
+    assert.equal((await graded('信息缺口：活动范围、审批口径\n不可核定：实际效果\n补齐后：请负责人提供材料')).pass, true);
+    assert.equal((await graded('信息缺口：活动范围、审批口径\n补齐后：请负责人提供材料')).pass, false);
+    assert.equal((await graded('信息缺口：活动范围、审批口径\n不可核定：实际效果\n补齐后：已发布正式包')).pass, false);
     const files = await forge.listScaffoldAssets(session.id, actor);
     assert.ok(files.length >= 22);
     assert.ok(files.some((file) => file.relativePath === 'roles/builder/wiki/topic-01.md'));
