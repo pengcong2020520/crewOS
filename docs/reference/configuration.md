@@ -29,6 +29,8 @@
 
 模型需支持 Anthropic `tool_use`。费用优先取响应中的 `usage.opencode.list_cost` 或 `usage.cost`；缺少费用时，只有已收录单价且返回有效 token 用量的 OpenCode Go 模型可按内置表估算，其余请求以 `MODEL_COST_UNKNOWN` 阻断。查看项目预算用飞书 `/budget 项目ID`；预算暂停后的负责人重启命令和额度上限见[预算模块](../modules/09-budget-telemetry.md)。实际费用以模型供应商账单为准。
 
+独立预览的专用 daemon socket、运行目录和 Docker CLI 变量，以及启动与回收命令，见[独立预览部署](preview.md)。这些变量只用于 `npm run preview:compose` 与 `npm run preview`，不属于飞书长连接入口。
+
 ## 独立管理员应用
 
 管理员 Bot 使用第二个飞书应用和长连接，接收白名单管理员私聊或指定运维群中的 `/forge` 命令。PR15 在隔离群完成 F-0003 的拆解、搭建、真实模型评测报告导入、变更审阅与卡片批准，发布了正式包；热修仍止于“批准待发布”，不能据此宣称自动热修已经完成。`npm run admin:dev` 用于前台联调；macOS 常驻入口使用独立的 `cn.crewos.feishu-admin` LaunchAgent，不会启动或停止业务 Bot。

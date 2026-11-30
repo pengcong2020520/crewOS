@@ -330,3 +330,18 @@ CREATE TABLE IF NOT EXISTS incident_hotfix_approvals (
   approved_at        TEXT,
   PRIMARY KEY(fingerprint,window_start_at)
 );
+
+-- 13. 隔离预览租约：随机 URL 标识和固定容器名，过期即拒绝网关请求
+CREATE TABLE IF NOT EXISTS preview_leases (
+  lease_id            TEXT PRIMARY KEY,
+  project_id          TEXT NOT NULL REFERENCES projects(id),
+  artifact_sha256     TEXT NOT NULL,
+  container_name      TEXT NOT NULL UNIQUE,
+  state               TEXT NOT NULL CHECK(state IN ('booting','healthy','failed','released')),
+  issued_at           TEXT NOT NULL,
+  expires_at          TEXT NOT NULL,
+  released_at         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_preview_lease_project ON preview_leases(project_id, state, expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_preview_one_active_per_project ON preview_leases(project_id)
+  WHERE state IN ('booting','healthy');

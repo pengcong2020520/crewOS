@@ -12,6 +12,7 @@ import type { GracefulLifecycle } from '../ops/graceful-lifecycle.js';
 import type { ServiceWorkGate } from '../ops/service-work-gate.js';
 import type { CrewPack } from '../../../../packages/protocol/src/crew.js';
 import { FeishuGateCards, loadRoleVisual } from './feishu-gate-cards.js';
+import { PreviewNoticeRelay } from './preview-notices.js';
 import { parseRoleChat, resolveRole, type RoleDiscussion } from '../agents/role-discussion.js';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import { finalReleaseGateIds, ingestBusinessMessage, type InboundGroupMessage, type IngressConfig } from './feishu-ingress.js';
@@ -966,9 +967,20 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       }
     }
   }
+  // Lease events come from the separate preview gateway account; relay them into project threads.
+  const previewNotices = new PreviewNoticeRelay(options.db, options.ingress.allowedGroupChats,
+    (project, text, key) => sendDurableReply(project.feishu_chat_id, text,
+      projectReplyOptions(options.db, project.feishu_chat_id, project.id), durableReplyUuid('preview-notice', project.id, key)));
+  let previewNoticeTick: Promise<number> | undefined;
+  const previewNoticeTimer = setInterval(() => {
+    if (stopping || previewNoticeTick) return;
+    previewNoticeTick = previewNotices.tick().catch(() => 0).finally(() => { previewNoticeTick = undefined; });
+  }, 5000);
+  previewNoticeTimer.unref();
   let closing: Promise<void> | undefined;
-  const stopAccepting = () => { stopping = true; deliveryRetries.stop(); };
+  const stopAccepting = () => { stopping = true; deliveryRetries.stop(); clearInterval(previewNoticeTimer); };
   const drain = async () => {
+    if (previewNoticeTick) await previewNoticeTick;
     if (intakeRecovery) await intakeRecovery;
     if (roleRecovery) await roleRecovery;
     while (active.size || intakeTasks.size || roleAttachmentTasks.size) {

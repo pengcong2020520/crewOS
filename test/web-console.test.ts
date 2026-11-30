@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { consoleEnabled, startConsoleServer } from '../apps/server/src/web/console-server.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
+import { PreviewLeaseStore } from '../apps/server/src/preview/lease-store.js';
 
 test('unauthenticated local console requires explicit opt-in', () => {
   assert.equal(consoleEnabled(undefined), false);
@@ -32,6 +33,7 @@ test('console isolates allowlisted chats and serves a read-only real database sn
     const response = await fetch(`${consoleServer.address}/api/snapshot`);
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-security-policy') ?? '', /default-src 'none'/);
+    assert.match(response.headers.get('content-security-policy') ?? '', /frame-src http:\/\/\*\.localhost:4871/);
     const snapshot = await response.json() as { channels: Array<{ chatId: string }>;
       projects: Array<{ id: string; code: string }>; seq: number };
     assert.deepEqual(snapshot.channels.map((item) => item.chatId), ['chat-a']);
@@ -44,11 +46,22 @@ test('console isolates allowlisted chats and serves a read-only real database sn
       const detail = await detailResponse.json() as { project: { id: string; code: string } };
       assert.equal(detail.project.code, item.code);
     }
+    db.setProjectState(a.id, 'done', 'done');
+    const leases = new PreviewLeaseStore(db);
+    const lease = leases.begin(a.id, 'b'.repeat(64));
+    leases.healthy(lease.lease_id);
+    const active = await (await fetch(`${consoleServer.address}/api/projects/${a.id}`)).json() as
+      { preview: { url: string; expiresAt: string } | null };
+    assert.equal(active.preview?.url, `http://${lease.lease_id}.localhost:4871/`);
+    db.setProjectState(a.id, 'done', 'stopped');
+    const stopped = await (await fetch(`${consoleServer.address}/api/projects/${a.id}`)).json() as { preview: unknown };
+    assert.equal(stopped.preview, null);
     assert.equal((await fetch(`${consoleServer.address}/api/projects/${b.id}`)).status, 404);
     assert.equal((await fetch(`${consoleServer.address}/api/snapshot`, { method: 'POST' })).status, 405);
     assert.equal((await fetch(`${consoleServer.address}/api/snapshot`, { headers: { Origin: 'https://other.example' } })).status, 403);
     const page = await (await fetch(consoleServer.address)).text();
     assert.match(page, /CrewOS · 全景指挥台/);
+    assert.match(page, /id="preview"/);
     assert.match(page, /type="module" src="\/console\.js"/);
     const coordinatorAsset = await fetch(`${consoleServer.address}/refresh-coordinator.js`);
     assert.equal(coordinatorAsset.status, 200);
@@ -111,6 +124,40 @@ test('SSE replays from seq and pushes new project events without an idle databas
     const badHeader = await fetch(`${consoleServer.address}/api/stream?sinceSeq=2`, { headers: { 'Last-Event-ID': 'bad' } });
     assert.equal(badHeader.status, 400);
   } finally { controller.abort(); await consoleServer.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('SSE pushes events committed by another process, such as the preview gateway', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'crewos-console-external-'));
+  const file = path.join(root, 'data', 'crewos.sqlite');
+  const db = new CrewDb(file);
+  db.raw.prepare("INSERT INTO channels(chat_id,name,default_pack_id,created_at) VALUES ('chat-a','Alpha','mvp-fullstack-crew','now')").run();
+  const project = db.createProject({ title: 'external', demand: 'test', chatId: 'chat-a', rootId: 'root-a',
+    ownerId: 'owner', packId: 'mvp-fullstack-crew', packVersion: '0.2.0', packHash: 'a'.repeat(64),
+    entryNodeId: 'start', budgetLimitUsd: 2, stepLimitUsd: .4 });
+  // A second connection stands in for the gateway process: its commits never call this connection's listeners.
+  const gateway = new CrewDb(file);
+  const consoleServer = await startConsoleServer({ db, repoRoot: root, allowedChatIds: new Set(['chat-a']), port: 0 });
+  const controller = new AbortController();
+  try {
+    const response = await fetch(`${consoleServer.address}/api/stream`, { signal: controller.signal });
+    const reader = response.body!.getReader();
+    let buffer = '';
+    const deadline = Date.now() + 3000;
+    let emitted = false;
+    while (!buffer.includes('"kind":"preview_lease_released"')) {
+      const remaining = deadline - Date.now();
+      assert.ok(remaining > 0, 'SSE did not deliver the external event');
+      if (!emitted && buffer.includes('retry:')) { gateway.emitEvent(project.id, 'preview_lease_released', { reason: 'expired_or_stopped' }); emitted = true; }
+      const chunk = await Promise.race([reader.read(),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE_TIMEOUT')), remaining))]);
+      assert.equal(chunk.done, false);
+      buffer += new TextDecoder().decode(chunk.value);
+    }
+    assert.match(buffer, new RegExp(`"projectId":"${project.id}"`));
+  } finally {
+    controller.abort(); await consoleServer.close(); gateway.close(); db.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('browser snapshot refreshes are coalesced and never render an older seq', async () => {

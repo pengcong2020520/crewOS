@@ -3,7 +3,7 @@ import { diffLines } from './revision-diff.js';
 import { createRevisionViewState, groupArtifactRevisions, reconcileVisibleSelection, revisionPair } from './revision-selection.js';
 
 const state = { snapshot: null, chatId: null, projectId: null, detail: null, source: null,
-  latestLanes: null, detailRequest: 0 };
+  latestLanes: null, detailRequest: 0, previewKey: null };
 const revisionView = createRevisionViewState();
 const $ = (id) => document.getElementById(id);
 
@@ -149,10 +149,32 @@ function clearDetail() {
   state.detail = null;
   state.detailRequest++;
   revisionView.reset();
+  state.previewKey = null;
   $('project-title').textContent = state.projectId ? '正在读取项目…' : '选择一个项目';
   $('project-meta').textContent = state.projectId ? '正在读取已授权的项目详情。' : '从看板选择项目，查看锁定的步骤、产物与账单。';
   $('project-state').textContent = '';
-  for (const id of ['workflow', 'budget', 'traces', 'artifacts', 'artifact-diff', 'roles']) $(id).replaceChildren();
+  for (const id of ['workflow', 'budget', 'traces', 'artifacts', 'artifact-diff', 'preview', 'roles']) $(id).replaceChildren();
+}
+
+// SSE refreshes re-render the detail; rebuilding an unchanged iframe would reload the preview.
+function renderPreview(project, lease) {
+  const key = JSON.stringify([project.id, lease?.url ?? null, lease?.expiresAt ?? null]);
+  if (key === state.previewKey) return;
+  state.previewKey = key;
+  const preview = $('preview');
+  preview.className = '';
+  preview.replaceChildren();
+  if (!lease) {
+    preview.append(element('div', 'empty-state', '该项目暂无有效预览租约。批准发布后可从独立预览服务启动。'));
+    return;
+  }
+  const frame = element('iframe', 'preview-frame');
+  frame.title = `${project.title} · 隔离预览`;
+  frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-same-origin');
+  frame.setAttribute('referrerpolicy', 'no-referrer');
+  frame.setAttribute('loading', 'lazy');
+  frame.src = lease.url;
+  preview.append(frame, element('div', 'muted', `预览到期：${new Date(lease.expiresAt).toLocaleString('zh-CN')}`));
 }
 
 function renderDetail() {
@@ -255,6 +277,8 @@ function renderDetail() {
       artifacts.append(row);
     }
   }
+
+  renderPreview(project, detail.preview);
 
   const roles = $('roles');
   roles.replaceChildren();

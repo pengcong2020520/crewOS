@@ -31,6 +31,8 @@
     "crewpack:preflight": "npm run build && node --env-file=.env.local scripts/crewpack-live-preflight.mjs",
     "crewpack:acceptance": "npm run build && node --env-file=.env.local scripts/crewpack-pack-acceptance.mjs",
     "pack:draft": "npm run build && node dist/packages/cli/src/cli.js pack-draft",
+    "preview": "npm run build && node dist/apps/server/src/preview/cli.js",
+    "preview:compose": "node scripts/preview-compose.mjs",
     "extract:source": "node scripts/extract-source.mjs"
   },
   "dependencies": {

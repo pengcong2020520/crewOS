@@ -15,3 +15,18 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+  preview-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate preview Compose template
+        env:
+          CREWOS_PREVIEW_ROOTLESS_SOCKET: /run/user/1000/crewos-preview/docker.sock
+          CREWOS_RUNTIME_ROOT: /srv/crewos
+          CREWOS_PREVIEW_UID: "1000"
+          CREWOS_PREVIEW_GID: "1000"
+        run: docker compose -f deploy/preview.compose.yaml config -q
+      - name: Build pinned preview gateway image
+        run: docker build -f deploy/preview.Dockerfile -t crewos-preview-gateway:ci .
+      - name: Check Docker CLI inside gateway image
+        run: docker run --rm --entrypoint docker crewos-preview-gateway:ci --version

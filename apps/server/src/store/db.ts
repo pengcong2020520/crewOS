@@ -1,4 +1,4 @@
-import { readFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, watch, type FSWatcher } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
@@ -41,7 +41,8 @@ export class CrewDb {
   readonly raw: DatabaseSync;
   private transactionDepth = 0;
   private readonly eventListeners = new Set<() => void>();
-  constructor(file: string) {
+  private externalWatchers: FSWatcher[] = [];
+  constructor(private readonly file: string) {
     mkdirSync(dirname(file), { recursive: true });
     this.raw = new DatabaseSync(file);
     this.raw.exec('PRAGMA busy_timeout = 5000');
@@ -93,10 +94,39 @@ export class CrewDb {
     this.raw.exec(`CREATE INDEX IF NOT EXISTS idx_source_ledger_ready_cache
       ON source_ledger(cache_key) WHERE status='ready' AND cache_key IS NOT NULL`);
   }
-  close(): void { this.raw.close(); }
+  close(): void { this.stopExternalWatch(); this.raw.close(); }
   subscribeEvents(listener: () => void): () => void {
     this.eventListeners.add(listener);
-    return () => { this.eventListeners.delete(listener); };
+    this.watchExternalWrites();
+    return () => {
+      this.eventListeners.delete(listener);
+      if (!this.eventListeners.size) this.stopExternalWatch();
+    };
+  }
+  private notifyEventListeners(): void {
+    for (const listener of this.eventListeners) {
+      try { listener(); } catch (error) { console.error('CrewOS event listener failed:', error); }
+    }
+  }
+  // Other processes (the preview gateway) commit to the same file; change notifications on the
+  // database and its WAL wake subscribers without polling while idle. File watches are used because
+  // macOS directory watches miss in-place WAL writes; the WAL persists while this connection is open.
+  // Listeners re-read by seq, so duplicate or coalesced notifications are harmless.
+  private watchExternalWrites(): void {
+    if (this.externalWatchers.length || this.file === ':memory:') return;
+    try {
+      for (const target of [this.file, `${this.file}-wal`].filter((item) => existsSync(item))) {
+        const watcher = watch(target, { persistent: false }, () => this.notifyEventListeners());
+        watcher.on('error', () => this.stopExternalWatch());
+        this.externalWatchers.push(watcher);
+      }
+    } catch (error) {
+      this.stopExternalWatch();
+      console.error('CrewOS database watch unavailable; external events arrive with the next local event:', error instanceof Error ? error.message : 'unknown');
+    }
+  }
+  private stopExternalWatch(): void {
+    for (const watcher of this.externalWatchers.splice(0)) watcher.close();
   }
   transaction<T>(fn: () => T): T {
     const nested = this.transactionDepth > 0;
@@ -228,11 +258,7 @@ export class CrewDb {
       (project_id,dedup_key,kind,actor_name,payload_json,created_at) VALUES (?,?,?,?,?,?)`)
       .run(projectId, dedupKey ?? null, kind, 'crewos', JSON.stringify(payload), new Date().toISOString());
     // Event listeners query SQLite after the surrounding synchronous transaction commits.
-    if (result.changes > 0) queueMicrotask(() => {
-      for (const listener of this.eventListeners) {
-        try { listener(); } catch (error) { console.error('CrewOS event listener failed:', error); }
-      }
-    });
+    if (result.changes > 0) queueMicrotask(() => this.notifyEventListeners());
     return result.changes > 0;
   }
   hasCheckpoint(projectId: string, nodeId: string, lineage: string): boolean {
