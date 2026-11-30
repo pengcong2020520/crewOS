@@ -199,21 +199,39 @@ CREATE TABLE IF NOT EXISTS project_execution_leases (
 
 -- 9. 多模态 SHA256 解析缓存与外部事实溯源账本
 CREATE TABLE IF NOT EXISTS media_parse_cache (
-  file_sha256         TEXT PRIMARY KEY,
+  cache_key           TEXT PRIMARY KEY,
+  file_sha256         TEXT NOT NULL,
+  parser_id           TEXT NOT NULL,
+  parser_version      TEXT NOT NULL,
+  contract_version    TEXT NOT NULL,
   mime_type           TEXT NOT NULL,
+  parsed_json         TEXT NOT NULL,
   parsed_markdown     TEXT NOT NULL,
   last_hit_at         TEXT NOT NULL,
   created_at          TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_media_parse_cache_file ON media_parse_cache(file_sha256);
 
 CREATE TABLE IF NOT EXISTS source_ledger (
   source_id           TEXT PRIMARY KEY,
-  project_id          TEXT NOT NULL,
+  project_id          TEXT NOT NULL REFERENCES projects(id),
   kind                TEXT NOT NULL,
   locator             TEXT NOT NULL,
   content_sha256      TEXT NOT NULL,
   snapshot_path       TEXT NOT NULL,
-  fetched_at          TEXT NOT NULL
+  fetched_at          TEXT NOT NULL,
+  message_id          TEXT,
+  resource_key        TEXT,
+  resource_type       TEXT,
+  resource_index      INTEGER,
+  original_name       TEXT,
+  declared_mime       TEXT,
+  detected_mime       TEXT,
+  cache_key           TEXT,
+  status              TEXT NOT NULL DEFAULT 'ready',
+  locator_json        TEXT NOT NULL DEFAULT '[]',
+  error_code          TEXT,
+  updated_at          TEXT
 );
 
 -- 10. 飞书关口打回与线上故障沉淀考题候选池
@@ -257,6 +275,60 @@ CREATE TABLE IF NOT EXISTS ontology_tuning_commits (
   next_pack_hash      TEXT NOT NULL,
   smoke_eval_passed   INTEGER NOT NULL DEFAULT 0,
   created_at          TEXT NOT NULL
+);
+
+-- 管家独立会话：业务项目不共享此状态机，也不复用业务 Bot 应用凭据。
+CREATE TABLE IF NOT EXISTS crewforge_sessions (
+  id                 TEXT PRIMARY KEY,
+  display_no         INTEGER NOT NULL UNIQUE,
+  actor_union_id     TEXT NOT NULL,
+  chat_id            TEXT NOT NULL,
+  origin_root_id     TEXT,
+  pack_id            TEXT NOT NULL,
+  goal               TEXT NOT NULL,
+  stage              TEXT NOT NULL,
+  proposal_json      TEXT,
+  pack_hash          TEXT,
+  eval_json          TEXT,
+  release_json       TEXT,
+  approval_token_sha TEXT,
+  approval_card_id   TEXT,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_crewforge_owner ON crewforge_sessions(actor_union_id,chat_id,updated_at);
+
+CREATE TABLE IF NOT EXISTS admin_action_receipts (
+  idempotency_key    TEXT PRIMARY KEY,
+  actor_union_id     TEXT NOT NULL,
+  chat_id            TEXT NOT NULL,
+  action_kind        TEXT NOT NULL,
+  result_json        TEXT NOT NULL,
+  created_at         TEXT NOT NULL
+);
+
+-- A durable write-ahead intent closes the filesystem/SQLite crash window.
+-- A session may have only one unresolved pack mutation at a time.
+CREATE TABLE IF NOT EXISTS forge_mutation_intents (
+  idempotency_key TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL UNIQUE REFERENCES crewforge_sessions(id),
+  actor_union_id TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('init','asset')),
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS incident_hotfix_approvals (
+  fingerprint        TEXT NOT NULL,
+  window_start_at    TEXT NOT NULL,
+  actor_union_id     TEXT NOT NULL,
+  chat_id            TEXT NOT NULL,
+  card_id            TEXT NOT NULL,
+  token_sha256       TEXT NOT NULL,
+  state              TEXT NOT NULL,
+  approved_at        TEXT,
+  PRIMARY KEY(fingerprint,window_start_at)
 );
 
 -- 13. 隔离预览租约：随机 URL 标识和固定容器名，过期即拒绝网关请求

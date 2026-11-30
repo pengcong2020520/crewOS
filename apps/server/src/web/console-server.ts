@@ -239,7 +239,9 @@ async function route(options: ConsoleOptions, port: number, req: IncomingMessage
     return;
   }
   const asset = url.pathname === '/' ? 'index.html' : url.pathname === '/console.css' ? 'console.css'
-    : url.pathname === '/console.js' ? 'console.js' : url.pathname === '/refresh-coordinator.js' ? 'refresh-coordinator.js' : undefined;
+    : url.pathname === '/console.js' ? 'console.js' : url.pathname === '/refresh-coordinator.js' ? 'refresh-coordinator.js'
+    : url.pathname === '/revision-diff.js' ? 'revision-diff.js'
+      : url.pathname === '/revision-selection.js' ? 'revision-selection.js' : undefined;
   if (asset) {
     const contents = await readFile(new URL(`./public/${asset}`, import.meta.url));
     const contentType = asset.endsWith('.html') ? 'text/html' : asset.endsWith('.css') ? 'text/css' : 'text/javascript';

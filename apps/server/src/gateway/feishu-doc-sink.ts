@@ -427,7 +427,9 @@ export class FeishuDocSink implements DeliveryDocSink {
     if (!desired.length) throw new Error('FEISHU_DOC_INPUT_INVALID');
     let row = this.load(project.id, artifactId);
     if (!row) {
-      const created = await safeCall('CREATE', () => this.client.docx.v1.document.create({ data: { title: `CrewOS · ${project.title.slice(0, 60)} · ${project.id.slice(0, 8)}` } }), signal);
+      const created = await safeCall('CREATE', () => this.client.docx.v1.document.create({ data: {
+        title: `CrewOS · ${project.title.slice(0, 40)} · ${artifactId.slice(0, 30)} · ${project.id.slice(0, 8)}`,
+      } }), signal);
       const document = created.data?.document;
       if (!document?.document_id) throw new Error('FEISHU_DOC_ID_MISSING');
       const revision = document.revision_id ?? 1;

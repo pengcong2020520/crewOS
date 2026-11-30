@@ -4,7 +4,7 @@ import { loadCrewPack } from '../../protocol/src/crew.js';
 import { doctorCheckEnv, doctorCheckExecution, validatePackAssets, type HostEnvironment } from './doctor.js';
 import { packDraft } from './pack.js';
 import { doctorArchive } from './archive-doctor.js';
-import { evalCrewPack } from './eval.js';
+import { doctorCheckEvalDraft, evalCrewPack } from './eval.js';
 import { initCrewPack, installCrewPack, packRelease } from './release.js';
 
 function options(args: string[]): { positional: string[]; flags: Map<string, string> } {
@@ -38,8 +38,9 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'eval' && packArg && positional.length === 1) {
-    requireFlags(flags, ['--host', '--report'], ['--host', '--report']);
-    console.log(JSON.stringify(await evalCrewPack(path.resolve(packArg), await hostEnvironment(flags.get('--host')!), flags.get('--report')!), null, 2));
+    requireFlags(flags, ['--host', '--report', '--diagnostics'], ['--host', '--report']);
+    console.log(JSON.stringify(await evalCrewPack(path.resolve(packArg), await hostEnvironment(flags.get('--host')!),
+      flags.get('--report')!, flags.get('--diagnostics')), null, 2));
     return;
   }
   if (command === 'pack' && packArg && positional.length === 1) {
@@ -70,10 +71,12 @@ async function main(): Promise<void> {
   const pack = await loadCrewPack(path.resolve(packArg));
   const assets = await validatePackAssets(pack);
   const execution = doctorCheckExecution(pack);
+  const evaluation = await doctorCheckEvalDraft(pack);
   const environment = hostArg
     ? doctorCheckEnv(pack.manifest.environmentContract, await hostEnvironment(hostArg))
     : { ok: false, issues: ['未提供 host-environment.json；环境能力尚未核验'] };
-  const result = { pack: `${pack.manifest.id}@${pack.manifest.version}`, assets, execution, environment, ready: assets.ok && execution.ok && environment.ok };
+  const result = { pack: `${pack.manifest.id}@${pack.manifest.version}`, assets, execution, evaluation,
+    environment, ready: assets.ok && execution.ok && evaluation.ok && environment.ok };
   console.log(JSON.stringify(result, null, 2));
   if (!result.ready) process.exitCode = 1;
 }

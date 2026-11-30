@@ -172,6 +172,14 @@ async function main() {
     assert.equal(reply.data.script, 'yes');
     assert.equal(reply.data.topRead, 'denied');
     assert.equal(reply.data.blocked, 'https://example.com/');
+    // SSE refreshes re-render the detail; an unchanged lease must keep the same, unreloaded iframe.
+    await evaluate("document.querySelector('#preview iframe').dataset.stableProbe='1'");
+    const seqBefore = await evaluate("document.querySelector('#event-seq').textContent");
+    db.emitEvent(project.id, 'synthetic_refresh', {});
+    await waitFor(async () => (await evaluate("document.querySelector('#event-seq').textContent")) !== seqBefore,
+      'SSE refresh');
+    await delay(300);
+    assert.equal(await evaluate("document.querySelector('#preview iframe')?.dataset.stableProbe ?? null"), '1');
     const previewResponse = await fetch(previewUrl);
     assert.equal(previewResponse.headers.get('set-cookie'), null);
     assert.match(previewResponse.headers.get('content-security-policy') ?? '',
@@ -209,7 +217,7 @@ async function main() {
       previewOrigin: reply.origin, parentCrossOrigin: parent.crossOrigin,
       childCannotReadParent: reply.data.topRead === 'denied',
       externalConnectBlocked: reply.data.blocked,
-      upstreamCookieStripped: true, distinctLeaseStorage: true, screenshotPath,
+      upstreamCookieStripped: true, iframeStableAcrossSse: true, distinctLeaseStorage: true, screenshotPath,
     }));
   } finally {
     socket?.close();
