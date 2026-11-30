@@ -26,6 +26,17 @@
 
 先实现独立源网关与租约校验，再接专用 daemon 上的容器启动、健康检查与回收。所有 Docker 创建参数由服务端固定，用户/模型只可提交经大小、路径与类型约束的交付产物；不能传镜像、挂载、网络、用户或任意命令。Compose 默认不提供宿主 socket 回退。启动脚本只能在 Linux daemon 所在主机或同一 Linux VM 内执行：CLI 连接路径必须也是 daemon 能挂载的同一个 Unix socket，macOS 上的 Lima 转发 socket 不能直接作为容器 bind source。非 Linux 入口在 Docker 操作前拒绝；脚本仍须验证 daemon 自报 rootless 且带专用标记。Lima 本机烟测要覆盖默认 HOME 挂载，改为仅挂载干净代码和必要的 `data/workspace`；该 VM 不证明生产独立 OS 账户或跨 VM SQLite WAL 安全。真实验收包含代理越权请求的负向测试、跨租约网络隔离和重启后的孤儿租约回收；仅通过静态配置检查不得宣称安全编排完成。
 
+### 飞书终审触发预览（PR16）
+
+[第 04 册](../source/04-CrewOS-角色本体规范与标杆团队包全量样板.md)把带 `releaseEvidence` 的终审关口定义为“沙箱预览上线与最终验收关口”，人审批准后执行幂等挂钩 `launch_leased_preview_container`；[第 01 册](../source/01-CrewOS-原型交互与组件拆解规范.md)的终审数据契约含 `preview_url`。实现保持信任边界：业务服务只记录飞书批准、只读预览事件并回帖，不持有 Docker 控制权；预览网关账户只读写共享库和读工作区，不持有飞书或模型凭据。
+
+1. 网关进程每 10 秒按 `project_events.seq` 游标扫描新的 `gate_decision`。只有决定为 `approve`、节点是该项目锁定团队包中带 `releaseEvidence` 的关口、且是该节点最新决定时，才登记为待启动；项目须进入 `done`。每次批准以去重键 `preview-auto:<批准 seq>` 先写 `preview_auto_launch_started` 再调用既有 `launch`，因此进程崩溃或重启也最多自动尝试一次；失败写 `preview_auto_launch_failed` 和错误码，不自动重试，运维仍可手动 `launch`。
+2. 只处理 30 分钟内的批准。首次部署或停机后不为历史项目批量拉起容器；过期批准直接放弃，需要时手动启动。
+3. 业务服务每 5 秒按同样的 seq 游标读取 `preview_lease_healthy` 与 `preview_auto_launch_failed`，只处理本服务准入群且有话题根消息的项目。预览仍为 `healthy` 且未过期时，在原话题回帖预览地址与到期时间；失败时回帖错误码并说明交付文档不受影响。回帖使用由事件派生的稳定 36 位 `uuid`，成功后写去重事件 `preview-notice:<事件 seq>`；重启后不重复发送，已发送但未落库的极短窗口依靠飞书 `uuid` 去重。
+4. 预览地址是 `http://<租约ID>.localhost:4871/`，只在部署网关的主机本机可访问；回帖须写明这一点，不能暗示公网可用。
+
+harness 覆盖：批准后恰好启动一次、重启新实例不重复、批准早于 `done` 时等待项目完成、被后续打回取代的批准不启动、超窗批准不启动、启动失败只记一次；回帖覆盖健康租约只发一次、新实例不重发、过期或已释放租约不发、失败通知。真实验收须在飞书原话题点击终审卡后，由网关自动启动真实 rootless 预览容器，业务 Bot 在同一话题回帖可访问的地址，并在 W-07 看到同一租约。
+
 五角色 MVP 先实现无网计算子集：固定本机镜像 digest，研发正式源码在只读 bind mount、非 root、无网络、限 CPU/内存/PID、无新增能力的容器中运行 `node --test`；沙箱非零退出阻断发布，审计复跑相同用例。预览容器、Socket Proxy 和跨平台生产隔离须另验，不能将本子集标为本模块完成。
 
 常驻进程的 macOS LaunchAgent 不继承交互式 shell 的 PATH；安装时须解析并传入 Docker CLI 绝对路径，真实联调需要从服务进程触发容器测试，不能只用终端 smoke 代替。

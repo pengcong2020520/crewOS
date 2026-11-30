@@ -1,7 +1,6 @@
 import path from 'node:path';
-import { access } from 'node:fs/promises';
 import { CrewDb } from '../store/db.js';
-import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
+import { loadProjectPack, PreviewAutoLauncher } from './auto-launch.js';
 import { DockerCliCommand, DockerPreviewManager } from './docker-manager.js';
 import { createPreviewGateway } from './gateway.js';
 
@@ -20,13 +19,8 @@ async function main(): Promise<void> {
       const projectId = process.argv[3];
       if (!projectId) throw new Error('PREVIEW_PROJECT_ID_REQUIRED');
       const project = db.getProject(projectId);
-      if (!project || !/^[a-z][a-z0-9-]*$/.test(project.pack_id) || !/^[a-f0-9]{64}$/.test(project.pack_hash)) {
-        throw new Error('PREVIEW_PROJECT_PACK_INVALID');
-      }
-      const snapshot = path.join(repoRoot, 'data', 'pack-snapshots', project.pack_id, project.pack_hash);
-      const packDir = await access(snapshot).then(() => snapshot, () => path.join(repoRoot, 'crews', project.pack_id));
-      const pack = await loadCrewPack(packDir);
-      const result = await manager.launch(projectId, pack);
+      if (!project) throw new Error('PREVIEW_PROJECT_PACK_INVALID');
+      const result = await manager.launch(projectId, await loadProjectPack(repoRoot, project));
       console.log(JSON.stringify({ url: result.url, expiresAt: result.lease.expires_at }));
     } else if (command === 'release') {
       const leaseId = process.argv[3];
@@ -39,13 +33,20 @@ async function main(): Promise<void> {
     } else {
       await manager.sweep();
       const server = createPreviewGateway(manager.leases);
-      const timer = setInterval(() => {
-        void manager.sweep().catch((error) => console.error('CrewOS preview sweep:', error instanceof Error ? error.message : 'unknown'));
-      }, 60_000);
-      timer.unref();
+      const autoLauncher = new PreviewAutoLauncher(db, manager);
+      // Sweep and automatic launches share Docker resources, so they run one at a time.
+      let work: Promise<unknown> = Promise.resolve();
+      const enqueue = (label: string, task: () => Promise<unknown>) => {
+        work = work.then(task).catch((error) => console.error(`CrewOS preview ${label}:`, error instanceof Error ? error.message : 'unknown'));
+      };
+      const sweepTimer = setInterval(() => enqueue('sweep', () => manager.sweep()), 60_000);
+      const launchTimer = setInterval(() => enqueue('auto-launch', () => autoLauncher.tick()), 10_000);
+      sweepTimer.unref();
+      launchTimer.unref();
       const close = () => {
-        clearInterval(timer);
-        server.close(() => { db.close(); });
+        clearInterval(sweepTimer);
+        clearInterval(launchTimer);
+        server.close(() => { void work.finally(() => db.close()); });
       };
       process.once('SIGINT', close);
       process.once('SIGTERM', close);
