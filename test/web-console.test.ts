@@ -126,6 +126,40 @@ test('SSE replays from seq and pushes new project events without an idle databas
   } finally { controller.abort(); await consoleServer.close(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+test('SSE pushes events committed by another process, such as the preview gateway', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'crewos-console-external-'));
+  const file = path.join(root, 'data', 'crewos.sqlite');
+  const db = new CrewDb(file);
+  db.raw.prepare("INSERT INTO channels(chat_id,name,default_pack_id,created_at) VALUES ('chat-a','Alpha','mvp-fullstack-crew','now')").run();
+  const project = db.createProject({ title: 'external', demand: 'test', chatId: 'chat-a', rootId: 'root-a',
+    ownerId: 'owner', packId: 'mvp-fullstack-crew', packVersion: '0.2.0', packHash: 'a'.repeat(64),
+    entryNodeId: 'start', budgetLimitUsd: 2, stepLimitUsd: .4 });
+  // A second connection stands in for the gateway process: its commits never call this connection's listeners.
+  const gateway = new CrewDb(file);
+  const consoleServer = await startConsoleServer({ db, repoRoot: root, allowedChatIds: new Set(['chat-a']), port: 0 });
+  const controller = new AbortController();
+  try {
+    const response = await fetch(`${consoleServer.address}/api/stream`, { signal: controller.signal });
+    const reader = response.body!.getReader();
+    let buffer = '';
+    const deadline = Date.now() + 3000;
+    let emitted = false;
+    while (!buffer.includes('"kind":"preview_lease_released"')) {
+      const remaining = deadline - Date.now();
+      assert.ok(remaining > 0, 'SSE did not deliver the external event');
+      if (!emitted && buffer.includes('retry:')) { gateway.emitEvent(project.id, 'preview_lease_released', { reason: 'expired_or_stopped' }); emitted = true; }
+      const chunk = await Promise.race([reader.read(),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE_TIMEOUT')), remaining))]);
+      assert.equal(chunk.done, false);
+      buffer += new TextDecoder().decode(chunk.value);
+    }
+    assert.match(buffer, new RegExp(`"projectId":"${project.id}"`));
+  } finally {
+    controller.abort(); await consoleServer.close(); gateway.close(); db.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('browser snapshot refreshes are coalesced and never render an older seq', async () => {
   const url = pathToFileURL(path.resolve('apps/server/src/web/public/refresh-coordinator.js')).href;
   const module = await import(url) as { createRefreshCoordinator: (
