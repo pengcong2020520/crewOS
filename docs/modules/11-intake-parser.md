@@ -1,6 +1,6 @@
 # 11-intake-parser · 多模态入站与来源账本
 
-状态：施工中。实现与验收范围见[施工计划](../implementation/multimodal-intake-plan.md)。
+状态：核心入站主链已在真实飞书测试群验收；现场故障恢复与生产无网隔离仍待验。实现范围见[施工计划](../implementation/multimodal-intake-plan.md)。
 
 ## Spec
 
@@ -48,5 +48,5 @@
 
 - 固定版本：PDF.js 6.5.438、Mammoth 1.13.0、xmldom 0.9.12、node-html-parser 9.0.7；`npm audit --omit=dev` 记录为 0 漏洞。
 - 本地离线样本验证了 PDF 两页、DOCX 标题和表格、XLSX 表头与行列、图片缺视觉能力、缓存失效与来源隔离、恶意 ZIP/宏/外链/损坏、取消与超时。[消息主链假通道 harness](../../test/feishu-attachment-mainline.test.ts)验证 ACK 前全部附件意图持久化、ACK 失败重启、同条附件角色问答、重复 ACK 抑制、101 组待处理消息恢复屏障、四类资源、停止、角色来源引用与 checkpoint 血缘；完整结果见[离线验收记录](../implementation/multimodal-intake-offline-acceptance-2026-11-30.md)。这些样本不等同于飞书真实附件验收。
-- 单例消息入口已接资源下载、版本化解析和项目来源提示；图片若无视觉 provider 只入 `needs_vision`，不会编造内容。真实飞书 PDF、DOCX、XLSX、图片上传及下载权限仍由唯一消费者现场验收。Node 子进程使用文件权限与内存/时间限制；该权限机制不阻断网络，生产无网容器隔离仍需单独验收。
-- 后续维护回归验证了超过 45 天的 `ready` 来源仍可读、孤立缓存可清理；若历史账本指向缺失的解析结果，模型与来源读取会报不可用，不会把资料从上下文中静默删去。`npm test` 累计 217/217 通过；此项仍是本地回归，不替代真实飞书附件验收。
+- 单例消息入口已接资源下载、版本化解析和项目来源提示。[真实飞书验收](../archive/acceptance/2026-11-30-pr14-multimodal-live-feishu.md)逐件确认 PDF、DOCX、XLSX、PNG 的原话题归属、下载字节哈希、账本终态及前三类的真实模型来源引用。图片无视觉 provider 时只入 `needs_vision`，Bot 和角色均未编造内容。首条需求/角色提问与附件同消息及真实故障恢复仍只有离线 harness 证据。Node 子进程使用文件权限与内存/时间限制；该权限机制不阻断网络，生产无网容器隔离仍需单独验收。
+- 后续维护回归验证了超过 45 天的 `ready` 来源仍可读、孤立缓存可清理；若历史账本指向缺失的解析结果，模型与来源读取会报不可用，不会把资料从上下文中静默删去。`npm test` 累计 218/218 通过；这部分仍是本地回归，真实飞书证据另见上文。
