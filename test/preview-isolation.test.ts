@@ -125,6 +125,49 @@ test('preview gateway requires a live lease, strips cookies and blocks traversal
   } finally { await close(gateway); await close(upstream); db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
+test('restored SQLite lease with missing container is reaped and counted before serving', async () => {
+  const { dir, db, projectId } = await fixture();
+  const backupPath = path.join(dir, 'restored.sqlite');
+  db.setProjectState(projectId, 'done', 'done');
+  const store = new PreviewLeaseStore(db);
+  const lease = store.begin(projectId, 'b'.repeat(64));
+  store.healthy(lease.lease_id);
+  db.raw.prepare('VACUUM INTO ?').run(backupPath);
+  db.close();
+  const restored = new CrewDb(backupPath);
+  const docker: PreviewDockerCommand = {
+    async run(args) {
+      if (args[0] === 'info') return JSON.stringify(args.includes('{{json .Labels}}')
+        ? ['crewos.preview.dedicated=true'] : ['name=rootless']);
+      if (args[0] === 'inspect' && args.at(-1) === 'crewos-preview-gateway') {
+        return JSON.stringify({ 'crewos.kind': 'preview_gateway' });
+      }
+      if (args[0] === 'inspect') throw new Error('No such container');
+      if (args[0] === 'volume' && args[1] === 'inspect') throw new Error('No such volume');
+      if (args[0] === 'network' && args[1] === 'inspect') throw new Error('No such network');
+      if (args[0] === 'ps' || args[0] === 'volume' || args[0] === 'network') return '';
+      throw new Error(`Unexpected Docker command: ${args.join(' ')}`);
+    },
+  };
+  const manager = new DockerPreviewManager(restored, dir, docker);
+  const gateway = createPreviewGateway(manager.leases);
+  try {
+    assert.equal(manager.leases.resolve(projectId, lease.lease_id)?.state, 'healthy');
+    assert.equal(await manager.sweep(), 1);
+    assert.equal(manager.leases.get(lease.lease_id)?.state, 'released');
+    assert.equal(manager.leases.resolve(projectId, lease.lease_id), undefined);
+    const gatewayPort = await listen(gateway);
+    assert.equal((await rawGet(gatewayPort, '/', `${lease.lease_id}.localhost:${gatewayPort}`)).status, 404);
+    const releases = restored.raw.prepare(`SELECT count(*) AS count FROM project_events
+      WHERE project_id=? AND kind='preview_lease_released'`).get(projectId) as { count: number };
+    assert.equal(releases.count, 1);
+  } finally {
+    if (gateway.listening) await close(gateway);
+    restored.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 class FakeDocker implements PreviewDockerCommand {
   readonly calls: string[][] = [];
   rootless = true;

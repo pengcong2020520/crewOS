@@ -12,7 +12,7 @@ Docker 控制器只接受服务端固定的 Node 镜像与参数。它把受限�
 
 | 验证 | 结果 | 证据范围 |
 | --- | --- | --- |
-| `npm test` | 190/190 通过 | 包括网关租约/Host/Header/路径/跳转、关口与审计源码绑定、rootless/专用标签拒绝、固定容器参数、项目停止清理、W-07 API 与既有回归。 |
+| `npm test` | 191/191 通过 | 包括网关租约/Host/Header/路径/跳转、关口与审计源码绑定、rootless/专用标签拒绝、固定容器参数、项目停止清理、SQLite 备份恢复故障注入、W-07 API 与既有回归。 |
 | `docker compose -f deploy/preview.compose.yaml config -q` | 通过 | Compose 语法和必填变量可解析；不等于服务启动。 |
 | `docker build -f deploy/preview.Dockerfile -t crewos-preview-gateway:pr13 .` | 通过 | 本机 Colima `linux/arm64` 构建成功；镜像中 Docker CLI `29.5.2` 可运行。镜像未发布。 |
 | 本机 Colima socket 执行 `npm run preview:compose -- config` | 按预期失败，`PREVIEW_ROOTLESS_DAEMON_REQUIRED` | 同时验证入口不会退回共享 daemon；没有启动 Compose 服务。 |
@@ -44,5 +44,9 @@ Docker 控制器只接受服务端固定的 Node 镜像与参数。它把受限�
 ![实际指挥台中的 W-07 合成隔离预览](assets/w07-synthetic-browser-2026-11-30.png)
 
 浏览器收到独立的 `<租约 UUID>.localhost:4871` iframe；合成预览脚本确实运行，父页不能读取子页 DOM，子页不能读取父页 DOM。CSP 把 `https://example.com/` 连接记为违规，网关未向浏览器传递上游 `Set-Cookie`。随后在同一浏览器资料中分别访问两个租约源，第二个源读不到第一个源写入的 `localStorage`。这些是**合成浏览器夹具**的实测结果；网关上游被替换为本地服务器，因此不能代替真实 Docker 容器、生产账户、项目源码批准链、故障重启或数据库备份恢复验收。
+
+### SQLite 备份恢复故障注入
+
+新增回归先在全新 SQLite 里建立有效租约，用 `VACUUM INTO` 制作备份，再从备份重开数据库并模拟专用 daemon 的容器已消失。原实现会释放这条租约、让网关返回 404，却把 `sweep` 清理数报为 0；现已修正为 1，并核对只产生一条释放事件。完整 `npm test` 为 191/191 通过。此测试使用缺失容器的 Docker 替身，只覆盖数据库状态机和运维计数；生产 daemon 的容器、卷、网络清理以及跨主机备份恢复仍待现场验收。
 
 部署说明见[独立预览部署](../reference/preview.md)，设计约束见[PR13 计划](preview-compose-plan.md)。

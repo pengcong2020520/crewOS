@@ -269,9 +269,11 @@ export class DockerPreviewManager {
     const networks = (await this.docker.run(['network', 'ls', '--filter', 'label=crewos.managed=true',
       '--format', '{{.Name}}'])).split('\n').filter(Boolean);
     const names = new Set(containers.filter((name) => /^crewos-preview-[0-9a-f-]{36}$/.test(name)));
+    let missingCount = 0;
     for (const lease of this.leases.activeAll()) {
       if (lease.state === 'healthy' && !names.has(lease.container_name)) {
         await this.release(lease.lease_id, 'missing_container');
+        missingCount++;
       }
     }
     const ids = new Set<string>();
@@ -305,6 +307,6 @@ export class DockerPreviewManager {
       await this.removeNetworkVerified(orphan);
       orphanCount++;
     }
-    return leases.length + orphanCount;
+    return leases.length + missingCount + orphanCount;
   }
 }
