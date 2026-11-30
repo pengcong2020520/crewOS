@@ -59,6 +59,29 @@ function tool(name: string, description: string, input_schema: Record<string, un
   return { name, description, input_schema };
 }
 
+function precedingGate(pack: Parameters<RoleExecutor['execute']>[0]['pack'], targetId: string): string | undefined {
+  const nodes = new Map(pack.workflow.nodes.map((node) => [node.id, node]));
+  const pending: Array<{ nodeId: string; gateId?: string }> = [{ nodeId: pack.workflow.entry }];
+  const seen = new Set<string>();
+  const matching = new Set<string>();
+  while (pending.length) {
+    const current = pending.pop()!;
+    const key = `${current.nodeId}\0${current.gateId ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (current.nodeId === targetId) {
+      matching.add(current.gateId ?? '');
+      continue;
+    }
+    const node = nodes.get(current.nodeId);
+    if (!node) continue;
+    const gateId = node.type === 'human_gate' ? node.id : current.gateId;
+    for (const next of [node.next, node.onPass]) if (next) pending.push({ nodeId: next, gateId });
+  }
+  if (matching.size > 1) throw new Error('GATE_CONTEXT_AMBIGUOUS');
+  return [...matching][0] || undefined;
+}
+
 export class ModelToolExecutor implements RoleExecutor {
   readonly budgetRestartMode = 'new-attempt-with-draft' as const;
   constructor(readonly db: CrewDb, readonly options: {
@@ -82,11 +105,17 @@ export class ModelToolExecutor implements RoleExecutor {
       return `## 上游产物 ${id} (${artifact.path})\n${await readFile(file, 'utf8')}`;
     }));
     const conversation = this.db.projectConversation(project.id).filter((turn) => turn.role === 'user').map((turn) => turn.content).join('\n');
-    const gateRow = this.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='gate_decision' ORDER BY seq DESC LIMIT 1")
-      .get(project.id) as { payload_json: string } | undefined;
+    const gateId = precedingGate(pack, node.id);
+    const gateRow = gateId ? this.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='gate_decision' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1")
+      .get(project.id, gateId) as { payload_json: string } | undefined : undefined;
     const gateDecision = gateRow ? JSON.parse(gateRow.payload_json) as {
       nodeId?: string; decision?: string; answers?: Record<string, string>;
     } : undefined;
+    if (gateId && !gateDecision) throw new Error(`GATE_CONTEXT_MISSING: ${gateId}`);
+    if (gateDecision?.decision === 'reject') throw new Error(`GATE_CONTEXT_REJECTED: ${gateId}`);
+    if (gateDecision && (gateDecision.decision !== 'approve' || gateDecision.nodeId !== gateId)) {
+      throw new Error(`GATE_CONTEXT_INVALID: ${gateId}`);
+    }
     const approvedGate = gateDecision?.decision === 'approve' ? gateDecision : undefined;
     const sandboxRow = this.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='sandbox_test' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1")
       .get(project.id, node.id) as { payload_json: string } | undefined;

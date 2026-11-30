@@ -33,10 +33,13 @@ const build = '# 执行方案\n依据范围说明编写合成步骤；尚无执�
 const pass = 'VERDICT: PASS\n仅文档设计通过：范围说明与执行方案一致。活动未执行，实际效果未验证。';
 const block = 'VERDICT: BLOCK\n请求验收活动执行，但缺少实际运行记录；文档方案不能证明演练已完成。';
 
-async function setup(verdict: 'pass' | 'block') {
+async function setup(verdict: 'pass' | 'block', twoGates = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-workflow-'));
   const packDir = path.join(root, 'crews', 'generated-review-team');
-  for (const [relative, content] of Object.entries(generatedPackFiles('generated-review-team', goal, proposal))) {
+  const spec = twoGates ? { ...proposal,
+    workflow: { nodes: ['scope', 'gate', 'build', 'release_gate', 'audit', 'done'],
+      humanGates: ['gate', 'release_gate'] } } : proposal;
+  for (const [relative, content] of Object.entries(generatedPackFiles('generated-review-team', goal, spec))) {
     const file = path.join(packDir, relative);
     await mkdir(path.dirname(file), { recursive: true });
     await writeFile(file, content);
@@ -121,6 +124,39 @@ test('latest gate rejection removes an older approval from model context', async
     ctx.db.emitEvent(ctx.project.id, 'gate_decision', { nodeId: 'gate', decision: 'reject', answers: {} });
     assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'waiting_gate');
     assert.doesNotMatch(ctx.rolePrompts.scope![0]!, /已在人工关口 gate 批准继续执行|scope.*A/);
+  } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
+});
+
+test('two gates keep earlier approval for a returned builder and bind audit to the later approval', async () => {
+  const ctx = await setup('pass', true);
+  try {
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'gate');
+    ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
+    ctx.runner.submitGate(ctx.project.id, 'local-owner', 'reject');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
+    assert.equal(ctx.rolePrompts.build!.length, 8);
+    for (const prompt of ctx.rolePrompts.build!) {
+      assert.match(prompt, /已在人工关口 gate 批准继续执行/);
+      assert.doesNotMatch(prompt, /已在人工关口 release_gate/);
+    }
+    ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'done');
+    assert.match(ctx.rolePrompts.audit![0]!, /已在人工关口 release_gate 批准继续执行/);
+    assert.doesNotMatch(ctx.rolePrompts.audit![0]!, /已在人工关口 gate 批准继续执行/);
+  } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
+});
+
+test('a rejected related gate stops an inconsistent downstream audit before model use', async () => {
+  const ctx = await setup('pass', true);
+  try {
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'gate');
+    ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
+    ctx.runner.submitGate(ctx.project.id, 'local-owner', 'reject');
+    ctx.db.setProjectState(ctx.project.id, 'audit', 'queued');
+    await assert.rejects(ctx.runner.resume(ctx.project.id), /GATE_CONTEXT_REJECTED: release_gate/);
+    assert.equal(ctx.auditPrompts.length, 0);
   } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
 });
 
