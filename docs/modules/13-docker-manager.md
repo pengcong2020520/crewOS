@@ -1,6 +1,6 @@
 # 13-docker-manager · 受限计算与预览容器
 
-状态：部分：研发和独立审计已在真实无网、只读、非 root Docker 容器中运行测试；预览网关与固定容器模板已实现并通过离线回归。本机 Colima 验证了内部网络与只读卷语义；隔离 Lima 客机中的专用 rootless daemon 已完成 Compose 启动、健康检查和代理禁用端点实测。合成上游的 W-07 浏览器源隔离已实测；真实项目预览、独立生产账户、真实容器浏览器检查和故障恢复仍待验收。见[PR13 验收记录](../implementation/preview-compose-acceptance.md)。
+状态：单机生产形态已真实验收：研发和独立审计在真实无网、只读、非 root Docker 容器中运行测试；隔离 Lima 客机里，独立 `crewpreview` 账户的专用 rootless daemon 承载预览网关，真实飞书终审批准后自动启动预览容器并回帖原话题，W-07 显示同一租约；同一客机已实测租约隔离、到期与停止回收、网关与 daemon 重启、备份恢复和代理负向请求。未覆盖：独立物理 Linux 主机部署、跨主机备份恢复，以及迁移后快照绝对路径失效的修复。见 [PR16 飞书真实验收](../implementation/preview-feishu-live-acceptance-2026-12-01.md) 与 [PR13 验收记录](../implementation/preview-compose-acceptance.md)。
 
 ## Spec
 

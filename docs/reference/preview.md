@@ -78,4 +78,4 @@ npm run preview:compose -- launch <project-uuid>
 
 ## 当前验收边界
 
-本地 Colima 是共享 daemon，部署脚本会拒绝它。隔离 Lima 客机的 rootless Compose 启动、健康检查及代理部分禁用端点已实测。可在安装 Chrome 的 macOS 开发机运行 `npm run build && node scripts/preview-browser-acceptance.mjs`，用合成数据库检查实际指挥台的 iframe、CSP 和租约浏览器存储隔离；脚本不连接飞书或 Docker。独立生产账户、真实项目租约、真实容器的浏览器检查与备份恢复仍待验收。详细证据与剩余门禁见[PR13 验收记录](../implementation/preview-compose-acceptance.md)。
+本地 Colima 是共享 daemon，部署脚本会拒绝它。隔离 Lima 客机的 rootless Compose 启动、健康检查及代理部分禁用端点已实测。可在安装 Chrome 的 macOS 开发机运行 `npm run build && node scripts/preview-browser-acceptance.mjs`，用合成数据库检查实际指挥台的 iframe、CSP 和租约浏览器存储隔离；脚本不连接飞书或 Docker。隔离 Lima 客机中，独立 `crewpreview` 账户的专用 rootless daemon 已完成真实验收：飞书终审批准后自动启动预览并回帖、真实容器的浏览器使用与 W-07、租约隔离、到期与停止回收、网关和 daemon 重启、备份恢复及代理负向请求，见 [PR16 飞书真实验收](../implementation/preview-feishu-live-acceptance-2026-12-01.md)。独立物理 Linux 主机部署与跨主机备份恢复仍未覆盖；数据库换主机或换运行根后，锁定旧团队包的项目会因快照绝对路径失效而无法加载。早期证据见 [PR13 验收记录](../implementation/preview-compose-acceptance.md)。
