@@ -82,17 +82,23 @@ class FakePiSession {
     if (this.scenario === 'builder_audit_repair') {
       assert.match(prompt, /VERDICT: BLOCK[\s\S]*AUDIT_FIXTURE: change status to 201/);
       assert.match(prompt, /先用 read_file\(scope=output\)/);
+      assert.match(prompt, /每条有契约依据、可复现的阻塞项，先在声明测试产物补一条会在旧实现失败的反例/);
       await this.call('load_skill', 'audit-rework-skill', { skill: 'tdd-slice-implementation' });
       const prior = await this.call('read_file', 'audit-rework-read', { scope: 'output', artifact_id: 'app_server' });
       assert.match(JSON.stringify(prior), /return 200/);
+      const tests = await this.call('read_file', 'audit-rework-tests', { scope: 'output', artifact_id: 'app_tests' });
+      const body = (value: unknown) => (value as { content: Array<{ text: string }> }).content[0]!.text;
+      await this.call('write_file', 'audit-rework-red-test', { scope: 'output', artifact_id: 'app_tests',
+        content: "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\n"
+          + "import { status } from '../app/server.mjs';\n"
+          + "test('status 201', () => { assert.equal(status(), 201); });\n" });
+      assert.match(body(tests), /test\('status'/);
+      await assert.rejects(this.call('test', 'audit-rework-red', {}), /TOOL_TEST_FAILED/);
       await this.call('edit_file', 'audit-rework-edit', { scope: 'output', artifact_id: 'app_server',
         before: 'return 200', after: 'return 201' });
       const html = await this.call('read_file', 'audit-rework-html', { scope: 'output', artifact_id: 'app_html' });
-      const tests = await this.call('read_file', 'audit-rework-tests', { scope: 'output', artifact_id: 'app_tests' });
-      const body = (value: unknown) => (value as { content: Array<{ text: string }> }).content[0]!.text;
       await this.call('write_file', 'audit-rework-html-keep', { scope: 'output', artifact_id: 'app_html', content: body(html) });
-      await this.call('write_file', 'audit-rework-tests-keep', { scope: 'output', artifact_id: 'app_tests', content: body(tests) });
-      await this.call('test', 'audit-rework-test', {});
+      await this.call('test', 'audit-rework-green', {});
       this.charge();
       return;
     }
@@ -131,6 +137,12 @@ class FakePiSession {
         .includes(this.scenario)) {
         assert.match(this.lastTestError, this.scenario === 'builder_timeout'
           ? /PI_TEST_TIMEOUT/ : /PI_TEST_SANDBOX_UNAVAILABLE/);
+        if (this.scenario === 'builder_timeout') {
+          assert.match(this.lastTestError, /tests=10, pass=1, fail=9/);
+          assert.match(this.lastTestError, /ERR_HTTP_HEADERS_SENT/);
+          assert.match(this.lastTestError, /\/work\/app\/server\.mjs:233:12/);
+          assert.doesNotMatch(this.lastTestError, /private-token|fixture-api-key-for-pi|Users\/private|app\/\.\.\/secret/);
+        }
         this.charge();
         return;
       }
@@ -289,16 +301,27 @@ async function setupFullstack(scenario: 'builder_fix' | 'builder_asset_repair' |
       exitCode: 0, timedOut: false, output: `${passOutput}MODEL_API_KEY=do-not-prompt`, durationMs: 1 });
   }
   let sandboxCalls = 0;
-  const sandbox: NodeSandbox = { runTests: async (): Promise<SandboxResult> => {
+  const sandbox: NodeSandbox = { runTests: async (sourceDir): Promise<SandboxResult> => {
     sandboxCalls++;
+    if (scenario === 'audit_block_then_builder_repair') {
+      const tests = await readFile(path.join(sourceDir, 'tests/server.test.mjs'), 'utf8');
+      const server = await readFile(path.join(sourceDir, 'app/server.mjs'), 'utf8');
+      const red = tests.includes("test('status 201'") && server.includes('return 200');
+      return { exitCode: red ? 1 : 0,
+        output: red ? '✖ status 201: expected 201 got 200\nℹ tests 1\nℹ pass 0\nℹ fail 1\n' : passOutput,
+        durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64), timedOut: false };
+    }
     if (scenario === 'builder_infra') throw new Error('MODEL_API_KEY=raw-secret /Users/private/.env.local');
     if (scenario === 'builder_invalid_exit' || scenario === 'builder_docker_cli_exit' || scenario === 'builder_timeout') {
       return { exitCode: scenario === 'builder_invalid_exit' ? -1 : scenario === 'builder_docker_cli_exit' ? 125 : 1,
-        output: failureOutput, durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64),
+        output: scenario === 'builder_timeout'
+          ? `${failureOutput}\nDiagnostic only (forced exit; not a pass):\nERR_HTTP_HEADERS_SENT\n`
+            + 'at file:///work/app/server.mjs:233:12\nat /work/app/../secret.mjs:10:1\n'
+            + 'ℹ tests 10\nℹ pass 1\nℹ fail 9\n'
+          : failureOutput, durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64),
         timedOut: scenario === 'builder_timeout' };
     }
-    const failingTests = scenario === 'audit_block_then_builder_repair' ? 0
-      : scenario === 'builder_many_retests' ? 5
+    const failingTests = scenario === 'builder_many_retests' ? 5
       : scenario === 'builder_repair_exhaustion' ? 9 : 1;
     return { exitCode: sandboxCalls <= failingTests ? 1 : 0,
       output: sandboxCalls <= failingTests ? failureOutput : passOutput,
@@ -705,8 +728,9 @@ test('a published BLOCK report reaches the matching Pi builder for a targeted ed
       .get(state.project.id) as { n: number }).n, 1);
     assert.match(state.sessions[1]!.lastPrompt, /AUDIT_FIXTURE: change status to 201/);
     assert.deepEqual(state.sessions[1]!.called.filter((name) => ['read_file', 'edit_file', 'test'].includes(name)),
-      ['read_file', 'edit_file', 'read_file', 'read_file', 'test']);
+      ['read_file', 'read_file', 'test', 'edit_file', 'read_file', 'test']);
     assert.match(await readFile(path.join(state.workspace.artifactsDir, 'app/server.mjs'), 'utf8'), /return 201/);
+    assert.match(await readFile(path.join(state.workspace.artifactsDir, 'tests/server.test.mjs'), 'utf8'), /status 201/);
   } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });
 
@@ -731,7 +755,7 @@ test('zero automatic audit retries still deliver the formal BLOCK report after o
     assert.equal(state.sessions.length, 2);
     assert.match(state.sessions[1]!.lastPrompt, /AUDIT_FIXTURE: change status to 201/);
     assert.deepEqual(state.sessions[1]!.called.filter((name) => ['read_file', 'edit_file', 'test'].includes(name)),
-      ['read_file', 'edit_file', 'read_file', 'read_file', 'test']);
+      ['read_file', 'read_file', 'test', 'edit_file', 'read_file', 'test']);
     assert.match(await readFile(path.join(state.workspace.artifactsDir, 'app/server.mjs'), 'utf8'), /return 201/);
   } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });

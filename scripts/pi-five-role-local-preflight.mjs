@@ -38,7 +38,7 @@ if (!process.env.MODEL_API_KEY || !model || !/^https:\/\/opencode\.ai\/inference
     db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
     const project = db.createProject({
       title: '待办清单本地预检',
-      demand: '为单个团队制作本地待办清单网页。使用 Node.js 24 内置模块，实现新增、列出、标记完成和删除；新增时返回条目 ID 与随机编辑口令，修改或删除须携带该条目的口令；同一客户端请求 ID 重放不能重复创建。数据写入 CREWOS_TEST_TMP 指向的隔离目录中的 JSON，服务重建后仍可读取。无需账号、外网或真实用户信息。请实现至少八项独立 node:test，覆盖正常路径、非法输入、权限、幂等、持久化与网页加载。',
+      demand: '为单个团队制作本地待办清单网页。使用 Node.js 24 内置模块，实现新增、列出、标记完成和删除；新增时返回条目 ID 与随机编辑口令，修改或删除须携带该条目的口令；同一客户端请求 ID 重放不能重复创建。数据只写入 CREWOS_TEST_TMP 指向的隔离目录中的 JSON，服务重建后仍可读取；运行中 JSON 文件损坏时不得用旧内存快照继续服务或覆盖坏文件，配置目录和存储文件若是指向目录外的符号链接也不得读取或写入外部目标。页面在没有有效口令时应禁用对应操作按钮，口令展示后应可清除，刷新列表不应悄悄丢失手输口令。无需账号、外网或真实用户信息。请实现至少八项独立 node:test，覆盖正常路径、非法输入、权限、幂等、持久化、存储异常与网页交互；审计发现的反例须新增回归后返工。',
       chatId: 'offline-pi-five-role', rootId: 'offline-pi-five-role', ownerId: 'offline-owner',
       packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir),
       entryNodeId: pack.workflow.entry, budgetLimitUsd: pack.manifest.budget.defaultProjectLimitUsd,

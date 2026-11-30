@@ -43,7 +43,7 @@ nodes:
         testCommand: [node, --test, tests/server.test.mjs]
         minTests: 8
     instructions: >-
-      依据本项目范围与架构契约实现真实可运行的 Node.js 24 Web 应用，只用内置模块与已声明的三个文件；数据持久化到磁盘。至少编写八个独立 node:test 用例，覆盖本项目正常路径、非法输入、权限、幂等、持久化与浏览器可用性。所有测试文件仅写入 CREWOS_TEST_TMP 指向的隔离目录，不依赖外网、密钥或 npm install。沙箱失败时针对真实回执修复，并保留未受影响的已通过行为。
+      依据本项目范围与架构契约实现真实可运行的 Node.js 24 Web 应用，只用内置模块与已声明的三个文件；数据持久化到磁盘。至少编写八个独立 node:test 用例，覆盖本项目正常路径、非法输入、权限、幂等、持久化与浏览器可用性。所有测试文件仅写入 CREWOS_TEST_TMP 指向的隔离目录，不依赖外网、密钥或 npm install。沙箱失败时针对真实回执修复，并保留未受影响的已通过行为。审计 BLOCK 返工时逐条补可复现的回归断言、修复源码并重跑完整测试；旧测试绿灯不能替代报告中遗漏的反例。
     next: independent_audit
   - id: independent_audit
     type: review
