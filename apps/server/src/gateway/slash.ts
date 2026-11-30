@@ -122,8 +122,14 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
     const target = match[2] ? db.resolveProjectRef(match[2]) : current;
     if (!target || target.feishu_chat_id !== input.chatId) return { handled: true, text: '未找到失败项目。' };
     if (!input.runner) return { handled: true, text: '正式工作流尚未连接，不能重试。' };
+    if (!input.messageId) return { handled: true, text: '重试指令缺少可信消息 ID，未执行。' };
     try {
-      const updated = input.runner.retryFailed(target.id, input.actorId);
+      const updated = db.transaction(() => {
+        if (!db.emitEvent(target.id, 'retry_command_received',
+          { messageId: input.messageId, actorId: input.actorId }, `retry-command:${input.messageId}`)) return undefined;
+        return input.runner!.retryFailed(target.id, input.actorId);
+      });
+      if (!updated) return { handled: true, text: '这条重试指令已处理；不会再次执行或计费。' };
       return { handled: true, text: `${db.projectLabel(updated)}：从失败节点 ${updated.current_node_id} 重试，费用记录保留。`, resumeProjectId: updated.id };
     } catch (error) {
       return { handled: true, text: `重试未执行：${publicFailureSummary(error)}。请联系管理员排查。` };

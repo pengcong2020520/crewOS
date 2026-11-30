@@ -7,6 +7,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { WorkflowRunner, type DeliveryDocSink, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
+import { ingestBusinessMessage, type InboundGroupMessage } from '../apps/server/src/gateway/feishu-ingress.js';
 import type { NodeSandbox } from '../apps/server/src/sandbox/docker-node.js';
 import { loadCrewPack, type CrewManifest, type WorkflowDefinition } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
@@ -118,6 +119,67 @@ test('audit exhaustion stops automatic repair until the owner explicitly retries
   assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'failed');
   assert.equal(ctx.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='audit_blocked'").get(ctx.project.id)!.n, 4);
   ctx.db.close();
+});
+
+test('the same Feishu retry message cannot authorize another paid repair after restart and a second audit failure', async () => {
+  const ctx = await setup(false, 8, true);
+  await ctx.runner.resume(ctx.project.id);
+  ctx.runner.submitGate(ctx.project.id, 'owner', 'approve', { delivery: 'B' });
+  assert.equal((await ctx.runner.resume(ctx.project.id)).error_message, 'AUDIT_RETRY_EXHAUSTED');
+
+  const command: InboundGroupMessage = { domain: 'feishu', chatId: 'chat', chatType: 'group',
+    messageId: 'om-retry-once', rootId: 'root', senderUnionId: 'owner',
+    mentionedBusinessBot: false, text: '/retry' };
+  const config = { allowedGroupChats: new Set(['chat']), pack: ctx.pack,
+    packHash: ctx.project.pack_hash, runner: ctx.runner };
+  const count = (db: CrewDb, kind: string) => (db.raw.prepare(
+    'SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind=?').get(ctx.project.id, kind) as { n: number }).n;
+
+  const unauthorized = ingestBusinessMessage(ctx.db, ctx.runner.lanes, config,
+    { ...command, messageId: 'om-intruder', senderUnionId: 'intruder' });
+  assert.equal(unauthorized.kind, 'slash');
+  assert.equal(count(ctx.db, 'retry_command_received'), 0);
+  assert.equal(ctx.db.getProject(ctx.project.id)?.status, 'failed');
+
+  const first = ingestBusinessMessage(ctx.db, ctx.runner.lanes, config, command);
+  assert.equal(first.kind, 'slash');
+  if (first.kind === 'slash') assert.equal(first.resumeProjectId, ctx.project.id);
+  assert.equal(ctx.db.getProject(ctx.project.id)?.current_node_id, 'implement_app');
+  assert.equal(count(ctx.db, 'retry_command_received'), 1);
+  assert.equal(count(ctx.db, 'audit_manual_repair'), 1);
+  assert.equal(count(ctx.db, 'project_retry_requested'), 1);
+
+  assert.equal((await ctx.runner.resume(ctx.project.id)).error_message, 'AUDIT_RETRY_EXHAUSTED');
+  const spentAfterSecondFailure = ctx.db.getProject(ctx.project.id)!.spent_usd;
+  assert.equal(count(ctx.db, 'audit_manual_repair'), 1);
+  ctx.db.close();
+
+  const reopened = new CrewDb(path.join(ctx.root, 'data/crewos.sqlite'));
+  try {
+    const runner = new WorkflowRunner(reopened, ctx.root, ctx.pack,
+      { execute: async () => { throw new Error('duplicate must not dispatch'); } });
+    const restartedConfig = { ...config, runner };
+    const duplicate = ingestBusinessMessage(reopened, runner.lanes, restartedConfig, command);
+    assert.equal(duplicate.kind, 'slash');
+    if (duplicate.kind === 'slash') {
+      assert.match(duplicate.text, /已处理/);
+      assert.equal(duplicate.resumeProjectId, undefined);
+    }
+    assert.equal(reopened.getProject(ctx.project.id)?.status, 'failed');
+    assert.equal(reopened.getProject(ctx.project.id)?.spent_usd, spentAfterSecondFailure);
+    assert.equal(count(reopened, 'retry_command_received'), 1);
+    assert.equal(count(reopened, 'audit_manual_repair'), 1);
+    assert.equal(count(reopened, 'project_retry_requested'), 1);
+
+    const newCommand = ingestBusinessMessage(reopened, runner.lanes, restartedConfig,
+      { ...command, messageId: 'om-retry-new' });
+    assert.equal(newCommand.kind, 'slash');
+    if (newCommand.kind === 'slash') assert.equal(newCommand.resumeProjectId, ctx.project.id);
+    assert.equal(reopened.getProject(ctx.project.id)?.status, 'queued');
+    assert.equal(count(reopened, 'retry_command_received'), 2);
+    assert.equal(count(reopened, 'audit_manual_repair'), 2);
+    assert.equal(count(reopened, 'project_retry_requested'), 2);
+  } finally { reopened.close(); }
 });
 
 test('renamed YAML nodes, artifact IDs and paths still pass sandbox, audit and release gates', async () => {
