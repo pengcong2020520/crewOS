@@ -12,7 +12,7 @@ nodes:
     validatorConfig:
       max_three_clarify_questions: {artifactId: clarify_questions}
     instructions: >-
-      输出具体范围、边界和最多三道有选项的澄清题；不把讨论当作已批准的需求。
+      输出具体范围、边界和最多三道有选项的澄清题；不把讨论当作已批准的需求。本团队包的交付形态固定为 Node.js 24 内置模块实现的本地 Web 服务：app/server.mjs 提供页面与 JSON 接口，app/public/index.html 为单页界面，业务数据持久化到服务端磁盘。范围确认书以此为既定形态，不得把纯前端、浏览器本地存储或“不建服务端”写成默认假设、澄清选项或不做边界。
     next: gate_kickoff
   - id: gate_kickoff
     type: human_gate
@@ -27,7 +27,7 @@ nodes:
     outputs: [system_spec]
     validators: [non_empty_outputs, contains_zod_or_json_schema, contains_mermaid_block]
     instructions: >-
-      系统契约须包含可执行的 z.object(...) 或 JSON Schema 对象约束、闭合的 Mermaid 图和至少五条 Given/When/Then 验收用例；遵守负责人已确认的选项。
+      系统契约须包含可执行的 z.object(...) 或 JSON Schema 对象约束、闭合的 Mermaid 图和至少五条 Given/When/Then 验收用例；遵守负责人已确认的选项。运行架构固定为 Node.js 24 内置模块的本地 Web 服务：定义 app/server.mjs 的 HTTP 接口、请求与响应约束及服务端磁盘持久化，app/public/index.html 经该服务访问；不得改为纯前端或浏览器本地存储。
     next: implement_app
   - id: implement_app
     type: task
@@ -59,7 +59,7 @@ nodes:
       audit_verdict_pass: {artifactId: audit_report}
     maxAutoRetries: 2
     instructions: >-
-      只读检查已发布源码、测试、架构契约与独立沙箱回执；审计报告首行必须是 VERDICT: PASS 或 VERDICT: BLOCK。发现虚假测试、越权或未满足契约时 BLOCK，并附路径、复现和修复建议，不得修改源码。
+      只读检查已发布源码、测试、架构契约与独立沙箱回执；审计报告首行必须是 VERDICT: PASS 或 VERDICT: BLOCK。发现虚假测试、越权或未满足契约时 BLOCK，并附路径、复现和修复建议，不得修改源码。无论 PASS 或 BLOCK，报告都须逐一写出已核对文件的完整相对路径 app/server.mjs、app/public/index.html 与 tests/server.test.mjs，平台据此核查审计证据。
     onPass: compose_delivery_doc
     onFailRetry: implement_app
   - id: compose_delivery_doc

@@ -307,7 +307,7 @@ test('preview manager accepts only approved release and rootless gateway, using 
   const packDir = path.join(dir, 'crews', 'mvp-fullstack-crew');
   await cp(path.resolve('crews/mvp-fullstack-crew'), packDir, { recursive: true });
   const pack = await loadCrewPack(packDir);
-  db.raw.prepare('UPDATE projects SET pack_hash=? WHERE id=?').run(await hashPack(packDir), projectId);
+  db.raw.prepare('UPDATE projects SET pack_hash=?, pack_version=? WHERE id=?').run(await hashPack(packDir), pack.manifest.version, projectId);
   const artifactRoot = path.join(dir, 'workspace', projectId, 'artifacts', 'app');
   await mkdir(path.join(artifactRoot, 'public'), { recursive: true });
   const approvedServer = 'const app_html=0;\nimport http from "node:http"; http.createServer((_,r)=>r.end("ok")).listen(8080);\n';
