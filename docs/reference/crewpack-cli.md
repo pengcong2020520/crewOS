@@ -19,18 +19,25 @@ npm run crewpack -- init my-team
 npm run crewpack -- doctor crews/my-team docs/reference/host-environment.example.json
 ```
 
+`doctor` 的 `evaluation` 项会离线解析评测配置，检查 provider 与输出上限、题目结构、场景类别、可达节点覆盖和固定包感知 prompt；不使用真实模型密钥，也不发送模型请求。`ready` 只有资产、执行、评测配置和宿主能力四项均通过才为真。飞书多行粘贴可能改变 YAML 缩进；管理员逐文件编辑后必须以 `doctor` 和完整 SHA 复核。单行 JSON 是有效 YAML，可作为临时输入格式。
+
 用实际宿主能力替换样例 JSON。正式评测需要可调用的网络模型及本地凭据文件。现有 Anthropic Messages 兼容配置可直接使用 `MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_NAME`；也支持 `ANTHROPIC_API_KEY` 与受支持的官方端点。不要把密钥写进团队包或报告。
 
 ```bash
 npm run build
 node --env-file=.env.local dist/packages/cli/src/cli.js eval crews/my-team \
-  --host ./host-environment.json --report ./my-team.eval.json
+  --host ./host-environment.json --report ./my-team.eval.json \
+  --diagnostics ./my-team.eval-failure.json
 npm run crewpack -- pack crews/my-team --report ./my-team.eval.json --out ./my-team.crew.zip
 npm run crewpack -- doctor ./my-team.crew.zip ./host-environment.json
 npm run crewpack -- install ./my-team.crew.zip --host ./host-environment.json --into ./crews
 ```
 
-`eval` 先离线加载每个角色身份、立场、工作约定、声明技能与 Wiki，遍历工作流可达节点和成功路径；再把每题绑定到对应节点的上下文，使用固定的 `promptfoo@0.126.0` 请求白名单内的真实网络 provider。任一节点缺题、题目失败、跳过或超时都不生成报告。签名报告记录节点上下文摘要、工作流路径、包与配置哈希、逐题类别和结果。`pack` 重新计算这些证据，只接受 24 小时内本机 `eval` 签发的全绿报告；`doctor` 和 `install` 校验压缩包、签名、文件哈希、资产与宿主能力。已存在的 `crews/<packId>` 不会被覆盖。签名密钥保存在本机 `~/.crewos/eval-signing-key`（文件权限 600）；在另一台机器安装时须重新评测和打包。
+`eval` 先离线加载每个角色身份、立场、工作约定、声明技能与 Wiki，遍历工作流可达节点和成功路径；再把每题绑定到对应节点的上下文，使用固定的 `promptfoo@0.126.0` 请求白名单内的真实网络 provider。任一节点缺题、题目失败、跳过或超时都不生成报告。签名报告记录节点上下文摘要、工作流路径、包与配置哈希、逐题类别、结果和模型外发尝试数/上限；外发尝试数不等于供应商账单。`pack` 重新计算这些证据，只接受 24 小时内本机 `eval` 签发的全绿报告；`doctor` 和 `install` 校验压缩包、签名、文件哈希、资产与宿主能力。已存在的 `crews/<packId>` 不会被覆盖。签名密钥保存在本机 `~/.crewos/eval-signing-key`（文件权限 600）；在另一台机器安装时须重新评测和打包。
+
+`--diagnostics` 可选，仅在模型执行或结果校验失败时以独占创建写入权限为 600 的本地诊断 JSON：零基题索引、一基题序号、题目描述 SHA、断言匹配、输出长度/结构线索和 SHA、请求围栏观察到的外发尝试数。失败原因是静态错误码。静态体检在调用模型前失败时没有该文件。它不含完整模型回答或提示上下文，不签名，也不能交给 `/forge trial` 当作正式报告。路径须与正式报告不同且位于团队包目录之外。
+
+CrewForge 管家生成的多角色包也使用此评测器。生成时的 `evals/promptfooconfig.yaml` 是依据提案写出的**候选题**；维护者须检查问题、分类、逐节点覆盖和断言，再把报告输出到本机 `data/forge-reports/<文件名>.json`，由同一造队会话用 `/forge trial <会话号> <文件名>.json` 导入。报告必须由此机真实网络模型评测签发；群消息不能上传分数、密钥或任意路径。
 
 团队的 Promptfoo 配置必须在 `evals/promptfooconfig.yaml`。正式评测只接受 `init` 生成的固定 prompt、单个 `anthropic:messages:<model>` 或 `openai:chat:<model>` provider、五到五十道具名题，以及 `contains`、`not-contains`、`equals`、`regex`、`is-json` 断言；`is-json` 只检查语法，不接受外部 schema 值。每题的 `vars.question` 至少 20 字符，`metadata.nodeId` 指向当前工作流节点；系统注入 `packContext`，不能由题目覆盖。配置与角色资料中的 Nunjucks 模板语法被拒绝；Promptfoo 子进程仅获得必要运行环境和选定模型凭据，并禁用环境变量模板。配置任意字段中的 `file://` 或脚本引用（包括 `vars` 和断言）、`providerOutput`、跳题和手工 `evalPassed` 不进入正式门禁。旧 `fullstack-product-crew` 的 `automated-mock` 文件是原始参考材料，不能直接评测发布。
 
@@ -45,5 +52,6 @@ npm run crewpack -- install ./my-team.crew.zip --host ./host-environment.json --
 - `EVAL_TEMPLATE_FORBIDDEN`：删除配置中的 Nunjucks 表达式；正式评测使用固定 prompt 和系统注入的 `packContext`。
 - `PACK_EVAL_REPORT_MISMATCH`：评测后包或评测配置发生变化；重新运行 `eval`。
 - `EVAL_SIGNING_KEY_MISSING`：当前机器没有签发此报告的本地密钥；在此机重新评测和打包。
+- `EVAL_REPORT_REQUEST_EVIDENCE_REQUIRED`：旧版签名报告缺少模型外发次数证据；对当前团队包重新运行真实 `eval`，不能给旧报告补字段或重新签名。
 
 Promptfoo 契约参见[CLI 文档](https://www.promptfoo.dev/docs/usage/command-line/)、[Anthropic provider](https://www.promptfoo.dev/docs/providers/anthropic/)和[OpenAI provider](https://www.promptfoo.dev/docs/providers/openai/)。

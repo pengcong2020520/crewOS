@@ -21,11 +21,11 @@ const statusLabel: Record<string, string> = { queued: '执行中', waiting_gate:
 
 // Synchronous database/control path. It does not call a model or queue a task.
 export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashResponse {
-  const match = input.text.trim().match(/^\/(status|budget|stop|help|role|approve|reject|retry)(?:\s+(.+))?$/i);
+  const match = input.text.trim().match(/^\/(status|budget|stop|help|role|approve|reject|retry)(?:\s+([\s\S]+))?$/i);
   if (!match) return { handled: false };
   const cmd = match[1]!.toLowerCase();
   const current = input.rootId ? db.getProjectByThread(input.chatId, input.rootId) : input.currentProject;
-  if (cmd === 'help') return { handled: true, text: '/status · /budget [编号] · /budget raise [编号] step=0.80 total=2.50 restart · /approve [编号] [Q1=A] · /reject [编号] · /retry [编号] · /stop [编号] · /new 需求\n话题讨论：#架构师 问题；群主输入框：/ask 编号 架构师 问题。编号如 P-0001，完整项目 ID 也可用。' };
+  if (cmd === 'help') return { handled: true, text: '/status · /budget [编号] · /budget raise [编号] step=0.80 total=2.50 restart · /approve [编号] [Q1=A] · /reject [编号] [修改意见] · /retry [编号] · /stop [编号] · /new 需求\n话题讨论：#架构师 问题；群主输入框：/ask 编号 架构师 问题。编号如 P-0001，完整项目 ID 也可用。' };
   if (cmd === 'status') {
     const projects = db.listActiveProjects(input.chatId);
     const laneState = lanes.snapshot();
@@ -87,13 +87,16 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
   }
   if (cmd === 'approve' || cmd === 'reject') {
     const arg = match[2]?.trim() ?? '';
-    const parts = arg.split(/\s+/).filter(Boolean);
-    const explicitId = parts[0] && projectRef.test(parts[0]) ? parts.shift() : undefined;
+    const first = arg.match(/^(\S+)(?:\s|$)/)?.[1];
+    const explicitId = first && projectRef.test(first) ? first : undefined;
+    const remainder = explicitId ? arg.slice(explicitId.length).trim() : arg;
+    const parts = remainder.split(/\s+/).filter(Boolean);
     const target = explicitId ? db.resolveProjectRef(explicitId) : current;
     if (!target || target.feishu_chat_id !== input.chatId) return { handled: true, text: '未找到待确认项目。' };
     if (!input.runner) return { handled: true, text: '正式工作流尚未连接，不能批准。' };
     try {
-      const answers = Object.fromEntries(parts.length && cmd === 'approve'
+      const answers = cmd === 'reject' ? { ...(remainder ? { feedback: remainder } : {}) }
+        : Object.fromEntries(parts.length
         ? parts.join(' ').split(/[,，\s]+/).filter(Boolean).map((part) => {
           const choice = part.match(/^([A-Za-z0-9_-]+)=([A-Za-z0-9_-]+)$/);
           if (!choice) throw new Error('GATE_ANSWER_FORMAT');
@@ -112,15 +115,21 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
         resumeProjectId: updated.id };
     } catch (error) {
       const code = error instanceof Error ? error.message : String(error);
-      return { handled: true, text: code === 'GATE_FORBIDDEN' ? '只有项目负责人可以确认关口。' : code === 'GATE_NOT_WAITING' ? '项目当前不在待确认关口。' : code.startsWith('GATE_ANSWERS_REQUIRED:') ? `请明确选择每道澄清题，例如 /approve ${code.split(':')[1]}。` : code === 'GATE_ANSWER_FORMAT' ? '答案格式应为 /approve 问题ID=选项键。' : `关口操作失败：${publicFailureSummary(code)}。请联系管理员排查。` };
+      return { handled: true, text: code === 'GATE_FORBIDDEN' ? '只有项目负责人可以确认关口。' : code === 'GATE_NOT_WAITING' ? '项目当前不在待确认关口。' : code === 'GATE_FEEDBACK_REQUIRED' ? '最终交付打回需要写明修改意见，例如 /reject P-0001 请补充风险与验收标准。' : code.startsWith('GATE_ANSWERS_REQUIRED:') ? `请明确选择每道澄清题，例如 /approve ${code.split(':')[1]}。` : code === 'GATE_ANSWER_FORMAT' ? '答案格式应为 /approve 问题ID=选项键。' : `关口操作失败：${publicFailureSummary(code)}。请联系管理员排查。` };
     }
   }
   if (cmd === 'retry') {
     const target = match[2] ? db.resolveProjectRef(match[2]) : current;
     if (!target || target.feishu_chat_id !== input.chatId) return { handled: true, text: '未找到失败项目。' };
     if (!input.runner) return { handled: true, text: '正式工作流尚未连接，不能重试。' };
+    if (!input.messageId) return { handled: true, text: '重试指令缺少可信消息 ID，未执行。' };
     try {
-      const updated = input.runner.retryFailed(target.id, input.actorId);
+      const updated = db.transaction(() => {
+        if (!db.emitEvent(target.id, 'retry_command_received',
+          { messageId: input.messageId, actorId: input.actorId }, `retry-command:${input.messageId}`)) return undefined;
+        return input.runner!.retryFailed(target.id, input.actorId);
+      });
+      if (!updated) return { handled: true, text: '这条重试指令已处理；不会再次执行或计费。' };
       return { handled: true, text: `${db.projectLabel(updated)}：从失败节点 ${updated.current_node_id} 重试，费用记录保留。`, resumeProjectId: updated.id };
     } catch (error) {
       return { handled: true, text: `重试未执行：${publicFailureSummary(error)}。请联系管理员排查。` };

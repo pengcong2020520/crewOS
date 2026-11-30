@@ -45,6 +45,14 @@ export class CrewDb {
     mkdirSync(dirname(file), { recursive: true });
     this.raw = new DatabaseSync(file);
     this.raw.exec('PRAGMA busy_timeout = 5000');
+    // The original SHA-only cache cannot prove which parser produced a row.
+    // Keep it for audit, but never reuse it as a versioned parse result.
+    if (this.raw.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_parse_cache'").get()) {
+      const columns = this.raw.prepare('PRAGMA table_info(media_parse_cache)').all() as Array<{ name: string }>;
+      if (!columns.some((column) => column.name === 'cache_key')) {
+        this.raw.exec('ALTER TABLE media_parse_cache RENAME TO media_parse_cache_legacy');
+      }
+    }
     const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
     this.raw.exec(schema);
     const columns = this.raw.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>;
@@ -61,10 +69,29 @@ export class CrewDb {
     if (!cardColumns.some((column) => column.name === 'close_attempts')) {
       this.raw.exec('ALTER TABLE feishu_gate_cards ADD COLUMN close_attempts INTEGER NOT NULL DEFAULT 0');
     }
+    const forgeColumns = this.raw.prepare('PRAGMA table_info(crewforge_sessions)').all() as Array<{ name: string }>;
+    if (!forgeColumns.some((column) => column.name === 'origin_root_id')) {
+      this.raw.exec('ALTER TABLE crewforge_sessions ADD COLUMN origin_root_id TEXT');
+    }
     this.raw.exec(`INSERT INTO project_refs(project_id)
       SELECT p.id FROM projects p
       WHERE NOT EXISTS (SELECT 1 FROM project_refs r WHERE r.project_id=p.id)
       ORDER BY p.created_at,p.id`);
+    const ledgerColumns = new Set((this.raw.prepare('PRAGMA table_info(source_ledger)').all() as Array<{ name: string }>).map((column) => column.name));
+    const additions: Record<string, string> = {
+      message_id: 'TEXT', resource_key: 'TEXT', resource_type: 'TEXT', resource_index: 'INTEGER',
+      original_name: 'TEXT', declared_mime: 'TEXT',
+      detected_mime: 'TEXT', cache_key: 'TEXT', status: "TEXT NOT NULL DEFAULT 'ready'",
+      locator_json: "TEXT NOT NULL DEFAULT '[]'", error_code: 'TEXT', updated_at: 'TEXT',
+    };
+    for (const [name, declaration] of Object.entries(additions)) {
+      if (!ledgerColumns.has(name)) this.raw.exec(`ALTER TABLE source_ledger ADD COLUMN ${name} ${declaration}`);
+    }
+    this.raw.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_source_ledger_message_resource
+      ON source_ledger(project_id,message_id,resource_key)
+      WHERE message_id IS NOT NULL AND resource_key IS NOT NULL`);
+    this.raw.exec(`CREATE INDEX IF NOT EXISTS idx_source_ledger_ready_cache
+      ON source_ledger(cache_key) WHERE status='ready' AND cache_key IS NOT NULL`);
   }
   close(): void { this.raw.close(); }
   subscribeEvents(listener: () => void): () => void {
@@ -151,6 +178,31 @@ export class CrewDb {
       else joined.push({ ...turn });
       return joined;
     }, []);
+  }
+  projectSourceContext(id: string, includeImages = false, maxChars = 20_000): string {
+    const unavailable = this.raw.prepare(`SELECT l.source_id FROM source_ledger l
+      LEFT JOIN media_parse_cache c ON c.cache_key=l.cache_key
+      WHERE l.project_id=? AND l.status='ready'
+        AND (?=1 OR l.detected_mime IS NULL OR l.detected_mime NOT LIKE 'image/%')
+        AND c.cache_key IS NULL LIMIT 1`).get(id, includeImages ? 1 : 0) as { source_id: string } | undefined;
+    if (unavailable) throw new Error(`SOURCE_PARSE_CACHE_UNAVAILABLE: ${unavailable.source_id}`);
+    const rows = this.raw.prepare(`SELECT l.source_id,l.original_name,l.detected_mime,c.parsed_markdown
+      FROM source_ledger l JOIN media_parse_cache c ON c.cache_key=l.cache_key
+      WHERE l.project_id=? AND l.status='ready'
+        AND (?=1 OR l.detected_mime IS NULL OR l.detected_mime NOT LIKE 'image/%')
+      ORDER BY l.fetched_at DESC,l.rowid DESC LIMIT 8`)
+      .all(id, includeImages ? 1 : 0) as Array<{ source_id: string; original_name: string | null; detected_mime: string | null; parsed_markdown: string }>;
+    let remaining = maxChars;
+    const parts: string[] = [];
+    for (const row of rows) {
+      const label = (row.original_name ?? '附件').replace(/[\r\n]/g, ' ').slice(0, 120);
+      const header = `来源 [ref:${row.source_id}] · ${label}\n`;
+      if (remaining <= header.length) break;
+      const body = row.parsed_markdown.slice(0, Math.min(remaining - header.length, 8_000));
+      parts.push(header + body + (body.length < row.parsed_markdown.length ? '\n[摘录到此；完整来源仍在账本中]' : ''));
+      remaining -= header.length + body.length;
+    }
+    return parts.join('\n\n');
   }
   selectedRole(id: string, fallback: string): string {
     const row = this.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='role_selected' ORDER BY seq DESC LIMIT 1")
