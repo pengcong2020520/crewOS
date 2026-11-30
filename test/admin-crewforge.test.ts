@@ -23,7 +23,8 @@ import { packRelease } from '../packages/cli/src/release.js';
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { authorizeAdminCard, authorizeAdminMessage } from '../apps/server/src/gateway/admin-policy.js';
 import { CrewForge, forgeLabel, type ForgeGoalProposal, type ForgeProposal, type VerifiedEval } from '../apps/server/src/ops/crew-forge.js';
-import { AdminIncidentPump, connectAdminChannel, renderForgeReviewCard, renderForgeStageCard } from '../apps/server/src/gateway/admin-channel.js';
+import { AdminIncidentPump, connectAdminChannel, renderForgeReviewCard, renderForgeStageCard,
+  renderIncidentCard } from '../apps/server/src/gateway/admin-channel.js';
 import { IncidentHealer } from '../apps/server/src/ops/incident-healer.js';
 import { HotfixApproval } from '../apps/server/src/ops/hotfix-approval.js';
 import { createForgeReleaseAdapters } from '../apps/server/src/ops/forge-release-adapters.js';
@@ -1259,6 +1260,76 @@ test('legacy oversized incident UUID remains pending without an unsafe new send'
   } finally { db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+test('fifty completed incident notices do not starve the next new alert', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-admin-alert-page-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  try {
+    const healer = new IncidentHealer(db, root,
+      { upsert: async (notice) => `local:${notice.idempotencyKey}` });
+    for (let index = 0; index < 51; index++) {
+      const report = await healer.report({ severity: 'P1', module: 'workflow', packId: 'synthetic-pack',
+        projectId: `synthetic-project-${index}`, nodeId: 'synthetic-node', errorCode: `PAGE_${index}`,
+        errorDetail: 'synthetic failure' });
+      const alert = db.raw.prepare('SELECT window_start_at FROM incident_alerts WHERE fingerprint=?')
+        .get(report.fingerprint) as { window_start_at: string };
+      if (index < 50) {
+        const key = `admin-incident:${report.fingerprint}:${alert.window_start_at}:1:open`;
+        db.raw.prepare(`INSERT INTO admin_action_receipts
+          (idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at) VALUES(?,?,?,?,?,?)`)
+          .run(key, 'crewos', 'ops-chat', 'incident_notice', JSON.stringify({ messageId: `old-card-${index}` }),
+            new Date().toISOString());
+        db.raw.prepare('UPDATE incident_alerts SET updated_at=? WHERE fingerprint=?')
+          .run('2026-11-30T00:00:00.000Z', report.fingerprint);
+      }
+    }
+    let sends = 0;
+    const pump = new AdminIncidentPump(db, { send: async () => { throw new Error('UUID_PATH_REQUIRED'); },
+      updateCard: async () => { throw new Error('UNEXPECTED_UPDATE'); } }, 'ops-chat',
+    async () => { sends++; return { messageId: 'new-alert-card' }; });
+    assert.equal(await pump.tick(), 1);
+    assert.equal(sends, 1);
+    assert.equal(await pump.tick(), 0);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('fifty legacy oversized pending sends do not starve a valid crash recovery', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-admin-pending-page-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const now = new Date('2026-11-30T12:00:00.000Z');
+  try {
+    const healer = new IncidentHealer(db, root,
+      { upsert: async (notice) => `local:${notice.idempotencyKey}` });
+    for (let index = 0; index < 51; index++) {
+      const report = await healer.report({ severity: 'P1', module: 'workflow', packId: 'synthetic-pack',
+        projectId: `synthetic-project-${index}`, nodeId: 'synthetic-node', errorCode: `PENDING_${index}`,
+        errorDetail: 'synthetic failure' });
+      const alert = db.raw.prepare('SELECT window_start_at FROM incident_alerts WHERE fingerprint=?')
+        .get(report.fingerprint) as { window_start_at: string };
+      const key = `admin-incident:${report.fingerprint}:${alert.window_start_at}:1:open`;
+      const hash = createHash('sha256').update(key).digest('hex');
+      const uuid = index < 50 ? hash : `${hash.slice(0, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}-${hash.slice(16, 20)}-${hash.slice(20, 32)}`;
+      db.raw.prepare(`INSERT INTO admin_action_receipts
+        (idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at) VALUES(?,?,?,?,?,?)`)
+        .run(key, 'crewos', 'ops-chat', 'incident_send_pending', JSON.stringify({
+          fingerprint: report.fingerprint, windowStartAt: alert.window_start_at, cardId: null,
+          card: { schema: '2.0' }, uuid,
+        }), new Date(now.getTime() - 30 * 60_000 + index * 1000).toISOString());
+    }
+    let sends = 0;
+    const pump = new AdminIncidentPump(db, { send: async () => { throw new Error('UNEXPECTED_SEND'); },
+      updateCard: async () => { throw new Error('UNEXPECTED_UPDATE'); } }, 'ops-chat',
+    async (_chat, _card, uuid) => {
+      assert.equal(uuid.length, 36);
+      sends++;
+      return { messageId: 'recovered-valid-card' };
+    }, () => now);
+    assert.equal(await pump.tick(), 1);
+    assert.equal(sends, 1);
+    assert.equal(pump.unresolvedSends(), 50);
+    assert.equal(await pump.tick(), 0);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test('admin incident outbox reuses the UUID after lost acknowledgement and holds sends beyond the dedupe window', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-admin-outbox-'));
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
@@ -1409,6 +1480,11 @@ test('hotfix approval checks fenced preimages, actor, card, token, and keeps pin
   assert.equal(db.getProject(project.id)?.status, 'failed');
   assert.equal((db.raw.prepare('SELECT heal_status FROM incident_alerts WHERE fingerprint=?').get(report.fingerprint) as { heal_status: string }).heal_status,
     'approved_pending_release');
+  const approvedAlert = db.raw.prepare('SELECT * FROM incident_alerts WHERE fingerprint=?')
+    .get(report.fingerprint) as unknown as Parameters<typeof renderIncidentCard>[0];
+  const approvedCard = JSON.stringify(renderIncidentCard(approvedAlert));
+  assert.match(approvedCard, /审批已记录；补丁等待独立评测与不可变版本发布，失败项目尚未续跑/);
+  assert.doesNotMatch(approvedCard, /诊断与补丁仍待受控评测|hotfix_approve_pending/);
   connection.stopAccepting();
   await connection.closeTransport();
   db.close();

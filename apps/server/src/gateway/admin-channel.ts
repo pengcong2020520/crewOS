@@ -48,7 +48,9 @@ export function renderIncidentCard(row: AlertRow): object {
       { tag: 'markdown', content: summary },
       { tag: 'markdown', content: row.heal_status === 'patch_ready'
         ? '本体补丁待管理员核对；当前版本不会直接覆盖运行中团队包。'
-        : '黑匣子已保存在本机，诊断与补丁仍待受控评测。' },
+        : row.heal_status === 'approved_pending_release'
+          ? '审批已记录；补丁等待独立评测与不可变版本发布，失败项目尚未续跑。'
+          : '黑匣子已保存在本机，诊断与补丁仍待受控评测。' },
     ] },
   };
 }
@@ -189,8 +191,14 @@ export class AdminIncidentPump {
 
   private async recoverPendingSends(): Promise<number> {
     if (!this.sendWithUuid) return 0;
-    const rows = this.db.raw.prepare("SELECT idempotency_key,result_json,created_at FROM admin_action_receipts WHERE action_kind='incident_send_pending' ORDER BY created_at LIMIT 50")
-      .all() as Array<{ idempotency_key: string; result_json: string; created_at: string }>;
+    const now = this.now().getTime();
+    const rows = this.db.raw.prepare(`SELECT idempotency_key,result_json,created_at FROM admin_action_receipts
+      WHERE action_kind='incident_send_pending' AND created_at BETWEEN ? AND ?
+        AND json_type(result_json,'$.uuid')='text'
+        AND length(json_extract(result_json,'$.uuid')) BETWEEN 1 AND 50
+      ORDER BY created_at LIMIT 50`)
+      .all(new Date(now - 55 * 60_000).toISOString(), new Date(now).toISOString()) as
+      Array<{ idempotency_key: string; result_json: string; created_at: string }>;
     let delivered = 0;
     for (const row of rows) {
       const age = this.now().getTime() - Date.parse(row.created_at);
@@ -222,7 +230,10 @@ export class AdminIncidentPump {
     let delivered = await this.recoverPendingSends();
     const rows = this.db.raw.prepare(`SELECT fingerprint,severity,pack_id,sample_project_id,failed_node_id,
       occurrence_count,window_start_at,notify_card_id,heal_status,proposed_patch_json
-      FROM incident_alerts WHERE heal_status IN ('open','patch_ready','approved_pending_release')
+      FROM incident_alerts AS a WHERE heal_status IN ('open','patch_ready','approved_pending_release')
+        AND NOT EXISTS (SELECT 1 FROM admin_action_receipts AS r
+          WHERE r.idempotency_key='admin-incident:' || a.fingerprint || ':' || a.window_start_at || ':' || a.occurrence_count || ':' || a.heal_status
+            AND r.action_kind IN ('incident_notice','incident_send_pending'))
       ORDER BY updated_at LIMIT 50`).all() as unknown as AlertRow[];
     for (const row of rows) {
       const dedupKey = `admin-incident:${row.fingerprint}:${row.window_start_at}:${row.occurrence_count}:${row.heal_status}`;
