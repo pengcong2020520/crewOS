@@ -79,7 +79,9 @@ test('five roles deliver real files through sandbox, audit, document and two own
   const preview = new DockerPreviewManager(ctx.db, ctx.root, { run: async (args) => {
     if (args[0] === 'info') return JSON.stringify(args.includes('{{json .Labels}}')
       ? ['crewos.preview.dedicated=true'] : ['name=rootless']);
-    if (args[0] === 'inspect' && args.at(-1) === 'crewos-preview-gateway') return JSON.stringify({ 'crewos.kind': 'preview_gateway' });
+    if (args[0] === 'container' && args[1] === 'inspect' && args.at(-1) === 'crewos-preview-gateway') {
+      return JSON.stringify({ 'crewos.kind': 'preview_gateway' });
+    }
     throw new Error('DOCKER_NOT_EXPECTED_BEFORE_SOURCE_CHECK');
   } });
   const sourcePath = path.join(ctx.root, 'workspace', ctx.project.id, 'artifacts/app/server.mjs');

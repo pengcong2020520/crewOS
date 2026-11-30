@@ -70,7 +70,7 @@ export class DockerPreviewManager {
     if (!Array.isArray(daemonLabels) || !daemonLabels.includes('crewos.preview.dedicated=true')) {
       throw new Error('PREVIEW_DEDICATED_DAEMON_REQUIRED');
     }
-    const labels = JSON.parse(await this.docker.run(['inspect', '--format', '{{json .Config.Labels}}', gatewayContainer])) as Record<string, unknown>;
+    const labels = JSON.parse(await this.docker.run(['container', 'inspect', '--format', '{{json .Config.Labels}}', gatewayContainer])) as Record<string, unknown>;
     if (labels?.['crewos.kind'] !== 'preview_gateway') throw new Error('PREVIEW_GATEWAY_CONTAINER_REQUIRED');
   }
 
@@ -180,9 +180,11 @@ export class DockerPreviewManager {
     throw new Error('PREVIEW_HEALTH_TIMEOUT');
   }
 
+  // Container lookups must be typed: an untyped `docker inspect` of a missing container falls back to
+  // the image API, which the socket proxy forbids, and the 403 would hide "No such container".
   private async removeVerified(lease: PreviewLease): Promise<void> {
     let labels: unknown;
-    try { labels = JSON.parse(await this.docker.run(['inspect', '--format', '{{json .Config.Labels}}', lease.container_name])); }
+    try { labels = JSON.parse(await this.docker.run(['container', 'inspect', '--format', '{{json .Config.Labels}}', lease.container_name])); }
     catch (error) {
       if (/No such (?:object|container)/i.test(String(error))) return;
       throw error;
@@ -199,7 +201,7 @@ export class DockerPreviewManager {
 
   private async removeLoaderVerified(lease: PreviewLease): Promise<void> {
     let labels: unknown;
-    try { labels = JSON.parse(await this.docker.run(['inspect', '--format', '{{json .Config.Labels}}', loaderName(lease)])); }
+    try { labels = JSON.parse(await this.docker.run(['container', 'inspect', '--format', '{{json .Config.Labels}}', loaderName(lease)])); }
     catch (error) {
       if (/No such (?:object|container)/i.test(String(error))) return;
       throw error;
@@ -231,21 +233,36 @@ export class DockerPreviewManager {
     await this.docker.run(['volume', 'rm', volumeName(lease)]);
   }
 
-  private async removeNetworkVerified(lease: PreviewLease): Promise<void> {
+  private async inspectNetworkVerified(lease: PreviewLease): Promise<{ gatewayAttached: boolean } | undefined> {
     let details: { Internal?: boolean; Labels?: Record<string, string>; Containers?: Record<string, { Name?: string }> };
     try { details = JSON.parse(await this.docker.run(['network', 'inspect', '--format', '{{json .}}', networkName(lease)])); }
     catch (error) {
-      if (/No such network/i.test(String(error))) return;
+      if (/No such network/i.test(String(error))) return undefined;
       throw error;
     }
     const labels = details?.Labels;
     if (details?.Internal !== true || labels?.['crewos.managed'] !== 'true' ||
       labels['crewos.kind'] !== 'preview_network' || labels['crewos.lease_id'] !== lease.lease_id ||
       labels['crewos.project_id'] !== lease.project_id) throw new Error('PREVIEW_NETWORK_LABEL_MISMATCH');
-    if (Object.values(details.Containers ?? {}).some((container) => container.Name === gatewayContainer)) {
+    return { gatewayAttached: Object.values(details.Containers ?? {}).some((container) => container.Name === gatewayContainer) };
+  }
+
+  private async removeNetworkVerified(lease: PreviewLease): Promise<void> {
+    const network = await this.inspectNetworkVerified(lease);
+    if (!network) return;
+    if (network.gatewayAttached) {
       await this.docker.run(['network', 'disconnect', '-f', networkName(lease), gatewayContainer]);
     }
     await this.docker.run(['network', 'rm', networkName(lease)]);
+  }
+
+  // A recreated gateway container (Compose down/up, image update) starts without the lease networks.
+  private async attachGatewayVerified(lease: PreviewLease): Promise<boolean> {
+    const network = await this.inspectNetworkVerified(lease);
+    if (!network) throw new Error('PREVIEW_NETWORK_MISSING');
+    if (network.gatewayAttached) return false;
+    await this.docker.run(['network', 'connect', networkName(lease), gatewayContainer]);
+    return true;
   }
 
   async release(leaseId: string, reason = 'requested'): Promise<void> {
@@ -260,22 +277,26 @@ export class DockerPreviewManager {
 
   async sweep(): Promise<number> {
     await this.verifyEnvironment();
+    const list = async (args: string[]) => (await this.docker.run(args)).split('\n').filter(Boolean);
     const leases = this.leases.reapable();
     for (const lease of leases) await this.release(lease.lease_id, 'expired_or_stopped');
-    const containers = (await this.docker.run(['ps', '-a', '--filter', 'label=crewos.managed=true',
-      '--format', '{{.Names}}'])).split('\n').filter(Boolean);
-    const volumes = (await this.docker.run(['volume', 'ls', '--filter', 'label=crewos.managed=true',
-      '--format', '{{.Name}}'])).split('\n').filter(Boolean);
-    const networks = (await this.docker.run(['network', 'ls', '--filter', 'label=crewos.managed=true',
-      '--format', '{{.Name}}'])).split('\n').filter(Boolean);
-    const names = new Set(containers.filter((name) => /^crewos-preview-[0-9a-f-]{36}$/.test(name)));
+    // Preview containers have no restart policy: after a daemon restart they exist but have exited.
+    const present = new Set(await list(['ps', '-a', '--filter', 'label=crewos.managed=true', '--format', '{{.Names}}']));
+    const running = new Set(await list(['ps', '--filter', 'label=crewos.managed=true', '--format', '{{.Names}}']));
     let missingCount = 0;
     for (const lease of this.leases.activeAll()) {
-      if (lease.state === 'healthy' && !names.has(lease.container_name)) {
-        await this.release(lease.lease_id, 'missing_container');
+      if (lease.state !== 'healthy') continue;
+      if (!running.has(lease.container_name)) {
+        await this.release(lease.lease_id, present.has(lease.container_name) ? 'container_not_running' : 'missing_container');
         missingCount++;
+      } else if (await this.attachGatewayVerified(lease)) {
+        this.db.emitEvent(lease.project_id, 'preview_gateway_reattached', { leaseId: lease.lease_id });
       }
     }
+    // List again so resources released above are not counted a second time as orphans.
+    const containers = await list(['ps', '-a', '--filter', 'label=crewos.managed=true', '--format', '{{.Names}}']);
+    const volumes = await list(['volume', 'ls', '--filter', 'label=crewos.managed=true', '--format', '{{.Name}}']);
+    const networks = await list(['network', 'ls', '--filter', 'label=crewos.managed=true', '--format', '{{.Name}}']);
     const ids = new Set<string>();
     for (const name of [...containers, ...volumes, ...networks]) {
       const match = /^crewos-preview-(?:(?:loader|data|net)-)?([0-9a-f-]{36})$/.exec(name);
@@ -289,7 +310,7 @@ export class DockerPreviewManager {
       if (!projectId) {
         const candidate = containers.find((name) => name === `crewos-preview-${id}` || name === `crewos-preview-loader-${id}`);
         if (candidate) {
-          const labels = JSON.parse(await this.docker.run(['inspect', '--format', '{{json .Config.Labels}}', candidate])) as Record<string, unknown>;
+          const labels = JSON.parse(await this.docker.run(['container', 'inspect', '--format', '{{json .Config.Labels}}', candidate])) as Record<string, unknown>;
           projectId = String(labels?.['crewos.project_id'] ?? '');
         } else if (volumes.includes(`crewos-preview-data-${id}`)) {
           const labels = JSON.parse(await this.docker.run(['volume', 'inspect', '--format', '{{json .Labels}}', `crewos-preview-data-${id}`])) as Record<string, unknown>;

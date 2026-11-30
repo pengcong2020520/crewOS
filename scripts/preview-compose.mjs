@@ -23,10 +23,12 @@ if (!runtimeRoot || !path.isAbsolute(runtimeRoot)) throw new Error('PREVIEW_RUNT
 const dockerBin = process.env.CREWOS_PREVIEW_DOCKER_BIN ?? '/usr/local/bin/docker';
 if (!path.isAbsolute(dockerBin)) throw new Error('PREVIEW_DOCKER_BIN_INVALID');
 const dockerHost = `unix://${socket}`;
+// The daemon must be rootless (checked below), so container 0:0 is the deploying user that owns
+// data/. A non-zero container UID maps to an unrelated subordinate UID that cannot write SQLite.
 const env = { ...process.env,
   DOCKER_HOST: dockerHost,
-  CREWOS_PREVIEW_UID: String(process.getuid?.() ?? ''),
-  CREWOS_PREVIEW_GID: String(process.getgid?.() ?? ''),
+  CREWOS_PREVIEW_UID: '0',
+  CREWOS_PREVIEW_GID: '0',
 };
 
 function docker(args) {

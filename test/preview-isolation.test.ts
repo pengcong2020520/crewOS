@@ -55,7 +55,8 @@ test('preview Compose rejects macOS forwarding and uses one guest socket for CLI
 import { appendFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 appendFileSync(process.env.CREWOS_FAKE_DOCKER_LOG, JSON.stringify({ args,
-  socket: process.env.CREWOS_PREVIEW_ROOTLESS_SOCKET }) + '\\n');
+  socket: process.env.CREWOS_PREVIEW_ROOTLESS_SOCKET,
+  user: process.env.CREWOS_PREVIEW_UID + ':' + process.env.CREWOS_PREVIEW_GID }) + '\\n');
 if (args.includes('{{json .SecurityOptions}}')) process.stdout.write('["name=rootless"]');
 else if (args.includes('{{json .Labels}}')) process.stdout.write('["crewos.preview.dedicated=true"]');
 `, { mode: 0o700 });
@@ -73,13 +74,15 @@ else if (args.includes('{{json .Labels}}')) process.stdout.write('["crewos.previ
     const linux = run('linux');
     assert.equal(linux.status, 0, linux.stderr);
     const calls = (await readFile(log, 'utf8')).trim().split('\n').map((line) =>
-      JSON.parse(line) as { args: string[]; socket: string });
+      JSON.parse(line) as { args: string[]; socket: string; user: string });
     assert.equal(calls.length, 3);
     for (const call of calls) {
       assert.deepEqual(call.args.slice(0, 2), ['--host', `unix://${socket}`]);
       assert.equal(call.socket, socket);
     }
     assert.deepEqual(calls[2]!.args.slice(2, 5), ['compose', '-f', path.resolve('deploy/preview.compose.yaml')]);
+    // Rootless container root is the deploying user; any other UID maps to a subordinate UID.
+    assert.equal(calls[2]!.user, '0:0');
   } finally { await new Promise<void>((resolve) => unix.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -139,10 +142,12 @@ test('restored SQLite lease with missing container is reaped and counted before 
     async run(args) {
       if (args[0] === 'info') return JSON.stringify(args.includes('{{json .Labels}}')
         ? ['crewos.preview.dedicated=true'] : ['name=rootless']);
-      if (args[0] === 'inspect' && args.at(-1) === 'crewos-preview-gateway') {
+      if (args[0] === 'container' && args[1] === 'inspect' && args.at(-1) === 'crewos-preview-gateway') {
         return JSON.stringify({ 'crewos.kind': 'preview_gateway' });
       }
-      if (args[0] === 'inspect') throw new Error('No such container');
+      if (args[0] === 'container' && args[1] === 'inspect') throw new Error('No such container');
+      // The real CLI falls back to the image API for a missing untyped name; the socket proxy forbids it.
+      if (args[0] === 'inspect') throw new Error('403 Forbidden: Request forbidden by administrative rules');
       if (args[0] === 'volume' && args[1] === 'inspect') throw new Error('No such volume');
       if (args[0] === 'network' && args[1] === 'inspect') throw new Error('No such network');
       if (args[0] === 'ps' || args[0] === 'volume' || args[0] === 'network') return '';
@@ -166,6 +171,81 @@ test('restored SQLite lease with missing container is reaped and counted before 
     restored.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// Docker state after a daemon restart or a recreated gateway; names follow the lease ID.
+function restartedDocker(lease: { lease_id: string; project_id: string; container_name: string },
+  state: { exists: boolean; running: boolean; network: boolean; gatewayAttached: boolean }) {
+  const calls: string[][] = [];
+  const labels = { 'crewos.managed': 'true', 'crewos.lease_id': lease.lease_id, 'crewos.project_id': lease.project_id };
+  const docker: PreviewDockerCommand = {
+    async run(args) {
+      calls.push(args);
+      if (args[0] === 'info') return JSON.stringify(args.includes('{{json .Labels}}')
+        ? ['crewos.preview.dedicated=true'] : ['name=rootless']);
+      if (args[0] === 'container' && args[1] === 'inspect') {
+        if (args.at(-1) === 'crewos-preview-gateway') return JSON.stringify({ 'crewos.kind': 'preview_gateway' });
+        if (args.at(-1) === lease.container_name && state.exists) return JSON.stringify({ ...labels, 'crewos.kind': 'preview' });
+        throw new Error('No such container');
+      }
+      if (args[0] === 'ps') return (args.includes('-a') ? state.exists : state.exists && state.running) ? lease.container_name : '';
+      if (args[0] === 'rm') { state.exists = false; return ''; }
+      if (args[0] === 'network' && args[1] === 'inspect') {
+        if (!state.network) throw new Error('No such network');
+        return JSON.stringify({ Internal: true, Labels: { ...labels, 'crewos.kind': 'preview_network' },
+          Containers: state.gatewayAttached ? { gateway: { Name: 'crewos-preview-gateway' } } : {} });
+      }
+      if (args[0] === 'network' && args[1] === 'connect') { state.gatewayAttached = true; return ''; }
+      if (args[0] === 'network' && args[1] === 'disconnect') { state.gatewayAttached = false; return ''; }
+      if (args[0] === 'network' && args[1] === 'rm') { state.network = false; return ''; }
+      if (args[0] === 'network' && args[1] === 'ls') return state.network ? `crewos-preview-net-${lease.lease_id}` : '';
+      if (args[0] === 'volume' && args[1] === 'inspect') throw new Error('No such volume');
+      if (args[0] === 'volume' && args[1] === 'ls') return '';
+      throw new Error(`Unexpected Docker command: ${args.join(' ')}`);
+    },
+  };
+  return { docker, calls };
+}
+
+test('sweep releases a healthy lease whose container exited after a daemon restart', async () => {
+  const { dir, db, projectId } = await fixture();
+  db.setProjectState(projectId, 'done', 'done');
+  const store = new PreviewLeaseStore(db);
+  const lease = store.healthy(store.begin(projectId, 'b'.repeat(64)).lease_id);
+  const state = { exists: true, running: false, network: true, gatewayAttached: true };
+  const { docker, calls } = restartedDocker(lease, state);
+  const manager = new DockerPreviewManager(db, dir, docker);
+  try {
+    assert.equal(await manager.sweep(), 1);
+    assert.equal(manager.leases.get(lease.lease_id)?.state, 'released');
+    assert.deepEqual(state, { exists: false, running: false, network: false, gatewayAttached: false });
+    assert.equal(calls.filter((call) => call[0] === 'rm').length, 1);
+    const release = db.raw.prepare(`SELECT json_extract(payload_json,'$.reason') AS reason FROM project_events
+      WHERE project_id=? AND kind='preview_lease_released'`).all(projectId) as Array<{ reason: string }>;
+    assert.deepEqual(release.map((row) => row.reason), ['container_not_running']);
+  } finally { db.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('sweep reattaches a recreated gateway to running lease networks without releasing them', async () => {
+  const { dir, db, projectId } = await fixture();
+  db.setProjectState(projectId, 'done', 'done');
+  const store = new PreviewLeaseStore(db);
+  const lease = store.healthy(store.begin(projectId, 'b'.repeat(64)).lease_id);
+  const state = { exists: true, running: true, network: true, gatewayAttached: false };
+  const { docker, calls } = restartedDocker(lease, state);
+  const manager = new DockerPreviewManager(db, dir, docker);
+  try {
+    assert.equal(await manager.sweep(), 0);
+    assert.equal(manager.leases.get(lease.lease_id)?.state, 'healthy');
+    assert.equal(state.gatewayAttached, true);
+    assert.deepEqual(calls.find((call) => call[0] === 'network' && call[1] === 'connect'),
+      ['network', 'connect', `crewos-preview-net-${lease.lease_id}`, 'crewos-preview-gateway']);
+    assert.equal(await manager.sweep(), 0);
+    assert.equal(calls.filter((call) => call[0] === 'network' && call[1] === 'connect').length, 1);
+    const events = db.raw.prepare(`SELECT count(*) AS count FROM project_events
+      WHERE project_id=? AND kind='preview_gateway_reattached'`).get(projectId) as { count: number };
+    assert.equal(events.count, 1);
+  } finally { db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 class FakeDocker implements PreviewDockerCommand {
@@ -200,7 +280,8 @@ class FakeDocker implements PreviewDockerCommand {
       return JSON.stringify({ 'crewos.managed': 'true', 'crewos.kind': 'preview_source', 'crewos.lease_id': leaseId,
         'crewos.project_id': created.find((part) => part.startsWith('crewos.project_id='))!.split('=')[1] });
     }
-    if (args[0] === 'inspect') {
+    if (args[0] === 'inspect') throw new Error('403 Forbidden: Request forbidden by administrative rules');
+    if (args[0] === 'container' && args[1] === 'inspect') {
       if (args.at(-1) === 'crewos-preview-gateway') return JSON.stringify({ 'crewos.kind': this.gateway ? 'preview_gateway' : 'other' });
       const isLoader = args.at(-1)!.startsWith('crewos-preview-loader-');
       const leaseId = args.at(-1)!.replace(isLoader ? 'crewos-preview-loader-' : 'crewos-preview-', '');
