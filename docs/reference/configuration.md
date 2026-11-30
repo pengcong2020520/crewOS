@@ -43,4 +43,4 @@
 
 管理员入口与业务入口使用同一个 `CREWOS_DB_PATH`，但各自只有一个对应应用的长连接消费者。告警卡投递后落库消息 ID，进程重启可继续更新；远端发送成功而本地事务尚未提交的极短故障窗口仍需外部消息核对，因此不宣称跨进程“恰好一次”。
 
-常驻安装前先停掉同一管理员应用的前台 `admin:dev` 进程，避免两个消费者抢收。执行 `npm run admin:service:check` 验证编译入口、私有配置、独立 App ID、管理员与运维群白名单，以及告警群属于运维群；再运行 `npm run admin:service:install` 安装并启动。运行状态用 `npm run admin:service:status` 查看；后续 `start`、`stop`、`uninstall` 分别有对应的 `admin:service:*` 命令。`start` 会重新检查配置与 plist，发现失配时要求重新安装。异常退出自动重启；退出、重启与真实告警投递须在测试租户分别验收，脚本测试只证明本机配置和服务隔离。
+常驻安装前先停掉同一管理员应用的前台 `admin:dev` 进程，避免两个消费者抢收。执行 `npm run admin:service:check` 验证编译入口、私有配置、独立 App ID、管理员与运维群白名单，以及告警群属于运维群；再运行 `npm run admin:service:install` 安装并启动。运行状态用 `npm run admin:service:status` 查看；后续 `start`、`stop`、`uninstall` 分别有对应的 `admin:service:*` 命令。`start` 会重新检查配置与 plist，发现失配时要求重新安装。2026-11-30 已在主目录验证手动重启换进程后，管理员群内帮助命令得到原话题回帖；异常崩溃自动恢复、常驻实例的真实故障告警仍待现场验证。脚本测试只证明本机配置和服务隔离。

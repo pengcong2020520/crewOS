@@ -13,7 +13,7 @@
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，压力及取消未测。 |
 | [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：五角色与生成三角色包均完成真实飞书项目；生成包两道人审、终审打回、失败后 `/retry`、三文档原位修订与最终完成已测。重叠进程修复与真实重启恢复仍待现场复测；pi-durable、完整多实例和其他外部 outbox 未验收。 |
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型费用入账、群内 `/budget`、发布前熔断及负责人预算重启后的五角色交付已在测试群实测；服务商账单对账未做。 |
-| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：业务 Bot 的 Card 2.0、虚拟角色讨论、主屏预算/问答及五角色交付已实测；第二管理员应用在隔离群完成造队与审批。管理员独立常驻、真实故障告警和独立角色账号仍待验收。 |
+| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：业务 Bot 的 Card 2.0、虚拟角色讨论、主屏预算/问答及五角色交付已实测；第二管理员应用在隔离群完成造队与审批。两个独立 LaunchAgent 已运行，管理员重启后群内回帖已实测；真实生产故障与独立角色账号仍待验收。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 部分：PDF/Word/Excel/图片在真实飞书原话题完成下载、账本及角色引用验收；图片无视觉 provider 时只入 `needs_vision`。现场故障恢复与生产无网隔离待验。 |
 | [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 未开始。 |
 | [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 部分：研发及独立审计在真实无网、只读、非 root Docker 中测试通过；预览容器与更广泛语言运行时未做。 |

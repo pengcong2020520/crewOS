@@ -6,6 +6,7 @@
 2. [原始规范总览](docs/source/00-总览导航与阅读索引.md)：用户提供的完整需求原文与插图。
 3. [施工总计划](docs/implementation/roadmap.md)和[模块索引](docs/modules/README.md)：模块边界、顺序和 harness。
 4. [项目分析](docs/implementation/source-analysis.md)：已经核实的 SDK 差异与风险。
+5. [当前交接](docs/implementation/current-handoff.md)：合并、常驻服务和待接续 PR 的最近核实状态。
 
 ## 修改规则
 
