@@ -22,7 +22,9 @@ PR10 热修契约：告警指纹只在同一十分钟窗口内聚合；补丁提
 
 管理员进程启动前必须确认通知群 ID 属于运维群白名单，并确认管理员应用与业务应用不同；配置不符时在打开会话库、执行发布恢复或连接飞书前失败。这样直接运行 `admin:dev` 也不能绕开常驻脚本的预检。Harness 以白名单外通知群启动真实入口，检查明确错误且无新库、无远端连接或告警发送。
 
-PR10 候选实作：`HotfixApproval.propose` 核对故障窗口、路径围栏、变更前后哈希与受阻项目，`approve` 核对管理员、卡片 ID、随机 token 和原 Pack 哈希，只写 `approved_pending_release`。`AdminIncidentPump` 从共享 SQLite 读取告警，首次发送 A-04 卡，后续更新同一消息；A-04 按钮和真实飞书回调尚未接线。`test/admin-crewforge.test.ts` 覆盖越界路径、身份/卡片/令牌重放和旧项目不变；当前全量 `npm test` 149/149，仅为离线证据。
+PR15 候选实作：`HotfixApproval.propose` 核对故障窗口、路径围栏、变更前后哈希与受阻项目，`approve` 核对管理员、卡片 ID、随机 token 和原 Pack 哈希，只写 `approved_pending_release`。`AdminIncidentPump` 从 SQLite 读取告警，首次发送卡片、后续原位更新同一消息；审阅按钮与回调已接线，真实飞书仍需现场验收。`test/admin-crewforge.test.ts` 覆盖越界路径、身份/卡片/令牌重放和旧项目不变；不能把这些离线结果当成实际通知送达。
+
+首次告警发送的持久 UUID 必须满足飞书 `im.v1.message.create` 的字段限制。2026-11-30 隔离现场中，旧 64 字符 SHA-256 十六进制 UUID 被服务端以 `99992402` 拒绝，错误字段为 `uuid`、`the max len is 50`；[发送消息接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US)说明相同 UUID 在一小时内最多成功投递一次。新键从告警版本幂等键确定性生成 36 字符字符串，先持久化再发送，重启与响应丢失时只能重用原键；超过 55 分钟只读核对，不能盲发新键。历史 `incident_send_pending` 若存有超长键，不能自动换键重发，因为其他实例的远端结果可能未知；保留待人工核对。Harness 用模拟飞书 50 字符上限的发送器拒绝旧键、接受新键，并验证 ACK 中断重启重用同一键及旧记录不外发。
 
 ## Harness 验收
 

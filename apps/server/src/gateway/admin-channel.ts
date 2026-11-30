@@ -198,6 +198,10 @@ export class AdminIncidentPump {
       const pending = JSON.parse(row.result_json) as { fingerprint: string; windowStartAt: string; cardId: null;
         card: object; uuid: string };
       if (pending.cardId !== null || !pending.card || !pending.uuid) throw new Error('ADMIN_INCIDENT_OUTBOX_CONFLICT');
+      // A previous version persisted 64 hex characters, which Feishu rejects
+      // with 99992402 (uuid max length 50). Its remote result is not known in
+      // general, so do not replace the persisted key or retry automatically.
+      if (pending.uuid.length > 50) continue;
       const messageId = (await this.sendWithUuid(this.notifyChatId, pending.card, pending.uuid)).messageId;
       this.db.transaction(() => {
         const receipt = this.db.raw.prepare('SELECT action_kind FROM admin_action_receipts WHERE idempotency_key=?')
@@ -232,10 +236,12 @@ export class AdminIncidentPump {
       if (receipt && receipt.action_kind !== 'incident_update_pending') {
         throw new Error('ADMIN_INCIDENT_OUTBOX_CONFLICT');
       }
+      const hash = createHash('sha256').update(dedupKey).digest('hex');
+      const uuid = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}-${hash.slice(16, 20)}-${hash.slice(20, 32)}`;
       const pending = receipt ? JSON.parse(receipt.result_json) as { cardId: string | null; card: object; uuid: string }
         : { fingerprint: row.fingerprint, windowStartAt: row.window_start_at,
           cardId: cardId ?? null, occurrenceCount: row.occurrence_count, healStatus: row.heal_status,
-          card: renderIncidentCard(row), uuid: createHash('sha256').update(dedupKey).digest('hex') };
+          card: renderIncidentCard(row), uuid };
       if (!receipt) {
         const reserved = this.db.transaction(() => {
           const current = this.db.raw.prepare('SELECT occurrence_count,heal_status,notify_card_id FROM incident_alerts WHERE fingerprint=? AND window_start_at=?')

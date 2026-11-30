@@ -1202,8 +1202,13 @@ test('admin incident pump is single-flight and reserves one UUID-backed send', a
     errorCode: 'SYNTHETIC', errorDetail: 'one incident' });
   let sends = 0; let release!: (value: { messageId: string }) => void;
   const uuids: string[] = [];
+  const feishuUuidField = (uuid: string) => {
+    if (uuid.length > 50) throw new Error('99992402 uuid: the max len is 50');
+  };
+  assert.throws(() => feishuUuidField('a'.repeat(64)), /99992402 uuid: the max len is 50/);
   const pump = new AdminIncidentPump(db, { send: async () => { throw new Error('UUID_PATH_REQUIRED'); },
     updateCard: async () => {} }, 'ops-chat', async (_chat, _card, uuid) => {
+    feishuUuidField(uuid);
     sends++; uuids.push(uuid);
     return new Promise<{ messageId: string }>((resolve) => { release = resolve; });
   });
@@ -1212,11 +1217,45 @@ test('admin incident pump is single-flight and reserves one UUID-backed send', a
     const second = pump.tick();
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(sends, 1);
-    assert.match(uuids[0]!, /^[0-9a-f]{64}$/);
+    assert.match(uuids[0]!, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    assert.equal(uuids[0]!.length, 36);
     release({ messageId: 'admin-card-one' });
     assert.deepEqual(await Promise.all([first, second]), [1, 1]);
     assert.equal(pump.unresolvedSends(), 0);
     assert.equal((db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='incident_notice'").get() as { n: number }).n, 1);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('legacy oversized incident UUID remains pending without an unsafe new send', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-admin-legacy-uuid-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  try {
+    const healer = new IncidentHealer(db, root,
+      { upsert: async (notice) => `local:${notice.idempotencyKey}` });
+    const report = await healer.report({ severity: 'P1', module: 'workflow', packId: 'synthetic-pack',
+      projectId: 'synthetic-project', nodeId: 'synthetic-node', errorCode: 'LEGACY_UUID',
+      errorDetail: 'synthetic failure' });
+    const alert = db.raw.prepare('SELECT window_start_at FROM incident_alerts WHERE fingerprint=?')
+      .get(report.fingerprint) as { window_start_at: string };
+    const key = `admin-incident:${report.fingerprint}:${alert.window_start_at}:1:open`;
+    db.raw.prepare(`INSERT INTO admin_action_receipts
+      (idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at) VALUES(?,?,?,?,?,?)`)
+      .run(key, 'crewos', 'ops-chat', 'incident_send_pending', JSON.stringify({
+        fingerprint: report.fingerprint, windowStartAt: alert.window_start_at, cardId: null,
+        card: { schema: '2.0' }, uuid: createHash('sha256').update(key).digest('hex'),
+      }), new Date().toISOString());
+    let sends = 0;
+    const channel = { send: async () => { sends++; throw new Error('UNEXPECTED_SEND'); },
+      updateCard: async () => { throw new Error('UNEXPECTED_UPDATE'); } };
+    const sender = async () => { sends++; throw new Error('UNEXPECTED_SEND'); };
+    assert.equal(await new AdminIncidentPump(db, channel, 'ops-chat', sender).tick(), 0);
+    const reopened = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+    try {
+      const pump = new AdminIncidentPump(reopened, channel, 'ops-chat', sender);
+      assert.equal(await pump.tick(), 0);
+      assert.equal(pump.unresolvedSends(), 1);
+    } finally { reopened.close(); }
+    assert.equal(sends, 0);
   } finally { db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
