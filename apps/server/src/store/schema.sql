@@ -199,21 +199,39 @@ CREATE TABLE IF NOT EXISTS project_execution_leases (
 
 -- 9. 多模态 SHA256 解析缓存与外部事实溯源账本
 CREATE TABLE IF NOT EXISTS media_parse_cache (
-  file_sha256         TEXT PRIMARY KEY,
+  cache_key           TEXT PRIMARY KEY,
+  file_sha256         TEXT NOT NULL,
+  parser_id           TEXT NOT NULL,
+  parser_version      TEXT NOT NULL,
+  contract_version    TEXT NOT NULL,
   mime_type           TEXT NOT NULL,
+  parsed_json         TEXT NOT NULL,
   parsed_markdown     TEXT NOT NULL,
   last_hit_at         TEXT NOT NULL,
   created_at          TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_media_parse_cache_file ON media_parse_cache(file_sha256);
 
 CREATE TABLE IF NOT EXISTS source_ledger (
   source_id           TEXT PRIMARY KEY,
-  project_id          TEXT NOT NULL,
+  project_id          TEXT NOT NULL REFERENCES projects(id),
   kind                TEXT NOT NULL,
   locator             TEXT NOT NULL,
   content_sha256      TEXT NOT NULL,
   snapshot_path       TEXT NOT NULL,
-  fetched_at          TEXT NOT NULL
+  fetched_at          TEXT NOT NULL,
+  message_id          TEXT,
+  resource_key        TEXT,
+  resource_type       TEXT,
+  resource_index      INTEGER,
+  original_name       TEXT,
+  declared_mime       TEXT,
+  detected_mime       TEXT,
+  cache_key           TEXT,
+  status              TEXT NOT NULL DEFAULT 'ready',
+  locator_json        TEXT NOT NULL DEFAULT '[]',
+  error_code          TEXT,
+  updated_at          TEXT
 );
 
 -- 10. 飞书关口打回与线上故障沉淀考题候选池

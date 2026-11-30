@@ -139,7 +139,11 @@ export class WorkflowRunner {
       }
       catch { throw new Error(`UPSTREAM_ARTIFACT_MISSING: ${id}`); }
     }
-    const lineage = createHash('sha256').update(`${project.demand_raw}\0${node.id}\0${project.pack_hash}\0${upstreamHasher.digest('hex')}`).digest('hex');
+    const sources = this.db.raw.prepare(`SELECT source_id,content_sha256,cache_key FROM source_ledger
+      WHERE project_id=? AND status='ready' AND (?=1 OR detected_mime NOT LIKE 'image/%') ORDER BY source_id`)
+      .all(project.id, role.visionAccess === true ? 1 : 0);
+    const sourcePart = sources.length ? `\0${JSON.stringify(sources)}` : '';
+    const lineage = createHash('sha256').update(`${project.demand_raw}\0${node.id}\0${project.pack_hash}\0${upstreamHasher.digest('hex')}${sourcePart}`).digest('hex');
     signal.throwIfAborted();
     let reusableCheckpoint = this.db.hasCheckpoint(project.id, node.id, lineage);
     const auditConfig = node.validatorConfig?.auditor_verified_real_files;
@@ -428,7 +432,10 @@ export class WorkflowRunner {
         if (!docId) throw new Error(`VALIDATOR_ARTIFACT_UNDECLARED: ${node.id}:${name}`);
         const doc = await readFile(await assertSafePath(stageDir, this.artifact(docId).path), 'utf8');
         for (const match of doc.matchAll(/\[ref:(src_[A-Za-z0-9_-]+)(?:#[^\]]+)?\]/g)) {
-          const exists = this.db.raw.prepare('SELECT 1 FROM source_ledger WHERE project_id=? AND source_id=?').get(project.id, match[1]!);
+          const exists = this.db.raw.prepare(`SELECT 1 FROM source_ledger l
+            JOIN media_parse_cache c ON c.cache_key=l.cache_key
+            WHERE l.project_id=? AND l.source_id=? AND l.status='ready'`)
+            .get(project.id, match[1]!);
           if (!exists) throw new Error(`SOURCE_REF_MISSING: ${match[1]}`);
         }
       } else {

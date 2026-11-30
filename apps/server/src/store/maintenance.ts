@@ -36,7 +36,9 @@ export async function runDailyMaintenance(db: CrewDb, root: string, now = new Da
       db.raw.prepare(`DELETE FROM project_events WHERE seq IN (${placeholders})`).run(...events.map((event) => event.seq));
     });
   }
-  const evicted = db.raw.prepare('DELETE FROM media_parse_cache WHERE last_hit_at<?').run(mediaBefore);
+  const evicted = db.raw.prepare(`DELETE FROM media_parse_cache WHERE last_hit_at<?
+    AND NOT EXISTS (SELECT 1 FROM source_ledger
+      WHERE source_ledger.cache_key=media_parse_cache.cache_key AND source_ledger.status='ready')`).run(mediaBefore);
   db.raw.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum(2000); PRAGMA optimize;');
   return { archivedEvents: events.length, archivePath, evictedMedia: Number(evicted.changes) };
 }
