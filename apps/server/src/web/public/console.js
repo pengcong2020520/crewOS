@@ -1,6 +1,10 @@
 import { createRefreshCoordinator } from './refresh-coordinator.js';
+import { diffLines } from './revision-diff.js';
+import { createRevisionViewState, groupArtifactRevisions, reconcileVisibleSelection, revisionPair } from './revision-selection.js';
 
-const state = { snapshot: null, chatId: null, projectId: null, detail: null, source: null, latestLanes: null };
+const state = { snapshot: null, chatId: null, projectId: null, detail: null, source: null,
+  latestLanes: null, detailRequest: 0 };
+const revisionView = createRevisionViewState();
 const $ = (id) => document.getElementById(id);
 
 function element(tag, className, text) {
@@ -26,11 +30,50 @@ function statusClass(status) {
 }
 function shortId(project) { return project.code; }
 
+async function showRevision(group, baseVersion, targetVersion) {
+  const projectId = state.projectId;
+  const pair = revisionPair(group, baseVersion, targetVersion);
+  if (!projectId || !pair) return;
+  const request = revisionView.select(projectId, pair);
+  const panel = $('artifact-diff');
+  panel.replaceChildren(element('span', 'muted', '正在读取已验证的版本快照…'));
+  const base = `/api/projects/${projectId}/artifacts/${encodeURIComponent(pair.artifactId)}/revisions/`;
+  try {
+    const [currentResponse, priorResponse] = await Promise.all([
+      fetch(`${base}${pair.targetVersion}`),
+      pair.baseVersion === pair.targetVersion ? Promise.resolve(null) : fetch(`${base}${pair.baseVersion}`),
+    ]);
+    if (!currentResponse.ok || (priorResponse && !priorResponse.ok)) throw new Error('REVISION_UNAVAILABLE');
+    const current = await currentResponse.json();
+    const prior = priorResponse ? await priorResponse.json() : null;
+    if (current.artifactId !== pair.artifactId || current.version !== pair.targetVersion ||
+      (prior && (prior.artifactId !== pair.artifactId || prior.version !== pair.baseVersion))) {
+      throw new Error('REVISION_ID_MISMATCH');
+    }
+    if (state.projectId !== projectId || state.detail?.project.id !== projectId || !revisionView.isCurrent(request)) return;
+    const comparison = diffLines(prior?.content ?? '', current.content);
+    panel.replaceChildren(element('strong', '', `${pair.artifactId} · ${prior ? `v${pair.baseVersion} → v${pair.targetVersion}` : `v${pair.targetVersion} 内容`}`));
+    if (comparison.kind === 'too_large') {
+      panel.append(element('p', 'muted', '版本较长，逐行差异超出展示上限；快照已保留在项目私有工作区。'));
+      return;
+    }
+    const lines = element('pre', 'diff-lines');
+    for (const line of comparison.lines) {
+      const prefix = line.type === 'added' ? '+' : line.type === 'removed' ? '−' : ' ';
+      lines.append(element('span', `diff-line ${line.type}`, `${prefix} ${line.text}\n`));
+    }
+    panel.append(lines);
+  } catch {
+    if (state.projectId === projectId && state.detail?.project.id === projectId && revisionView.isCurrent(request)) {
+      panel.replaceChildren(element('p', 'muted', '版本快照不可读取或校验未通过。'));
+    }
+  }
+}
+
 function renderChannels() {
   const select = $('channel-select');
   select.replaceChildren();
   const channels = state.snapshot.channels;
-  if (!channels.some((item) => item.chatId === state.chatId)) state.chatId = channels[0]?.chatId || null;
   for (const channel of channels) {
     const option = element('option', '', channel.name || channel.chatId);
     option.value = channel.chatId;
@@ -90,11 +133,26 @@ function renderBoard() {
       button.append(element('span', 'id', `${shortId(project)} · ${statusLabel(project.status)}`),
         element('strong', '', project.title), element('span', 'node', `当前步骤：${project.nodeId}`),
         element('span', 'money', `${money(project.spentUsd)} / ${money(project.budgetUsd)}`));
-      button.addEventListener('click', () => { state.projectId = project.id; renderBoard(); void loadDetail(); });
+      button.addEventListener('click', () => {
+        state.projectId = project.id;
+        clearDetail();
+        renderBoard();
+        void loadDetail();
+      });
       column.append(button);
     }
     board.append(column);
   });
+}
+
+function clearDetail() {
+  state.detail = null;
+  state.detailRequest++;
+  revisionView.reset();
+  $('project-title').textContent = state.projectId ? '正在读取项目…' : '选择一个项目';
+  $('project-meta').textContent = state.projectId ? '正在读取已授权的项目详情。' : '从看板选择项目，查看锁定的步骤、产物与账单。';
+  $('project-state').textContent = '';
+  for (const id of ['workflow', 'budget', 'traces', 'artifacts', 'artifact-diff', 'roles']) $(id).replaceChildren();
 }
 
 function renderDetail() {
@@ -141,25 +199,61 @@ function renderDetail() {
     traces.append(row);
   }
 
-  const artifacts = $('artifacts');
-  artifacts.className = '';
-  artifacts.replaceChildren();
-  if (!detail.artifacts.length && !detail.documents.length) artifacts.append(element('div', 'empty-state', '当前没有可查看的产物修订。'));
-  for (const item of detail.artifacts) {
-    const row = element('div', 'artifact-row');
-    row.append(element('strong', '', `${item.artifact_id} · v${item.version}`),
-      element('small', '', `${item.rel_path} · sha256:${item.content_sha256.slice(0, 12)}`));
-    artifacts.append(row);
-  }
-  for (const item of detail.documents) {
-    const row = element('div', 'artifact-row');
-    row.append(element('strong', '', `${item.artifact_id} · 飞书文档`));
-    const link = element('a', '', '打开已同步文档 ↗');
-    link.href = `https://feishu.cn/docx/${encodeURIComponent(item.feishu_doc_id)}`;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    row.append(link);
-    artifacts.append(row);
+  if (revisionView.shouldRender(detail)) {
+    const artifacts = $('artifacts');
+    artifacts.className = '';
+    artifacts.replaceChildren();
+    $('artifact-diff').replaceChildren();
+    if (!detail.artifacts.length && !detail.documents.length) artifacts.append(element('div', 'empty-state', '当前没有可查看的产物修订。'));
+    let selectedGroup = null;
+    for (const group of groupArtifactRevisions(detail.artifacts)) {
+      const latest = group.revisions.at(-1);
+      const row = element('div', 'artifact-row');
+      const versionLabel = group.revisions.length === 1 ? `v${latest.version}` : `v1–v${latest.version}`;
+      row.append(element('strong', '', `${group.artifactId} · ${versionLabel}`),
+        element('small', '', `${latest.rel_path} · 最新 sha256:${latest.content_sha256.slice(0, 12)}`));
+      const controls = element('div', 'revision-controls');
+      const makeSelect = (labelText, selectedVersion) => {
+        const label = element('label', 'revision-label', labelText);
+        const select = element('select', 'revision-select');
+        select.setAttribute('aria-label', `${group.artifactId} ${labelText}`);
+        for (const item of group.revisions) {
+          const option = element('option', '', `v${item.version}`);
+          option.value = String(item.version);
+          select.append(option);
+        }
+        select.value = String(selectedVersion);
+        select.disabled = group.revisions.length === 1;
+        label.append(select);
+        controls.append(label);
+        return select;
+      };
+      const previous = group.revisions.at(-2) ?? latest;
+      const saved = revisionView.selection?.projectId === project.id &&
+        revisionView.selection.artifactId === group.artifactId &&
+        revisionPair(group, revisionView.selection.baseVersion, revisionView.selection.targetVersion)
+        ? revisionView.selection : null;
+      const from = makeSelect('基线版本', saved?.baseVersion ?? previous.version);
+      const to = makeSelect('对照版本', saved?.targetVersion ?? latest.version);
+      const compare = element('button', 'revision-compare', group.revisions.length > 1 ? '查看差异' : '查看内容');
+      compare.type = 'button';
+      compare.addEventListener('click', () => { void showRevision(group, Number(from.value), Number(to.value)); });
+      controls.append(compare);
+      row.append(controls);
+      artifacts.append(row);
+      if (saved) selectedGroup = { group, baseVersion: saved.baseVersion, targetVersion: saved.targetVersion };
+    }
+    if (selectedGroup) void showRevision(selectedGroup.group, selectedGroup.baseVersion, selectedGroup.targetVersion);
+    for (const item of detail.documents) {
+      const row = element('div', 'artifact-row');
+      row.append(element('strong', '', `${item.artifact_id} · 飞书文档`));
+      const link = element('a', '', '打开已同步文档 ↗');
+      link.href = `https://feishu.cn/docx/${encodeURIComponent(item.feishu_doc_id)}`;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      row.append(link);
+      artifacts.append(row);
+    }
   }
 
   const roles = $('roles');
@@ -174,15 +268,20 @@ function renderDetail() {
 
 async function loadDetail() {
   if (!state.projectId) return;
+  const projectId = state.projectId;
+  const request = ++state.detailRequest;
   try {
-    const response = await fetch(`/api/projects/${state.projectId}`);
+    const response = await fetch(`/api/projects/${projectId}`);
     if (!response.ok) throw new Error('PROJECT_UNAVAILABLE');
     const detail = await response.json();
-    if (detail.project.id !== state.projectId) return;
+    if (detail.project.id !== projectId || state.projectId !== projectId || state.detailRequest !== request) return;
     state.detail = detail;
     renderDetail();
   } catch {
-    $('project-meta').textContent = '项目详情暂时不可用，请稍后重试。';
+    if (state.projectId === projectId && state.detailRequest === request) {
+      clearDetail();
+      $('project-meta').textContent = '项目详情暂时不可用，请稍后重试。';
+    }
   }
 }
 
@@ -195,10 +294,11 @@ async function loadSnapshot() {
 async function applySnapshot(snapshot) {
   if (state.latestLanes) snapshot.lanes = state.latestLanes;
   state.snapshot = snapshot;
-  if (state.projectId && !state.snapshot.projects.some((item) => item.id === state.projectId)) {
-    state.projectId = null;
-    state.detail = null;
-  }
+  const selection = reconcileVisibleSelection(snapshot, state.chatId, state.projectId);
+  const changed = selection.chatId !== state.chatId || selection.projectId !== state.projectId;
+  state.chatId = selection.chatId;
+  state.projectId = selection.projectId;
+  if (changed) clearDetail();
   renderChannels();
   renderBoard();
   $('event-seq').textContent = `seq ${state.snapshot.seq}`;
@@ -227,11 +327,8 @@ function showError() { $('connection-dot').classList.remove('online'); $('connec
 $('channel-select').addEventListener('change', (event) => {
   state.chatId = event.target.value;
   state.projectId = null;
-  state.detail = null;
+  clearDetail();
   renderChannels();
   renderBoard();
-  $('project-title').textContent = '选择一个项目';
-  $('project-meta').textContent = '从看板选择项目，查看锁定的步骤、产物与账单。';
-  for (const id of ['workflow', 'budget', 'traces', 'artifacts', 'roles']) $(id).replaceChildren();
 });
 void refresh.request().then(() => connect(state.snapshot.seq)).catch(showError);
