@@ -296,6 +296,35 @@ test('declared output read through input scope or before writing gets a correcta
   } finally { state.db.close(); }
 });
 
+test('malformed tool input tells the model what was received and logs only its shape', async () => {
+  const valid = '# 架构契约\nconst InputSchema = z.object({ title: z.string() });\n```mermaid\nflowchart TD\nA --> B\n```';
+  const steps = [
+    [use('a', 'load_skill', { skill: 'executable-prd-and-contract' }),
+      use('b', 'read_file', { scope: 'input', artifact_id: ['scope_brief', 'clarify_questions'] }),
+      use('c', 'read_file', { scope: 'input', artifactId: 'scope_brief' })],
+    [use('d', 'write_file', { scope: 'output', artifact_id: 'system_spec', content: valid })],
+    [],
+  ];
+  const requests: Array<{ messages: Array<{ content: unknown }> }> = [];
+  let index = 0;
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return reply(steps[index++]!);
+  }) as typeof fetch;
+  const state = await fixture(fetchImpl, { nodeId: 'design_contract' });
+  try {
+    await state.execute();
+    const [, batch, renamed] = requests[1]!.messages.at(-1)!.content as Array<{ content: string; is_error?: boolean }>;
+    assert.match(batch!.content, /TOOL_INPUT_INVALID: artifact_id.*收到 array.*可选 scope_brief, clarify_questions.*只读一个/);
+    assert.match(renamed!.content, /TOOL_INPUT_INVALID: artifact_id.*缺少该字段/);
+    const rejected = state.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_tool_rejected' ORDER BY seq")
+      .all(state.project.id).map((row) => JSON.parse((row as { payload_json: string }).payload_json) as Record<string, unknown>);
+    assert.deepEqual(rejected.map((item) => item.reason), ['TOOL_INPUT_INVALID', 'TOOL_INPUT_INVALID']);
+    assert.deepEqual(rejected.map((item) => item.inputShape), [{ scope: 'string', artifact_id: 'array' }, { scope: 'string', artifactId: 'string' }]);
+    assert.doesNotMatch(JSON.stringify(rejected), /scope_brief/);
+  } finally { state.db.close(); }
+});
+
 test('tool fence denies traversal, undeclared input, symlink, arbitrary test command and unknown tools', async () => {
   const cases: Array<{ call: ToolCall; error: RegExp; withTest?: boolean }> = [
     { call: use('a', 'read_file', { scope: 'scratch', path: '../secret.txt' }), error: /TOOL_SCRATCH_PATH_DENIED/ },

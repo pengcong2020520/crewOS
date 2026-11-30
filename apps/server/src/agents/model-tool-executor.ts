@@ -32,8 +32,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
-function stringField(input: Record<string, unknown>, name: string): string {
-  if (typeof input[name] !== 'string' || !input[name]) throw new Error(`TOOL_INPUT_INVALID: ${name}`);
+function inputKind(value: unknown): string {
+  return Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value;
+}
+
+function stringField(input: Record<string, unknown>, name: string, allowed?: readonly string[]): string {
+  if (typeof input[name] !== 'string' || !input[name]) {
+    const received = name in input ? `收到 ${inputKind(input[name])}` : '缺少该字段';
+    throw new Error(`TOOL_INPUT_INVALID: ${name}；${received}，须为单个非空字符串${allowed?.length ? `，可选 ${allowed.join(', ')}；一次调用只读一个文件` : ''}。`);
+  }
   return input[name];
 }
 
@@ -339,7 +346,8 @@ export class ModelToolExecutor implements RoleExecutor {
       }
       if (call.name === 'read_file') {
         const scope = stringField(args, 'scope');
-        const artifactId = scope === 'input' || scope === 'output' ? stringField(args, 'artifact_id') : undefined;
+        const artifactId = scope === 'input' || scope === 'output'
+          ? stringField(args, 'artifact_id', scope === 'input' ? node.dependsOnArtifacts : node.outputs) : undefined;
         if (scope === 'input' && node.outputs?.includes(artifactId!) && !node.dependsOnArtifacts?.includes(artifactId!)) {
           throw new Error(`TOOL_SCOPE_MISMATCH: ${artifactId} 是当前节点的 output；若尚未写入，请先用 write_file scope=output artifact_id=${artifactId}。`);
         }
@@ -463,9 +471,12 @@ export class ModelToolExecutor implements RoleExecutor {
           assertActive();
           const reason = String(error).slice(0, 8_500);
           const denied = hardToolError(error) || /(?:SKILL_NOT_DECLARED|TOOL_SCOPE_DENIED|TOOL_COMMAND_DENIED|TOOL_TEST_NOT_DECLARED|TOOL_QUESTIONS_NOT_DECLARED)/.test(reason);
-          this.db.emitEvent(project.id, 'agent_tool_rejected', { nodeId: node.id, roleId: node.role,
-            tool: call.name, target: isRecord(call.input) ? call.input.artifact_id ?? call.input.path ?? call.input.skill : undefined,
-            reason: reason.split(':')[0], status: denied ? 'denied' : 'failed' });
+          // Record the input shape, never its values, so malformed calls can be diagnosed after the fact.
+          const target = isRecord(call.input) ? [call.input.artifact_id, call.input.path, call.input.skill].find((item) => typeof item === 'string') : undefined;
+          const inputShape = isRecord(call.input)
+            ? Object.fromEntries(Object.entries(call.input).slice(0, 12).map(([key, item]) => [key.slice(0, 40), inputKind(item)])) : undefined;
+          this.db.emitEvent(project.id, 'agent_tool_rejected', { nodeId: node.id, roleId: node.role, tool: call.name, target,
+            reason: (error instanceof Error ? error.message : String(error)).split(':')[0], inputShape, status: denied ? 'denied' : 'failed' });
           if (denied) throw failure(reason);
           if (++recoverableFailures > 4) throw failure(`AGENT_TOOL_FAILURE_LIMIT: ${reason}`);
           results.push({ type: 'tool_result', tool_use_id: call.id, is_error: true, content: reason });

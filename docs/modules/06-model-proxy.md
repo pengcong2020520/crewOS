@@ -43,3 +43,5 @@ PR06 定向 harness 覆盖多轮读、写、改、测，越权路径、未声明
 PR08 现场又发现架构师把当前输出 `system_spec` 作为 `read_file(scope=input)` 读取：工具的 `artifact_id` 枚举同时列出输入与输出，执行守卫拒绝正确，但它被当作不可恢复越权，节点立即失败。已声明的本节点 output 错用 input scope 时应返回可修正的 `TOOL_SCOPE_MISMATCH`，指出先 `write_file(scope=output)` 后才能读；真正未声明的 artifact 仍立即拒绝。已声明 output 在隔离草稿尚未写入时也要返回可修正的缺文件指引。模型最多得到既有 4 次纠错机会，权限边界保持不变。
 
 PR16 飞书实测中，研发角色读完较长契约后，第一次回复就触到单次 `max_tokens: 16000`；执行器原本只接受 `end_turn` 与 `tool_use`，直接以 `MODEL_STOP_UNSUPPORTED: max_tokens` 让节点失败（已计费 $0.199）。截断回复里的工具输入可能不完整，不能执行。现改为：丢弃该轮且不回放，记录 `agent_output_truncated`，在最后一条 user 消息后附加拆分写入指引（`write_file` 写前一部分并以唯一占位结尾，再用 `edit_file` 逐段替换），计入同一组 4 次可恢复失败，超过后以 `AGENT_OUTPUT_TRUNCATED_LIMIT` 失败并保留费用。回归覆盖：截断轮的写入不落盘、后续请求消息角色序列不变、指引出现在最后一条 user 消息、连续截断达到上限。
+
+同一项目预算重启后的新一轮里，研发模型先后 5 次以 `scope=input/output` 调 `read_file` 却没给字符串 `artifact_id`，节点以 `AGENT_TOOL_FAILURE_LIMIT: TOOL_INPUT_INVALID: artifact_id` 失败（$0.174）。回给模型的错误不说明收到了什么，模型在一轮里并行重复了 4 次；拒绝事件的 `reason` 又总是取到 `Error:` 前缀，且不记录参数，事后无法判断模型传了什么。现在错误写明“缺少该字段”或实际类型（如 `array`），读文件时列出可选 artifact 并提示一次只读一个；拒绝事件记录真实错误码与参数形状（键名与类型，不含值），`target` 只记字符串。回归覆盖数组和错误键名两种输入，并确认事件不含产物 ID。
