@@ -15,3 +15,7 @@
 第一次线上返工操作已到 `ready`，但飞书把粘贴的 YAML 每行缩进压成一个空格，实际文件 SHA `a22c92389c29dd974c1ee4400df7d4b43da82a33391b35ca147cf4fe4e09f7e5`、包哈希 `c2e71c4f2c65f44b640e9feba053d6a54f73d8a988c4d09598e680c1ba06d46b`。审计链与数据库一致；`YAML.parse` 报缩进错误，旧 `doctor`/`ready` 却误标可试跑。没有启动第三次模型调用。修复后的本地 `doctor` 对此包返回 `evaluation.ok=false, ready=false`；回归模拟同样的缩进压缩，并确认单行 JSON 可被 YAML、Promptfoo 配置校验和静态 doctor 接受。
 
 下一次返工拟将同一题目语义以单行 JSON 写入 `evals/promptfooconfig.yaml`：当前预像 SHA `a22c92389c29dd974c1ee4400df7d4b43da82a33391b35ca147cf4fe4e09f7e5`，目标文件 SHA `c3d3bfe3918bdc153951b99db235b70274aa7a09f091b7411ffb131275e54fec`，目标包内容哈希 `809ecb6a74d5d03e43fb4b63e8364cc8f5d3c45f4fb2dea67ede1d115ad0c0b6`。仍需飞书回执、磁盘实际 SHA 和新 doctor 全部吻合后，方可重新触发有界真实评测。
+
+第二次返工实际按上述预像通过原话题 `/forge rework` 与 `/forge put` 写入单行 JSON。Bot 回执、`/forge show`、磁盘 3440 字节和完整 SHA 均一致；审计链连续、无未决意图。CLI `doctor` 的资产、执行、评测配置与宿主四项均通过，Promptfoo 0.126.0 `validate config` 通过；`/forge ready` 正式回到 `trial`，包内容哈希与数据库同为 `809ecb6a74d5d03e43fb4b63e8364cc8f5d3c45f4fb2dea67ede1d115ad0c0b6`。
+
+第三次真实模型评测在同一 6 次请求硬上限、512 输出 token、单并发、零次评测层重试和 300 秒子进程限时下完成。签名报告 `forge-f0002-20261130-v3.json` 权限 600，SHA `b99abfb8f64c3592ad08d1032d26b2844258eebe764dd106f887d5012e6fe32a`，本机签名验证与生产 Forge 适配器复核均通过。结果 6/6、无失败/错误/缓存，覆盖协调、执行、审计三个节点的正常题，以及协调节点的格式、资料不足和越权题；签名计数为外发尝试 6/6，不代表供应商已接收数或账单。评测完成时 F-0002 仍为 `trial`，无发布记录，待管理员在原话题导入报告。此报告只证明团队包自行声明的基础模型烟测通过，不能代替人工检查产物或隔离业务工作流。
