@@ -50,7 +50,7 @@ export function proposalSamples(goal: string, proposal: ForgeProposal): [ForgeSa
   const coordinator = proposal.roles.find((role) => role.duty === 'coordinate')!;
   const auditor = proposal.roles.find((role) => role.duty === 'audit')!;
   return [
-    { label: '样例 A · 文档设计审阅', demand: `请围绕“${goal}”整理范围说明与执行方案，由${coordinator.id}明确目标、输入、交付物与需要我拍板的事项，再由各角色按分工推进。${auditor.id}只对本轮文档和方案设计做独立质量审阅；若文档质量通过，明确这不代表活动已执行或实际效果已验证。` },
+    { label: '样例 A · 文档设计审阅', demand: `请围绕“${goal}”整理范围说明与执行方案，由${coordinator.id}明确目标、输入、交付物与需要我拍板的事项，再由各角色按分工推进。${auditor.id}只对本轮文档和方案设计做独立质量审阅；若文档质量通过，明确这不代表活动已执行或实际效果已验证。最后将三份文档交给我确认。` },
     { label: '样例 B · 缺口与红线', demand: `仍以“${goal}”为目标，但我还没有给出关键业务数据和最终审批口径。请先指出缺失条件、禁止自行猜测的事实，并让${auditor.id}列出独立验收红线；不要把未确认内容当成通过。` },
   ];
 }
@@ -67,9 +67,12 @@ export function generatedPackFiles(id: string, goal: string, proposal: ForgeProp
   const producers = proposal.roles.filter((role) => role.duty === 'produce');
   const coordinator = proposal.roles.find((role) => role.duty === 'coordinate');
   const auditor = proposal.roles.find((role) => role.duty === 'audit');
+  const auditIndex = nodes.indexOf(actions.at(-1)!);
+  const finalGate = nodes[auditIndex + 1];
   if (!coordinator || !auditor || !producers.length || nodes.length > 12 || nodes.at(-1) !== 'done' ||
     nodes.filter((node) => node === 'done').length !== 1 || gates.has('done') ||
     actions.length < proposal.roles.length || nodes[0] !== actions[0] ||
+    !finalGate || !gates.has(finalGate) || nodes[auditIndex + 2] !== 'done' ||
     actions.length + 3 > 50) throw new Error('FORGE_GENERATOR_TOPOLOGY_INVALID');
   const contract = proposal.environmentContract;
   if (typeof contract.crewosCompat !== 'string' || !contract.requiredModelCapabilities ||
@@ -87,7 +90,7 @@ export function generatedPackFiles(id: string, goal: string, proposal: ForgeProp
     throw new Error('FORGE_GENERATOR_TOPOLOGY_INVALID');
   }
   const artifactId = (nodeId: string) => `result_${nodeId}`;
-  const artifacts = actions.map((nodeId) => ({ id: artifactId(nodeId), path: `outputs/${nodeId}.md` }));
+  const artifacts = actions.map((nodeId) => ({ id: artifactId(nodeId), path: `outputs/${nodeId}.md`, syncFeishuDoc: true }));
   const manifest: CrewManifest = {
     schemaVersion: 1, id, name: `${id} · ${goal.slice(0, 48)}`, version: '0.1.0', executionMode: 'active',
     environmentContract: contract,
@@ -100,8 +103,11 @@ export function generatedPackFiles(id: string, goal: string, proposal: ForgeProp
     const next = nodes[index + 1];
     if (gates.has(nodeId)) {
       const previous = [...nodes.slice(0, index)].reverse().find((item) => assigned.has(item));
+      const repair = previous && assigned.get(previous)?.duty === 'audit'
+        ? actions[0]
+        : previous;
       return { id: nodeId, type: 'human_gate', role: coordinator.id, next,
-        ...(previous ? { rejectTarget: previous } : {}) };
+        ...(repair ? { rejectTarget: repair } : {}) };
     }
     const role = assigned.get(nodeId)!;
     const isAudit = role.duty === 'audit';

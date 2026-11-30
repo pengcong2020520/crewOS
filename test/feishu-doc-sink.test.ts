@@ -20,6 +20,7 @@ class FakeDocx {
   gets = 0;
   rootBlocks: FakeBlock[] = [];
   creates = 0;
+  titles: string[] = [];
   shares = 0;
   inserts = 0;
   deletes = 0;
@@ -38,7 +39,8 @@ class FakeDocx {
   readonly client: Client;
   constructor() {
     this.client = { docx: { v1: { document: {
-      create: async () => { this.creates++; return { code: 0, data: { document: { document_id: 'doc-one', revision_id: this.revision } } }; },
+      create: async ({ data }: { data: { title: string } }) => { this.creates++; this.titles.push(data.title);
+        return { code: 0, data: { document: { document_id: 'doc-one', revision_id: this.revision } } }; },
       get: async () => { this.gets++; return { code: 0, data: { document: { revision_id: this.revision } } }; },
       rawContent: async () => ({ code: 0, data: { content: this.rootBlocks.map((item) => item.text.elements[0]!.text_run.content).join('\n') } }),
       convert: async ({ data }: { data: { content: string } }) => {
@@ -173,6 +175,7 @@ test('one document, one changed section, unchanged block ids and hashes, idempot
   const initial = await sync(first);
   assert.equal(initial.url, 'https://feishu.cn/docx/doc-one');
   assert.deepEqual([fake.creates, fake.shares, fake.inserts, fake.deletes], [1, 1, 1, 0]);
+  assert.match(fake.titles[0]!, /delivery_handbook/);
   const before = state();
   assert.equal(before.map.sections.length, 3);
   await sync(first);

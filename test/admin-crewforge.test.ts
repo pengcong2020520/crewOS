@@ -331,7 +331,7 @@ test('one proposal generates three complete roles, workflow, wiki and candidate 
       const templateReply = replies.at(-1)?.text ?? '';
       template = JSON.parse(templateReply.slice(templateReply.indexOf('{'))) as ForgeGoalProposal;
       assert.equal(template.roles.length, 3);
-      assert.deepEqual(template.workflow.nodes, ['clarify_scope', 'gate_scope', 'build', 'audit', 'done']);
+      assert.deepEqual(template.workflow.nodes, ['clarify_scope', 'gate_scope', 'build', 'audit', 'gate_delivery', 'done']);
       await send('propose-command', `/forge propose F-0001\n${JSON.stringify(template)}`);
       assert.equal(forge.get(session.id, actor).stage, 'scaffold');
       await send('generate-command', '/forge generate F-0001');
@@ -413,7 +413,8 @@ test('generated scaffold rejects incomplete topology and recovers only its reser
   const forge = new CrewForge(db, root, {}, new Set([actor.unionId]));
   const goal = '制作受控多角色草稿并验证崩溃恢复';
   const complete: ForgeProposal = { ...proposal(goal),
-    workflow: { nodes: ['scope', 'gate_scope', 'build', 'audit', 'done'], humanGates: ['gate_scope'] },
+    workflow: { nodes: ['scope', 'gate_scope', 'build', 'audit', 'gate_delivery', 'done'],
+      humanGates: ['gate_scope', 'gate_delivery'] },
     environmentContract: { crewosCompat: '>=0.2.0-0',
       requiredModelCapabilities: { default: ['tool_use'] }, requiredMcpTools: [] } };
   try {

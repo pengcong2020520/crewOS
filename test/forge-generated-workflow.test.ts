@@ -4,10 +4,16 @@ import { test } from 'node:test';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import type { LarkChannel } from '@larksuiteoapi/node-sdk';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { ModelToolExecutor } from '../apps/server/src/agents/model-tool-executor.js';
 import { RoleToolWorkspace } from '../apps/server/src/agents/role-tool-workspace.js';
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
+import { Lanes } from '../apps/server/src/engine/lanes.js';
+import { projectCompletionText } from '../apps/server/src/gateway/lark-channel.js';
+import { FeishuGateCards } from '../apps/server/src/gateway/feishu-gate-cards.js';
+import { handleSlash } from '../apps/server/src/gateway/slash.js';
+import { finalReleaseGateIds } from '../apps/server/src/gateway/feishu-ingress.js';
 import { generatedPackFiles, proposalSamples } from '../apps/server/src/ops/forge-generator.js';
 import type { ForgeProposal } from '../apps/server/src/ops/crew-forge.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
@@ -23,7 +29,8 @@ const proposal: ForgeProposal = {
     { id: 'builder', purpose: '编写执行方案', duty: 'produce', skills: ['build'], wikiTopics: ['步骤'] },
     { id: 'auditor', purpose: '独立审阅', duty: 'audit', skills: ['review'], wikiTopics: ['验收'] },
   ],
-  workflow: { nodes: ['scope', 'gate', 'build', 'audit', 'done'], humanGates: ['gate'] },
+  workflow: { nodes: ['scope', 'gate', 'build', 'audit', 'release_gate', 'done'],
+    humanGates: ['gate', 'release_gate'] },
   environmentContract: { crewosCompat: '>=0.2.0-mvp.1 <0.3.0-0', requiredModelCapabilities: { default: ['tool_use'] },
     requiredMcpTools: [], sandboxProfile: 'py-node-calc' },
 };
@@ -37,8 +44,8 @@ async function setup(verdict: 'pass' | 'block', twoGates = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-workflow-'));
   const packDir = path.join(root, 'crews', 'generated-review-team');
   const spec = twoGates ? { ...proposal,
-    workflow: { nodes: ['scope', 'gate', 'build', 'release_gate', 'audit', 'done'],
-      humanGates: ['gate', 'release_gate'] } } : proposal;
+    workflow: { nodes: ['scope', 'gate', 'build', 'review_gate', 'audit', 'release_gate', 'done'],
+      humanGates: ['gate', 'review_gate', 'release_gate'] } } : proposal;
   for (const [relative, content] of Object.entries(generatedPackFiles('generated-review-team', goal, spec))) {
     const file = path.join(packDir, relative);
     await mkdir(path.dirname(file), { recursive: true });
@@ -54,6 +61,10 @@ async function setup(verdict: 'pass' | 'block', twoGates = false) {
     budgetLimitUsd: 2, stepLimitUsd: 0.4 });
   const auditPrompts: string[] = [];
   const rolePrompts: Record<string, string[]> = {};
+  const docCalls: string[] = [];
+  let currentVerdict = verdict;
+  let currentScope = scope;
+  let currentBuild = build;
   const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
     const request = JSON.parse(String(init?.body)) as { system: string; messages: Array<{ role: string; content: unknown }> };
     const node = request.system.match(/当前正式节点是 ([a-z_-]+)/)?.[1];
@@ -68,24 +79,35 @@ async function setup(verdict: 'pass' | 'block', twoGates = false) {
     }
     const actions = node === 'scope'
       ? [{ name: 'load_skill', input: { skill: 'scope' } },
-        { name: 'write_file', input: { scope: 'output', artifact_id: 'result_scope', content: scope } }]
+        { name: 'write_file', input: { scope: 'output', artifact_id: 'result_scope', content: currentScope } }]
       : node === 'build'
       ? [{ name: 'load_skill', input: { skill: 'build' } },
         { name: 'read_file', input: { scope: 'input', artifact_id: 'result_scope' } },
-        { name: 'write_file', input: { scope: 'output', artifact_id: 'result_build', content: build } }]
+        { name: 'write_file', input: { scope: 'output', artifact_id: 'result_build', content: currentBuild } }]
       : [{ name: 'load_skill', input: { skill: 'review' } },
         { name: 'read_file', input: { scope: 'input', artifact_id: 'result_scope' } },
         { name: 'read_file', input: { scope: 'input', artifact_id: 'result_build' } },
-        { name: 'write_file', input: { scope: 'output', artifact_id: 'result_audit', content: verdict === 'pass' ? pass : block } }];
+        { name: 'write_file', input: { scope: 'output', artifact_id: 'result_audit', content: currentVerdict === 'pass' ? pass : block } }];
     const next = actions[toolResults.length];
     return new Response(JSON.stringify({ model: 'synthetic-tool-model', stop_reason: next ? 'tool_use' : 'end_turn',
       content: next ? [{ type: 'tool_use', id: `tool-${node}-${toolResults.length}`, ...next }]
         : [{ type: 'text', text: 'done' }], usage: { cost: 0.001, input_tokens: 10, output_tokens: 20 } }),
     { status: 200 });
   }) as typeof fetch;
+  const sink = { sync: async (_project: typeof project, artifactId: string) => {
+    docCalls.push(artifactId);
+    const docId = `synthetic-${artifactId}`;
+    db.raw.prepare(`INSERT INTO feishu_doc_bindings(project_id,artifact_id,feishu_doc_id,last_synced_ver)
+      VALUES (?,?,?,1) ON CONFLICT(project_id,artifact_id) DO UPDATE SET last_synced_ver=last_synced_ver+1`)
+      .run(project.id, artifactId, docId);
+    return { docId, url: `https://feishu.cn/docx/${docId}`, revision: docCalls.length };
+  } };
   const runner = new WorkflowRunner(db, root, pack, new ModelToolExecutor(db,
-    { baseUrl: 'https://model.test', apiKey: 'synthetic', model: 'synthetic-tool-model', fetchImpl }));
-  return { root, pack, db, project, runner, auditPrompts, rolePrompts };
+    { baseUrl: 'https://model.test', apiKey: 'synthetic', model: 'synthetic-tool-model', fetchImpl }), undefined, undefined, sink);
+  return { root, pack, db, project, runner, auditPrompts, rolePrompts, docCalls, fetchImpl,
+    setVerdict: (next: 'pass' | 'block') => { currentVerdict = next; },
+    setScope: (next: string) => { currentScope = next; },
+    setBuild: (next: string) => { currentBuild = next; } };
 }
 
 test('generated auditor reads both scope and build, and can pass document design without claiming execution', async () => {
@@ -93,14 +115,61 @@ test('generated auditor reads both scope and build, and can pass document design
   try {
     const auditNode = ctx.pack.workflow.nodes.find((node) => node.id === 'audit')!;
     assert.deepEqual(auditNode.dependsOnArtifacts, ['result_scope', 'result_build']);
+    assert.deepEqual(ctx.pack.manifest.artifacts.filter((artifact) => artifact.syncFeishuDoc).map((artifact) => artifact.id),
+      ['result_scope', 'result_build', 'result_audit']);
     assert.match(auditNode.instructions!, /文档\/方案设计通过只证明文档质量/);
     const skill = await readFile(path.join(ctx.pack.dir, 'roles/auditor/skills/review/SKILL.md'), 'utf8');
     assert.match(skill, /若用户只要求文档或方案设计验收/);
     assert.match(proposalSamples(goal, proposal)[0].demand, /不代表活动已执行/);
     assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'waiting_gate');
+    assert.deepEqual(ctx.docCalls, ['result_scope']);
     assert.throws(() => ctx.runner.submitGate(ctx.project.id, 'other-owner', 'approve'), /GATE_FORBIDDEN/);
     ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
+    assert.deepEqual(ctx.docCalls, ['result_scope', 'result_build', 'result_audit']);
+    assert.equal((ctx.db.raw.prepare("SELECT count(*) AS n FROM doc_delivery_outbox WHERE project_id=? AND status='delivered'")
+      .get(ctx.project.id) as { n: number }).n, 3);
+    const finalApproval = handleSlash(ctx.db, new Lanes(), { text: '/approve', chatId: 'local-chat',
+      rootId: 'local-root', actorId: 'local-owner', runner: ctx.runner,
+      releaseGateIds: finalReleaseGateIds(ctx.pack) });
+    assert.match(finalApproval.text!, /交付已由负责人批准/);
+    assert.doesNotMatch(finalApproval.text!, /范围已确认/);
     assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'done');
+    const completion = projectCompletionText(ctx.db, ctx.db.getProject(ctx.project.id)!, ctx.pack, ctx.root);
+    for (const artifact of ctx.pack.manifest.artifacts) assert.match(completion, new RegExp(`synthetic-${artifact.id}`));
+    assert.match(completion, /本轮文档交付已获负责人验收/);
+    assert.doesNotMatch(completion, /活动实际效果已验证/);
+    const noFinalGate = { ...ctx.pack, workflow: { ...ctx.pack.workflow,
+      nodes: ctx.pack.workflow.nodes.filter((node) => node.id !== 'release_gate') } };
+    assert.doesNotMatch(projectCompletionText(ctx.db, ctx.db.getProject(ctx.project.id)!, noFinalGate, ctx.root),
+      /已获负责人验收/);
+    const legacy = await loadCrewPack(path.resolve('crews/mvp-fullstack-crew'));
+    assert.ok(finalReleaseGateIds(legacy).has('gate_release_accept'));
+    // Keep this vocabulary check independent of the legacy pack's document delivery fixture.
+    const legacyWithoutDocs = { ...legacy, manifest: { ...legacy.manifest,
+      artifacts: legacy.manifest.artifacts.map((artifact) => ({ ...artifact, syncFeishuDoc: false })) } };
+    ctx.db.emitEvent(ctx.project.id, 'gate_decision',
+      { nodeId: 'gate_release_accept', decision: 'approve', answers: {} });
+    assert.match(projectCompletionText(ctx.db, ctx.db.getProject(ctx.project.id)!, legacyWithoutDocs, ctx.root),
+      /本轮文档交付已获负责人验收/);
+    await writeFile(path.join(ctx.root, 'workspace', ctx.project.id, 'artifacts/outputs/build.md'), '# 未同步的外部改动');
+    assert.match(projectCompletionText(ctx.db, ctx.db.getProject(ctx.project.id)!, ctx.pack, ctx.root),
+      /云文档同步证据未核实：result_build/);
+    await writeFile(path.join(ctx.root, 'workspace', ctx.project.id, 'artifacts/outputs/build.md'), build);
+    ctx.db.raw.prepare("UPDATE doc_delivery_outbox SET status='pending' WHERE project_id=? AND artifact_id='result_build'")
+      .run(ctx.project.id);
+    assert.match(projectCompletionText(ctx.db, ctx.db.getProject(ctx.project.id)!, ctx.pack, ctx.root),
+      /云文档同步证据未核实：result_build/);
+    ctx.db.raw.prepare("UPDATE doc_delivery_outbox SET status='delivered' WHERE project_id=? AND artifact_id='result_build'")
+      .run(ctx.project.id);
+    ctx.db.raw.prepare("UPDATE project_events SET payload_json=json_set(payload_json,'$.docId','wrong-doc') WHERE project_id=? AND kind='feishu_doc_synced' AND json_extract(payload_json,'$.artifactId')='result_build'")
+      .run(ctx.project.id);
+    assert.match(projectCompletionText(ctx.db, ctx.db.getProject(ctx.project.id)!, ctx.pack, ctx.root),
+      /云文档同步证据未核实：result_build/);
+    ctx.db.raw.prepare("UPDATE project_events SET payload_json=json_set(payload_json,'$.docId','synthetic-result_build') WHERE project_id=? AND kind='feishu_doc_synced' AND json_extract(payload_json,'$.artifactId')='result_build'")
+      .run(ctx.project.id);
+    ctx.db.raw.prepare('DELETE FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?').run(ctx.project.id, 'result_build');
+    assert.match(projectCompletionText(ctx.db, ctx.db.getProject(ctx.project.id)!, ctx.pack, ctx.root), /云文档同步证据未核实：result_build/);
     assert.match(ctx.rolePrompts.build![0]!, /已在人工关口 gate 批准继续执行/);
     assert.match(ctx.rolePrompts.audit![0]!, /已在人工关口 gate 批准继续执行/);
     assert.doesNotMatch(ctx.rolePrompts.build![0]!, /确认的选项：\{\}/);
@@ -117,6 +186,125 @@ test('generated auditor reads both scope and build, and can pass document design
   } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
 });
 
+test('generated document delivery fails closed when no real sink is connected', async () => {
+  const ctx = await setup('pass');
+  try {
+    const runner = new WorkflowRunner(ctx.db, ctx.root, ctx.pack, new ModelToolExecutor(ctx.db,
+      { baseUrl: 'https://model.test', apiKey: 'synthetic', model: 'synthetic-tool-model', fetchImpl: ctx.fetchImpl }));
+    await assert.rejects(runner.resume(ctx.project.id), /FEISHU_DOC_SINK_NOT_CONFIGURED/);
+    assert.equal((ctx.db.raw.prepare('SELECT count(*) AS n FROM doc_delivery_outbox WHERE project_id=?')
+      .get(ctx.project.id) as { n: number }).n, 0);
+    await assert.rejects(readFile(path.join(ctx.root, 'workspace', ctx.project.id, 'artifacts/outputs/scope.md')),
+      /ENOENT/);
+  } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
+});
+
+test('scope and final cards expose verified document links; slash rejection revises all three in place', async () => {
+  const ctx = await setup('pass');
+  try {
+    const cards = new FeishuGateCards(ctx.db, 'business-app', ctx.root);
+    const sent: Array<{ messageId: string; card: object }> = [];
+    const channel = { send: async (_chatId: string, payload: { card: object }) => {
+      const messageId = `card-${sent.length + 1}`;
+      sent.push({ messageId, card: payload.card });
+      return { messageId };
+    } } as unknown as Pick<LarkChannel, 'send'>;
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'gate');
+    assert.equal(await cards.publish(ctx.project.id, ctx.pack, 'P-0001：' + '范围摘录'.repeat(90), channel,
+      { replyTo: 'local-root', replyInThread: true }), 'sent');
+    const firstCard = JSON.stringify(sent[0]!.card);
+    assert.match(firstCard, /https:\/\/feishu.cn\/docx\/synthetic-result_scope/);
+    assert.match(firstCard, /待确认范围文档/);
+    ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
+    ctx.db.raw.prepare("UPDATE doc_delivery_outbox SET status='pending' WHERE project_id=? AND artifact_id='result_build'")
+      .run(ctx.project.id);
+    await assert.rejects(cards.publish(ctx.project.id, ctx.pack, '待终审', channel,
+      { replyTo: 'local-root', replyInThread: true }), /GATE_CARD_DOCUMENT_NOT_SYNCED/);
+    assert.equal(sent.length, 1);
+    ctx.db.raw.prepare("UPDATE doc_delivery_outbox SET status='delivered' WHERE project_id=? AND artifact_id='result_build'")
+      .run(ctx.project.id);
+    ctx.db.raw.prepare("UPDATE project_events SET payload_json=json_set(payload_json,'$.docId','wrong-doc') WHERE project_id=? AND kind='feishu_doc_synced' AND json_extract(payload_json,'$.artifactId')='result_build'")
+      .run(ctx.project.id);
+    await assert.rejects(cards.publish(ctx.project.id, ctx.pack, '待终审', channel,
+      { replyTo: 'local-root', replyInThread: true }), /GATE_CARD_DOCUMENT_NOT_SYNCED/);
+    assert.throws(() => ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve'),
+      /GATE_DOCUMENT_NOT_SYNCED/);
+    ctx.db.raw.prepare("UPDATE project_events SET payload_json=json_set(payload_json,'$.docId','synthetic-result_build') WHERE project_id=? AND kind='feishu_doc_synced' AND json_extract(payload_json,'$.artifactId')='result_build'")
+      .run(ctx.project.id);
+    assert.equal(await cards.publish(ctx.project.id, ctx.pack, '待终审', channel,
+      { replyTo: 'local-root', replyInThread: true }), 'sent');
+    const finalCard = JSON.stringify(sent[1]!.card);
+    for (const id of ['result_scope', 'result_build', 'result_audit']) {
+      assert.match(finalCard, new RegExp(`https:\\/\\/feishu.cn\\/docx\\/synthetic-${id}`));
+    }
+    assert.match(finalCard, /\/reject 具体修改意见/);
+    assert.doesNotMatch(finalCard, /gate_reject|填写意见并打回/);
+    const reject = (feedback: string) => handleSlash(ctx.db, new Lanes(), { text: `/reject ${feedback}`,
+      chatId: 'local-chat', rootId: 'local-root', actorId: 'local-owner', runner: ctx.runner,
+      releaseGateIds: finalReleaseGateIds(ctx.pack) });
+    assert.match(reject('').text!, /需要写明修改意见/);
+    assert.equal(ctx.db.getProject(ctx.project.id)?.current_node_id, 'release_gate');
+    ctx.setScope('# 修订范围说明\n增加合成项目的边界与风险说明，活动仍未演练。');
+    ctx.setBuild('# 修订执行方案\n依据修订范围补充风险应对与验收标准，尚无执行记录。');
+    assert.equal(reject('请补充范围边界、风险应对与验收标准。').resumeProjectId, ctx.project.id);
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'gate');
+    assert.equal(ctx.docCalls.filter((id) => id === 'result_scope').length, 2);
+    assert.match(ctx.rolePrompts.scope![3]!, /请补充范围边界、风险应对与验收标准/);
+    ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
+    assert.equal(ctx.docCalls.filter((id) => id === 'result_build').length, 2);
+    assert.equal(ctx.docCalls.filter((id) => id === 'result_audit').length, 2);
+    assert.match(ctx.rolePrompts.build![4]!, /请补充范围边界、风险应对与验收标准/);
+    assert.doesNotMatch(ctx.rolePrompts.build![4]!, /独立审计上次阻断意见.*VERDICT: PASS/s);
+    assert.match(await readFile(path.join(ctx.root, 'workspace', ctx.project.id, 'artifacts/outputs/scope.md'), 'utf8'),
+      /修订范围说明/);
+    assert.equal((ctx.db.raw.prepare("SELECT feishu_doc_id,last_synced_ver FROM feishu_doc_bindings WHERE project_id=? AND artifact_id='result_build'")
+      .get(ctx.project.id) as { feishu_doc_id: string; last_synced_ver: number }).feishu_doc_id,
+    'synthetic-result_build');
+    assert.equal((ctx.db.raw.prepare("SELECT feishu_doc_id,last_synced_ver FROM feishu_doc_bindings WHERE project_id=? AND artifact_id='result_scope'")
+      .get(ctx.project.id) as { feishu_doc_id: string; last_synced_ver: number }).feishu_doc_id,
+    'synthetic-result_scope');
+    reject('请把方案中的交付术语统一。');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'gate');
+    assert.match(ctx.rolePrompts.scope![6]!, /请把方案中的交付术语统一/);
+    assert.doesNotMatch(ctx.rolePrompts.scope![6]!, /请补充范围边界、风险应对与验收标准/);
+    ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
+    assert.match(ctx.rolePrompts.build![8]!, /请把方案中的交付术语统一/);
+    assert.doesNotMatch(ctx.rolePrompts.build![8]!, /请补充范围边界、风险应对与验收标准/);
+    ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'done');
+  } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
+});
+
+test('final review rejection starts a fresh audit retry window', async () => {
+  const ctx = await setup('pass');
+  try {
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'gate');
+    ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
+    ctx.db.emitEvent(ctx.project.id, 'audit_blocked', { nodeId: 'audit', retryNode: 'build', attempt: 1 });
+    ctx.db.emitEvent(ctx.project.id, 'audit_blocked', { nodeId: 'audit', retryNode: 'build', attempt: 2 });
+    ctx.setVerdict('block');
+    const reject = (text: string) => handleSlash(ctx.db, new Lanes(), { text, chatId: 'local-chat',
+      rootId: 'local-root', actorId: 'local-owner', runner: ctx.runner,
+      releaseGateIds: finalReleaseGateIds(ctx.pack) });
+    assert.match(reject('/reject').text!, /需要写明修改意见/);
+    assert.equal(ctx.db.getProject(ctx.project.id)?.current_node_id, 'release_gate');
+    const result = reject('/reject 请补充可以复核的执行证据。');
+    assert.equal(result.resumeProjectId, ctx.project.id);
+    assert.match(result.text!, /交付文档已打回/);
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'gate');
+    ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'failed');
+    const manual = ctx.db.raw.prepare("SELECT seq FROM project_events WHERE project_id=? AND kind='audit_manual_repair' ORDER BY seq DESC LIMIT 1")
+      .get(ctx.project.id) as { seq: number };
+    assert.equal((ctx.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='audit_blocked' AND seq>?")
+      .get(ctx.project.id, manual.seq) as { n: number }).n, 2);
+  } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
+});
+
 test('latest gate rejection removes an older approval from model context', async () => {
   const ctx = await setup('pass');
   try {
@@ -127,23 +315,25 @@ test('latest gate rejection removes an older approval from model context', async
   } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
 });
 
-test('two gates keep earlier approval for a returned builder and bind audit to the later approval', async () => {
+test('multiple gates keep earlier approval for a returned builder and bind audit to the nearer approval', async () => {
   const ctx = await setup('pass', true);
   try {
     assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'gate');
     ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
-    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'review_gate');
     ctx.runner.submitGate(ctx.project.id, 'local-owner', 'reject');
-    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'review_gate');
     assert.equal(ctx.rolePrompts.build!.length, 8);
     for (const prompt of ctx.rolePrompts.build!) {
       assert.match(prompt, /已在人工关口 gate 批准继续执行/);
-      assert.doesNotMatch(prompt, /已在人工关口 release_gate/);
+      assert.doesNotMatch(prompt, /已在人工关口 review_gate/);
     }
     ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
-    assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'done');
-    assert.match(ctx.rolePrompts.audit![0]!, /已在人工关口 release_gate 批准继续执行/);
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
+    assert.match(ctx.rolePrompts.audit![0]!, /已在人工关口 review_gate 批准继续执行/);
     assert.doesNotMatch(ctx.rolePrompts.audit![0]!, /已在人工关口 gate 批准继续执行/);
+    ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'done');
   } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
 });
 
@@ -152,10 +342,10 @@ test('a rejected related gate stops an inconsistent downstream audit before mode
   try {
     assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'gate');
     ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
-    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'release_gate');
+    assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'review_gate');
     ctx.runner.submitGate(ctx.project.id, 'local-owner', 'reject');
     ctx.db.setProjectState(ctx.project.id, 'audit', 'queued');
-    await assert.rejects(ctx.runner.resume(ctx.project.id), /GATE_CONTEXT_REJECTED: release_gate/);
+    await assert.rejects(ctx.runner.resume(ctx.project.id), /GATE_CONTEXT_REJECTED: review_gate/);
     assert.equal(ctx.auditPrompts.length, 0);
   } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
 });
@@ -166,6 +356,8 @@ test('generated auditor blocks actual activity acceptance without execution evid
     assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'waiting_gate');
     ctx.runner.submitGate(ctx.project.id, 'local-owner', 'approve');
     assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'failed');
+    assert.deepEqual(ctx.docCalls, ['result_scope', 'result_build', 'result_audit', 'result_build', 'result_audit',
+      'result_build', 'result_audit']);
     assert.equal(ctx.db.getProject(ctx.project.id)?.error_message, 'AUDIT_RETRY_EXHAUSTED');
     assert.match(await readFile(path.join(ctx.root, 'workspace', ctx.project.id, 'artifacts/outputs/audit.md'), 'utf8'),
       /^VERDICT: BLOCK.*缺少实际运行记录/s);

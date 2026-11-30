@@ -1,4 +1,6 @@
 import { createLarkChannel, Domain, type CardActionEvent, type NormalizedMessage, type SendOptions } from '@larksuiteoapi/node-sdk';
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { CrewDb, ProjectRow } from '../store/db.js';
@@ -12,7 +14,7 @@ import type { CrewPack } from '../../../../packages/protocol/src/crew.js';
 import { FeishuGateCards, loadRoleVisual } from './feishu-gate-cards.js';
 import { parseRoleChat, resolveRole, type RoleDiscussion } from '../agents/role-discussion.js';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
-import { ingestBusinessMessage, type InboundGroupMessage, type IngressConfig } from './feishu-ingress.js';
+import { finalReleaseGateIds, ingestBusinessMessage, type InboundGroupMessage, type IngressConfig } from './feishu-ingress.js';
 import { publicFailureSummary } from './public-error.js';
 
 export function fromLarkMessage(message: NormalizedMessage, domain: 'feishu' | 'lark'): InboundGroupMessage | undefined {
@@ -89,6 +91,45 @@ export function projectFailureSummary(error: string | null): string {
   return publicFailureSummary(error);
 }
 
+function verifiedDocumentId(db: CrewDb, project: ProjectRow, artifact: CrewPack['manifest']['artifacts'][number], repoRoot: string): string | undefined {
+  const binding = db.raw.prepare('SELECT feishu_doc_id FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
+    .get(project.id, artifact.id) as { feishu_doc_id: string } | undefined;
+  const delivery = db.raw.prepare('SELECT publication_id,status,content_sha256 FROM doc_delivery_outbox WHERE project_id=? AND artifact_id=? ORDER BY rowid DESC LIMIT 1')
+    .get(project.id, artifact.id) as { publication_id: string; status: string; content_sha256: string } | undefined;
+  const synced = db.raw.prepare("SELECT json_extract(payload_json,'$.contentHash') AS sha,json_extract(payload_json,'$.publicationId') AS publication_id,json_extract(payload_json,'$.docId') AS doc_id FROM project_events WHERE project_id=? AND kind='feishu_doc_synced' AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
+    .get(project.id, artifact.id) as { sha: string; publication_id: string; doc_id: string } | undefined;
+  if (!binding?.feishu_doc_id || delivery?.status !== 'delivered') return undefined;
+  let hash: string;
+  try {
+    const root = realpathSync(path.join(repoRoot, 'workspace', project.id, 'artifacts'));
+    const file = realpathSync(path.join(root, artifact.path));
+    if (!file.startsWith(root + path.sep)) return undefined;
+    hash = createHash('sha256').update(readFileSync(file)).digest('hex');
+  } catch { return undefined; }
+  return delivery.content_sha256 === hash && synced?.sha === hash &&
+    synced.publication_id === delivery.publication_id && synced.doc_id === binding.feishu_doc_id
+    ? binding.feishu_doc_id : undefined;
+}
+
+export function projectCompletionText(db: CrewDb, project: ProjectRow, pack: CrewPack, repoRoot: string): string {
+  const label = db.projectLabel(project);
+  const releaseGateIds = finalReleaseGateIds(pack);
+  const finalGate = pack.workflow.nodes.find((node) => releaseGateIds.has(node.id));
+  const approval = finalGate ? db.raw.prepare("SELECT json_extract(payload_json,'$.decision') AS decision FROM project_events WHERE project_id=? AND kind='gate_decision' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1")
+    .get(project.id, finalGate.id) as { decision: string } | undefined : undefined;
+  const outcome = approval?.decision === 'approve'
+    ? '本轮文档交付已获负责人验收；活动实际效果未由本工作流验证'
+    : '工作流已完成';
+  const documents = pack.manifest.artifacts.filter((artifact) => artifact.syncFeishuDoc);
+  if (!documents.length) return `${label}：${outcome}，登记 ${pack.manifest.artifacts.length} 项产物；费用 $${project.spent_usd.toFixed(4)}。`;
+  const links = documents.map((artifact) => ({ artifact, docId: verifiedDocumentId(db, project, artifact, repoRoot) }));
+  const missing = links.filter((item) => !item.docId).map((item) => item.artifact.id);
+  if (missing.length) return `${label}：工作流已结束，但云文档同步证据未核实：${missing.join('、')}。请排查。`;
+  const domain = project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn';
+  return `${label}：${outcome}。\n交付文档：\n${links.map(({ artifact, docId }) =>
+    `- ${path.basename(artifact.path)}：https://${domain}/docx/${docId}`).join('\n')}\n费用 $${project.spent_usd.toFixed(4)}。`;
+}
+
 export async function workflowProgressText(projectLabel: string, kind: string,
   payload: { nodeId?: string; next?: string; retryNode?: string; attempt?: number }, pack: CrewPack): Promise<string | undefined> {
   const node = pack.workflow.nodes.find((item) => item.id === payload.nodeId);
@@ -157,6 +198,28 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         const url = `https://${project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn'}/docx/${binding.feishu_doc_id}`;
         return `${label}：${pack.manifest.roles.length} 个角色的产物、沙箱测试和独立审计已完成。\n交付文档：${url}\n等待负责人验收：/approve ${code} 或 /reject ${code}。`;
       }
+      const review = pack.workflow.nodes.find((item) => item.type === 'review' && item.onPass === gate?.id);
+      if (review) {
+        const verdictId = review.validatorConfig?.audit_verdict_pass?.artifactId;
+        if (!verdictId) return `${label}：独立审计证据未齐，请勿批准。`;
+        const verdictPath = verdictId && artifactPath(verdictId);
+        const verdict = verdictPath ? await readFile(await assertSafePath(artifactsDir, verdictPath), 'utf8').catch(() => '') : '';
+        const checkpoint = options.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'")
+          .get(projectId, review.id);
+        const toolEvidence = options.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
+          .get(projectId, review.id, verdictId) as { sha: string } | undefined;
+        if (!checkpoint || !verdict.startsWith('VERDICT: PASS') ||
+          toolEvidence?.sha !== createHash('sha256').update(verdict).digest('hex')) {
+          return `${label}：独立审计证据未齐，请勿批准。`;
+        }
+        const links: string[] = [];
+        for (const artifact of pack.manifest.artifacts.filter((item) => item.syncFeishuDoc)) {
+          const docId = verifiedDocumentId(options.db, project, artifact, options.runner.repoRoot);
+          if (!docId) return `${label}：交付文档 ${artifact.id} 尚未确认同步，请勿批准。`;
+          links.push(`- ${path.basename(artifact.path)}：https://${project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn'}/docx/${docId}`);
+        }
+        return `${label}：独立审计已对本轮文档设计给出 PASS，活动实际执行仍待验证。\n三份工作文档待负责人最终验收：\n${links.join('\n')}\n确认：/approve ${code}；打回：/reject ${code} 修改意见。`;
+      }
       const predecessor = pack.workflow.nodes.find((node) => node.type === 'task' && node.next === gate?.id);
       if (!predecessor) return `${label}：等待负责人确认。`;
       const evidence = options.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=?")
@@ -165,6 +228,12 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       const questionId = predecessor.validatorConfig?.max_three_clarify_questions?.artifactId;
       const briefId = predecessor.outputs?.find((id) => id !== questionId);
       const briefPath = briefId ? artifactPath(briefId) : undefined;
+      const briefArtifact = pack.manifest.artifacts.find((artifact) => artifact.id === briefId);
+      const briefDocId = briefArtifact?.syncFeishuDoc
+        ? verifiedDocumentId(options.db, project, briefArtifact, options.runner.repoRoot) : undefined;
+      if (briefArtifact?.syncFeishuDoc && !briefDocId) {
+        return `${label}：范围文档尚未确认同步，请勿批准。`;
+      }
       const questionPath = questionId ? artifactPath(questionId) : undefined;
       const brief = briefPath ? await readFile(await assertSafePath(artifactsDir, briefPath), 'utf8').catch(() => '范围书读取失败，请勿批准。') : '本关口没有范围书摘录。';
       const questions = questionPath ? await readFile(await assertSafePath(artifactsDir, questionPath), 'utf8')
@@ -173,19 +242,12 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       if (!questions) return `${label}：范围书或澄清题读取失败，请勿批准。`;
       const questionText = questions.map((item) => `${item.id} ${item.question}\n${item.options.map((option) => `  ${option.key}. ${option.label}`).join('\n')}\n推荐：${item.default_option}`).join('\n\n');
       const example = questions.length ? ` /approve ${questions.map((item) => `${item.id}=${item.default_option}`).join(',')}` : ' /approve';
-      return `${label}：范围书待确认。\n${brief.slice(0, 420)}${brief.length > 420 ? '…' : ''}\n${questionText ? `\n澄清题：\n${questionText}\n` : ''}确认：${example.replace('/approve', `/approve ${code}`)}；打回：/reject ${code}。`;
+      const briefUrl = briefDocId ? `\n待确认范围文档：https://${project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn'}/docx/${briefDocId}` : '';
+      return `${label}：范围书待确认。${briefUrl}\n${brief.slice(0, 420)}${brief.length > 420 ? '…' : ''}\n${questionText ? `\n澄清题：\n${questionText}\n` : ''}确认：${example.replace('/approve', `/approve ${code}`)}；打回：/reject ${code}。`;
     }
     if (project.status === 'done') {
       const pack = options.runtimes ? (await options.runtimes.forProject(projectId)).pack : options.ingress.pack;
-      const document = pack.manifest.artifacts.find((artifact) => artifact.syncFeishuDoc);
-      if (document) {
-        const binding = options.db.raw.prepare('SELECT feishu_doc_id FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
-          .get(projectId, document.id) as { feishu_doc_id: string } | undefined;
-        if (!binding?.feishu_doc_id) return `${label}：已归档，但缺少云文档绑定，请排查。`;
-        const url = `https://${project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn'}/docx/${binding.feishu_doc_id}`;
-        return `${label}：已验收完成。交付文档：${url}；费用 $${project.spent_usd.toFixed(4)}。`;
-      }
-      return `${label}：已完成，登记 ${pack.manifest.artifacts.length} 项产物；费用 $${project.spent_usd.toFixed(4)}。`;
+      return projectCompletionText(options.db, project, pack, options.runner.repoRoot);
     }
     if (project.status === 'budget_paused') return `${label}：预算已用尽，本步未发布。用 /budget ${code} 查看。`;
     if (project.status === 'failed') return `${label}：${project.current_node_id} 执行失败：${projectFailureSummary(project.error_message)}。可用 /retry ${code}。`;
@@ -433,11 +495,14 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         const card = typeof token === 'string' ? options.db.raw.prepare('SELECT message_id,chat_id FROM feishu_gate_cards WHERE card_token=?')
           .get(token) as { message_id: string; chat_id: string } | undefined : undefined;
         if (card?.message_id === event.messageId && card.chat_id === event.chatId
-          && (outcome.reason === 'CARD_EXPIRED' || outcome.reason.startsWith('GATE_ANSWERS_REQUIRED:'))
+          && (outcome.reason === 'CARD_EXPIRED' || outcome.reason === 'GATE_FEEDBACK_REQUIRED'
+            || outcome.reason.startsWith('GATE_ANSWERS_REQUIRED:'))
           && options.db.emitEvent(project.id, 'gate_card_rejected', { reason: outcome.reason, messageId: event.messageId },
             `gate-card-rejected:${token}:${outcome.reason}`)) {
-          const fallback = outcome.reason.startsWith('GATE_ANSWERS_REQUIRED:')
-            ? `卡片未收到完整选项；请重新选择，或发送 /approve ${options.db.projectCode(project.id)} ${outcome.reason.split(':')[1]}。`
+          const fallback = outcome.reason === 'GATE_FEEDBACK_REQUIRED'
+            ? `请填写打回原因，或在话题发送 /reject ${options.db.projectCode(project.id)} 修改意见。`
+            : outcome.reason.startsWith('GATE_ANSWERS_REQUIRED:')
+            ? `卡片未收到完整选项；同一按钮重试可能被飞书去重。请在本话题发送 /approve ${options.db.projectCode(project.id)} ${outcome.reason.split(':')[1]}。`
             : `卡片已过期；请在话题发送 /approve ${options.db.projectCode(project.id)} 或 /reject ${options.db.projectCode(project.id)}。`;
           await channel.send(project.feishu_chat_id, { text: fallback }, projectReplyOptions(options.db, project.feishu_chat_id, project.id));
         }
