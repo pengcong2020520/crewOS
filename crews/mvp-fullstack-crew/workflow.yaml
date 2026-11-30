@@ -27,7 +27,7 @@ nodes:
     outputs: [system_spec]
     validators: [non_empty_outputs, contains_zod_or_json_schema, contains_mermaid_block]
     instructions: >-
-      系统契约须包含可执行的 z.object(...) 或 JSON Schema 对象约束、闭合的 Mermaid 图和至少五条 Given/When/Then 验收用例；遵守负责人已确认的选项。运行架构固定为 Node.js 24 内置模块的本地 Web 服务：定义 app/server.mjs 的 HTTP 接口、请求与响应约束及服务端磁盘持久化，app/public/index.html 经该服务访问；不得改为纯前端或浏览器本地存储。
+      系统契约须包含可执行的 z.object(...) 或 JSON Schema 对象约束、闭合的 Mermaid 图和至少五条 Given/When/Then 验收用例；遵守负责人已确认的选项。运行架构固定为 Node.js 24 内置模块的本地 Web 服务：定义 app/server.mjs 的 HTTP 接口、请求与响应约束及服务端磁盘持久化，app/public/index.html 经该服务访问；不得改为纯前端或浏览器本地存储。运行约定不得写死：服务监听 process.env.HOST 与 process.env.PORT（未设置时为 127.0.0.1 与 3000），数据文件位于 process.env.CREWOS_DATA_DIR 指向的目录（未设置时为 app/data），首次写入前自动创建。
     next: implement_app
   - id: implement_app
     type: task
@@ -42,7 +42,7 @@ nodes:
         testCommand: [node, --test, tests/server.test.mjs]
         minTests: 8
     instructions: >-
-      依据本项目范围与架构契约实现真实可运行的 Node.js 24 Web 应用，只用内置模块与已声明的三个文件；数据持久化到磁盘。至少编写八个独立 node:test 用例，覆盖本项目正常路径、非法输入、权限、幂等、持久化与浏览器可用性。所有测试文件仅写入 CREWOS_TEST_TMP 指向的隔离目录，不依赖外网、密钥或 npm install。沙箱失败时针对真实回执修复，并保留未受影响的已通过行为。
+      依据本项目范围与架构契约实现真实可运行的 Node.js 24 Web 应用，只用内置模块与已声明的三个文件；数据持久化到磁盘。服务监听 process.env.HOST 与 process.env.PORT（未设置时为 127.0.0.1:3000），数据文件写入 process.env.CREWOS_DATA_DIR 指向的目录（未设置时为 app/data，首次写入前自动创建），不得写死监听地址或数据路径；预览容器只读挂载源码，只有该目录可写。至少编写八个独立 node:test 用例，覆盖本项目正常路径、非法输入、权限、幂等、持久化与浏览器可用性，其中至少一个用例把 CREWOS_DATA_DIR 指向 CREWOS_TEST_TMP 下的新目录并证明数据写在该处。所有测试文件仅写入 CREWOS_TEST_TMP 指向的隔离目录，不依赖外网、密钥或 npm install。沙箱失败时针对真实回执修复，并保留未受影响的已通过行为。
     next: independent_audit
   - id: independent_audit
     type: review

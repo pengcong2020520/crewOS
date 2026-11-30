@@ -1,12 +1,12 @@
 # 独立预览部署
 
-当前预览服务是独立的 `:4871` 网关，用于查看已完成且经过最终人工批准的 `mvp-fullstack-crew` 项目产物。启动预览需显式执行 `launch`；当前没有指挥台按钮或飞书消息自动启动预览。此功能仍处于 Draft 验收阶段。
+当前预览服务是独立的 `:4871` 网关，用于查看已完成且经过最终人工批准的 `mvp-fullstack-crew` 项目产物。负责人在飞书点击终审关口批准后，网关在 30 分钟窗口内对每次批准自动尝试一次 `launch`，业务服务把预览地址或失败错误码回帖到原项目话题；运维仍可手动 `launch`。指挥台没有启动按钮。此功能仍处于 Draft 验收阶段。
 
 ## 准备专用 daemon
 
 在 Linux 主机为预览准备**独立 OS 账户和独立 rootless Docker daemon**。该账户只获准访问预览所需的运行目录，不应能读取飞书或模型密钥；daemon 只承载预览网关、socket proxy 和预览容器。业务服务及其沙箱继续使用原运行方式。按 [Docker 官方 rootless 指南](https://docs.docker.com/engine/security/rootless/)安装后，在该 daemon 的配置中设置标签 `crewos.preview.dedicated=true`，取得它自己的 Unix socket 路径。不能填 `/var/run/docker.sock` 或当前业务 Docker 的 socket。部署入口会调用该 socket 的 `docker info` 并同时要求 `SecurityOptions` 含 `name=rootless`、`Labels` 含该专用标签，否则拒绝启动。标签只是部署声明，不能代替实际账户、文件权限和 daemon 隔离。`docker-socket-proxy` 开启了容器、网络、卷及写操作，**它并不提供逐容器授权**；专用 daemon 是必要边界。
 
-预览网关必须读取与常驻 CrewOS 服务同一套 `data/` 与 `workspace/`。`CREWOS_RUNTIME_ROOT` 指向包含这两个目录的绝对路径；其 `data/crewos.sqlite` 是已有项目库。运行部署命令的 UID/GID 需要对 `data/` 有读写权限、对 `workspace/` 有读取权限。不要复制正在运行的 SQLite 文件作为部署方法。
+预览网关必须读取与常驻 CrewOS 服务同一套 `data/` 与 `workspace/`。`CREWOS_RUNTIME_ROOT` 指向包含这两个目录的绝对路径；其 `data/crewos.sqlite` 是已有项目库。网关容器内的库路径固定为该文件，业务服务因此不能用 `CREWOS_DB_PATH` 改成其他文件名，否则网关会新建一个空库，既看不到飞书批准也不会回帖，且不报错；部署后可用 `npm run preview:compose -- sweep` 并核对网关读到的事件数。运行部署命令的 UID/GID 需要对 `data/` 有读写权限、对 `workspace/` 有读取权限。不要复制正在运行的 SQLite 文件作为部署方法。
 
 ## 启动与查看
 

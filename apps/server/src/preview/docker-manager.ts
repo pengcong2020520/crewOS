@@ -138,7 +138,9 @@ export class DockerPreviewManager {
         '--security-opt', 'no-new-privileges', '--pids-limit', '64', '--memory', '256m', '--cpus', '1',
         '--mount', `type=volume,source=${volumeName(lease)},target=/work/app,readonly`,
         '--tmpfs', '/tmp:rw,nosuid,nodev,size=32m,uid=65534,gid=65534,mode=0700',
-        '--env', 'PORT=8080', '--env', 'HOST=0.0.0.0', '--env', 'HOME=/tmp', '--workdir', '/work/app',
+        // Pack runtime contract: listen on HOST/PORT and persist under CREWOS_DATA_DIR, the only writable path.
+        '--env', 'PORT=8080', '--env', 'HOST=0.0.0.0', '--env', 'HOME=/tmp', '--env', 'CREWOS_DATA_DIR=/tmp/crewos-data',
+        '--workdir', '/work/app',
         this.image, 'node', '/work/app/server.mjs'];
       await this.docker.run(args, signal);
       previewCreated = true;

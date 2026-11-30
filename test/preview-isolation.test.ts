@@ -369,6 +369,8 @@ test('preview manager accepts only approved release and rootless gateway, using 
     assert.equal(manager.leases.resolve(projectId, launched.lease.lease_id)?.state, 'healthy');
     const create = docker.calls.find((call) => call[0] === 'create' && call.includes(launched.lease.container_name))!;
     assert.ok(create.includes('--read-only') && create.includes('65534:65534') && create.includes('ALL'));
+    for (const env of ['PORT=8080', 'HOST=0.0.0.0', 'CREWOS_DATA_DIR=/tmp/crewos-data']) assert.ok(create.includes(env), env);
+    assert.ok(create.some((part) => part.startsWith('/tmp:rw,')), 'only /tmp is writable');
     assert.ok(create.includes(`crewos-preview-net-${launched.lease.lease_id}`) && !create.includes('--publish'));
     assert.ok(docker.calls.some((call) => call[0] === 'network' && call[1] === 'create' && call.includes('--internal')));
     assert.ok(docker.calls.some((call) => call[0] === 'network' && call[1] === 'connect' && call.includes('crewos-preview-gateway')));
