@@ -18,6 +18,7 @@ import { DailyMaintenanceScheduler, ServiceWorkGate } from './ops/service-work-g
 import { RoleDiscussion } from './agents/role-discussion.js';
 import { consoleEnabled, startConsoleServer, type ConsoleHandle } from './web/console-server.js';
 import { resolveRuntimeTestPolicy } from './ops/runtime-test-policy.js';
+import { IntakeParser } from './gateway/intake/intake-parser.js';
 
 async function main(): Promise<void> {
   const appId = process.env.FEISHU_APP_ID;
@@ -69,6 +70,7 @@ async function main(): Promise<void> {
   const runtimeTestPolicy = plannedTestPolicy
     ? { ...plannedTestPolicy, availableRuntimes: executor.availableRuntimeIds() } : undefined;
   const roleDiscussion = new RoleDiscussion(db, { baseUrl, apiKey, model, repoRoot });
+  const intake = new IntakeParser(db, { snapshotRoot: path.join(repoRoot, 'data', 'intake') });
   const docSink = new FeishuDocSink(db, appId, appSecret, domain);
   const runtimes = new PackRuntimeRegistry(db, repoRoot,
     (pack) => new WorkflowRunner(db, repoRoot, pack, executor, lanes, sandbox, docSink), runtimeTestPolicy);
@@ -116,7 +118,7 @@ async function main(): Promise<void> {
   maintenance = new DailyMaintenanceScheduler(db, repoRoot, workGate, lifecycle);
   channel = await connectBusinessChannel({
     appId, appSecret, domain, db, lanes, runner: initial.runner, runtimes, lifecycle, workGate,
-    gateCardsEnabled: true, roleDiscussion,
+    gateCardsEnabled: true, roleDiscussion, intake,
     ingress: { allowedGroupChats: new Set(chatIds), pack: initial.pack, packHash: initial.packHash, runner: initial.runner },
     onIngressTrace: process.env.CREWOS_INGRESS_TRACE === '1'
       ? (event) => console.info('CrewOS ingress trace:', JSON.stringify(event)) : undefined,

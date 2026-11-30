@@ -3,7 +3,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 
 export interface ArtifactDefinition { id: string; path: string; syncFeishuDoc?: boolean }
-export interface RoleDefinition { id: string; runtime: string; skills?: string[]; readDirs: string[]; writeDirs: string[] }
+export interface RoleDefinition { id: string; runtime: string; skills?: string[]; readDirs: string[]; writeDirs: string[]; visionAccess?: boolean }
 export interface CrewManifest {
   schemaVersion: number;
   id: string;
@@ -98,6 +98,7 @@ export function validateCrewDefinition(manifest: CrewManifest, workflow: Workflo
   for (const role of manifest.roles) {
     required(idPattern.test(role.id) && !roles.has(role.id), `invalid/duplicate role ${role.id}`);
     required(Array.isArray(role.readDirs) && Array.isArray(role.writeDirs), `missing directory contract for ${role.id}`);
+    required(role.visionAccess === undefined || typeof role.visionAccess === 'boolean', `invalid visionAccess for ${role.id}`);
     required(typeof role.runtime === 'string' && /^(?:harness|messages-tool-use|openclaw|pi|acp:[a-z][a-z0-9-]*)$/.test(role.runtime), `invalid runtime for ${role.id}`);
     required(manifest.executionMode === 'reference-only' || isKnownRuntimeId(role.runtime),
       `runtime ${role.runtime} is not implemented for active role ${role.id}`);

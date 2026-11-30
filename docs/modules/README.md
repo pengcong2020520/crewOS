@@ -14,8 +14,8 @@
 | [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：五角色真实飞书链、SQLite 书签、两道关口、失败重试和最终完成已测；范围关口两次打回自动续跑已实测。Docx outbox 已离线及单项目租户测，重叠进程修复与真实重启恢复仍待现场复测；pi-durable、完整多实例和其他外部 outbox 未验收。 |
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型费用入账、群内 `/budget`、发布前熔断及负责人预算重启后的五角色交付已在测试群实测；服务商账单对账未做。 |
 | [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：Card 2.0、虚拟角色讨论、主屏预算/问答、打回自动修订及负责人预算重启后的五角色交付已在测试群实测；管理员 Bot 和独立角色账号未做。 |
-| [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 未开始。 |
-| [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 部分：固定 ACP SDK 与假 stdio 代理契约测试通过；真实 Codex 与 OS 隔离未验收。 |
+| [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 部分：PDF/Word/Excel/图片在真实飞书原话题完成下载、账本及角色引用验收；图片无视觉 provider 时只入 `needs_vision`。现场故障恢复与生产无网隔离待验。 |
+ | [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 部分：固定 ACP SDK 与假 stdio 代理契约测试通过；真实 Codex 与 OS 隔离未验收。 |
 | [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 部分：研发及独立审计在真实无网、只读、非 root Docker 中测试通过；预览容器与更广泛语言运行时未做。 |
 | [14-safe-fetch · 公网抓取防 SSRF](14-safe-fetch.md) | L4 | M2 | 部分：公网 IP 分类、DNS 答案验证、固定 IP 建连、逐跳重定向核验及大小/超时限制已实现；Fake-IP DoH 与真实网络对抗测试未做。 |
 | [15-feishu-doc-sync · 唯一文档乐观锁同步](15-feishu-doc-sync.md) | L1 | M2 | 部分：局部修订、revision 冲突、Mermaid PNG、旧文档原位清标记与新文档无标记外观已在测试租户实测；无标记新文档的完整工作流、旧稿迁移与批注锚点未验收。 |
