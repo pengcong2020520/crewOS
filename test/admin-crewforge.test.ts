@@ -1330,6 +1330,43 @@ test('fifty legacy oversized pending sends do not starve a valid crash recovery'
   } finally { db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+test('fifty unresolved first sends with newer occurrence counts do not starve another alert', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-admin-unresolved-page-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  try {
+    const healer = new IncidentHealer(db, root,
+      { upsert: async (notice) => `local:${notice.idempotencyKey}` });
+    for (let index = 0; index < 51; index++) {
+      const input = { severity: 'P1' as const, module: 'workflow', packId: 'synthetic-pack',
+        projectId: `synthetic-project-${index}`, nodeId: 'synthetic-node',
+        errorCode: `UNRESOLVED_${index}`, errorDetail: 'synthetic failure' };
+      const report = await healer.report(input);
+      if (index < 50) {
+        const alert = db.raw.prepare('SELECT window_start_at FROM incident_alerts WHERE fingerprint=?')
+          .get(report.fingerprint) as { window_start_at: string };
+        const key = `admin-incident:${report.fingerprint}:${alert.window_start_at}:1:open`;
+        db.raw.prepare(`INSERT INTO admin_action_receipts
+          (idempotency_key,actor_union_id,chat_id,action_kind,result_json,created_at) VALUES(?,?,?,?,?,?)`)
+          .run(key, 'crewos', 'ops-chat', 'incident_send_pending', JSON.stringify({
+            fingerprint: report.fingerprint, windowStartAt: alert.window_start_at, cardId: null,
+            card: { schema: '2.0' }, uuid: createHash('sha256').update(key).digest('hex'),
+          }), '2026-11-30T10:00:00.000Z');
+        await healer.report(input);
+        db.raw.prepare('UPDATE incident_alerts SET updated_at=? WHERE fingerprint=?')
+          .run('2026-11-30T00:00:00.000Z', report.fingerprint);
+      }
+    }
+    let sends = 0;
+    const pump = new AdminIncidentPump(db, { send: async () => { throw new Error('UUID_PATH_REQUIRED'); },
+      updateCard: async () => { throw new Error('UNEXPECTED_UPDATE'); } }, 'ops-chat',
+    async () => { sends++; return { messageId: 'next-unblocked-alert' }; },
+    () => new Date('2026-11-30T12:00:00.000Z'));
+    assert.equal(await pump.tick(), 1);
+    assert.equal(sends, 1);
+    assert.equal(pump.unresolvedSends(), 50);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test('admin incident outbox reuses the UUID after lost acknowledgement and holds sends beyond the dedupe window', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-admin-outbox-'));
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));

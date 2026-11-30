@@ -234,6 +234,11 @@ export class AdminIncidentPump {
         AND NOT EXISTS (SELECT 1 FROM admin_action_receipts AS r
           WHERE r.idempotency_key='admin-incident:' || a.fingerprint || ':' || a.window_start_at || ':' || a.occurrence_count || ':' || a.heal_status
             AND r.action_kind IN ('incident_notice','incident_send_pending'))
+        AND NOT ((a.notify_card_id IS NULL OR a.notify_card_id LIKE 'local:%')
+          AND EXISTS (SELECT 1 FROM admin_action_receipts AS p
+            WHERE p.action_kind='incident_send_pending'
+              AND json_extract(p.result_json,'$.fingerprint')=a.fingerprint
+              AND json_extract(p.result_json,'$.windowStartAt')=a.window_start_at))
       ORDER BY updated_at LIMIT 50`).all() as unknown as AlertRow[];
     for (const row of rows) {
       const dedupKey = `admin-incident:${row.fingerprint}:${row.window_start_at}:${row.occurrence_count}:${row.heal_status}`;
