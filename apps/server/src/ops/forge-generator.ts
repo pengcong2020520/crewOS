@@ -36,7 +36,12 @@ function skillBody(role: ForgeRole, skill: string, goal: string, assignedNodes: 
     `- 产物对应当前节点、当前角色和声明的输出路径，不能只留下口头承诺。\n` +
     `- 关键结论有明确输入或待确认标记，范围、风险、负责人决策与下一步可被复核。\n` +
     `- 所有未验证来源被明确标出；没有虚构外部调用、测试通过或发布状态。\n` +
-    `- 失败后保留已验证部分，只修改受影响内容并重新走本节点的校验。\n`;
+    `- 失败后保留已验证部分，只修改受影响内容并重新走本节点的校验。\n` +
+    (role.duty === 'audit' ? `\n## 独立审计的结论对象\n\n` +
+      `先读取所有声明的上游产物，核对范围、执行产物与审计对象是否一致。若用户只要求文档或方案设计验收，` +
+      `可以对有证据的文档质量写 VERDICT: PASS，但须明确这仅是文档设计结论，活动执行、外部系统和实际效果尚未验证。` +
+      `若用户要求验收已执行活动或真实系统，必须核对实际运行记录和来源；缺少证据时写 VERDICT: BLOCK，` +
+      `不得把方案完整、负责人关口通过或模型评测通过当成实际执行证据。\n` : '');
 }
 
 export interface ForgeSample { label: string; demand: string }
@@ -45,7 +50,7 @@ export function proposalSamples(goal: string, proposal: ForgeProposal): [ForgeSa
   const coordinator = proposal.roles.find((role) => role.duty === 'coordinate')!;
   const auditor = proposal.roles.find((role) => role.duty === 'audit')!;
   return [
-    { label: '样例 A · 明确范围', demand: `请围绕“${goal}”先整理一份可执行的范围说明：由${coordinator.id}明确目标、输入、交付物与需要我拍板的事项，再由各角色按分工推进。` },
+    { label: '样例 A · 文档设计审阅', demand: `请围绕“${goal}”整理范围说明与执行方案，由${coordinator.id}明确目标、输入、交付物与需要我拍板的事项，再由各角色按分工推进。${auditor.id}只对本轮文档和方案设计做独立质量审阅；若文档质量通过，明确这不代表活动已执行或实际效果已验证。` },
     { label: '样例 B · 缺口与红线', demand: `仍以“${goal}”为目标，但我还没有给出关键业务数据和最终审批口径。请先指出缺失条件、禁止自行猜测的事实，并让${auditor.id}列出独立验收红线；不要把未确认内容当成通过。` },
   ];
 }
@@ -102,12 +107,13 @@ export function generatedPackFiles(id: string, goal: string, proposal: ForgeProp
     const isAudit = role.duty === 'audit';
     const previousAction = [...actions.slice(0, actions.indexOf(nodeId))].reverse()
       .find((item) => assigned.get(item)?.duty === 'produce');
+    const upstream = actions.slice(0, actions.indexOf(nodeId));
     return { id: nodeId, type: isAudit ? 'review' : 'task', role: role.id, skills: role.skills,
-      ...(actions.indexOf(nodeId) > 0 ? { dependsOnArtifacts: [artifactId(actions[actions.indexOf(nodeId) - 1]!)] } : {}),
+      ...(upstream.length ? { dependsOnArtifacts: (isAudit ? upstream : upstream.slice(-1)).map(artifactId) } : {}),
       outputs: [artifactId(nodeId)], validators: isAudit ? ['non_empty_outputs', 'audit_verdict_pass'] : ['non_empty_outputs'],
       ...(isAudit ? { validatorConfig: { audit_verdict_pass: { artifactId: artifactId(nodeId) } },
         maxAutoRetries: 2, onPass: next, ...(previousAction ? { onFailRetry: previousAction } : {}) } : { next }),
-      instructions: `围绕管理员目标“${goal}”执行 ${role.purpose}；产物写明依据、边界和待负责人确认事项。${isAudit ? '首行必须写 VERDICT: PASS 或 VERDICT: BLOCK，并独立说明理由。' : ''}`,
+      instructions: `围绕管理员目标“${goal}”执行 ${role.purpose}；产物写明依据、边界和待负责人确认事项。${isAudit ? '先核对全部声明上游产物。首行必须写 VERDICT: PASS 或 VERDICT: BLOCK，并独立说明理由。文档/方案设计通过只证明文档质量，不代表活动已执行或实际效果已验证；要求实际执行验收却缺少运行证据时必须 BLOCK。' : ''}`,
     };
   });
   const workflow: WorkflowDefinition = { entry: nodes[0]!, coordinator: coordinator.id,

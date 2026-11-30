@@ -82,9 +82,12 @@ export class ModelToolExecutor implements RoleExecutor {
       return `## 上游产物 ${id} (${artifact.path})\n${await readFile(file, 'utf8')}`;
     }));
     const conversation = this.db.projectConversation(project.id).filter((turn) => turn.role === 'user').map((turn) => turn.content).join('\n');
-    const gateRow = this.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='gate_decision' AND json_extract(payload_json,'$.decision')='approve' ORDER BY seq DESC LIMIT 1")
+    const gateRow = this.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='gate_decision' ORDER BY seq DESC LIMIT 1")
       .get(project.id) as { payload_json: string } | undefined;
-    const approvedAnswers = gateRow ? (JSON.parse(gateRow.payload_json) as { answers?: Record<string, string> }).answers : undefined;
+    const gateDecision = gateRow ? JSON.parse(gateRow.payload_json) as {
+      nodeId?: string; decision?: string; answers?: Record<string, string>;
+    } : undefined;
+    const approvedGate = gateDecision?.decision === 'approve' ? gateDecision : undefined;
     const sandboxRow = this.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='sandbox_test' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1")
       .get(project.id, node.id) as { payload_json: string } | undefined;
     const sandboxEvidence = sandboxRow ? JSON.parse(sandboxRow.payload_json) as { exitCode: number; sourceHash: string; output: string } : undefined;
@@ -133,7 +136,9 @@ export class ModelToolExecutor implements RoleExecutor {
       restart && `负责人已明确提高预算并要求**重新执行本节点**。前一次尝试已计费 $${restart.priorAttemptCostUsd.toFixed(4)}，会话与工具计数不继承。以下是上次未发布、未批准的隔离草稿，仅供参考；请重新提交本节点全部声明产物。若本节点有测试，最后一次修改后必须重新运行测试并通过：\n${pausedDraft!.files.map((file) => `### ${file.artifactId}\n${file.content}`).join('\n\n') || '上次没有可读取的隔离输出。'}`,
       (node.type === 'review' || node.dependsOnArtifacts?.includes(auditArtifactId ?? '')) && auditSandboxEvidence
         && `独立复跑的沙箱回执（只能按此证据引用，不得编造）：${JSON.stringify(auditSandboxEvidence)}`,
-      approvedAnswers && `负责人在飞书关口确认的选项：${JSON.stringify(approvedAnswers)}。必须遵守这些选择，不得采用其他默认项。`,
+      approvedGate && `负责人已在人工关口 ${approvedGate.nodeId ?? 'unknown'} 批准继续执行。此记录只证明流程放行，不证明线下活动、外部系统或测试结果已经完成。`,
+      approvedGate?.answers && Object.keys(approvedGate.answers).length > 0
+        && `负责人在该关口确认的选项：${JSON.stringify(approvedGate.answers)}。必须遵守这些选择，不得采用其他默认项。`,
       `本节点只能提交以下产物：${outputs.map((item) => `${item.id} → ${item.path}${item.syncFeishuDoc ? '（发布后由系统投递飞书文档，正文不得断言投递状态）' : ''}`).join('；')}。`,
       node.validatorConfig?.max_three_clarify_questions?.artifactId
         && `澄清题产物 ${node.validatorConfig.max_three_clarify_questions.artifactId} 请调用 submit_questions 提交结构化题目；无需澄清时提交空数组。`,
