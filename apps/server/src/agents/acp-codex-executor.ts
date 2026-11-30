@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
@@ -126,6 +126,16 @@ export class AcpCodexExecutor implements RoleExecutor {
       const agentPath = this.options.agentScript ?? pinnedCodexAcp;
       if ((this.options.testOnlyUnconfinedAgent || this.options.offlineSandboxPreflight)
         && (!this.options.agentScript || this.options.credential)) throw new Error('ACP_TEST_MODE_INVALID');
+      if (this.options.testOnlyUnconfinedAgent) {
+        const fixturePath = path.join(process.cwd(), 'test/fixtures/fake-acp-agent.mjs');
+        if (path.resolve(agentPath) !== fixturePath) throw new Error('ACP_TEST_MODE_INVALID');
+        const fixtureInfo = await lstat(fixturePath);
+        const repoReal = await realpath(process.cwd());
+        if (!fixtureInfo.isFile() || fixtureInfo.isSymbolicLink()
+          || await realpath(agentPath) !== path.join(repoReal, 'test/fixtures/fake-acp-agent.mjs')) {
+          throw new Error('ACP_TEST_MODE_INVALID');
+        }
+      }
       const launch = this.options.testOnlyUnconfinedAgent
         ? { command: process.execPath, args: [agentPath], profileKind: 'unconfined-fixture' }
         : await prepareMacAcpSandbox({ stage, agentPath, repoRoot: process.cwd(),

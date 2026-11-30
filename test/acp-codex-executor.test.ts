@@ -59,6 +59,21 @@ test('ACP refuses a real child until the online OS sandbox and egress are verifi
   }
 });
 
+test('ACP unconfined protocol fixture rejects an arbitrary executable script', async () => {
+  const state = await setup('success');
+  const rogue = path.join(state.root, 'rogue.mjs');
+  const marker = path.join(state.root, 'rogue-ran');
+  try {
+    await writeFile(rogue, `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'ran');`);
+    const executor = new AcpCodexExecutor(state.db,
+      { agentScript: rogue, testOnlyUnconfinedAgent: true });
+    await assert.rejects(executor.execute({ project: state.project, node: state.node,
+      workspace: state.workspace, pack: state.pack, idempotencyKey: 'rogue-agent',
+      signal: state.controller.signal }), /ACP_TEST_MODE_INVALID/);
+    await assert.rejects(access(marker));
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
 test('macOS offline ACP fixture completes a handshake behind real host and child-process file denials',
   { skip: process.platform !== 'darwin' }, async () => {
     const state = await setup('success', true);
