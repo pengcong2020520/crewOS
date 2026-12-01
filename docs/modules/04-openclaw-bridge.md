@@ -2,6 +2,8 @@
 
 状态：部分。Gateway RPC 适配器通过假服务契约测试，尚无真实 Gateway；独立 Pi SDK 在飞书测试群完成双角色候选链路，五角色与主线常驻运行未验收。
 
+2026-12-02 候选补充：五个 Pi 角色在隔离飞书项目完成书签、独立无网 Docker 测试 10/10、审计 PASS 与交付 Docx 初次同步；首关口批准已实测。终审打回的文档节点触发 `PI_TIME_LIMIT`，保留未知结果尝试并阻断重发，原位修订和最终完成尚未通过。详见[现场接续记录](../implementation/pr13-main-integration-2026-12-02.md)。本次不改变 Gateway、ACP 或常驻生产运行的验收状态。
+
 ## Spec
 
 - **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L3，里程碑 M1，目标源码 `runtime/openclaw-bridge.ts`。
