@@ -972,3 +972,30 @@ test('five-role releaseEvidence gate supplies owner document rejection to the sh
     assert.doesNotMatch(context.trustedReturnContext, /保持12人上限/);
   } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });
+
+test('Pi first-node rework receives owner kickoff rejection and expires it after approval', async () => {
+  const state = await setup();
+  try {
+    const feedback = 'Pi是角色SDK，删除树莓派硬件假设';
+    state.db.emitEvent(state.project.id, 'gate_decision', {
+      nodeId: 'gate_kickoff', actorId: 'owner', decision: 'reject', answers: { feedback },
+    });
+    await state.execute();
+    assert.match(state.sessions[0]!.lastPrompt, /Pi是角色SDK，删除树莓派硬件假设/);
+    assert.match(state.sessions[0]!.systemPrompt, /gate_kickoff.*打回本节点/);
+    assert.doesNotMatch(state.sessions[0]!.systemPrompt, /删除树莓派硬件假设/);
+    state.db.emitEvent(state.project.id, 'gate_decision', {
+      nodeId: 'gate_kickoff', actorId: 'owner', decision: 'approve', answers: {},
+    });
+    const context = workflowGateContext(state.db, { project: state.project, node: state.node,
+      workspace: state.workspace, pack: state.pack, idempotencyKey: 'expire-kickoff',
+      signal: new AbortController().signal });
+    assert.equal(context.repairFeedback, undefined);
+    state.db.emitEvent(state.project.id, 'gate_decision', {
+      nodeId: 'gate_kickoff', actorId: 'intruder', decision: 'reject', answers: { feedback },
+    });
+    const sessions = state.sessions.length;
+    await assert.rejects(state.execute(), /REPAIR_GATE_CONTEXT_INVALID/);
+    assert.equal(state.sessions.length, sessions);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});

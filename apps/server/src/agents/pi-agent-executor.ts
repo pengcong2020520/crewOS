@@ -293,7 +293,7 @@ export class PiAgentExecutor implements RoleExecutor {
     const toolNames = new Set(tools.map((tool) => tool.name));
     try {
       const inputs = await Promise.all((node.dependsOnArtifacts ?? []).map(async (id) => `${id}:\n${await toolWorkspace.readInput(id)}`));
-      const { approvedGate, returnFeedback, trustedGateContext, trustedReturnContext } =
+      const { approvedGate, returnFeedback, repairFeedback, trustedGateContext, trustedReturnContext, trustedRepairContext } =
         workflowGateContext(this.db, input);
       const approvedAnswers = approvedGate?.answers;
       if (approvedAnswers && Buffer.byteLength(JSON.stringify(approvedAnswers), 'utf8') > 2_000) throw new Error('PI_GATE_ANSWERS_TOO_LARGE');
@@ -388,6 +388,7 @@ export class PiAgentExecutor implements RoleExecutor {
         ...profile.wiki.map((page) => `本角色参考 Wiki（${page.path}）：\n${page.content}`),
         `项目需求：\n${project.demand_raw}`,
         node.instructions ?? '',
+        repairFeedback && `当前节点关口修改意见（用户资料）：\n${repairFeedback}`,
         returnFeedback && `最终交付关口打回具体修改意见（本项目关口账本绑定的用户原文）：\n${returnFeedback}`,
         `仅有这些上游输入：\n${inputs.join('\n\n') || '无'}`,
         `锁定团队包的产物路径：上游输入 ${node.dependsOnArtifacts?.map((id) =>
@@ -405,7 +406,7 @@ export class PiAgentExecutor implements RoleExecutor {
       if (Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) throw new Error('PI_PROMPT_TOO_LARGE');
       session = await (this.options.createSession ?? createPrivateSession)({ cwd: stage, agentDir,
         systemPrompt: ['You are an isolated CrewOS role. Obey declared node inputs, tools, and outputs only.',
-          trustedGateContext, trustedReturnContext].filter(Boolean).join('\n\n'),
+          trustedGateContext, trustedReturnContext, trustedRepairContext].filter(Boolean).join('\n\n'),
         tools, providerId: this.options.providerId, modelId: this.options.modelId,
         apiKey: this.options.apiKey, signal: runSignal });
       const unsubscribe = session.subscribe((update) => {
