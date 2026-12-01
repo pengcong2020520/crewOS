@@ -455,6 +455,7 @@ export class PiAgentExecutor implements RoleExecutor {
       runSignal.addEventListener('abort', rejectOnAbort, { once: true });
       let artifacts: Record<string, string> = {};
       let draftRepairs = 0;
+      let missingWorkRepairs = 0;
       try {
         assertActive();
         const attemptId = randomUUID();
@@ -470,9 +471,13 @@ export class PiAgentExecutor implements RoleExecutor {
           assertActive();
           if (!sawUsage) throw fail('PI_COST_UNKNOWN');
           artifacts = toolWorkspace.submittedOutputs();
-          if (node.outputs.some((id) => typeof artifacts[id] !== 'string')
-            || (node.skills ?? []).some((id) => !loadedSkills.has(id)) || (needsTest && !testPassed)) {
-            throw fail('PI_REQUIRED_WORK_MISSING');
+          const missingOutputs = node.outputs.filter((id) => typeof artifacts[id] !== 'string');
+          const missingSkills = (node.skills ?? []).filter((id) => !loadedSkills.has(id));
+          if (needsTest && !testPassed) throw fail('PI_REQUIRED_WORK_MISSING');
+          if (missingOutputs.length || missingSkills.length) {
+            if (++missingWorkRepairs > 1) throw fail('PI_REQUIRED_WORK_MISSING');
+            nextPrompt = `本轮仍缺少声明输出：${missingOutputs.join(', ') || '无'}；未加载技能：${missingSkills.join(', ') || '无'}。请加载缺失技能，读取并按原文 write_file 提交未修改的 output 文件。保留已通过的源码，若修改测试涉及的文件必须重新 test。补齐全部声明输出后再结束本节点。`;
+            continue;
           }
           const declaredIssue = node.outputs.flatMap((id) => (node.validators ?? [])
             .filter((name): name is DraftContentValidator => name === 'contains_zod_or_json_schema'

@@ -105,6 +105,23 @@ class FakePiSession {
       this.charge();
       return;
     }
+    if (this.scenario === 'builder_missing_then_submit') {
+      if (this.prompts.length === 1) {
+        await this.call('load_skill', 'missing-skill', { skill: 'tdd-slice-implementation' });
+        await this.call('write_file', 'missing-server', { scope: 'output', artifact_id: 'app_server',
+          content: 'export function status() { return 200; }' });
+        await this.call('write_file', 'missing-tests', { scope: 'output', artifact_id: 'app_tests',
+          content: "import { test } from 'node:test'; test('status', () => {});" });
+        await this.call('test', 'missing-green', {});
+      } else {
+        assert.match(prompt, /仍缺少声明输出：app_html/);
+        await this.call('write_file', 'missing-html', { scope: 'output', artifact_id: 'app_html',
+          content: '<!doctype html><title>retained HTML</title>' });
+        await this.call('test', 'missing-final-green', {});
+      }
+      this.charge();
+      return;
+    }
     this.charge();
     if (this.scenario.startsWith('builder_')) {
       await this.call('load_skill', 'builder-skill', { skill: 'tdd-slice-implementation' });
@@ -277,7 +294,7 @@ async function setup(scenario: string | string[] = 'success', nodeId = 'clarify_
 }
 
 async function setupFullstack(scenario: 'builder_fix' | 'builder_asset_repair' | 'builder_no_retest' | 'builder_many_retests'
-  | 'builder_repair_exhaustion' | 'builder_infra'
+  | 'builder_repair_exhaustion' | 'builder_infra' | 'builder_missing_then_submit'
   | 'builder_invalid_exit' | 'builder_docker_cli_exit' | 'builder_timeout'
   | 'builder_timeout_then_fix' | 'builder_timeout_exhaustion' | 'builder_timeout_no_tap' | 'audit_receipt'
   | 'audit_block_then_builder_repair', options: { maxAutoRetries?: number } = {}) {
@@ -360,7 +377,7 @@ async function setupFullstack(scenario: 'builder_fix' | 'builder_asset_repair' |
             : 'ERR_HTTP_HEADERS_SENT\nat file:///work/app/server.mjs:233:12\n'
               + 'at /work/app/../secret.mjs:10:1\nℹ tests 10\nℹ pass 1\nℹ fail 9\n' } } : {}) };
     }
-    const failingTests = scenario === 'builder_many_retests' ? 5
+    const failingTests = scenario === 'builder_missing_then_submit' ? 0 : scenario === 'builder_many_retests' ? 5
       : scenario === 'builder_repair_exhaustion' ? 9 : 1;
     return { exitCode: sandboxCalls <= failingTests ? 1 : 0,
       output: sandboxCalls <= failingTests ? failureOutput : passOutput,
@@ -997,5 +1014,17 @@ test('Pi first-node rework receives owner kickoff rejection and expires it after
     const sessions = state.sessions.length;
     await assert.rejects(state.execute(), /REPAIR_GATE_CONTEXT_INVALID/);
     assert.equal(state.sessions.length, sessions);
+  } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+});
+
+test('Pi names a missing retained output and accepts its explicit resubmission in the same bounded session', async () => {
+  const state = await setupFullstack('builder_missing_then_submit');
+  try {
+    const result = await state.execute();
+    assert.equal(state.sessions.length, 1);
+    assert.equal(state.sessions[0]!.prompts.length, 2);
+    assert.match(result.artifacts.app_html!, /retained HTML/);
+    assert.equal(state.sandboxCalls(), 2);
+    assert.equal(result.costUsd, .004);
   } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
 });
