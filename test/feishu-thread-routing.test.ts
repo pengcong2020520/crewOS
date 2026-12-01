@@ -96,6 +96,45 @@ test('normalized direct replies preserve their parent ID for deterministic routi
   assert.equal(fromLarkMessage(event, 'feishu')?.replyToMessageId, 'root');
 });
 
+test('unknown model outcome reply asks for reconciliation instead of suggesting retry', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-unknown-attempt-reply-'));
+  const db = new CrewDb(path.join(root, 'db.sqlite'));
+  const pack = await loadCrewPack(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'));
+  const sent: Array<{ text: string; options?: SendOptions }> = [];
+  let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
+  const fakeChannel = { on: (_name: string, handler: typeof onMessage) => { onMessage = handler; return () => {}; },
+    connect: async () => {}, disconnect: async () => {},
+    send: async (_chatId: string, input: { text: string }, options?: SendOptions) => {
+      sent.push({ text: input.text, options }); return { messageId: `bot-${sent.length}` };
+    } } as unknown as LarkChannel;
+  const runner = { repoRoot: root, resume: async (id: string) => {
+    db.emitEvent(id, 'agent_attempt_started', { attemptId: '11111111-2222-4333-8444-555555555555',
+      nodeId: 'clarify_scope', runtime: 'pi' });
+    db.setProjectState(id, 'clarify_scope', 'failed', 'MODEL_ATTEMPT_UNKNOWN_OUTCOME');
+    return db.getProject(id);
+  }, retryFailed: () => { throw new Error('RETRY_UNKNOWN_OUTCOME_REQUIRES_RECONCILIATION'); } } as unknown as WorkflowRunner;
+  const connection = await connectBusinessChannel({ appId: 'app', appSecret: 'secret', domain: 'feishu', db,
+    lanes: new Lanes(), runner, ingress: { allowedGroupChats: new Set(['chat']), pack,
+      packHash: await hashPack(pack.dir), runner },
+    channelFactory: (() => fakeChannel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+  try {
+    assert.ok(onMessage);
+    await onMessage({ messageId: 'unknown-root', chatId: 'chat', chatType: 'group', senderId: 'open-owner',
+      content: '合成测试需求', rawContentType: 'text', resources: [], mentions: [], mentionAll: false,
+      mentionedBot: true, createTime: Date.now(), raw: { sender: { sender_id: { union_id: 'owner' } } } });
+    for (let index = 0; index < 100 && sent.length < 2; index++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(sent.length, 2);
+    assert.match(sent[1]!.text, /模型请求结果待核对/);
+    assert.doesNotMatch(sent[1]!.text, /\/retry/);
+    await onMessage({ messageId: 'retry-command', chatId: 'chat', chatType: 'group', senderId: 'open-owner',
+      content: '/retry', rawContentType: 'text', resources: [], mentions: [], mentionAll: false,
+      mentionedBot: false, rootId: 'unknown-root', createTime: Date.now(),
+      raw: { sender: { sender_id: { union_id: 'owner' } } } });
+    assert.match(sent[2]!.text, /MODEL_ATTEMPT_UNKNOWN_OUTCOME/);
+    assert.match(sent[2]!.text, /核对费用前不能重试/);
+  } finally { await connection.disconnect(); db.close(); }
+});
+
 test('stopped workflow sends only the slash acknowledgement; genuine failure still gets a reply', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-stop-reply-'));
   const db = new CrewDb(path.join(root, 'db.sqlite'));

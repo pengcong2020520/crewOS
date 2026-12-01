@@ -51,9 +51,12 @@ export interface WorkflowDefinition { entry: string; coordinator: string; maxSte
 export interface CrewPack { dir: string; manifest: CrewManifest; workflow: WorkflowDefinition }
 
 const idPattern = /^[a-z][a-z0-9-]*$/;
+const knownRuntimeIds = new Set(['harness', 'messages-tool-use', 'openclaw', 'pi', 'acp:codex']);
+export function isKnownRuntimeId(runtime: string): boolean { return knownRuntimeIds.has(runtime); }
 const validatorNames = new Set([
   'non_empty_outputs', 'max_three_clarify_questions', 'contains_zod_or_json_schema',
   'contains_mermaid_block', 'no_todo_or_mock_hardcode', 'sandbox_unit_tests_exit_zero',
+  'declared_client_assets_only',
   'auditor_verified_real_files', 'audit_verdict_pass', 'valid_source_ledger_refs',
 ]);
 function required(condition: unknown, message: string): asserts condition {
@@ -96,7 +99,9 @@ export function validateCrewDefinition(manifest: CrewManifest, workflow: Workflo
     required(idPattern.test(role.id) && !roles.has(role.id), `invalid/duplicate role ${role.id}`);
     required(Array.isArray(role.readDirs) && Array.isArray(role.writeDirs), `missing directory contract for ${role.id}`);
     required(role.visionAccess === undefined || typeof role.visionAccess === 'boolean', `invalid visionAccess for ${role.id}`);
-    required(typeof role.runtime === 'string' && /^(?:harness|messages-tool-use|openclaw|acp:[a-z][a-z0-9-]*)$/.test(role.runtime), `invalid runtime for ${role.id}`);
+    required(typeof role.runtime === 'string' && /^(?:harness|messages-tool-use|openclaw|pi|acp:[a-z][a-z0-9-]*)$/.test(role.runtime), `invalid runtime for ${role.id}`);
+    required(manifest.executionMode === 'reference-only' || isKnownRuntimeId(role.runtime),
+      `runtime ${role.runtime} is not implemented for active role ${role.id}`);
     roles.add(role.id);
   }
   required(roles.has(workflow.coordinator), 'coordinator is not a role');
@@ -116,7 +121,7 @@ export function validateCrewDefinition(manifest: CrewManifest, workflow: Workflo
     const role = manifest.roles.find((item) => item.id === node.role);
     for (const skill of node.skills ?? []) required(role?.skills?.includes(skill), `undeclared skill ${skill} on ${node.id}`);
     if (node.instructions !== undefined) required(typeof node.instructions === 'string' && node.instructions.trim().length > 0, `empty instructions on ${node.id}`);
-    if (node.maxAutoRetries !== undefined) required(node.type === 'review' && Number.isSafeInteger(node.maxAutoRetries) && node.maxAutoRetries > 0, `invalid maxAutoRetries on ${node.id}`);
+    if (node.maxAutoRetries !== undefined) required(node.type === 'review' && Number.isSafeInteger(node.maxAutoRetries) && node.maxAutoRetries >= 0, `invalid maxAutoRetries on ${node.id}`);
     if (node.agentLimits) {
       required(node.type === 'task' || node.type === 'review', `agentLimits requires task/review on ${node.id}`);
       for (const [name, value] of Object.entries(node.agentLimits)) {
@@ -144,6 +149,11 @@ export function validateCrewDefinition(manifest: CrewManifest, workflow: Workflo
       }
       if (['max_three_clarify_questions', 'audit_verdict_pass', 'valid_source_ledger_refs'].includes(name)) {
         required(config?.artifactId && outputs.has(config.artifactId), `${name} requires a declared output artifactId on ${node.id}`);
+      }
+      if (name === 'declared_client_assets_only') {
+        required(config?.artifactId && outputs.has(config.artifactId)
+          && definitions.get(config.artifactId)?.path.endsWith('.html'),
+        `${name} requires a declared HTML output artifactId on ${node.id}`);
       }
       if (name === 'sandbox_unit_tests_exit_zero') {
         required(config?.sourceArtifacts?.length && config.sourceArtifacts.every((id) => outputs.has(id)), `${name} requires declared sourceArtifacts on ${node.id}`);

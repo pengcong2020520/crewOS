@@ -6,7 +6,8 @@ import { CrewDb, type ProjectRow } from '../store/db.js';
 import { assertSafePath, prepareRoleWorkspace, roleAllowsArtifact, type RoleWorkspace } from '../../../../packages/core-guard/src/access.js';
 import { nodeById, type CrewPack, type WorkflowNode } from '../../../../packages/protocol/src/crew.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
-import { contentValidationFailure, docDeliveryClaimFailure } from '../../../../packages/protocol/src/content-validator.js';
+import { contentValidationFailure, declaredClientAssetFailure, docDeliveryClaimFailure,
+  placeholderCodeFailure } from '../../../../packages/protocol/src/content-validator.js';
 import { hashPack, hashPackSync } from '../../../../packages/protocol/src/hash.js';
 import { hashSourceArtifacts } from '../../../../packages/protocol/src/source-hash.js';
 import { Lanes } from './lanes.js';
@@ -23,6 +24,7 @@ export interface ExecutionResult { costUsd: number; artifacts: Record<string, st
 export interface RoleExecutor {
   execute(input: { project: ProjectRow; node: WorkflowNode; workspace: RoleWorkspace; pack: CrewPack; idempotencyKey: string; signal: AbortSignal }): Promise<ExecutionResult>;
   readonly budgetRestartMode?: 'new-attempt-with-draft';
+  supportsBudgetRestart?(runtime: string): boolean;
 }
 export interface DeliveryDocSink {
   sync(project: ProjectRow, artifactId: string, markdown: string, contentHash: string, signal?: AbortSignal): Promise<{ docId: string; url: string; revision: number }>;
@@ -50,6 +52,26 @@ export class WorkflowRunner {
     const ids = node.validatorConfig?.[validator]?.sourceArtifacts;
     if (!ids?.length) throw new Error(`SOURCE_ARTIFACTS_UNDECLARED: ${node.id}:${validator}`);
     return ids;
+  }
+
+  private unclosedAttempt(projectId: string, nodeId: string): { attemptId: string } | undefined {
+    const started = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
+      AND kind='agent_attempt_started' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1`)
+      .get(projectId, nodeId) as { payload_json: string } | undefined;
+    if (!started) return undefined;
+    const attemptId = (JSON.parse(started.payload_json) as { attemptId?: string }).attemptId;
+    if (!attemptId) throw new Error('AGENT_ATTEMPT_MARKER_INVALID');
+    const closed = this.db.raw.prepare(`SELECT 1 FROM project_events WHERE project_id=?
+      AND kind='agent_attempt_closed' AND json_extract(payload_json,'$.attemptId')=? LIMIT 1`)
+      .get(projectId, attemptId);
+    return closed ? undefined : { attemptId };
+  }
+
+  private closeAttempt(projectId: string, nodeId: string, outcome: string): void {
+    const open = this.unclosedAttempt(projectId, nodeId);
+    if (open) this.db.emitEvent(projectId, 'agent_attempt_closed', {
+      attemptId: open.attemptId, nodeId, outcome,
+    }, `agent-attempt-closed:${open.attemptId}`);
   }
 
   resume(projectId: string): Promise<ProjectRow> {
@@ -146,6 +168,16 @@ export class WorkflowRunner {
     const sourcePart = sources.length ? `\0${JSON.stringify(sources)}` : '';
     const lineage = createHash('sha256').update(`${project.demand_raw}\0${node.id}\0${project.pack_hash}\0${upstreamHasher.digest('hex')}${sourcePart}`).digest('hex');
     signal.throwIfAborted();
+    const unfinished = this.unclosedAttempt(project.id, node.id);
+    if (unfinished) {
+      this.db.transaction(() => {
+        this.db.setProjectState(project.id, node.id, 'failed', 'MODEL_ATTEMPT_UNKNOWN_OUTCOME');
+        this.db.emitEvent(project.id, 'agent_attempt_unknown_outcome', {
+          nodeId: node.id, attemptId: unfinished.attemptId,
+        }, `agent-attempt-unknown:${unfinished.attemptId}`);
+      });
+      return;
+    }
     let reusableCheckpoint = this.db.hasCheckpoint(project.id, node.id, lineage);
     const auditConfig = node.validatorConfig?.auditor_verified_real_files;
     if (reusableCheckpoint && auditConfig) {
@@ -196,16 +228,26 @@ export class WorkflowRunner {
             model: 'modelUsed' in error ? error.modelUsed : undefined, costUsd: billed });
         }
         if (cancelled) {
+          if (role.runtime !== 'pi') this.closeAttempt(project.id, node.id, 'cancelled');
           this.db.emitEvent(project.id, 'step_cancelled', { nodeId: node.id, incurredCostUsd: billed });
           return;
         }
         if (budgetCircuit) {
+          this.closeAttempt(project.id, node.id, 'budget_paused');
           this.db.setProjectState(project.id, node.id, 'budget_paused', 'BUDGET_CIRCUIT_OPEN');
           this.db.emitEvent(project.id, 'budget_paused', { nodeId: node.id, spentUsd: this.db.getProject(project.id)?.spent_usd });
           return;
         }
-        this.db.setProjectState(project.id, node.id, 'failed', String(error));
+        if (role.runtime !== 'pi' || String(error).includes('PI_REQUIRED_WORK_MISSING')) {
+          this.closeAttempt(project.id, node.id, 'failed');
+        }
+        const openAttempt = role.runtime === 'pi' ? this.unclosedAttempt(project.id, node.id) : undefined;
+        this.db.setProjectState(project.id, node.id, 'failed', openAttempt
+          ? 'MODEL_ATTEMPT_UNKNOWN_OUTCOME' : String(error));
         this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(error), incurredCostUsd: billed });
+        if (openAttempt) this.db.emitEvent(project.id, 'agent_attempt_unknown_outcome', {
+          nodeId: node.id, attemptId: openAttempt.attemptId,
+        }, `agent-attempt-unknown:${openAttempt.attemptId}`);
       });
       if (budgetCircuit && !signal.aborted && this.db.getProject(project.id)?.status === 'budget_paused') return;
       throw error;
@@ -215,8 +257,12 @@ export class WorkflowRunner {
       this.db.emitEvent(project.id, 'telemetry_span', { nodeId: node.id, durationMs: Math.round(performance.now() - started),
         model: result.modelUsed, inputTokens: result.inputTokens ?? 0, outputTokens: result.outputTokens ?? 0,
         cacheReadTokens: result.cacheReadTokens ?? 0, costUsd: result.costUsd, totalUsd: updated.spent_usd });
-      if (updated.status === 'stopped') return true;
+      if (updated.status === 'stopped') {
+        this.closeAttempt(project.id, node.id, 'stopped_after_usage');
+        return true;
+      }
       if (result.costUsd > updated.step_limit_usd || updated.spent_usd >= updated.budget_limit_usd) {
+        this.closeAttempt(project.id, node.id, 'budget_paused');
         this.db.setProjectState(project.id, node.id, 'budget_paused', 'BUDGET_CIRCUIT_OPEN');
         this.db.emitEvent(project.id, 'budget_paused', { nodeId: node.id, spentUsd: updated.spent_usd });
         return true;
@@ -261,6 +307,7 @@ export class WorkflowRunner {
             if (prior.n >= (node.maxAutoRetries ?? 0)) {
               this.db.setProjectState(project.id, node.id, 'failed', 'AUDIT_RETRY_EXHAUSTED');
               this.db.emitEvent(project.id, 'audit_retry_exhausted', { nodeId: node.id });
+              this.closeAttempt(project.id, node.id, 'audit_exhausted');
               this.markPublicationCommitted(project, node, publication!, result.artifacts, revisions);
               return true;
             }
@@ -275,6 +322,7 @@ export class WorkflowRunner {
           result.costUsd, Math.round(performance.now() - started), result);
         this.db.setProjectState(project.id, next, 'queued');
         this.db.emitEvent(project.id, 'step_completed', { nodeId: node.id, next });
+        this.closeAttempt(project.id, node.id, auditBlocked ? 'audit_blocked' : 'completed');
         this.markPublicationCommitted(project, node, publication!, result.artifacts, revisions);
         return true;
       });
@@ -294,9 +342,11 @@ export class WorkflowRunner {
       }
       this.db.transaction(() => {
         if (signal.aborted || this.db.getProject(project.id)?.status === 'stopped') {
+          this.closeAttempt(project.id, node.id, 'cancelled_after_usage');
           this.db.emitEvent(project.id, 'step_cancelled', { nodeId: node.id, incurredCostUsd: result.costUsd });
           return;
         }
+        this.closeAttempt(project.id, node.id, 'failed_after_usage');
         this.db.setProjectState(project.id, node.id, 'failed', String(failure));
         this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(failure) });
       });
@@ -395,8 +445,18 @@ export class WorkflowRunner {
         for (const id of node.outputs ?? []) {
           const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
           const file = await readFile(await assertSafePath(stageDir, artifact.path), 'utf8');
-          if (/\b(?:TODO|FIXME)\b|expect\(true\)\.toBe\(true\)|assert\.ok\(true\)/i.test(file)) throw new Error(`PLACEHOLDER_CODE: ${id}`);
+          const failure = placeholderCodeFailure(id, file);
+          if (failure) throw new Error(failure);
         }
+      } else if (name === 'declared_client_assets_only') {
+        const id = node.validatorConfig?.[name]?.artifactId;
+        if (!id) throw new Error(`VALIDATOR_ARTIFACT_UNDECLARED: ${node.id}:${name}`);
+        const artifact = this.artifact(id);
+        const html = await readFile(await assertSafePath(stageDir, artifact.path), 'utf8');
+        const available = [...(node.outputs ?? []), ...(node.dependsOnArtifacts ?? [])]
+          .map((item) => this.artifact(item).path);
+        const failure = declaredClientAssetFailure(id, artifact.path, html, available);
+        if (failure) throw new Error(failure);
       } else if (name === 'sandbox_unit_tests_exit_zero') {
         if (!this.sandbox) throw new Error('SANDBOX_NOT_CONFIGURED');
         const sourceHash = await this.codeSourceHash(stageDir, this.sourceArtifacts(node, name));
@@ -478,7 +538,7 @@ export class WorkflowRunner {
       if (decision === 'approve' && predecessor) {
         const checkpoint = this.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'").get(projectId, predecessor.id);
         if (!checkpoint) throw new Error('GATE_UPSTREAM_NOT_COMPLETE');
-        if (this.pack.manifest.roles.find((role) => role.id === predecessor.role)?.runtime === 'messages-tool-use') {
+        if (this.pack.manifest.roles.find((role) => role.id === predecessor.role)?.runtime !== 'harness') {
           for (const id of predecessor.outputs ?? []) {
             const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
             const evidence = this.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
@@ -578,6 +638,7 @@ export class WorkflowRunner {
       if (!project) throw new Error('PROJECT_NOT_FOUND');
       if (project.owner_union_id !== actorId) throw new Error('RETRY_FORBIDDEN');
       if (project.status !== 'failed') throw new Error('RETRY_NOT_FAILED');
+      if (this.unclosedAttempt(projectId, project.current_node_id)) throw new Error('RETRY_UNKNOWN_OUTCOME_REQUIRES_RECONCILIATION');
       if (project.spent_usd >= project.budget_limit_usd) throw new Error('RETRY_BUDGET_EXHAUSTED');
       const failedNode = nodeById(this.pack, project.current_node_id);
       const auditRepair = failedNode.type === 'review' && Boolean(failedNode.onFailRetry) && project.error_message === 'AUDIT_RETRY_EXHAUSTED';
@@ -588,6 +649,51 @@ export class WorkflowRunner {
       }
       this.db.setProjectState(projectId, next, 'queued');
       this.db.emitEvent(projectId, 'project_retry_requested', { nodeId: next, actorId });
+      return this.db.getProject(projectId)!;
+    });
+  }
+
+  reconcileUnknownAttempt(projectId: string, actorId: string, attemptId: string,
+    additionalCostUsd: number, reference: string): ProjectRow {
+    if (!/^[0-9a-f-]{36}$/.test(attemptId) || !Number.isFinite(additionalCostUsd)
+      || additionalCostUsd < 0 || additionalCostUsd > 10
+      || !reference.trim() || reference.length > 200 || /[\r\n\0]/.test(reference)) {
+      throw new Error('ATTEMPT_RECONCILIATION_INPUT_INVALID');
+    }
+    return this.db.transaction(() => {
+      const project = this.db.getProject(projectId);
+      if (!project) throw new Error('PROJECT_NOT_FOUND');
+      if (project.owner_union_id !== actorId) throw new Error('ATTEMPT_RECONCILIATION_FORBIDDEN');
+      const prior = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
+        AND kind='agent_attempt_reconciled' AND json_extract(payload_json,'$.attemptId')=? LIMIT 1`)
+        .get(projectId, attemptId) as { payload_json: string } | undefined;
+      if (prior) {
+        const recorded = JSON.parse(prior.payload_json) as { additionalCostUsd: number; reference: string };
+        if (recorded.additionalCostUsd !== additionalCostUsd || recorded.reference !== reference) {
+          throw new Error('ATTEMPT_RECONCILIATION_CONFLICT');
+        }
+        return project;
+      }
+      if (project.status !== 'failed' || project.error_message !== 'MODEL_ATTEMPT_UNKNOWN_OUTCOME'
+        || project.pack_id !== this.pack.manifest.id || project.pack_version !== this.pack.manifest.version
+        || project.pack_hash !== hashPackSync(this.pack.dir)) throw new Error('ATTEMPT_RECONCILIATION_STATE_INVALID');
+      const open = this.unclosedAttempt(projectId, project.current_node_id);
+      if (open?.attemptId !== attemptId) throw new Error('ATTEMPT_RECONCILIATION_ID_MISMATCH');
+      const activeLease = this.db.raw.prepare(`SELECT 1 FROM project_execution_leases
+        WHERE project_id=? AND expires_at_ms>?`).get(projectId, Date.now());
+      if (this.inFlight.has(projectId) || activeLease) throw new Error('ATTEMPT_RECONCILIATION_IN_FLIGHT');
+      const updated = this.db.addCost(projectId, additionalCostUsd);
+      this.db.emitEvent(projectId, 'agent_attempt_reconciled', {
+        attemptId, nodeId: project.current_node_id, actorId, additionalCostUsd,
+        reference, spentUsd: updated.spent_usd,
+      }, `agent-attempt-reconciled:${attemptId}`);
+      this.closeAttempt(projectId, project.current_node_id, 'manually_reconciled');
+      if (updated.spent_usd >= updated.budget_limit_usd) {
+        this.db.setProjectState(projectId, project.current_node_id, 'budget_paused', 'BUDGET_CIRCUIT_OPEN');
+        this.db.emitEvent(projectId, 'agent_execution_budget_paused', {
+          nodeId: project.current_node_id, costUsd: additionalCostUsd,
+        });
+      } else this.db.setProjectState(projectId, project.current_node_id, 'failed', 'MODEL_ATTEMPT_RECONCILED_RETRY_REQUIRED');
       return this.db.getProject(projectId)!;
     });
   }
@@ -619,16 +725,19 @@ export class WorkflowRunner {
     const activeLease = () => Boolean(this.db.raw.prepare(`SELECT 1 FROM project_execution_leases
       WHERE project_id=? AND expires_at_ms>?`).get(projectId, Date.now()));
     if (this.inFlight.has(projectId) || activeLease()) throw new Error('BUDGET_RESTART_IN_FLIGHT');
-    if (this.pack.manifest.executionMode === 'reference-only' || this.executor.budgetRestartMode !== 'new-attempt-with-draft') {
+    const node = nodeById(this.pack, project.current_node_id);
+    const role = this.pack.manifest.roles.find((item) => item.id === node.role);
+    const supportsRestart = role && (this.executor.supportsBudgetRestart?.(role.runtime)
+      ?? (this.executor.budgetRestartMode === 'new-attempt-with-draft' && ['messages-tool-use', 'pi'].includes(role.runtime)));
+    if (this.pack.manifest.executionMode === 'reference-only' || !supportsRestart) {
       throw new Error('BUDGET_RESTART_RUNTIME_UNSUPPORTED');
     }
+    if (this.unclosedAttempt(projectId, project.current_node_id)) throw new Error('BUDGET_RESTART_UNKNOWN_OUTCOME');
     if (!Number.isSafeInteger(stepCents) || !Number.isSafeInteger(totalCents) || stepCents < 1 || totalCents < 1
       || stepCents > 200 || totalCents > 1000 || stepCents <= Math.round(project.step_limit_usd * 100)
       || totalCents < Math.round(project.budget_limit_usd * 100)
       || project.spent_usd + stepCents / 100 >= totalCents / 100) throw new Error('BUDGET_RESTART_LIMIT_INVALID');
-    const node = nodeById(this.pack, project.current_node_id);
-    const role = this.pack.manifest.roles.find((item) => item.id === node.role);
-    if ((node.type !== 'task' && node.type !== 'review') || role?.runtime !== 'messages-tool-use') {
+    if ((node.type !== 'task' && node.type !== 'review') || !['messages-tool-use', 'pi'].includes(role?.runtime ?? '')) {
       throw new Error('BUDGET_RESTART_RUNTIME_UNSUPPORTED');
     }
     const paused = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?

@@ -345,3 +345,23 @@ CREATE TABLE IF NOT EXISTS preview_leases (
 CREATE INDEX IF NOT EXISTS idx_preview_lease_project ON preview_leases(project_id, state, expires_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_preview_one_active_per_project ON preview_leases(project_id)
   WHERE state IN ('booting','healthy');
+
+-- 14. 远端运行时会话与在途 run 账本（重启后先核对，不盲目重发）
+CREATE TABLE IF NOT EXISTS runtime_sessions (
+  project_id          TEXT NOT NULL REFERENCES projects(id),
+  role_id             TEXT NOT NULL,
+  runtime_kind        TEXT NOT NULL,
+  session_key         TEXT NOT NULL,
+  session_id          TEXT,
+  agent_id            TEXT,
+  request_key         TEXT,
+  active_run_id       TEXT,
+  state               TEXT NOT NULL DEFAULT 'idle',
+  baseline_cost_usd   REAL NOT NULL DEFAULT 0,
+  baseline_input_tokens INTEGER NOT NULL DEFAULT 0,
+  baseline_output_tokens INTEGER NOT NULL DEFAULT 0,
+  baseline_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  last_cost_usd       REAL NOT NULL DEFAULT 0,
+  updated_at          TEXT NOT NULL,
+  PRIMARY KEY (project_id, role_id, runtime_kind)
+);

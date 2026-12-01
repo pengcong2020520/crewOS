@@ -132,6 +132,9 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
       if (!updated) return { handled: true, text: '这条重试指令已处理；不会再次执行或计费。' };
       return { handled: true, text: `${db.projectLabel(updated)}：从失败节点 ${updated.current_node_id} 重试，费用记录保留。`, resumeProjectId: updated.id };
     } catch (error) {
+      if (error instanceof Error && error.message === 'RETRY_UNKNOWN_OUTCOME_REQUIRES_RECONCILIATION') {
+        return { handled: true, text: 'MODEL_ATTEMPT_UNKNOWN_OUTCOME：模型请求结果待核对，管理员核对费用前不能重试。' };
+      }
       return { handled: true, text: `重试未执行：${publicFailureSummary(error)}。请联系管理员排查。` };
     }
   }

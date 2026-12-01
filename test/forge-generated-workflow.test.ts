@@ -7,6 +7,7 @@ import path from 'node:path';
 import type { LarkChannel } from '@larksuiteoapi/node-sdk';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { ModelToolExecutor } from '../apps/server/src/agents/model-tool-executor.js';
+import { workflowGateContext } from '../apps/server/src/agents/workflow-gate-context.js';
 import { RoleToolWorkspace } from '../apps/server/src/agents/role-tool-workspace.js';
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
@@ -594,5 +595,36 @@ test('generated auditor blocks actual activity acceptance without execution evid
     assert.equal(blocks.n, 2);
     assert.equal((ctx.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='project_done'")
       .get(ctx.project.id) as { n: number }).n, 0);
+  } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
+});
+
+test('shared runtime context retains a final rejection through audit rework and expires it on a newer decision', async () => {
+  const ctx = await setup('pass');
+  try {
+    const node = ctx.pack.workflow.nodes.find((item) => item.role === 'builder')!;
+    const gate = ctx.pack.workflow.nodes.find((item) => item.type === 'human_gate' && item.next === node.id)!;
+    const final = ctx.pack.workflow.nodes.find((item) => item.type === 'human_gate' && item.id !== gate.id)!;
+    ctx.db.emitEvent(ctx.project.id, 'gate_decision', {
+      nodeId: gate.id, actorId: 'local-owner', decision: 'approve', answers: {},
+    });
+    const feedback = '仅修正文档为20分钟，不能新增工具权限';
+    ctx.db.emitEvent(ctx.project.id, 'gate_decision', {
+      nodeId: final.id, actorId: 'local-owner', decision: 'reject', answers: { feedback },
+    });
+    ctx.db.emitEvent(ctx.project.id, 'step_completed', { nodeId: node.id, next: 'audit' });
+    ctx.db.emitEvent(ctx.project.id, 'audit_blocked', { nodeId: 'audit', retryNode: node.id });
+    const workspace = await prepareRoleWorkspace(ctx.root, ctx.pack.manifest.id, ctx.project.id, node.role!, ctx.pack.dir);
+    const input = { project: ctx.project, node, workspace, pack: ctx.pack,
+      idempotencyKey: 'context-regression', signal: new AbortController().signal };
+    const active = workflowGateContext(ctx.db, input);
+    assert.equal(active.returnFeedback, feedback);
+    assert.match(active.trustedReturnContext, /自动审计返工期间该意见持续有效/);
+    assert.doesNotMatch(active.trustedReturnContext, /仅修正文档为20分钟/);
+    ctx.db.emitEvent(ctx.project.id, 'gate_decision', {
+      nodeId: final.id, actorId: 'local-owner', decision: 'approve', answers: {},
+    });
+    const expired = workflowGateContext(ctx.db, input);
+    assert.equal(expired.returnFeedback, undefined);
+    assert.equal(expired.trustedReturnContext, '');
   } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
 });

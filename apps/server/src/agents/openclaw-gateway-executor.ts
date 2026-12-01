@@ -1,0 +1,239 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { RoleExecutor, ExecutionResult } from '../engine/workflow.js';
+import type { CrewDb, ProjectRow } from '../store/db.js';
+import { loadRoleProfile } from './role-profile.js';
+import { RoleToolWorkspace } from './role-tool-workspace.js';
+import { RuntimeExecutionError } from './runtime-error.js';
+import type { GatewayEvent, GatewayRpc } from './openclaw-gateway-transport.js';
+
+type ExecuteInput = Parameters<RoleExecutor['execute']>[0];
+type SessionRow = { session_key: string; session_id: string | null; agent_id: string | null;
+  request_key: string | null; active_run_id: string | null; state: string; baseline_cost_usd: number;
+  baseline_input_tokens: number; baseline_output_tokens: number; baseline_cache_read_tokens: number };
+type SessionCreation = { ok: boolean; key: string; sessionId?: string };
+type AgentAck = { runId?: string; status?: string };
+type AgentWait = { runId: string; status: string; error?: string };
+type UsageRow = { key: string; sessionId?: string; model?: string; usage: null | {
+  input: number; output: number; cacheRead: number; totalCost: number; missingCostEntries: number;
+  staleSince?: number; refreshing?: boolean } };
+type UsageResponse = { sessions: UsageRow[]; partial?: unknown; cacheStatus?: { status?: string } };
+type FileResponse = { sessionKey: string; file: { path: string; workspacePath?: string; missing: boolean;
+  content?: string; hash?: string; contentEncoding?: string } };
+
+function safeMoney(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value) && value >= 0; }
+function safeTokens(value: unknown): value is number { return Number.isSafeInteger(value) && Number(value) >= 0; }
+function hash(value: string): string { return createHash('sha256').update(value).digest('hex'); }
+
+export class OpenClawGatewayExecutor implements RoleExecutor {
+  constructor(readonly db: CrewDb, readonly gateway: GatewayRpc,
+    readonly agentMap: Readonly<Record<string, string>>) {}
+
+  private row(project: ProjectRow, roleId: string): SessionRow | undefined {
+    return this.db.raw.prepare('SELECT * FROM runtime_sessions WHERE project_id=? AND role_id=? AND runtime_kind=?')
+      .get(project.id, roleId, 'openclaw') as SessionRow | undefined;
+  }
+
+  private saveSession(project: ProjectRow, roleId: string, agentId: string, sessionKey: string, sessionId: string): void {
+    this.db.raw.prepare(`INSERT INTO runtime_sessions
+      (project_id,role_id,runtime_kind,session_key,session_id,agent_id,state,updated_at)
+      VALUES (?,?,?,?,?,?,'idle',?)
+      ON CONFLICT(project_id,role_id,runtime_kind) DO UPDATE SET
+      session_id=excluded.session_id,agent_id=excluded.agent_id,updated_at=excluded.updated_at`)
+      .run(project.id, roleId, 'openclaw', sessionKey, sessionId, agentId, new Date().toISOString());
+  }
+
+  private mark(project: ProjectRow, roleId: string, state: string, requestKey: string | null,
+    runId: string | null, baseline: { costUsd: number; inputTokens: number; outputTokens: number; cacheReadTokens: number }): void {
+    this.db.raw.prepare(`UPDATE runtime_sessions SET state=?,request_key=?,active_run_id=?,baseline_cost_usd=?,
+      baseline_input_tokens=?,baseline_output_tokens=?,baseline_cache_read_tokens=?,updated_at=?
+      WHERE project_id=? AND role_id=? AND runtime_kind='openclaw'`)
+      .run(state, requestKey, runId, baseline.costUsd, baseline.inputTokens,
+        baseline.outputTokens, baseline.cacheReadTokens, new Date().toISOString(), project.id, roleId);
+  }
+
+  private async usage(sessionKey: string, sessionId: string, agentId: string, allowEmpty: boolean,
+    signal: AbortSignal): Promise<{ costUsd: number; inputTokens: number; outputTokens: number;
+      cacheReadTokens: number; model?: string }> {
+    const report = await this.gateway.request<UsageResponse>('sessions.usage',
+      { key: sessionKey, agentId, range: 'all', groupBy: 'instance', limit: 1 }, { signal });
+    if (report.partial || (report.cacheStatus?.status && report.cacheStatus.status !== 'fresh'))
+      throw new Error('GATEWAY_USAGE_STALE');
+    const row = report.sessions.find((item) => item.key === sessionKey || item.sessionId === sessionId);
+    if (!row?.usage) {
+      if (allowEmpty && (!report.sessions.length || (row && !row.usage)))
+        return { costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
+      throw new Error('GATEWAY_COST_UNKNOWN');
+    }
+    if (row.sessionId && row.sessionId !== sessionId) throw new Error('GATEWAY_SESSION_CHANGED');
+    const usage = row.usage;
+    if (!safeMoney(usage.totalCost) || !safeTokens(usage.input) || !safeTokens(usage.output)
+      || !safeTokens(usage.cacheRead) || !safeTokens(usage.missingCostEntries)
+      || usage.missingCostEntries || usage.staleSince || usage.refreshing) throw new Error('GATEWAY_COST_UNKNOWN');
+    return { costUsd: usage.totalCost, inputTokens: usage.input,
+      outputTokens: usage.output, cacheReadTokens: usage.cacheRead, model: row.model };
+  }
+
+  private async waitForRun(runId: string, signal: AbortSignal): Promise<void> {
+    while (true) {
+      signal.throwIfAborted();
+      const waited = await this.gateway.request<AgentWait>('agent.wait', { runId, timeoutMs: 30_000 },
+        { signal, timeoutMs: 35_000 });
+      if (waited.runId !== runId) throw new Error('GATEWAY_RUN_CHANGED');
+      if (waited.status === 'timeout' || waited.status === 'pending') continue;
+      if (waited.status !== 'ok') throw new Error('GATEWAY_RUN_FAILED');
+      return;
+    }
+  }
+
+  async execute(input: ExecuteInput): Promise<ExecutionResult> {
+    const { project, node, pack, workspace, signal } = input;
+    const role = pack.manifest.roles.find((item) => item.id === node.role);
+    if (!role || role.runtime !== 'openclaw' || !node.outputs?.length) throw new Error('GATEWAY_NODE_UNSUPPORTED');
+    const agentId = this.agentMap[`${pack.manifest.id}:${role.id}`];
+    if (!agentId || !/^[a-z][a-z0-9-]*$/.test(agentId)) throw new Error('GATEWAY_AGENT_UNMAPPED');
+    const sessionKey = `crewos:${project.id}:${role.id}`;
+    const profile = await loadRoleProfile(pack, role.id);
+    const toolWorkspace = new RoleToolWorkspace(workspace, pack, node);
+    await toolWorkspace.prepare();
+    const inputs = await Promise.all((node.dependsOnArtifacts ?? []).map(async (id) => {
+      const content = await toolWorkspace.readInput(id);
+      return `${id}:\n${content}`;
+    }));
+    const skills = (node.skills ?? []).map((id) => {
+      const skill = profile.skills.find((item) => item.id === id);
+      if (!skill) throw new Error('GATEWAY_SKILL_UNDECLARED');
+      return `${id}:\n${skill.content}`;
+    });
+    const outputPaths = node.outputs.map((id) => {
+      const definition = pack.manifest.artifacts.find((item) => item.id === id);
+      if (!definition) throw new Error('GATEWAY_OUTPUT_UNDECLARED');
+      return { id, path: `outputs/${definition.path}` };
+    });
+    const prompt = [
+      `CrewOS project ${project.id}; role ${role.id}; node ${node.id}.`,
+      `Identity:\n${profile.identity}\n${profile.soul}\n${profile.instructions}`,
+      `Demand:\n${project.demand_raw}`,
+      node.instructions ?? '',
+      `Declared upstream inputs:\n${inputs.join('\n\n') || 'none'}`,
+      `Declared skills:\n${skills.join('\n\n') || 'none'}`,
+      `Write only these private session files: ${outputPaths.map((item) => `${item.id}=${item.path}`).join(', ')}. Each is nonempty UTF-8, at most 60000 bytes.`,
+      'Do not send messages to other sessions or agents. Do not claim work completed without writing those files.',
+    ].filter(Boolean).join('\n\n');
+    if (Buffer.byteLength(prompt, 'utf8') > 100_000) throw new Error('GATEWAY_PROMPT_TOO_LARGE');
+    const cap = Math.min(project.step_limit_usd, project.budget_limit_usd - project.spent_usd,
+      node.agentLimits?.maxCostUsd ?? Infinity);
+    const duration = AbortSignal.timeout(node.agentLimits?.maxDurationMs ?? 600_000);
+    const runSignal = AbortSignal.any([signal, duration]);
+    let runId: string | undefined;
+    let sessionId: string | undefined;
+    let baseline: Awaited<ReturnType<OpenClawGatewayExecutor['usage']>> | undefined;
+    let finalUsage: Awaited<ReturnType<OpenClawGatewayExecutor['usage']>> | undefined;
+    let eventGap = false;
+    const seenEvents = new Set<number>();
+    const unsubscribe = this.gateway.subscribe((event: GatewayEvent) => {
+      if (event.event === 'gap') { eventGap = true; return; }
+      const payload = event.payload as { runId?: string; stream?: string; seq?: number; data?: unknown } | undefined;
+      if (event.event !== 'agent' || !runId || payload?.runId !== runId || payload.stream !== 'tool'
+        || !safeTokens(payload.seq) || seenEvents.has(payload.seq)) return;
+      seenEvents.add(payload.seq);
+      this.db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, roleId: role.id,
+        tool: 'openclaw_agent_tool', remoteRunId: runId, remoteSeq: payload.seq, status: 'observed' },
+      `openclaw:${runId}:${payload.seq}`);
+    });
+    const fail = (code: string) => new RuntimeExecutionError(code,
+      finalUsage && baseline ? Math.max(0, finalUsage.costUsd - baseline.costUsd) : 0,
+      finalUsage?.model ?? 'openclaw',
+      finalUsage && baseline ? Math.max(0, finalUsage.inputTokens - baseline.inputTokens) : 0,
+      finalUsage && baseline ? Math.max(0, finalUsage.outputTokens - baseline.outputTokens) : 0,
+      finalUsage && baseline ? Math.max(0, finalUsage.cacheReadTokens - baseline.cacheReadTokens) : 0);
+    try {
+      await this.gateway.connect();
+      const created = await this.gateway.request<SessionCreation>('sessions.create', {
+        key: sessionKey, agentId, idempotencyKey: hash(`session:${sessionKey}`), permissionMode: 'guarded',
+        communication: { send: 'never', receive: 'never' }, toolOverrides: { webSearch: false },
+      }, { signal: runSignal });
+      if (!created.ok || created.key !== sessionKey || !created.sessionId) throw new Error('GATEWAY_SESSION_CREATE_INVALID');
+      sessionId = created.sessionId;
+      const prior = this.row(project, role.id);
+      if (prior && (prior.session_key !== sessionKey || prior.session_id !== sessionId || prior.agent_id !== agentId))
+        throw new Error('GATEWAY_SESSION_CHANGED');
+      if (!prior) this.saveSession(project, role.id, agentId, sessionKey, sessionId);
+      if (prior && !['idle', 'completed', 'running'].includes(prior.state))
+        throw new Error('GATEWAY_OUTCOME_UNKNOWN');
+      const observedUsage = await this.usage(sessionKey, sessionId, agentId, true, runSignal);
+      if (prior?.state === 'running' && prior.active_run_id) {
+        runId = prior.active_run_id;
+        baseline = { costUsd: prior.baseline_cost_usd, inputTokens: prior.baseline_input_tokens,
+          outputTokens: prior.baseline_output_tokens, cacheReadTokens: prior.baseline_cache_read_tokens };
+        if (observedUsage.costUsd < baseline.costUsd || observedUsage.inputTokens < baseline.inputTokens
+          || observedUsage.outputTokens < baseline.outputTokens || observedUsage.cacheReadTokens < baseline.cacheReadTokens)
+          throw new Error('GATEWAY_COST_ROLLBACK');
+      } else {
+        if (prior?.state === 'running') throw new Error('GATEWAY_OUTCOME_UNKNOWN');
+        baseline = observedUsage;
+        const requestKey = randomUUID();
+        this.mark(project, role.id, 'dispatching', requestKey, null, baseline);
+        const accepted = await this.gateway.request<AgentAck>('agent', {
+          agentId, sessionKey, expectedExistingSessionId: sessionId,
+          createSessionIfMissing: false, idempotencyKey: requestKey,
+          message: prompt, deliver: false,
+        }, { signal: runSignal });
+        if (!accepted.runId) throw new Error('GATEWAY_RUN_ACK_MISSING');
+        runId = accepted.runId;
+        this.mark(project, role.id, 'running', requestKey, runId, baseline);
+      }
+      await this.waitForRun(runId, runSignal);
+      finalUsage = await this.usage(sessionKey, sessionId, agentId, false, runSignal);
+      if (finalUsage.costUsd < baseline.costUsd || finalUsage.inputTokens < baseline.inputTokens
+        || finalUsage.outputTokens < baseline.outputTokens || finalUsage.cacheReadTokens < baseline.cacheReadTokens)
+        throw new Error('GATEWAY_COST_ROLLBACK');
+      const costUsd = finalUsage.costUsd - baseline.costUsd;
+      if (costUsd > cap || project.spent_usd + costUsd >= project.budget_limit_usd) throw fail('BUDGET_CIRCUIT_OPEN');
+      if (eventGap) throw new Error('GATEWAY_EVENT_GAP');
+      const artifacts: Record<string, string> = {};
+      for (const output of outputPaths) {
+        runSignal.throwIfAborted();
+        const remote = await this.gateway.request<FileResponse>('sessions.files.get',
+          { sessionKey, agentId, path: output.path }, { signal: runSignal });
+        if (remote.sessionKey !== sessionKey || remote.file.missing || remote.file.contentEncoding !== 'utf8'
+          || typeof remote.file.content !== 'string' || !remote.file.content.trim()
+          || Buffer.byteLength(remote.file.content, 'utf8') > 60_000
+          || (remote.file.workspacePath ?? remote.file.path) !== output.path
+          || remote.file.hash !== hash(remote.file.content)) throw new Error('GATEWAY_OUTPUT_INVALID');
+        const proof = await toolWorkspace.writeOutput(output.id, remote.file.content);
+        artifacts[output.id] = remote.file.content;
+        this.db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, roleId: role.id,
+          tool: 'gateway_output_collect', artifactId: output.id, sha256: proof.sha256,
+          bytes: proof.bytes, status: 'succeeded' });
+      }
+      this.mark(project, role.id, 'completed', null, null, finalUsage);
+      this.db.emitEvent(project.id, 'agent_execution', { nodeId: node.id, roleId: role.id, runtime: 'openclaw',
+        remoteRunId: runId, model: finalUsage.model, inputTokens: finalUsage.inputTokens - baseline.inputTokens,
+        outputTokens: finalUsage.outputTokens - baseline.outputTokens,
+        cacheReadTokens: finalUsage.cacheReadTokens - baseline.cacheReadTokens, costUsd });
+      return { artifacts, costUsd, modelUsed: finalUsage.model ?? 'openclaw',
+        inputTokens: finalUsage.inputTokens - baseline.inputTokens,
+        outputTokens: finalUsage.outputTokens - baseline.outputTokens,
+        cacheReadTokens: finalUsage.cacheReadTokens - baseline.cacheReadTokens };
+    } catch (error) {
+      if (runId || this.row(project, role.id)?.state === 'dispatching') {
+        await this.gateway.request('sessions.abort', runId
+          ? { key: sessionKey, runId, agentId } : { key: sessionKey, agentId, clearQueued: true },
+        { timeoutMs: 10_000 }).catch(() => undefined);
+      }
+      if (sessionId && baseline && !finalUsage) {
+        finalUsage = await this.usage(sessionKey, sessionId, agentId, false, AbortSignal.timeout(10_000))
+          .catch(() => undefined);
+      }
+      if (!finalUsage) this.db.emitEvent(project.id, 'model_cost_unpriced',
+        { nodeId: node.id, runtime: 'openclaw', remoteRunId: runId, reconciliationRequired: true });
+      if (runId) this.mark(project, role.id, 'unknown', this.row(project, role.id)?.request_key ?? null,
+        runId, baseline ?? { costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 });
+      if (signal.aborted) throw fail('GATEWAY_ABORTED');
+      if (duration.aborted) throw fail('GATEWAY_TIME_LIMIT');
+      if (error instanceof RuntimeExecutionError) throw fail(error.message);
+      const message = error instanceof Error ? error.message : '';
+      throw fail(message.match(/^([A-Z][A-Z0-9_]+)(?::|$)/)?.[1] ?? 'GATEWAY_RUNTIME_FAILED');
+    } finally { unsubscribe(); }
+  }
+}

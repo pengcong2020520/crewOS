@@ -35,14 +35,15 @@ nodes:
     skills: [tdd-slice-implementation]
     dependsOnArtifacts: [scope_brief, clarify_questions, system_spec]
     outputs: [app_server, app_html, app_tests]
-    validators: [non_empty_outputs, no_todo_or_mock_hardcode, sandbox_unit_tests_exit_zero]
+    validators: [non_empty_outputs, no_todo_or_mock_hardcode, declared_client_assets_only, sandbox_unit_tests_exit_zero]
     validatorConfig:
+      declared_client_assets_only: {artifactId: app_html}
       sandbox_unit_tests_exit_zero:
         sourceArtifacts: [app_server, app_html, app_tests]
         testCommand: [node, --test, tests/server.test.mjs]
         minTests: 8
     instructions: >-
-      依据本项目范围与架构契约实现真实可运行的 Node.js 24 Web 应用，只用内置模块与已声明的三个文件；数据持久化到磁盘。服务监听 process.env.HOST 与 process.env.PORT（未设置时为 127.0.0.1:3000），数据文件写入 process.env.CREWOS_DATA_DIR 指向的目录（未设置时为 app/data，首次写入前自动创建），不得写死监听地址或数据路径；预览容器只读挂载源码，只有该目录可写。至少编写八个独立 node:test 用例，覆盖本项目正常路径、非法输入、权限、幂等、持久化与浏览器可用性，其中至少一个用例把 CREWOS_DATA_DIR 指向 CREWOS_TEST_TMP 下的新目录并证明数据写在该处。所有测试文件仅写入 CREWOS_TEST_TMP 指向的隔离目录，不依赖外网、密钥或 npm install。沙箱失败时针对真实回执修复，并保留未受影响的已通过行为。
+      依据本项目范围与架构契约实现真实可运行的 Node.js 24 Web 应用，只用内置模块与已声明的三个文件；数据持久化到磁盘。服务监听 process.env.HOST 与 process.env.PORT（未设置时为 127.0.0.1:3000），数据文件写入 process.env.CREWOS_DATA_DIR 指向的目录（未设置时为 app/data，首次写入前自动创建），不得写死监听地址或数据路径；预览容器只读挂载源码，只有该目录可写。至少编写八个独立 node:test 用例，覆盖本项目正常路径、非法输入、权限、幂等、持久化与浏览器可用性，其中至少一个用例把 CREWOS_DATA_DIR 指向 CREWOS_TEST_TMP 下的新目录并证明数据写在该处。所有测试文件仅写入 CREWOS_TEST_TMP 指向的隔离目录，不依赖外网、密钥或 npm install。沙箱失败时针对真实回执修复，并保留未受影响的已通过行为。 审计 BLOCK 返工时逐条补可复现的回归断言、修复源码并重跑完整测试；旧测试绿灯不能替代报告中遗漏的反例。
     next: independent_audit
   - id: independent_audit
     type: review

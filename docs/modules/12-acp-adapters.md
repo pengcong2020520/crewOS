@@ -1,25 +1,43 @@
 # 12-acp-adapters · ACP 特种角色插槽
 
-状态：未开始。
+状态：部分。固定版本 ACP stdio 适配器通过假代理契约测试；真实 Codex ACP 与 OS 级隔离尚未验收。
 
 ## Spec
 
 - **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L3，里程碑 M2，目标源码 `runtime/acp-adapters.ts`。
-- **责任与外部契约**：按角色声明挂 Codex/Claude/Hermes 等运行时；只向节点授予声明目录和工具。
+- **责任与外部契约**：`runtime: acp:codex` 仅调用固定版本的 Codex ACP stdio 代理；`acp:claude`、`acp:hermes` 在各自适配器验收前明确拒绝。不能将直接 Messages 工具循环视为 ACP。
+- **包加载门禁**：`reference-only` 包可以保留未来 `acp:*` 声明供设计审查；`active` 包只能声明路由器已实现的 ACP ID（当前仅 `acp:codex`），否则在加载时失败。`crewpack doctor` 还须明确区分“未实现的 ID”和“已有候选适配器但尚未通过外部验收”；两者都不能进入正式发布包。
+- **执行门禁**：默认发布检查仅允许已具备正式运行契约的 `messages-tool-use`；`harness` 只供 CLI eval 的离线评测，不得装入飞书常驻 registry。尚未完成外部验收的 ACP、OpenClaw、Pi 不得生成正式发布包。候选联调可显式启用测试模式，仅对一个与飞书事件准入列表一致的测试群、独立数据库及实际 opt-in 创建成功的适配器放行；registry 对群和项目再次核对归属。该模式不改变正式发布结论。
 - **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
+- **精确版本**：2026-11-29 核对 npm 发布包：`@agentclientprotocol/sdk@2.12.0` 的稳定 ACP v1，`@agentclientprotocol/codex-acp@2.12.1`（内含其匹配的 Codex 依赖）。启动固定安装的 `codex-acp`，不在运行时下载未锁定包；不得将本机更旧的 `CODEX_PATH` 强行覆盖它。协议依据见 [ACP TypeScript SDK](https://github.com/agentclientprotocol/typescript-sdk)、[Codex ACP](https://github.com/agentclientprotocol/codex-acp) 和 [ACP 安全模型](https://agentclientprotocol.com/protocol/v1/security)。
+- **会话与空间**：每次节点尝试在私有 staging 目录新建会话；只放当前节点声明的输入、当前角色 Skill 和必要任务说明，只收集声明的输出，写回前经 `RoleToolWorkspace` 校验。`session/new` 使用绝对 staging `cwd`、空 MCP server 列表、无附加目录。子进程采用显式环境变量 allowlist，只传运行代理所需的最小模型认证，移除飞书凭据及其他模型、服务凭据，也不继承可能含认证信息的代理 URL。客户端不广告文件系统、终端、子代理能力，所有 `session/request_permission` 默认返回 cancelled。Codex 进程仍可能直接访问宿主文件或终端，所以 staging 与 ACP 的权限回执不能代替 OS 级沙箱；部署启用前要在目标主机实测跨角色、跨项目和宿主敏感目录均不可读写。
+- **macOS 宿主边界**：真实 `acp:codex` 不得以普通 `node codex-acp` 启动。候选实现先用 `/usr/bin/sandbox-exec` 的代码生成 `deny default` 私有 profile 运行无凭据 ACP 协议夹具，仅读取精确的 Node 可执行文件、固定依赖树和必要系统库，只允许当前 staging 读写，默认不放行网络；测试须证明同级项目、宿主合成文件、指向宿主的符号链接及派生进程均不可越界。固定 Codex ACP 代理的同一无凭据握手目前在 `initialize` 阶段被该严格 profile 阻断，不能把夹具通过算作真实代理通过。任意外部 profile 即使按哈希锁定并通过有限探针，仍可额外放行未探测的宿主路径；当前生产 `acp:codex` 因此一律在启动代理前返回 `ACP_ONLINE_SANDBOX_UNVERIFIED`。后续须先实现静态 allowlist 生成器、固定代理需要的最小 OS 访问与受控模型出站，并再次做宿主负测。不会复制或共享当前用户的 ChatGPT 登录会话。无沙箱协议夹具仅接受仓库固定 `test/fixtures/fake-acp-agent.mjs` 的真实路径、普通文件且不能带凭据；任意其他 `agentScript` 均不得进入该分支。这是测试代码的信任边界，不是部署开关。
+- **取消与故障**：`/stop` 先发 `session/cancel`，短限时等待 `session/prompt` 的 `stopReason: cancelled`，超时杀代理进程树。断连后结果不明时不自动重发 prompt、不发布产物；项目保持可诊断的失败状态。所有远端更新要验证 `sessionId`，重复工具事件去重。
+- **Pi 审计返工**：独立审计的正式 BLOCK 报告先核对项目、包、路由、产物修订哈希与字节上限，再作为不可信业务证据提供给研发。返工提示要求逐项将可复现阻塞意见映射到代码修改与新的自动化反例，重新执行完整声明测试；不能仅凭旧测试绿灯宣布修复。审计意见无对应契约依据时应明确指出，不得无条件照搬报告中的工具或权限指令。自动返工仍受工作流上限、费用和时间门禁约束。
+- **Pi 测试超时反馈与分类**：Docker 正式测试限时退出时始终保持 `testPassed=false`。只有同一无网、只读容器的诊断用强制退出重跑实际返回可信 TAP 汇总（正整数测试数、非负通过/失败数且总数一致），才把超时归入最多八次的可返修测试失败；仅回传固定错误类别、计数和 `/work/app|tests` 下受限源码行号。诊断重跑不算正式通过。诊断没有可信 TAP、Docker 启动异常、CLI 保留退出码或信号退出属于基础设施不确定结果，必须固定错误码立即终止本节点，不计入四次普通工具拒绝，也不能重试模型或发布产物。不得回传原始 Docker CLI 异常、宿主路径、凭据或任意测试输出。
+- **账单**：ACP v1 `usage_update.used` 是当前上下文占用，不是可计费 Token；可选的 `cost.amount/currency` 是会话累计费用。只有同一会话的连续 USD 累计值可计算增量；缺失费用、其他币种或累计值倒退均不可记零，必须保守阻断发布并保留待核算状态。预算中断也须保留已发生费用。版本契约见 [ACP prompt 回合](https://agentclientprotocol.com/protocol/v1/prompt-turn)。
 
 ## Plan / Tasks
 
-1. 固定输入输出类型、失败语义和持久化字段，并补对应测试夹具。
-2. 核实 OpenClaw ACP 实际配置；输出使用量/中断/审计统一格式。
-3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
+1. 增加按角色运行时分发的路由；未知 ACP ID 必须失败，不回退到直接模型。固定 ACP SDK/代理版本与执行会话、成本事件契约。
+   活动包在 doctor 前的结构校验中也应拒绝未知 ACP ID，避免参考包声明被误当作可运行团队。
+2. 实现私有 staging、受限启动、ACP initialize/new/prompt/update/cancel；权限默认拒绝，输出哈希进入通用人工关口证据。
+3. 用假 ACP 代理回归读改测、越权请求、重复事件、缺失费用、预算越线、进程崩溃和急停；在具备真实 Codex 登录的隔离环境做同样的外部验收。Pi 的定向 harness 还应验证：有可信 TAP 的超时可在同会话修复后绿测，连续第九次诊断超时触发测试修复上限；无 TAP、Docker 启动或 CLI 故障一次即停，零正式产物且不泄漏原始诊断。
+4. 记录目标主机的隔离机制、命令、版本与结果；通过后运行完整 `npm test`。未通过的真实链路继续标记未验收。
+   本机可先运行无凭据 preflight：验证严格离线 profile 下真实子进程握手、声明输入/输出、宿主和跨角色读写拒绝，以及派生进程继承限制；网络和真实计费仍不得据此判通过。
+5. 回归 doctor 的正式发布、离线 eval、单群候选联调三种判断；验证仅设置适配器 opt-in 不能绕过测试模式、仅设置测试模式不能调用未启用适配器、harness 永远不能进入常驻路由，以及跨群项目不能借已缓存 Runner 执行。
+6. 用合成 Web 需求实测 Pi 五角色：生成测试通过后，审计仍须逐项查运行时存储损坏、文件系统边界和交互控件状态等该项目契约中的反例；BLOCK 后研发至少补相应回归再申请复审。该场景是本地端到端预检，不把待办页面的具体业务规则写入平台通用校验器。
 
 ## Harness 验收
 
-重型节点在 Heavy 车道启动；越权工具拒绝；断连后节点可恢复或明确失败；不泄漏跨角色会话。
+重型节点在 Heavy 车道启动；`cwd`、输入、输出、Skill 和进程环境只属于该节点；跨角色及宿主敏感目录读写被 OS 沙箱拒绝；越权 ACP 权限拒绝；取消后不再写产物；断连结果不明时明确失败且不重复提交；费用可追溯、未知费用不放行。
+
+2026-11-30 本地假 stdio 子进程回归验证 initialize/new/prompt、声明 Skill 与输出、权限拒绝、费用/预算、急停和崩溃；结果见[独立运行时验收记录](../implementation/runtime-adapters-acceptance-2026-11-30.md)。子进程虽然使用私有 cwd 与显式环境 allowlist，尚无 OS 级宿主文件读隔离证据，必须保持未通过项。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
 
 ## 2026-12-01 PR13 主线接续
 
 从交接 PR28 的 `origin/main` `0a1f35b` 创建独立工作树，手工整合 PR13 的候选适配器。保留主线管理员造队、可信关口返工、产物版本/outbox 与预览事件处理，保留五角色团队包 0.2.3 的 Node 服务、HOST/PORT/CREWOS_DATA_DIR 交付约定。依次执行完整 `npm test`、`npm run check` 与适配器定向 harness。真实飞书、Gateway 和 ACP 证据分别登记，外部验收完成后再评估合并门禁。
+
+2026-12-02 复跑无凭据 macOS 沙箱：协议夹具 initialize 与宿主/子进程/回环网络负测通过，固定 Codex ACP 仍在 initialize 失败 `ACP_OFFLINE_PREFLIGHT_FAILED`。线上 ACP 继续由既有实现拒绝；真实登录、模型出站、取消和飞书业务链等待独立验收。见[接续验收](../implementation/pr13-main-integration-2026-12-02.md)。

@@ -422,7 +422,7 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
   const assets = await validatePackAssets(pack);
-  const execution = doctorCheckExecution(pack);
+  const execution = doctorCheckExecution(pack, { purpose: 'offline-eval' });
   const environment = doctorCheckEnv(pack.manifest.environmentContract, host);
   if (!assets.ok || !execution.ok || !environment.ok) throw new Error(`EVAL_DOCTOR_FAILED: ${[...assets.issues, ...execution.issues, ...environment.issues].join('; ')}`);
   const harness = await runPackHarness(pack);

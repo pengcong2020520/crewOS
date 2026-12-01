@@ -26,7 +26,8 @@ export class RoleToolWorkspace {
   private readonly role;
   private readonly outputs = new Map<string, string>();
 
-  constructor(readonly workspace: RoleWorkspace, readonly pack: CrewPack, readonly node: WorkflowNode) {
+  constructor(readonly workspace: RoleWorkspace, readonly pack: CrewPack, readonly node: WorkflowNode,
+    private readonly wikiReadMode: 'tool' | 'prompt' = 'tool') {
     const role = pack.manifest.roles.find((item) => item.id === node.role);
     if (!role) throw new Error('TOOL_ROLE_NOT_FOUND');
     this.role = role;
@@ -51,7 +52,10 @@ export class RoleToolWorkspace {
     try { content = await readFile(await this.scratchPath(rel), 'utf8'); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        throw new Error('TOOL_SCRATCH_FILE_MISSING: scratch 初始为空；角色 Wiki 请用 read_file scope=wiki 和声明的 wiki_path，上游产物请用 input scope 与 artifact_id。');
+        const wikiHint = this.wikiReadMode === 'tool'
+          ? '角色 Wiki 请用 read_file scope=wiki 和声明的 wiki_path'
+          : '角色 Wiki 已在提示中，不支持 read_file scope=wiki';
+        throw new Error(`TOOL_SCRATCH_FILE_MISSING: scratch 初始为空；${wikiHint}，上游产物请用 input scope 与当前节点声明的 artifact_id。`);
       }
       throw error;
     }

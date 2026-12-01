@@ -1,6 +1,6 @@
 # 04-openclaw-bridge · OpenClaw 角色调度
 
-状态：OpenClaw 桥接未开始；开发期直接 Messages 工具适配器已完成五角色真实项目。
+状态：部分。Gateway RPC 适配器通过假服务契约测试，尚无真实 Gateway；独立 Pi SDK 在飞书测试群完成双角色候选链路，五角色与主线常驻运行未验收。
 
 ## Spec
 
@@ -8,11 +8,32 @@
 - **责任与外部契约**：通过真实 Gateway 协议运行角色节点，传递锁定包版本、隔离空间、远端幂等键和取消信号；失败明确返回。
 - **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
 
+PR07 的三条运行时相互独立：`openclaw` 走 Gateway RPC，`acp:codex` 走 ACP stdio，`pi` 走 Pi SDK。它们共用 CrewOS 工作流、角色空间、预算和取消契约，但不互相冒充完成。2026-11-29 核对的版本为 `@openclaw/gateway-client@2026.11.12` 与它精确依赖的 `@openclaw/gateway-protocol@2026.11.12`，以及独立的 `@earendil-works/pi-coding-agent@1.7.0`；这些版本须在同一 Gateway/模型环境实测后才标记验收。参考 [Gateway 客户端](https://docs.openclaw.ai/gateway/clients)、[会话控制](https://docs.openclaw.ai/gateway/protocol/rpc-session-control)、[Pi SDK](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sdk.md)。
+
+飞书候选联调对三个适配器分别 opt-in，并额外要求显式测试模式、唯一的准入测试群 ID 和独立数据库；缺任何一项都保持默认发布门禁。该群 ID 既用于入口事件过滤，也用于团队包 registry 的 `forChat`、`forProject` 复核。候选模式只证明受控测试链路可运行，正式 CrewPack 发布仍取决于各运行时的外部验收。
+
+Gateway 连接由宿主持有设备身份及 token 存储，按最小 `operator` scope 握手。每个项目 × 角色使用不同物理 session；服务启动/重连核对会话归属和未完成 run，事件以远端 ID 去重。`sessions.create`、`agent` 与 `agent.wait` 使用持久幂等键；已发送但结果未知的请求先核对远端状态，不盲目重发。`sessions.abort` 指向准确 run/session，并清理排队输入；`request` 的 AbortSignal 只取消等待，不能代替远端中止。
+远端连接只接受 `wss:`；明文 `ws:` 只允许本机回环地址，URL 不承载用户名或密码。
+
+Gateway 主机须配置沙箱 `mode: all`、`scope: session`、`workspaceAccess: none`、会话可见性 `self` 且关闭跨 Agent 工具；这些配置仍需用真实五角色与恶意跨会话读写测试验证。[沙箱作用域](https://docs.openclaw.ai/gateway/sandboxing/modes-scope-and-backend)、[工作区访问](https://docs.openclaw.ai/gateway/sandboxing/workspace-access)、[会话工具](https://docs.openclaw.ai/gateway/config-tools/sessions-and-subagents)给出配置语义。输入仅传当前节点声明的内容；输出必须从该 session 的私有文件区取回、校验大小与路径再交给 `RoleToolWorkspace`。`sessions.files.set` 不是普通输入上传接口，不能据此设计写入链路。费用或使用量缺失时保守阻断，不能把未知当零。
+
+独立 Pi 路径显式建立每个项目 × 角色的 `createAgentSession`、私有 cwd 和内存会话，不自动发现宿主工具/Skill；只挂受控工具及资源加载器。`abort()` 后等待 `agent_settled`，检查费用和声明输出后才允许提交。这条路径不是 OpenClaw 内部的 Pi 别名，须单独验收。
+
+Pi 的 `read_file` 工具说明和节点提示必须列出当前 `dependsOnArtifacts` 的准确输入 ID 与当前输出 ID，角色 Wiki 只来自本角色加载内容，不得暗示 scratch 含 Wiki。`RoleToolWorkspace` 对未声明输入、未授权目录和路径的拒绝仍是最终围栏；工具被拒后把结构化错误返回同一 Pi 会话，累计最多四次供模型改正，第五次中止并保留已发生费用。外部取消、预算和时限不进入可恢复错误配额，仍立即终止。成功纠正后才能发布产物；失败草稿不能进入关口。
+
+Pi 研发节点的 `test` 工具仅在固定无网 Docker **测试进程**正常启动后以 1～124 的退出码失败时，向同一会话回传**仅本次沙箱 stdout/stderr** 的有界诊断，供角色修改声明文件后复测；密钥值、凭据字段和宿主私有路径先脱敏，数据库只记录失败码，不保存原始测试输出。超时只回 `PI_TEST_TIMEOUT`；Docker 启动、命令调用或异常退出码只回 `PI_TEST_SANDBOX_UNAVAILABLE`，不把宿主异常文本传给模型。非零退出、超时或命令启动故障均不得把 `testPassed` 标为真；即使模型自行声称通过，最终仍须由工作流在提交前独立运行沙箱及最低用例数检查。外部取消仍立即中止，不作为可恢复测试错误。
+
+进入后续角色时，Pi 提示须带入项目当前已批准的关口选项。独立审计角色还须读取工作流刚写下的 `audit_sandbox_test`，核对该回执的源码哈希与当前声明产物一致，然后只传退出状态、用例数与哈希摘要，不把原始测试输出或其他项目事件暴露给角色；缺失或错配时拒绝执行审计角色。
+
+Pi 运行时从独立的 `CREWOS_PI_PROVIDER`、`CREWOS_PI_MODEL`、`CREWOS_PI_API_KEY` 选固定模型；只允许 SDK 静态目录中的已知模型。`DefaultResourceLoader` 明确关闭 extensions、宿主 Skill、上下文文件和模板，`SettingsManager` 与 `SessionManager` 用内存实例。自定义工具仅通过 `RoleToolWorkspace` 读取节点声明输入/Skill、当前角色 scratch 和节点输出；测试工具仅调用节点固定命令的无网 Docker 沙箱。每次工具 ID 唯一，最多 24 轮/48 调用/10 分钟，节点限额只能收紧。逐次响应必须有可核算的 USD 费用：优先供应商回传实收费用；仅 `opencode-go` 的已核实精确模型可使用 [模型价格兜底](06-model-proxy.md)，其余目录估算不直接当账单。急停和预算越线均先中止 Pi 会话，再禁止发布。缺失费用、模型错误或未写齐声明产物不可被文本回复冒充完成。
+
 ## Plan / Tasks
 
 1. 固定输入输出类型、失败语义和持久化字段，并补对应测试夹具。
 2. 核实实际 SDK v4 接口；实现适配层和超时/取消；不得退化为本地模板。
 3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
+
+PR07 分段施工：先 ACP 进程与通用运行时路由，再 Gateway 连接/会话/幂等/中止，最后独立 Pi SDK。为每段写协议假服务契约测试；真实 Gateway 与 Pi 模型环境分别验收握手、五角色隔离、重连、停止、费用及输出，再更新状态。
 
 开发期已接入 Anthropic 兼容 Messages API 的直接角色会话适配器；本轮又接入受限的 `ModelToolExecutor`，在两角色飞书切片中实际调用 `load_skill`、`write_artifact` 和 `submit_questions`，验证真实工具事件和产物。它仍不替代本模块最终要求的 OpenClaw Gateway 协议验收。映射见[旧项目调研](../implementation/legacy-agent-handoff.md)，现场证据见[真实工具联调](../implementation/mvp-tool-workflow-live-2026-11-29.md)。
 
@@ -34,6 +55,14 @@
 
 五角色逐一握手；同节点重试不双写；取消在限定时间生效；角色错误和 token 用量可追踪。
 
+PR07 还须证明未知运行时不回退；Gateway 重连后远端运行不重复；session 文件越权、跨角色工具和缺失费用均阻断；Pi 不复用 OpenClaw 连接。离线 fake server 只证明契约，不证明外部系统已验收。
+
+Pi 增量回归：假会话先以未声明 artifact ID 请求 `read_file(input)`，确认工具实际未读文件、收到可修正错误，然后以声明的输入 ID 成功读取并提交；连续五次越权请求须触发 `PI_TOOL_REJECTION_LIMIT`，不提交 checkpoint/版本或产物。再用原飞书话题 `/retry` 验证真实第二角色能完成，方可声称这条候选链路恢复。
+
+五角色施工前补一条研发回归：第一次 `test` 返回非零及含敏感字符串的长回执，Pi 只收到限长脱敏诊断；角色修改源文件后同会话复测通过，工作流再独立验证并发布。未复测或第二次仍失败不能发布；工具事件不得含原始敏感回执。
+
+2026-11-30 证据：[独立运行时验收记录](../implementation/runtime-adapters-acceptance-2026-11-30.md)。Gateway 假服务验证请求/会话/文件/费用/取消及重启账本；Pi 固定 SDK 在私有目录无网络初始化并完成 OpenCode Go 真实模型首节点两次预检，合入最新主分支后 `npm test` 132/132。真实 Gateway 未具备，不能据此关闭本模块。
+
 PR06 先在直接 Messages 适配器内实现可选工具、多轮回执和有界循环，作为 PR07 OpenClaw/ACP 适配器的本地安全基线。该回归只证明内核工具围栏，不计入 Gateway 握手验收。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
@@ -41,3 +70,9 @@ PR06 先在直接 Messages 适配器内实现可选工具、多轮回执和有�
 ## 2026-12-01 PR13 主线接续
 
 从交接 PR28 的 `origin/main` `0a1f35b` 创建独立工作树，手工整合 PR13 的候选适配器。保留主线管理员造队、可信关口返工、产物版本/outbox 与预览事件处理，保留五角色团队包 0.2.3 的 Node 服务、HOST/PORT/CREWOS_DATA_DIR 交付约定。依次执行完整 `npm test`、`npm run check` 与适配器定向 harness。真实飞书、Gateway 和 ACP 证据分别登记，外部验收完成后再评估合并门禁。
+
+组合复核发现 Pi 提示未共享主线的可信关口和终审打回上下文。接续修复提取现有 Messages 的同一账本读取逻辑供两适配器复用，保持用户自由意见在任务层，已批准事件序号在系统层。新增回归覆盖 Pi 开工批准、终审打回后审计返工中的持续意见、意见失效和缺失关口零模型拒绝。修改五角色技能与节点指令后版本升为 0.2.4，保留 0.2.3 的运行环境约定。
+
+2026-12-02 组合回归 339/339、TypeScript 检查通过。Pi 审计摘要改用主线 `hashSourceArtifacts` 的 v2 带边界哈希，拒绝旧格式和不匹配源码；两条审计返工回归恢复通过。Pi 与 Messages 共享可信关口元数据和持续打回意见。当前真实飞书候选已连接，测试需求发送成功且平台事件日志为 SUCCESS，但本候选无入站事件帧和项目记录，继续核对唯一业务长连接。见[接续验收](../implementation/pr13-main-integration-2026-12-02.md)。
+
+五角色终审使用 `releaseEvidence` 且审计后经过文档节点，共享上下文同时识别该终审路径，使文档官能够收到原话题打回意见。生成三角色直接审计后终审路径继续保留，两者均有回归。

@@ -19,6 +19,7 @@
 当前实现一次性注入本角色所有 Wiki Markdown，不执行按问题检索、命中溯源或编译；因此不满足本模块 harness。
 
 PR08 真实空工作区暴露了工具路径歧义：模型把母包的 `wiki/WIKI.md` 误读为可写 scratch 下的文件。正式节点的 `read_file` 应提供只读 `wiki` scope，`wiki_path` 只能取该项目锁定包当前角色 `loadRoleProfile` 已加载的相对路径；scratch 初始为空，与 Wiki 隔离。缺失 scratch 文件的回执须明确可修正用法，不能让模型连续猜路径直至工具失败上限。该修复只补精确读取，不代表 Wiki 检索、编译和来源审计完成。
+Pi SDK 候选运行时不开放 `wiki` scope；它把当前角色的 Wiki 放入有大小上限的节点提示。共享 `RoleToolWorkspace` 的 scratch 缺失错误因此只说明 scratch 为空和上游输入的声明式读取，不应要求 Pi 调用不存在的 `read_file scope=wiki`。该路径仍须验证不同角色 Wiki 不混入。
 轻量角色讨论还需读取当前项目的已批准选项及本角色 `readDirs` 或自身 `writeDirs` 授权的已发布产物，不能只用立项原文和旧聊天回答新决策，也不能把其他角色的产物或 scratch 混入模型上下文。
 
 ## Harness 验收

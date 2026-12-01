@@ -7,7 +7,7 @@
 | [01-sqlite-store · SQLite WAL 与持久账本](01-sqlite-store.md) | L5 | M1 | 部分：18 张现行表、事务、复合唯一键、事件归档与 WAL 回收已测；文档投递 outbox 已离线测，迁移版本和多实例维护锁未做。 |
 | [02-graceful-lifecycle · 优雅启停](02-graceful-lifecycle.md) | L5 | M1 | 部分：停收、排空、租约释放与刷盘已测；macOS LaunchAgent 常驻和杀进程恢复通过真实飞书续测；跨平台服务管理未做。 |
 | [03-ontology-fence · 只改团队本体围栏](03-ontology-fence.md) | L5 | M1 | 部分：已实现本体文件路径白名单与符号链接、越界拦截，并有单元验收；补丁事务、审计和回滚未做。 |
-| [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | OpenClaw 未开始；开发期直接 Messages 工具适配器完成五角色真实项目，不等于 OpenClaw 验收。 |
+| [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | 部分：Gateway 假服务契约测试；独立 Pi 飞书双角色候选链路通过；真实 Gateway 与 Pi 五角色未验收。 |
 | [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、符号链接祖先检查、目录准备和声明产物读写校验已测；OS 级隔离未做。 |
 | [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 部分：真实工具调用、角色模型覆盖、用量费用入账与预算熔断已测；网关级多提供商治理未做。 |
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，压力及取消未测。 |
@@ -15,7 +15,7 @@
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型费用入账、群内 `/budget`、发布前熔断及负责人预算重启后的五角色交付已在测试群实测；服务商账单对账未做。 |
 | [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：业务 Bot 的 Card 2.0、虚拟角色讨论、主屏预算/问答及五角色交付已实测；第二管理员应用在隔离群完成造队与审批。两个独立 LaunchAgent 已运行，管理员重启后群内回帖已实测；真实生产故障与独立角色账号仍待验收。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 部分：PDF/Word/Excel/图片在真实飞书原话题完成下载、账本及角色引用验收；图片无视觉 provider 时只入 `needs_vision`。现场故障恢复与生产无网隔离待验。 |
-| [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 未开始。 |
+| [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 部分：固定 ACP SDK 与假 stdio 代理契约测试通过；真实 Codex 与 OS 隔离未验收。 |
 | [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 单机生产形态已真实验收：飞书终审批准后在独立账户的专用 rootless daemon 自动启动预览并回帖原话题；租约隔离、回收、重启与备份恢复已实测。独立物理主机与跨主机恢复未覆盖。 |
 | [14-safe-fetch · 公网抓取防 SSRF](14-safe-fetch.md) | L4 | M2 | 部分：公网 IP 分类、DNS 答案验证、固定 IP 建连、逐跳重定向核验及大小/超时限制已实现；Fake-IP DoH 与真实网络对抗测试未做。 |
 | [15-feishu-doc-sync · 唯一文档乐观锁同步](15-feishu-doc-sync.md) | L1 | M2 | 部分：局部修订、revision 冲突、Mermaid PNG 已在测试租户实测；生成团队的新项目完成三份 Docx 创建、同话题展示、打回后各按原 ID 更新。旧稿迁移与批注锚点仍待验收。 |

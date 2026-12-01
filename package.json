@@ -30,13 +30,20 @@
     "crewpack": "npm run build && node dist/packages/cli/src/cli.js",
     "crewpack:preflight": "npm run build && node --env-file=.env.local scripts/crewpack-live-preflight.mjs",
     "crewpack:acceptance": "npm run build && node --env-file=.env.local scripts/crewpack-pack-acceptance.mjs",
+    "acp:offline-preflight": "npm run build && node scripts/acp-offline-preflight.mjs",
+    "acp:offline-fixture": "npm run build && node scripts/acp-offline-preflight.mjs --fixture",
     "pack:draft": "npm run build && node dist/packages/cli/src/cli.js pack-draft",
     "preview": "npm run build && node dist/apps/server/src/preview/cli.js",
     "preview:compose": "node scripts/preview-compose.mjs",
     "extract:source": "node scripts/extract-source.mjs"
   },
   "dependencies": {
+    "@agentclientprotocol/codex-acp": "2.12.1",
+    "@agentclientprotocol/sdk": "2.12.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
     "@larksuiteoapi/node-sdk": "1.77.0",
+    "@openclaw/gateway-client": "2026.11.12",
+    "@openclaw/gateway-protocol": "2026.11.12",
     "@xmldom/xmldom": "0.9.12",
     "fflate": "0.8.3",
     "ipaddr.js": "2.5.0",
@@ -44,6 +51,7 @@
     "node-html-parser": "9.0.7",
     "pdfjs-dist": "6.5.438",
     "semver": "7.7.3",
+    "typebox": "1.4.3",
     "yaml": "^2.8.1"
   },
   "devDependencies": {

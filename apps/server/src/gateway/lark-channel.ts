@@ -327,7 +327,20 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       return projectCompletionText(options.db, project, pack, options.runner.repoRoot);
     }
     if (project.status === 'budget_paused') return `${label}：预算已用尽，本步未发布。用 /budget ${code} 查看。`;
-    if (project.status === 'failed') return `${label}：${project.current_node_id} 执行失败：${projectFailureSummary(project.error_message)}。可用 /retry ${code}。`;
+    if (project.status === 'failed') {
+      const started = options.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
+        AND kind='agent_attempt_started' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1`)
+        .get(projectId, project.current_node_id) as { payload_json: string } | undefined;
+      const attemptId = started ? (JSON.parse(started.payload_json) as { attemptId?: string }).attemptId : undefined;
+      const closed = attemptId && options.db.raw.prepare(`SELECT 1 FROM project_events WHERE project_id=?
+        AND kind='agent_attempt_closed' AND json_extract(payload_json,'$.attemptId')=? LIMIT 1`)
+        .get(projectId, attemptId);
+      if (attemptId && !closed) return `${label}：MODEL_ATTEMPT_UNKNOWN_OUTCOME，${project.current_node_id} 的模型请求结果待核对，已停止自动重试。请联系管理员核对费用。`;
+      if (project.error_message === 'MODEL_ATTEMPT_RECONCILED_RETRY_REQUIRED') {
+        return `${label}：${project.current_node_id} 的模型费用已核对。负责人可用 /retry ${code} 开始新一轮计费尝试。`;
+      }
+      return `${label}：${project.current_node_id} 执行失败：${projectFailureSummary(project.error_message)}。可用 /retry ${code}。`;
+    }
     if (project.status === 'stopped') return `${label}：已停止。`;
     return `${label}：${project.status} · ${project.current_node_id}。`;
   };

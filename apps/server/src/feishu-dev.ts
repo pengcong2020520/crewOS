@@ -4,6 +4,10 @@ import { CrewDb } from './store/db.js';
 import { Lanes } from './engine/lanes.js';
 import { WorkflowRunner } from './engine/workflow.js';
 import { ModelToolExecutor } from './agents/model-tool-executor.js';
+import { RuntimeExecutorRouter } from './agents/runtime-executor-router.js';
+import { OpenClawGatewayTransport } from './agents/openclaw-gateway-transport.js';
+import { OpenClawGatewayExecutor } from './agents/openclaw-gateway-executor.js';
+import { PiAgentExecutor } from './agents/pi-agent-executor.js';
 import { DockerNodeSandbox } from './sandbox/docker-node.js';
 import { FeishuDocSink } from './gateway/feishu-doc-sink.js';
 import { connectBusinessChannel, type BusinessChannelConnection } from './gateway/lark-channel.js';
@@ -14,6 +18,7 @@ import { IncidentHealer } from './ops/incident-healer.js';
 import { DailyMaintenanceScheduler, ServiceWorkGate } from './ops/service-work-gate.js';
 import { RoleDiscussion } from './agents/role-discussion.js';
 import { consoleEnabled, startConsoleServer, type ConsoleHandle } from './web/console-server.js';
+import { resolveRuntimeTestPolicy } from './ops/runtime-test-policy.js';
 import { IntakeParser } from './gateway/intake/intake-parser.js';
 
 async function main(): Promise<void> {
@@ -41,15 +46,49 @@ async function main(): Promise<void> {
     host = candidate;
   }
   const defaultPackId = process.env.CREWOS_DEFAULT_PACK_ID ?? path.basename(process.env.CREWOS_PACK_DIR ?? 'crews/mvp-fullstack-crew');
+  const gatewayUrl = process.env.CREWOS_OPENCLAW_GATEWAY_URL;
+  const plannedRuntimes = new Set(['messages-tool-use']);
+  if (process.env.CREWOS_ACP_CODEX_ENABLED === '1') plannedRuntimes.add('acp:codex');
+  if (gatewayUrl) plannedRuntimes.add('openclaw');
+  if (process.env.CREWOS_PI_ENABLED === '1') plannedRuntimes.add('pi');
+  const plannedTestPolicy = await resolveRuntimeTestPolicy(process.env, repoRoot, chatIds, plannedRuntimes);
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
   const lanes = new Lanes();
   const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
   const roleModels = process.env.MODEL_BUILDER_NAME ? { 'fullstack-builder': process.env.MODEL_BUILDER_NAME } : undefined;
-  const executor = new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels, sandbox });
+  const messages = new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels, sandbox });
+  const acpEnabled = process.env.CREWOS_ACP_CODEX_ENABLED === '1';
+  if (acpEnabled) throw new Error('ACP_ONLINE_SANDBOX_UNVERIFIED');
+  let gateway: OpenClawGatewayTransport | undefined;
+  let openclaw: OpenClawGatewayExecutor | undefined;
+  if (gatewayUrl) {
+    const token = process.env.CREWOS_OPENCLAW_GATEWAY_TOKEN;
+    const identityFile = process.env.CREWOS_OPENCLAW_IDENTITY_FILE;
+    const deviceTokenFile = process.env.CREWOS_OPENCLAW_DEVICE_TOKEN_FILE;
+    const agentMapText = process.env.CREWOS_OPENCLAW_AGENT_MAP_JSON;
+    if (!token || !identityFile || !deviceTokenFile || !agentMapText) throw new Error('GATEWAY_CONFIG_MISSING');
+    const agentMap = JSON.parse(agentMapText) as Record<string, string>;
+    if (!agentMap || Array.isArray(agentMap) || typeof agentMap !== 'object'
+      || Object.values(agentMap).some((value) => typeof value !== 'string')) throw new Error('GATEWAY_AGENT_MAP_INVALID');
+    gateway = new OpenClawGatewayTransport({ url: gatewayUrl, bootstrapToken: token,
+      identityFile: path.resolve(identityFile), deviceTokenFile: path.resolve(deviceTokenFile) });
+    openclaw = new OpenClawGatewayExecutor(db, gateway, agentMap);
+  }
+  const pi = process.env.CREWOS_PI_ENABLED === '1' ? new PiAgentExecutor(db, {
+    providerId: process.env.CREWOS_PI_PROVIDER ?? 'opencode-go',
+    modelId: process.env.CREWOS_PI_MODEL ?? model,
+    apiKey: process.env.CREWOS_PI_API_KEY ?? apiKey,
+    sandbox,
+  }) : undefined;
+  const executor = new RuntimeExecutorRouter({ messages, openclaw, pi });
+  const runtimeTestPolicy = plannedTestPolicy
+    ? { ...plannedTestPolicy, availableRuntimes: executor.availableRuntimeIds() } : undefined;
   const roleDiscussion = new RoleDiscussion(db, { baseUrl, apiKey, model, repoRoot });
   const intake = new IntakeParser(db, { snapshotRoot: path.join(repoRoot, 'data', 'intake') });
   const docSink = new FeishuDocSink(db, appId, appSecret, domain);
-  const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, executor, lanes, sandbox, docSink), host);
+  const runtimes = new PackRuntimeRegistry(db, repoRoot,
+    (pack) => new WorkflowRunner(db, repoRoot, pack, executor, lanes, sandbox, docSink),
+    host, runtimeTestPolicy);
   if (!/^[a-z][a-z0-9-]*$/.test(defaultPackId)) throw new Error('CREWOS_DEFAULT_PACK_ID_INVALID');
   const unconfigured = chatIds.filter((chatId) => !db.raw.prepare('SELECT 1 FROM channels WHERE chat_id=?').get(chatId));
   if (unconfigured.length) {
@@ -82,7 +121,7 @@ async function main(): Promise<void> {
   let maintenance!: DailyMaintenanceScheduler;
   const lifecycle = new GracefulLifecycle({
     stopAccepting: () => { maintenance.stop(); channel.stopAccepting(); },
-    releaseLeases: async () => { await channel.closeTransport(); await consoleHandle?.close(); },
+    releaseLeases: async () => { await Promise.all([channel.closeTransport(), gateway?.close(), consoleHandle?.close()]); },
     flushStorage: (drained) => {
       if (drained) closeStorage();
       else {

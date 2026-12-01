@@ -1,4 +1,99 @@
+import path from 'node:path';
+
 export type DraftContentValidator = 'contains_zod_or_json_schema' | 'contains_mermaid_block';
+
+function htmlAttribute(tag: string, name: string): string | undefined {
+  const match = tag.match(new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i'));
+  return match?.[1] ?? match?.[2] ?? match?.[3];
+}
+
+/** Check explicit script/link references against opted-in declared paths. */
+export function declaredClientAssetFailure(artifactId: string, htmlPath: string, html: string,
+  availablePaths: readonly string[]): string | undefined {
+  const declared = new Set(availablePaths);
+  const htmlDir = path.posix.dirname(htmlPath);
+  for (const match of html.matchAll(/<(script|link|base)\b([^>]*)>/gi)) {
+    const kind = match[1]!.toLowerCase();
+    const attrs = match[2]!;
+    if (kind === 'base') {
+      if (htmlAttribute(attrs, 'href') !== undefined) return `STATIC_ASSET_UNDECLARED: ${artifactId}`;
+      continue;
+    }
+    if (kind === 'link' && !/\b(?:stylesheet|modulepreload)\b/i.test(htmlAttribute(attrs, 'rel') ?? '')) continue;
+    const ref = htmlAttribute(attrs, kind === 'script' ? 'src' : 'href');
+    if (ref === undefined) continue;
+    const clean = ref.trim().split(/[?#]/, 1)[0]!;
+    if (!clean) return `STATIC_ASSET_UNDECLARED: ${artifactId}`;
+    if (clean.startsWith('//') || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(clean)) {
+      return `STATIC_ASSET_UNDECLARED: ${artifactId}`;
+    }
+    const candidates = clean.startsWith('/')
+      ? [path.posix.normalize(path.posix.join(htmlDir, clean.slice(1))), path.posix.normalize(clean.slice(1))]
+      : [path.posix.normalize(path.posix.join(htmlDir, clean))];
+    if (!candidates.some((candidate) => declared.has(candidate))) return `STATIC_ASSET_UNDECLARED: ${artifactId}`;
+  }
+  return undefined;
+}
+
+/** Ignore quoted text when checking for explicit placeholder comments or empty assertions. */
+export function placeholderCodeFailure(artifactId: string, content: string): string | undefined {
+  const comments: string[] = [];
+  let code = '';
+  for (let i = 0; i < content.length;) {
+    const ch = content[i]!;
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      code += ' ';
+      i++;
+      while (i < content.length) {
+        const current = content[i]!;
+        code += current === '\n' ? '\n' : ' ';
+        i++;
+        if (current === '\\' && i < content.length) { code += ' '; i++; continue; }
+        if (current === quote) break;
+      }
+      continue;
+    }
+    const lineComment = content.startsWith('//', i);
+    const blockComment = content.startsWith('/*', i);
+    const htmlComment = content.startsWith('<!--', i);
+    if (lineComment || blockComment || htmlComment) {
+      const end = lineComment ? content.indexOf('\n', i + 2)
+        : content.indexOf(blockComment ? '*/' : '-->', i + (blockComment ? 2 : 4));
+      const stop = end < 0 ? content.length : end + (lineComment ? 0 : blockComment ? 2 : 3);
+      const comment = content.slice(i, stop);
+      comments.push(comment);
+      code += comment.replace(/[^\n]/g, ' ');
+      i = stop;
+      continue;
+    }
+    code += ch;
+    i++;
+  }
+  if (comments.some((comment) => /\b(?:TODO|FIXME)\s*:/i.test(comment))
+    || /\bexpect\s*\(\s*true\s*\)\s*\.toBe\s*\(\s*true\s*\)|\bassert\s*\.\s*ok\s*\(\s*true\s*\)/.test(code)) {
+    return `PLACEHOLDER_CODE: ${artifactId}`;
+  }
+  return undefined;
+}
+
+function hasClosedMermaidBlock(content: string): boolean {
+  let fenceLength = 0;
+  let mermaid = false;
+  for (const line of content.split(/\r?\n/)) {
+    const marker = line.match(/^[ \t]*(`{3,})([^`]*)$/);
+    if (!marker) continue;
+    if (!fenceLength) {
+      fenceLength = marker[1]!.length;
+      mermaid = marker[2]!.trim() === 'mermaid';
+    } else if (marker[1]!.length >= fenceLength && !marker[2]!.trim()) {
+      if (mermaid) return true;
+      fenceLength = 0;
+      mermaid = false;
+    }
+  }
+  return false;
+}
 
 // A synced Markdown artifact is composed before the delivery outbox runs. Its
 // author cannot know whether that later external write succeeded or failed.
@@ -44,6 +139,6 @@ export function contentValidationFailure(validator: DraftContentValidator, artif
     && !/z\.(?:object|string|number|array)\s*\(|"type"\s*:\s*"object"/.test(content)) {
     return `SCHEMA_REQUIRED: ${artifactId}`;
   }
-  if (validator === 'contains_mermaid_block' && !content.includes('```mermaid')) return `MERMAID_REQUIRED: ${artifactId}`;
+  if (validator === 'contains_mermaid_block' && !hasClosedMermaidBlock(content)) return `MERMAID_REQUIRED: ${artifactId}`;
   return undefined;
 }

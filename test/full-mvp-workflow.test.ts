@@ -22,7 +22,8 @@ const html = '<!doctype html><html><body><h1>报名页</h1></body></html>';
 const tests = "import {test} from 'node:test'; import {createServer} from '../app/server.mjs'; test('works',()=>{createServer().close()});";
 const doc = '# 交付说明\n## 1. 结论\n五角色交付。\n```mermaid\nflowchart LR\nA-->B\n```\n';
 
-async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false) {
+async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false,
+  invalidClientAsset = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-full-mvp-'));
   await mkdir(path.join(root, 'crews'), { recursive: true });
   await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
@@ -40,7 +41,9 @@ async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false
     calls.push(node.id);
     const artifacts: Record<string, string> = node.id === 'clarify_scope' ? { scope_brief: scope, clarify_questions: questions }
       : node.id === 'design_contract' ? { system_spec: spec }
-      : node.id === 'implement_app' ? { app_server: server, app_html: html, app_tests: tests }
+      : node.id === 'implement_app' ? { app_server: server,
+        app_html: invalidClientAsset ? `${html}<script src="/missing-client.js"></script>` : html,
+        app_tests: tests }
       : node.id === 'independent_audit' ? { audit_report: `VERDICT: ${alwaysBlock || (blockFirstAudit && audits++ === 0) ? 'BLOCK' : 'PASS'}\n已读取 ${auditedPaths}；沙箱退出码 0。` }
       : { delivery_handbook: doc };
     db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, tool: 'load_skill', status: 'succeeded' });
@@ -118,6 +121,19 @@ test('a single passing test cannot publish the full-stack artifact', async () =>
   assert.equal(ctx.db.getProject(ctx.project.id)?.current_node_id, 'implement_app');
   assert.equal(ctx.db.getProject(ctx.project.id)?.status, 'failed');
   ctx.db.close();
+});
+
+test('workflow rejects undeclared client assets before Docker or publication even if an executor bypasses draft feedback', async () => {
+  const ctx = await setup(false, 8, false, true);
+  try {
+    await ctx.runner.resume(ctx.project.id);
+    ctx.runner.submitGate(ctx.project.id, 'owner', 'approve', { delivery: 'B' });
+    await assert.rejects(ctx.runner.resume(ctx.project.id), /STATIC_ASSET_UNDECLARED: app_html/);
+    assert.equal(ctx.db.getProject(ctx.project.id)?.current_node_id, 'implement_app');
+    assert.equal(ctx.sandboxCalls.length, 0);
+    assert.equal((ctx.db.raw.prepare("SELECT count(*) AS n FROM step_checkpoints WHERE project_id=? AND node_id='implement_app'")
+      .get(ctx.project.id) as { n: number }).n, 0);
+  } finally { ctx.db.close(); }
 });
 
 test('audit exhaustion stops automatic repair until the owner explicitly retries', async () => {
