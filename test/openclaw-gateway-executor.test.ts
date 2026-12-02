@@ -17,6 +17,10 @@ class FakeGateway implements GatewayRpc {
   readonly calls: string[] = [];
   readonly listeners = new Set<(event: GatewayEvent) => void>();
   usageCalls = 0;
+  usageRefreshes = 0;
+  policyCalls = 0;
+  creationCalls = 0;
+  creationKeys = new Set<string>();
   waitCalls = 0;
   constructor(readonly scenario = 'success') {}
   async connect(): Promise<void> { this.calls.push('connect'); }
@@ -28,9 +32,58 @@ class FakeGateway implements GatewayRpc {
   async request<T>(method: string, params: unknown, options?: RequestOptions): Promise<T> {
     this.calls.push(method);
     const args = params as Record<string, unknown>;
-    if (method === 'sessions.create') return { ok: true, key: args.key,
-      sessionId: this.scenario === 'wrong_session' ? 'other-session' : 'session-1' } as T;
+    if (method === 'config.get') {
+      if (this.scenario === 'policy_missing') return {} as T;
+      const hash = this.scenario === 'policy_changed' && ++this.policyCalls > 1 ? 'changed' : 'applied-policy';
+      return { valid: true, appliedConfigHash: hash,
+        configRevisionHash: this.scenario === 'policy_unapplied' ? 'new-unapplied-policy' : hash, runtimeConfig: {
+        agents: { defaults: { ...(this.scenario === 'native_model_policy' ? { models: { 'provider/model': { agentRuntime: { id: 'codex' } } } } : {}), workspace: '/synthetic/agent-workspace',
+          sandbox: { mode: this.scenario === 'sandbox_off' ? 'off' : 'all', scope: 'session',
+          workspaceAccess: 'none', docker: { network: this.scenario === 'host_network' ? 'bridge' : 'none',
+            binds: this.scenario === 'host_bind' ? ['/host:/host'] : [] } } },
+          entries: { 'coordinator-gateway': this.scenario === 'agent_tools_override' ? { tools: { allow: ['exec'] } } : {} } },
+        tools: { allow: this.scenario === 'host_tools_wide' ? ['read', 'write', 'exec'] : ['read', 'write', 'edit', 'apply_patch'],
+          sessions: { visibility: 'self' }, agentToAgent: { enabled: false } },
+      } } as T;
+    }
+    if (method === 'tools.effective') {
+      if (this.scenario === 'missing_effective') return {} as T;
+      const ids = this.scenario === 'unsafe_effective' ? ['read', 'write', 'exec'] : ['read', 'write', 'edit', 'apply_patch'];
+      return { agentId: args.agentId, groups: [{ tools: ids.map((id) => ({ id })) }],
+        toolAccess: { checked: 'live-session', tools: ids.map((id) => ({ id, status: 'available' })) } } as T;
+    }
+    if (method === 'sessions.create') {
+      this.creationCalls++;
+      const oldKey = this.creationKeys.has(String(args.idempotencyKey));
+      this.creationKeys.add(String(args.idempotencyKey));
+      if (this.creationCalls > 1) {
+        assert.equal(oldKey, false, 'policy refresh must bypass cached creation payload');
+        assert.deepEqual(Object.keys(args).sort(), ['agentId', 'idempotencyKey', 'key']);
+      }
+      assert.equal(Object.hasOwn(args, 'toolOverrides'), false, 'operator.read/write cannot set session toolOverrides');
+      assert.match(String(args.key), /^agent:coordinator-gateway:crewos:/);
+      const sessionId = this.scenario === 'wrong_session'
+        || (this.scenario === 'session_replaced_on_refresh' && this.creationCalls > 1) ? 'other-session' : 'session-1';
+      const entry: Record<string, unknown> = { sessionId, sessionRoot: '/synthetic/agent-workspace',
+        permissionMode: 'guarded', communication: { send: 'never', receive: 'never' }, delivery: { kind: 'none' },
+        totalTokens: this.scenario === 'session_historical_unknown' ? 10 : 0, totalTokensFresh: true };
+      if (this.scenario === 'session_sandbox_off' || (['session_unsafe_on_refresh', 'cached_stale_session'].includes(this.scenario) && this.creationCalls > 1 && !oldKey)) entry.sandboxMode = 'off';
+      if (this.scenario === 'session_exec_host') entry.execHost = 'gateway';
+      if (this.scenario === 'session_native_runtime') entry.agentRuntimeOverride = 'codex';
+      if (this.scenario === 'session_root_changed') entry.sessionRoot = '/unapproved/host';
+      return { ok: true, key: args.key, sessionId, runStarted: false,
+        ...(this.scenario === 'session_missing_entry' ? {} : { entry }) } as T;
+    }
+    if (method === 'sessions.list') {
+      const active = this.scenario === 'session_active_unknown' || (this.scenario === 'resume_baseline' && !this.waitCalls);
+      return { sessions: [{ key: args.search, sessionId: 'session-1', agentId: args.agentId,
+        agentRuntime: { id: this.scenario === 'native_effective_runtime' ? 'codex' : 'openclaw' },
+        hasActiveRun: active, activeRunIds: active ? ['run-1'] : [] }] } as T;
+    }
     if (method === 'sessions.usage') {
+      if (this.scenario === 'cache_proof_missing') return { sessions: [] } as T;
+      if (this.scenario === 'refresh_forever' || (this.scenario === 'refresh_then_fresh' && this.usageRefreshes++ < 2))
+        return { sessions: [], cacheStatus: { status: 'refreshing' } } as T;
       const after = ++this.usageCalls > 1;
       if (!after && this.scenario !== 'resume_baseline')
         return { sessions: [], cacheStatus: { status: 'fresh' } } as T;
@@ -157,7 +210,7 @@ test('Gateway restart reconciles a persisted run ID without dispatching a second
       (project_id,role_id,runtime_kind,session_key,session_id,agent_id,request_key,active_run_id,state,
        baseline_cost_usd,baseline_input_tokens,baseline_output_tokens,baseline_cache_read_tokens,updated_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(state.project.id, 'coordinator', 'openclaw',
-      `crewos:${state.project.id}:coordinator`, 'session-1', 'coordinator-gateway', 'old-request', 'run-1', 'running',
+      `agent:coordinator-gateway:crewos:${state.project.id}:coordinator`, 'session-1', 'coordinator-gateway', 'old-request', 'run-1', 'running',
       .001, 50, 10, 5,
       new Date().toISOString());
     const result = await state.execute();
@@ -176,9 +229,163 @@ test('Gateway unknown dispatch outcome never sends a second agent request', asyn
     state.db.raw.prepare(`INSERT INTO runtime_sessions
       (project_id,role_id,runtime_kind,session_key,session_id,agent_id,request_key,state,updated_at)
       VALUES (?,?,?,?,?,?,?,?,?)`).run(state.project.id, 'coordinator', 'openclaw',
-      `crewos:${state.project.id}:coordinator`, 'session-1', 'coordinator-gateway', 'old-request',
+      `agent:coordinator-gateway:crewos:${state.project.id}:coordinator`, 'session-1', 'coordinator-gateway', 'old-request',
       'unknown', new Date().toISOString());
     await assert.rejects(state.execute(), /GATEWAY_OUTCOME_UNKNOWN/);
     assert.equal(state.gateway.calls.filter((method) => method === 'agent').length, 0);
+  } finally { state.db.close(); }
+});
+
+test('Gateway refuses missing, broad, changed, or non-effective host policy before model dispatch', async () => {
+  for (const scenario of ['policy_missing', 'policy_unapplied', 'sandbox_off', 'host_network', 'host_bind',
+    'host_tools_wide', 'agent_tools_override', 'native_model_policy', 'policy_changed', 'missing_effective', 'unsafe_effective']) {
+    const state = await setup(scenario);
+    try {
+      await assert.rejects(state.execute(), /GATEWAY_HOST_POLICY_UNVERIFIED/);
+      assert.equal(state.gateway.calls.includes('agent'), false);
+      await assert.rejects(access(path.join(state.workspace.artifactsDir, 'brief/scope-brief.md')));
+    } finally { state.db.close(); }
+  }
+});
+
+test('Gateway legacy unqualified session is not replaced with a new remote session', async () => {
+  const state = await setup();
+  try {
+    state.db.raw.prepare(`INSERT INTO runtime_sessions
+      (project_id,role_id,runtime_kind,session_key,session_id,agent_id,state,updated_at)
+      VALUES (?,?,?,?,?,?,?,?)`).run(state.project.id, 'coordinator', 'openclaw',
+      `crewos:${state.project.id}:coordinator`, 'session-1', 'coordinator-gateway', 'running', new Date().toISOString());
+    await assert.rejects(state.execute(), /GATEWAY_SESSION_CHANGED/);
+    assert.equal(state.gateway.calls.includes('sessions.create'), false);
+    assert.equal(state.gateway.calls.includes('agent'), false);
+  } finally { state.db.close(); }
+});
+
+test('Gateway waits for a fresh usage cache and keeps the canonical session in its ledger', async () => {
+  const state = await setup('refresh_then_fresh');
+  try {
+    const result = await state.execute();
+    assert.equal(result.costUsd, .002);
+    assert.equal(state.gateway.usageRefreshes, 4);
+    const row = state.db.raw.prepare('SELECT session_key FROM runtime_sessions WHERE project_id=?')
+      .get(state.project.id) as { session_key: string };
+    assert.equal(row.session_key, `agent:coordinator-gateway:crewos:${state.project.id}:coordinator`);
+  } finally { state.db.close(); }
+});
+
+test('Gateway usage readiness respects owner cancellation and the node total duration', async () => {
+  for (const external of [true, false]) {
+    const state = await setup('refresh_forever');
+    try {
+      if (external) setTimeout(() => state.controller.abort(new Error('PROJECT_STOPPED')), 30);
+      else state.node.agentLimits = { ...state.node.agentLimits, maxDurationMs: 30 };
+      await assert.rejects(state.execute(), external ? /GATEWAY_ABORTED/ : /GATEWAY_TIME_LIMIT/);
+      assert.equal(state.gateway.calls.includes('agent'), false);
+      assert.ok(state.gateway.calls.filter((method) => method === 'sessions.usage').length <= 1);
+    } finally { state.db.close(); }
+  }
+});
+
+test('Gateway permanently refreshing usage stops after a bounded number of reads with no model dispatch', async () => {
+  const state = await setup('refresh_forever');
+  try {
+    await assert.rejects(state.execute(), /GATEWAY_USAGE_STALE/);
+    assert.equal(state.gateway.calls.filter((method) => method === 'sessions.usage').length, 8);
+    assert.equal(state.gateway.calls.includes('agent'), false);
+  } finally { state.db.close(); }
+});
+
+test('Gateway cannot assume a missing usage-cache readiness proof means zero cost', async () => {
+  const state = await setup('cache_proof_missing');
+  try {
+    await assert.rejects(state.execute(), /GATEWAY_USAGE_STALE/);
+    assert.equal(state.gateway.calls.includes('agent'), false);
+  } finally { state.db.close(); }
+});
+
+test('Gateway checks a fresh physical session entry and refuses host or native execution overrides', async () => {
+  for (const scenario of ['session_sandbox_off', 'session_exec_host', 'session_native_runtime',
+    'session_root_changed', 'session_missing_entry', 'session_unsafe_on_refresh', 'cached_stale_session', 'session_replaced_on_refresh', 'native_effective_runtime']) {
+    const state = await setup(scenario);
+    try {
+      await assert.rejects(state.execute(), /GATEWAY_SESSION_POLICY_UNVERIFIED/);
+      assert.equal(state.gateway.calls.includes('agent'), false);
+    } finally { state.db.close(); }
+  }
+});
+
+test('Gateway cannot adopt an unowned remote active run or historical paid session as a fresh baseline', async () => {
+  for (const scenario of ['session_active_unknown', 'session_historical_unknown']) {
+    const state = await setup(scenario);
+    try {
+      await assert.rejects(state.execute(), /GATEWAY_OUTCOME_UNKNOWN/);
+      assert.equal(state.gateway.calls.includes('agent'), false);
+    } finally { state.db.close(); }
+  }
+});
+
+test('Gateway completed local ledger must still match remote usage before another dispatch', async () => {
+  const state = await setup('resume_baseline');
+  try {
+    state.db.raw.prepare(`INSERT INTO runtime_sessions
+      (project_id,role_id,runtime_kind,session_key,session_id,agent_id,state,updated_at)
+      VALUES (?,?,?,?,?,?,?,?)`).run(state.project.id, 'coordinator', 'openclaw',
+      `agent:coordinator-gateway:crewos:${state.project.id}:coordinator`, 'session-1', 'coordinator-gateway', 'completed', new Date().toISOString());
+    await assert.rejects(state.execute(), /GATEWAY_OUTCOME_UNKNOWN/);
+    assert.equal(state.gateway.calls.includes('agent'), false);
+  } finally { state.db.close(); }
+});
+
+test('Gateway request cancellation during a shared reconnect cannot dispatch a late RPC', async () => {
+  const transport = new OpenClawGatewayTransport({ url: 'ws://127.0.0.1:18789', bootstrapToken: 'fixture',
+    identityFile: '/tmp/fixture-identity', deviceTokenFile: '/tmp/fixture-token' });
+  let connected!: () => void;
+  transport.connect = () => new Promise<void>((resolve) => { connected = resolve; });
+  let rpcCalls = 0;
+  Object.assign(transport, { client: { request: async () => { rpcCalls++; return {}; } } });
+  const controller = new AbortController();
+  const pending = transport.request('sessions.usage', {}, { signal: controller.signal });
+  controller.abort(new Error('OWNER_STOPPED'));
+  await assert.rejects(pending, /OWNER_STOPPED/);
+  connected();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(rpcCalls, 0);
+});
+
+test('Gateway request deadline includes reconnect time and still refuses a late RPC', async () => {
+  const transport = new OpenClawGatewayTransport({ url: 'ws://127.0.0.1:18789', bootstrapToken: 'fixture',
+    identityFile: '/tmp/fixture-identity', deviceTokenFile: '/tmp/fixture-token' });
+  let connected!: () => void;
+  transport.connect = () => new Promise<void>((resolve) => { connected = resolve; });
+  let rpcCalls = 0;
+  Object.assign(transport, { client: { request: async () => { rpcCalls++; return {}; } } });
+  const timeout = AbortSignal.timeout(30);
+  const hold = setTimeout(() => {}, 100);
+  try { await assert.rejects(transport.request('sessions.usage', {}, { signal: timeout }), { name: 'TimeoutError' }); }
+  finally { clearTimeout(hold); }
+  connected();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(rpcCalls, 0);
+});
+
+
+test('Gateway executor owner cancellation includes its first connection wait and cannot issue a late RPC', async () => {
+  const state = await setup();
+  const transport = new OpenClawGatewayTransport({ url: 'ws://127.0.0.1:18789', bootstrapToken: 'fixture',
+    identityFile: '/tmp/fixture-identity', deviceTokenFile: '/tmp/fixture-token' });
+  let connected!: () => void;
+  transport.connect = () => new Promise<void>((resolve) => { connected = resolve; });
+  let rpcCalls = 0;
+  Object.assign(transport, { client: { request: async () => { rpcCalls++; return {}; } } });
+  const executor = new OpenClawGatewayExecutor(state.db, transport, { [`${state.pack.manifest.id}:${state.node.role}`]: 'coordinator-gateway' });
+  try {
+    const pending = executor.execute({ project: state.project, node: state.node, workspace: state.workspace,
+      pack: state.pack, idempotencyKey: 'cancel-connect', signal: state.controller.signal });
+    const timer = setTimeout(() => state.controller.abort(new Error('OWNER_STOPPED')), 30);
+    await assert.rejects(pending, /GATEWAY_ABORTED/);
+    clearTimeout(timer);
+    connected();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(rpcCalls, 0);
   } finally { state.db.close(); }
 });

@@ -136,8 +136,23 @@ export class OpenClawGatewayTransport implements GatewayRpc {
   }
 
   async request<T>(method: string, params: unknown, options?: GatewayClientRequestOptions): Promise<T> {
-    await this.connect();
-    return this.client!.request<T>(method, params, options);
+    const timeout = options?.timeoutMs && options.timeoutMs > 0 ? AbortSignal.timeout(options.timeoutMs) : undefined;
+    const signal = options?.signal && timeout ? AbortSignal.any([options.signal, timeout]) : options?.signal ?? timeout;
+    signal?.throwIfAborted();
+    const connecting = this.connect();
+    if (signal) {
+      await new Promise<void>((resolve, reject) => {
+        const aborted = () => { signal.removeEventListener('abort', aborted); reject(signal.reason); };
+        signal.addEventListener('abort', aborted, { once: true });
+        connecting.then(() => { signal.removeEventListener('abort', aborted); resolve(); },
+          (error: unknown) => { signal.removeEventListener('abort', aborted); reject(error); });
+        if (signal.aborted) aborted();
+      });
+    } else await connecting;
+    // A shared reconnect may finish after this caller has cancelled. Never
+    // dispatch its RPC once its own wait or deadline has ended.
+    signal?.throwIfAborted();
+    return this.client!.request<T>(method, params, { ...options, ...(signal ? { signal } : {}) });
   }
 
   async close(): Promise<void> {

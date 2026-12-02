@@ -5,12 +5,15 @@ import { loadRoleProfile } from './role-profile.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { RuntimeExecutionError } from './runtime-error.js';
 import type { GatewayEvent, GatewayRpc } from './openclaw-gateway-transport.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { verifyGatewayHostPolicy, verifyGatewaySessionEntry, verifyGatewaySessionIdle,
+  verifyGatewaySessionTools } from './openclaw-host-policy.js';
 
 type ExecuteInput = Parameters<RoleExecutor['execute']>[0];
 type SessionRow = { session_key: string; session_id: string | null; agent_id: string | null;
   request_key: string | null; active_run_id: string | null; state: string; baseline_cost_usd: number;
   baseline_input_tokens: number; baseline_output_tokens: number; baseline_cache_read_tokens: number };
-type SessionCreation = { ok: boolean; key: string; sessionId?: string };
+type SessionCreation = { ok: boolean; key: string; sessionId?: string; runStarted?: boolean; entry?: unknown };
 type AgentAck = { runId?: string; status?: string };
 type AgentWait = { runId: string; status: string; error?: string };
 type UsageRow = { key: string; sessionId?: string; model?: string; usage: null | {
@@ -54,17 +57,33 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
   private async usage(sessionKey: string, sessionId: string, agentId: string, allowEmpty: boolean,
     signal: AbortSignal): Promise<{ costUsd: number; inputTokens: number; outputTokens: number;
       cacheReadTokens: number; model?: string }> {
-    const report = await this.gateway.request<UsageResponse>('sessions.usage',
-      { key: sessionKey, agentId, range: 'all', groupBy: 'instance', limit: 1 }, { signal });
-    if (report.partial || (report.cacheStatus?.status && report.cacheStatus.status !== 'fresh'))
+    const readinessTimeout = AbortSignal.timeout(8_000);
+    const usageSignal = AbortSignal.any([signal, readinessTimeout]);
+    let report: UsageResponse | undefined;
+    try {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        usageSignal.throwIfAborted();
+        report = await this.gateway.request<UsageResponse>('sessions.usage',
+          { key: sessionKey, agentId, range: 'all', groupBy: 'instance', limit: 1 },
+          { signal: usageSignal, timeoutMs: 3_000 });
+        if (report.cacheStatus?.status !== 'refreshing') break;
+        if (attempt < 7) await delay(Math.min(200 * 2 ** attempt, 1_000), undefined, { signal: usageSignal });
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (readinessTimeout.aborted) throw new Error('GATEWAY_USAGE_STALE');
+      throw error;
+    }
+    if (!report) throw new Error('GATEWAY_USAGE_STALE');
+    if (report.partial || report.cacheStatus?.status !== 'fresh')
       throw new Error('GATEWAY_USAGE_STALE');
     const row = report.sessions.find((item) => item.key === sessionKey || item.sessionId === sessionId);
+    if (row?.sessionId && row.sessionId !== sessionId) throw new Error('GATEWAY_SESSION_CHANGED');
     if (!row?.usage) {
       if (allowEmpty && (!report.sessions.length || (row && !row.usage)))
         return { costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
       throw new Error('GATEWAY_COST_UNKNOWN');
     }
-    if (row.sessionId && row.sessionId !== sessionId) throw new Error('GATEWAY_SESSION_CHANGED');
     const usage = row.usage;
     if (!safeMoney(usage.totalCost) || !safeTokens(usage.input) || !safeTokens(usage.output)
       || !safeTokens(usage.cacheRead) || !safeTokens(usage.missingCostEntries)
@@ -91,7 +110,12 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
     if (!role || role.runtime !== 'openclaw' || !node.outputs?.length) throw new Error('GATEWAY_NODE_UNSUPPORTED');
     const agentId = this.agentMap[`${pack.manifest.id}:${role.id}`];
     if (!agentId || !/^[a-z][a-z0-9-]*$/.test(agentId)) throw new Error('GATEWAY_AGENT_UNMAPPED');
-    const sessionKey = `crewos:${project.id}:${role.id}`;
+    const sessionKey = `agent:${agentId}:crewos:${project.id}:${role.id}`;
+    const prior = this.row(project, role.id);
+    if (prior && (prior.session_key !== sessionKey || prior.agent_id !== agentId || !prior.session_id))
+      throw new Error('GATEWAY_SESSION_CHANGED');
+    if (prior && !['idle', 'completed', 'running'].includes(prior.state)) throw new Error('GATEWAY_OUTCOME_UNKNOWN');
+    if (prior?.state === 'running' && !prior.active_run_id) throw new Error('GATEWAY_OUTCOME_UNKNOWN');
     const profile = await loadRoleProfile(pack, role.id);
     const toolWorkspace = new RoleToolWorkspace(workspace, pack, node);
     await toolWorkspace.prepare();
@@ -147,20 +171,34 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
       finalUsage && baseline ? Math.max(0, finalUsage.outputTokens - baseline.outputTokens) : 0,
       finalUsage && baseline ? Math.max(0, finalUsage.cacheReadTokens - baseline.cacheReadTokens) : 0);
     try {
-      await this.gateway.connect();
-      const created = await this.gateway.request<SessionCreation>('sessions.create', {
+      const hostPolicyHash = await verifyGatewayHostPolicy(this.gateway, agentId, runSignal);
+      const creationParams = {
         key: sessionKey, agentId, idempotencyKey: hash(`session:${sessionKey}`), permissionMode: 'guarded',
-        communication: { send: 'never', receive: 'never' }, toolOverrides: { webSearch: false },
-      }, { signal: runSignal });
+        communication: { send: 'never', receive: 'never' },
+      };
+      const created = await this.gateway.request<SessionCreation>('sessions.create', creationParams, { signal: runSignal });
       if (!created.ok || created.key !== sessionKey || !created.sessionId) throw new Error('GATEWAY_SESSION_CREATE_INVALID');
+      const entry = verifyGatewaySessionEntry(created, sessionKey, hostPolicyHash, prior?.session_id ?? undefined);
+      if (!prior && (entry.totalTokens !== 0 || entry.totalTokensFresh !== true)) throw new Error('GATEWAY_OUTCOME_UNKNOWN');
       sessionId = created.sessionId;
-      const prior = this.row(project, role.id);
       if (prior && (prior.session_key !== sessionKey || prior.session_id !== sessionId || prior.agent_id !== agentId))
         throw new Error('GATEWAY_SESSION_CHANGED');
       if (!prior) this.saveSession(project, role.id, agentId, sessionKey, sessionId);
       if (prior && !['idle', 'completed', 'running'].includes(prior.state))
         throw new Error('GATEWAY_OUTCOME_UNKNOWN');
       const observedUsage = await this.usage(sessionKey, sessionId, agentId, true, runSignal);
+      if (!prior && (observedUsage.costUsd !== 0 || observedUsage.inputTokens !== 0
+        || observedUsage.outputTokens !== 0 || observedUsage.cacheReadTokens !== 0)) throw new Error('GATEWAY_OUTCOME_UNKNOWN');
+      if (prior && prior.state !== 'running' && (observedUsage.costUsd !== prior.baseline_cost_usd
+        || observedUsage.inputTokens !== prior.baseline_input_tokens || observedUsage.outputTokens !== prior.baseline_output_tokens
+        || observedUsage.cacheReadTokens !== prior.baseline_cache_read_tokens)) throw new Error('GATEWAY_OUTCOME_UNKNOWN');
+      await verifyGatewaySessionIdle(this.gateway, agentId, sessionKey, sessionId, runSignal,
+        prior?.state === 'running' ? prior.active_run_id ?? undefined : undefined);
+      const fresh = await this.gateway.request<SessionCreation>('sessions.create',
+        { key: sessionKey, agentId, idempotencyKey: randomUUID() }, { signal: runSignal, timeoutMs: 5_000 });
+      verifyGatewaySessionEntry(fresh, sessionKey, hostPolicyHash, sessionId);
+      await verifyGatewaySessionTools(this.gateway, agentId, sessionKey, runSignal);
+      await verifyGatewayHostPolicy(this.gateway, agentId, runSignal, hostPolicyHash);
       if (prior?.state === 'running' && prior.active_run_id) {
         runId = prior.active_run_id;
         baseline = { costUsd: prior.baseline_cost_usd, inputTokens: prior.baseline_input_tokens,
@@ -190,6 +228,12 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
       const costUsd = finalUsage.costUsd - baseline.costUsd;
       if (costUsd > cap || project.spent_usd + costUsd >= project.budget_limit_usd) throw fail('BUDGET_CIRCUIT_OPEN');
       if (eventGap) throw new Error('GATEWAY_EVENT_GAP');
+      await verifyGatewaySessionIdle(this.gateway, agentId, sessionKey, sessionId, runSignal);
+      const settled = await this.gateway.request<SessionCreation>('sessions.create',
+        { key: sessionKey, agentId, idempotencyKey: randomUUID() }, { signal: runSignal, timeoutMs: 5_000 });
+      verifyGatewaySessionEntry(settled, sessionKey, hostPolicyHash, sessionId);
+      await verifyGatewayHostPolicy(this.gateway, agentId, runSignal, hostPolicyHash);
+      await verifyGatewaySessionTools(this.gateway, agentId, sessionKey, runSignal);
       const artifacts: Record<string, string> = {};
       for (const output of outputPaths) {
         runSignal.throwIfAborted();

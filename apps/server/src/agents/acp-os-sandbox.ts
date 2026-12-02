@@ -164,7 +164,14 @@ export async function prepareMacAcpBrokerPreflight(options: { stage: string; age
     throw new Error('ACP_BROKER_PORT_INVALID');
   }
   const launch = await prepareMacAcpSandbox({ ...options, offlinePreflight: true });
-  const profile = `${launch.args[1]}\n(allow network-outbound (remote tcp "localhost:${options.brokerPort}"))`;
+  const uid = process.getuid?.();
+  if (!Number.isSafeInteger(uid) || (uid ?? -1) < 0) throw new Error('ACP_OS_SANDBOX_UID_INVALID');
+  // CFPreferences uses these two exact, read-only transaction counters while
+  // loading managed configuration. No preference files or SHM writes are allowed.
+  const profile = `${launch.args[1]}\n`
+    + `(allow ipc-posix-shm-read* (ipc-posix-name "apple.cfprefs.${uid}v1") `
+    + `(ipc-posix-name "apple.cfprefs.daemonv1"))\n`
+    + `(allow network-outbound (remote tcp "localhost:${options.brokerPort}"))`;
   await probeMacAcpProfile(profile, await realpath(options.stage), await realpath(process.execPath),
     await realpath(options.repoRoot));
   const deniedServer = net.createServer((socket) => { socket.on('error', () => {}); socket.resume(); });

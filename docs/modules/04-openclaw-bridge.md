@@ -1,6 +1,6 @@
 # 04-openclaw-bridge · OpenClaw 角色调度
 
-状态：部分。Gateway RPC 适配器仅通过假服务契约测试；Pi SDK 已在受控单群完成五角色、两道人审、独立 Docker 审计、文档原位返工与最终完成。Pi 常驻生产运行及 OS 级角色隔离仍待验收。
+状态：部分。固定真实 Gateway 已完成无模型握手、空会话、幂等重放、闲置取消与设备 token 重连预检；首次实测发现的 scope、规范 key 和用量缓存就绪差异已修复，宿主政策核验与两会话零模型回归通过。原 Colima 数据卷写满后，已在不激活全局 context 的独立测试 profile 构建官方原样沙箱镜像；尚未创建角色沙箱或进入真实模型、飞书 Gateway 链。Pi SDK 已在受控单群完成五角色、两道人审、独立 Docker 审计、文档原位返工与最终完成。Pi 常驻生产运行及 OS 级角色隔离仍待验收。
 
 2026-12-02 候选补充：五个 Pi 角色在隔离飞书项目完成书签、独立无网 Docker 测试 10/10、审计 PASS 与交付 Docx 初次同步；首关口批准已实测。终审打回的文档节点触发 `PI_TIME_LIMIT`，保留未知结果尝试并阻断重发，原位修订和最终完成尚未通过。详见[现场接续记录](../implementation/pr13-main-integration-2026-12-02.md)。本次不改变 Gateway、ACP 或常驻生产运行的验收状态。
 
@@ -20,6 +20,14 @@ Gateway 连接由宿主持有设备身份及 token 存储，按最小 `operator`
 远端连接只接受 `wss:`；明文 `ws:` 只允许本机回环地址，URL 不承载用户名或密码。
 
 Gateway 主机须配置沙箱 `mode: all`、`scope: session`、`workspaceAccess: none`、会话可见性 `self` 且关闭跨 Agent 工具；这些配置仍需用真实五角色与恶意跨会话读写测试验证。[沙箱作用域](https://docs.openclaw.ai/gateway/sandboxing/modes-scope-and-backend)、[工作区访问](https://docs.openclaw.ai/gateway/sandboxing/workspace-access)、[会话工具](https://docs.openclaw.ai/gateway/config-tools/sessions-and-subagents)给出配置语义。输入仅传当前节点声明的内容；输出必须从该 session 的私有文件区取回、校验大小与路径再交给 `RoleToolWorkspace`。`sessions.files.set` 不是普通输入上传接口，不能据此设计写入链路。费用或使用量缺失时保守阻断，不能把未知当零。
+
+真实 Gateway 预检先在被 Git 忽略的私有任务目录安装与客户端同版的 `openclaw@2026.11.12`；不改根依赖、不安装系统 daemon。网关使用独立状态/配置/工作区、随机私有 token 和回环监听；不载入飞书通道或模型凭据。先验证固定客户端握手、真实 RPC 参数/响应、空会话及沙箱策略，再核对取消接口与跨会话文件边界。零模型预检不证明真实模型、费用、急停或飞书端到端通过；这些项目仅在后续有界模型与单群候选现场分别关闭。
+
+固定 Gateway 的 `toolOverrides` 需要管理员 scope，候选适配器仍只请求 read/write。省略该字段前，必须从真实 `config.get` 核对已应用配置哈希与当前版本一致、全会话私有无网沙箱、显式文件工具白名单、自身会话可见性与关闭跨 Agent 工具；每个目标 Agent 不得覆盖该围栏。创建空会话后，再通过 `tools.effective` 核对 live-session 工具仅有 read/write/edit/apply_patch。任一证明缺失、未应用或发生变化时，不发送模型任务。该候选只允许文件工具，shell、联网工具及其他运行时需要独立门禁。
+
+会话 key 必须预先构造为 `agent:<agentId>:crewos:<projectId>:<roleId>` 并严格核对返回值。存量会话 key、物理 ID 或 Agent 归属不明时失败，不创建旁路新会话。用量缓存刷新中只在有限次数和短总时限内重查，服从项目急停与节点总时限；没有 fresh 且可核算的费用不得发布。
+
+派发和产物收集前须核对当前会话执行政策，拒绝 sandbox/exec/native runtime/工作区覆写及无法归属的活动 run。固定创建幂等键只用于恢复创建；当前会话行的已解析 agentRuntime.id 必须为 openclaw，不能按沙箱配置推定实际运行器；provider/model/目标 Agent 显式本体政策超出 OpenClaw 时拒绝。复核先读取当前活动态，再以新的只含 key/agentId 的采用请求取得未缓存 entry，核对物理 ID 不变；若远端会话消失，新建空会话也不得继续派发。已有未知历史费用不能被吸收为新 baseline。连接等待也必须服从调用的取消与总时限，晚到连接不得发出已取消的 RPC。
 
 独立 Pi 路径显式建立每个项目 × 角色的 `createAgentSession`、私有 cwd 和内存会话，不自动发现宿主工具/Skill；只挂受控工具及资源加载器。`abort()` 后等待 `agent_settled`，检查费用和声明输出后才允许提交。这条路径不是 OpenClaw 内部的 Pi 别名，须单独验收。
 

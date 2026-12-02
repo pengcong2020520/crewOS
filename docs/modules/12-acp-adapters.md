@@ -1,6 +1,6 @@
 # 12-acp-adapters · ACP 特种角色插槽
 
-状态：部分。固定版本 ACP stdio 适配器通过假代理契约测试；真实 Codex ACP 已通过无凭据离线初始化与 macOS 系统元数据边界预检。真实模型、受控出站及生产 OS 级隔离仍待验收。
+状态：部分。固定版本 ACP stdio 适配器通过假代理契约测试；真实 Codex ACP 已通过无凭据离线初始化与 macOS 系统元数据边界预检。父进程持钥的专用 broker 已通过真实单次短回声和供应商费用回执；工具循环、活动取消、飞书 ACP 链路及生产 OS 审计/正式接线仍待验收。
 
 ## Spec
 
@@ -26,7 +26,7 @@
 4. 记录目标主机的隔离机制、命令、版本与结果；通过后运行完整 `npm test`。未通过的真实链路继续标记未验收。
    本机可先运行无凭据 preflight：验证严格离线 profile 下真实子进程握手、声明输入/输出、宿主和跨角色读写拒绝，以及派生进程继承限制；网络和真实计费仍不得据此判通过。
    固定原生 Codex 启动需要查询 `/etc` 本身的元数据。离线 profile 只允许该字面路径的 `file-read-metadata`，不允许目录枚举、子路径内容或任何网络。预检必须同时核对该元数据查询成功、`/etc/hosts` 内容及 `/etc` 枚举仍拒绝；真实 ACP initialize 成功也不能解锁线上门禁。失败结果只输出固定错误分类和子进程退出状态，不能打印原始 stderr 或凭据。
-   在线候选先以父进程持钥的专用 Responses broker 接线，不把模型密钥传入 ACP 进程。broker 仅绑定随机回环端口，子进程只有该尝试的一次性 capability；固定供应商、路径、模型、输出上限、请求次数和时限，拒绝重定向、任意目标及未授权请求。候选固定 `gpt-6-luna`、每请求最多 16 KiB JSON 和 512 输出 token、三次请求及 $0.03 总预留；超限在外发前拒绝。该形态的静态沙箱只允许连接 broker 的准确端口，宿主/跨角色文件、其他回环端口与公网仍拒绝。计费从父进程捕获的 Responses 最终 usage 取，不能用 ACP 的上下文 `used` 充当账单；失去最终 usage 时保留未知尝试并禁止重发。生产入口继续关闭，先通过协议夹具和真实固定代理预检，再独立做飞书链路验收。
+   在线候选先以父进程持钥的专用 Responses broker 接线，不把模型密钥传入 ACP 进程。broker 仅绑定随机回环端口，子进程只有该尝试的一次性 capability；固定供应商、路径、模型、输出上限、请求次数和时限，拒绝重定向、任意目标及未授权请求。候选固定 `gpt-6-luna`、每请求默认最多 16 KiB JSON 和 512 输出 token、至多三次请求及 $0.03 总预留；固定原生预检允许调整为单次 57 KiB（58368 字节），每次预留全部 $0.03，仍保持相同总费用硬上限。公开 Go 目录中最坏 cache write 为 $0.5/M、output 为 $0.75/M，按输入每字节一个 token 的保守上界，57 KiB 加 512 输出最多 $0.029568；启动时重新核对价格，超界或变价在外发前拒绝。该形态的静态沙箱只允许连接 broker 的准确端口，宿主/跨角色文件、其他回环端口与公网仍拒绝。broker 启动前必须原子、持久占用会话；已存在占用或账本均拒绝重启，多个进程也不能重置次数与预算。真实预检使用固定 campaign 目录，失败后也不能自动删除占用并重发。请求字段采用默认拒绝的白名单，禁止保存模板、供应商工具、远端附件及会话引用扩展输入。固定 Codex 的 `include` 只允许空数组或单个 `reasoning.encrypted_content`；`client_metadata` 仅校验字符串字典形状并丢弃，不外传。计费从父进程捕获的 Responses 最终 usage 取，不能用 ACP 的上下文 `used` 充当账单；未完成响应中的可信 usage 仍入账，失去最终 usage 时保留未知尝试并禁止重发。生产入口继续关闭，先通过协议夹具和真实固定代理预检，再独立做飞书链路验收。候选 session 启动所需的 macOS 管理配置查询只允许当前 uid 的 `apple.cfprefs.<uid>v1` 与 `apple.cfprefs.daemonv1` 精确 POSIX 共享内存只读操作，不放行偏好文件或共享内存写入；仍须负测其他端口、系统代理和宿主目录。系统代理不得成为绕过 broker 的备用出口。若固定原生 HTTP 客户端必须走代理，只能把子进程显式代理指向同一 broker 端口；broker 可接受与自身回环固定 Responses URL 字节完全相等的 HTTP absolute-form，Host 同样严格匹配，不归一化外部目标、userinfo、编码路径或不同端口，CONNECT 始终拒绝。
 5. 回归 doctor 的正式发布、离线 eval、单群候选联调三种判断；验证仅设置适配器 opt-in 不能绕过测试模式、仅设置测试模式不能调用未启用适配器、harness 永远不能进入常驻路由，以及跨群项目不能借已缓存 Runner 执行。
 6. 用合成 Web 需求实测 Pi 五角色：生成测试通过后，审计仍须逐项查运行时存储损坏、文件系统边界和交互控件状态等该项目契约中的反例；BLOCK 后研发至少补相应回归再申请复审。该场景是本地端到端预检，不把待办页面的具体业务规则写入平台通用校验器。
 
@@ -42,4 +42,4 @@
 
 从交接 PR28 的 `origin/main` `0a1f35b` 创建独立工作树，手工整合 PR13 的候选适配器。保留主线管理员造队、可信关口返工、产物版本/outbox 与预览事件处理，保留五角色团队包 0.2.3 的 Node 服务、HOST/PORT/CREWOS_DATA_DIR 交付约定。依次执行完整 `npm test`、`npm run check` 与适配器定向 harness。真实飞书、Gateway 和 ACP 证据分别登记，外部验收完成后再评估合并门禁。
 
-2026-12-02 初次接续时，协议夹具 initialize 与宿主/子进程/回环网络负测通过，固定 Codex ACP 在 initialize 失败 `ACP_OFFLINE_PREFLIGHT_FAILED`，历史过程见[接续验收](../implementation/pr13-main-integration-2026-12-02.md)。本机后续定位为原生 app-server 查询 `/etc` 元数据被拒绝；只增加该字面路径的 metadata-only 规则后，真实固定 ACP 无凭据初始化通过，既有负测仍全拒绝。线上 ACP 门禁保持，真实登录、模型出站、取消和飞书业务链等待独立验收。
+2026-12-02 初次接续时，协议夹具 initialize 与宿主/子进程/回环网络负测通过，固定 Codex ACP 在 initialize 失败 `ACP_OFFLINE_PREFLIGHT_FAILED`，历史过程见[接续验收](../implementation/pr13-main-integration-2026-12-02.md)。本机后续定位为原生 app-server 查询 `/etc` 元数据被拒绝；只增加该字面路径的 metadata-only 规则后，真实固定 ACP 无凭据初始化通过，既有负测仍全拒绝。线上 ACP 门禁保持。后续专用 broker 已通过唯一真实短回声：1 次请求、11125 input / 6 output / 0 cache-read tokens，供应商 list cost USD 0.00139355、Go balance charge USD 0；未执行工具和权限请求。该证据只覆盖原生模型受限出口与费用回执，活动取消、工具循环及飞书业务链仍等待独立验收。边界、价格来源与本机测试见[原生短回声验收记录](../archive/acceptance/2026-12-02-acp-broker-native-echo.md)。
