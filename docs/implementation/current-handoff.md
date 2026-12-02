@@ -1,76 +1,88 @@
 # CrewOS 当前交接 · 2026-12-02
 
-本页供下一位 Coding Agent 接手当前阶段。需求基线仍是[四册原始规范](../source/00-总览导航与阅读索引.md)，逐模块现状以[模块索引](../modules/README.md)为准；本页只记录最近的合并、运行证据和下一步。用户确认的推进顺序是 PR17 → PR16 → PR13，前两项已合并，PR13 仍是 Draft。
+本页供下一位 Coding Agent 接手 PR13 当前阶段（人用说明见 [README](../../README.md)，与 Agent 交接分开）。需求基线见[四册原始规范](../source/00-总览导航与阅读索引.md)，逐模块现状见[模块索引](../modules/README.md)，工程与项目规则见 [AGENTS.md](../../AGENTS.md) 与[配置参考](../reference/configuration.md)。用户确认的推进顺序为 **PR17（已合并）→ PR16（已合并）→ PR13（Open / Draft）**。
 
-**最新状态：Pi 项目终审已完成。** 用户登录供应商后，Agent 核对三段逐次回执，补记未入账 $0.00311360 并闭合原未知尝试。用户确认另一主机业务 Bot 仍暂停后，本机唯一候选从真实飞书原话题重试文档节点，原 Docx 更新到 v2 / revision 25，终审卡批准后项目为 done / done，飞书完成回帖已核对。累计记账额 $0.08815390，5 个 Pi 书签完成，执行/预览租约和未闭合尝试均为 0。本机候选已退出，最终现场另行备份；服务器排障仍暂停。
+## 1. 本机当前事实与代码基线
 
-## 有效目标与工作约定
+> 以下“本机”专指当前执行接续的 `cleverless` 主机；历史 `juliya` 主机的现场与路径见第 4 节，**禁止将另一主机路径（`/Users/juliya/...`）或 `final/receipt.json` 当成本机现场**。
 
-### 2026-12-02 本机接续
+### 常驻服务与主库基线（本机）
 
-用户确认其他电脑 Bot 全部下线，并授权本机恢复两套 Bot、通过已登录飞书补实测。工作树 `/Users/cleverless/.codex/worktrees/pr13-live-resume/crewOS` 从 `origin/main` 新建，再快进整合 PR13；主目录保留旧部署，未切分支。下方 `/Users/juliya/` 的 Pi 终审与私有备份记录属于另一台电脑，不可将其路径当成本机现场。
+- **常驻进程状态**：业务 Bot（`cn.crewos.feishu-business`）与管理员 Bot（`cn.crewos.feishu-admin`）两个 LaunchAgent 均已恢复 `running`，各自保持唯一进程；本机候选业务进程已退出，不再占用同应用长连接。管理员 `/forge help` 与常驻业务群主屏 `/help` 已在飞书客户端收到回帖。
+- **主库只读核对**：`quick_check=ok`，`done 4 / stopped 6 / waiting_gate 4`，准入群 1 个（`channels 1`），执行租约 `0`（与历史基线一致）。服务状态使用 `npm run service:status` 与 `npm run admin:service:status`；库计数与 `quick_check` 须另做只读 SQL 核对。
+- **主目录状态**：本机主目录代码仍为 `c2a2e1b`（未升级，未部署 PR17 / PR16 / PR13，未切分支），常驻服务从其 `dist/` 运行并读写 `data/`。
+- **回滚备份限制**：无现成回滚备份（PR15 升级前置于 `/private/tmp` 的一致性备份已随历史重启清除）。任何主目录升级前须先做新的一致性备份，且 macOS 升级本身不提供 Linux 预览网关。
 
-- 本机管理员 `/forge help`、常驻业务群主屏 `/help` 已在飞书客户端收到回帖。候选测试按同应用唯一连接切换，主库计数基线保持 done 4 / stopped 6 / waiting_gate 4、1 群、0 执行租约。
-- 新独立 Pi 合成项目实测 `/stop`：本地取消记录延迟 8ms，保留已入账估算 $0.00108991，0 完成书签、0 正式修订、0 执行租约；供应商最终费用未核对，真实未闭合尝试保持原样。重启后 `/retry` 明确拒绝、费用不变，`/budget` 已实测显示待核账提示。停止项目安全调和已补合成回归，调和不能恢复执行。详见[本机实测记录](../archive/acceptance/2026-12-02-pi-stop-resident-resume.md)。
-- 固定真实 Codex ACP 的无凭据离线 `initialize` 已修通：只放行 `/etc` 字面路径元数据，文件内容、枚举、宿主读写和网络仍拒绝。线上 ACP、真实模型出站/计费与飞书链仍未验；见[离线初始化记录](../archive/acceptance/2026-12-02-acp-native-offline-preflight.md)。
+### Git 基线与本机工作树
 
-本轮 Gateway 与在线 ACP 出口仍在隔离预检中；实际 HEAD、CI 与运行服务状态须在接续时重新核对。
+- **远端主线与 PR13**：`origin/main` 为 `0a1f35b`（PR28 交接更新），功能基线 `158da64`（[PR16](https://github.com/pengcong2020520/crewOS/pull/16)，2026-11-30 17:32 UTC 合并），前一合并为 `bd973b4`（[PR17](https://github.com/pengcong2020520/crewOS/pull/17)）；主线合并后历史本地回归 `282/282`。远端 [PR13](https://github.com/pengcong2020520/crewOS/pull/13)（分支 `codex/runtime-adapters-acp-openclaw`）上一已推代码批次为 `3b86cc6`，PR 仍为 **Open / Draft**（未合并、未部署常驻服务）；`3b86cc6` 五项 CI/CD 全部通过，全量测试 `382/382`（前一批 `694fc7b` 为 `357/357`）（此前 `fad2fde` 亦五项 CI 通过，`69b1acf` 为早期执行器提交）。
+- **本机工作树**：`/Users/cleverless/.codex/worktrees/pr13-live-resume/crewOS`（从 `origin/main` 新建并快进整合 PR13），本地分支 `codex/pr13-live-resume`。私有 `crews/pr13-resume-pi-canary/` 不入库。
+- **未提交状态提示**：`3b86cc6` 后补了 Messages 请求账本、Gateway 四类 token 与价格来源，以及零供应商 ACP 原生工具夹具；本机统一回归已达 430/430、类型检查通过。提交和 CI 以实际 PR HEAD 为准，不把上一批绿灯当作新批检查。接续时须先 `git fetch origin` 重新核对 PR13 的实际 HEAD、CI 检查、Draft 状态与服务进程。
 
-- CrewOS 是[公开 GitHub 仓库](https://github.com/pengcong2020520/crewOS)。模块先有 spec / plan / harness，按 PR → CI/CD → 回归 → 合并推进。
-- **所有验收都在真实飞书里模拟负责人操作跑通**：由 Agent 操作已登录的飞书桌面端发命令、点卡片、打开链接，不让用户逐条发送测试话术，也不能用离线替身或合成调用代替。现场测试需要暂停常驻业务 Bot 时先征得用户同意，结束后恢复并对比主库计数。
-- `docs/source/` 保存原附件原文；新判断写入 `docs/implementation/`。每次模块改动先更新对应 `docs/modules/` 文件，之后运行 `npm test`。
-- 本机 `.env.local`、数据库、签名状态、草稿和导出的 `.crew.zip` 均不得提交；复制进测试客机的凭据不得输出，测完删除客机。权限与服务入口见[配置参考](../reference/configuration.md)，项目规则见[AGENTS.md](../../AGENTS.md)。
+## 2. 本机已验证事实与未验边界
 
-## 代码基线与工作树
+### Pi 隔离库急停、核账与飞书预算实测（已完成）
 
-- 本次 `git fetch origin` 后，`origin/main` 为 `0a1f35b`（PR28 交接更新），功能基线是 `158da64`（[PR16](https://github.com/pengcong2020520/crewOS/pull/16)，2026-11-30 17:32 UTC 合并），前一合并是 `bd973b4`（[PR17](https://github.com/pengcong2020520/crewOS/pull/17)）。该主线合并后的历史本地回归为 282/282。
-- PR13 的主线整合和两项 Pi 现场修复已推送到 `codex/runtime-adapters-acp-openclaw`。执行器代码提交为 `69b1acf`；此前验收记录提交 `fad2fde` 的 CI/CD 五项全部通过。当前交接提交和检查状态以 PR13 的实际 HEAD 为准；PR 仍为 Open / Draft，未合并、未部署常驻服务。
-- 本次工作树为 `/Users/juliya/.codex/worktrees/pr13-runtime-main/crewOS`，本地分支 `codex/pr13-main-integration`。它从 `origin/main` 新建后整合 PR13，未在主目录切分支。接续本现场可复用此工作树；私有数据依赖原根目录，暂不要移动或归档工作树。
-- `/Users/juliya/crewOS` 的旧 PR17 分支和未完成合并本轮未处理，不要在该主目录继续候选测试。私有 `crews/pr13-pi-canary/` 已加入本地 Git exclude；它及 `.env.local`、数据库、草稿均不进入提交。
-- PR17：W-06 本机只读双版本逐行 Diff，真实飞书文档修订证据见[验收记录](../archive/acceptance/2026-11-30-web-artifact-revisions-live.md)。
-- PR16：飞书终审批准后，独立账户的 rootless 预览网关自动启动预览容器，业务 Bot 在原话题回帖地址，W-07 显示同一租约。五角色项目 P-0003 在生产形态的 Lima 客机中走通了打回、同一 Docx 原位修订和预览全链路，实测发现的 6 处缺陷已随 PR 修复（团队包升至 0.2.3），详见[预览验收记录](preview-feishu-live-acceptance-2026-12-01.md)。预览部署只能在 Linux daemon 所在主机或同一 Linux VM 中执行；测试客机已删除。
+- **实测结果**：在独立隔离库 `data/pr13-resume-live.sqlite` 对新 Pi 项目实测 `/stop`：本地取消记录延迟 `8ms`，重启后 `/retry` 明确拒绝，`/budget` 显示待核账提示。下载核对三份供应商真实回执后保留原估算并补记取消段 `$0.00028293`，累计保守估算 `$0.00137284`；真实尝试已闭合，项目保持 `stopped`，0 模型重跑、0 完成书签、0 正式修订、0 执行租约。通过本地接口完成调和后，18:32 飞书实测 `/budget` 显示 `$0.0014`、待核提示消失，`/retry` 仍拒绝，主库基线保持不变。详见[本机实测记录](../archive/acceptance/2026-12-02-pi-stop-resident-resume.md)。
+- **私有现场与防重复约束**：供应商回执及调和前后 SQLite backup、manifest 存于本机 `data/live-resume/provider-receipts`（目录 `0700` / 文件 `0600`），原现场为 `data/pr13-resume-live.sqlite`。**严禁对上述已完成调和项目重复补记费用或重跑。**
 
-## 常驻服务（另一主机，历史信息）
+### 原生 ACP 预检与单次真实 echo（部分验证，在线沙箱门禁仍在）
 
-- 2026-12-01 的交接记载该主机目录 `~/Documents/ChatGPT/crewOS` 为 `c2a2e1b`，常驻服务从其 `dist/` 运行，**PR17、PR16 当时未部署到常驻服务**；本机无法实时核实该目录或主库。升级仍需用户决定及新的备份。上一轮核对的 4 个停在关口项目均有团队包快照。macOS 升级本身不会提供 Linux 预览网关。
-- 业务 `cn.crewos.feishu-business` 与管理员 `cn.crewos.feishu-admin` 是同一主目录的两个 LaunchAgent。2026-12-01 12:37 UTC 主机重启后两者自动启动：管理员首次启动时 DNS 未就绪（`ENOTFOUND open.feishu.cn`），以退出码 1 退出，被 launchd 拉起后连接成功；业务服务连接 1 个准入群。12:57 UTC 只读核对主库：`quick_check=ok`，done 4 / stopped 6 / waiting_gate 4，1 个群配置，0 执行租约，与 PR16 测试前基线一致。
-- 只读查看用 `npm run service:status`、`npm run admin:service:status`。不要在主目录切分支或跑候选测试；`data/` 是常驻运行数据。
-- **没有现成的回滚备份**：PR15 升级前放在 `/private/tmp` 的一致性备份已随重启清除。升级前须先做新的一致性备份。
+- **规则来源**：[模块 12](../modules/12-acp-adapters.md)。
+- **已验证项**：
+  1. 固定真实 Codex ACP 的无凭据离线 `initialize` 已修通：仅放行 `/etc` 字面路径元数据，文件内容、枚举、宿主读写和网络仍拒绝。详见[离线初始化记录](../archive/acceptance/2026-12-02-acp-native-offline-preflight.md)。
+  2. 固定 native ACP `2.12.1` 新真实单次 `echo` 已通过：`input 11125 / output 6 / cacheRead 0`；供应商列表费用 `$0.00139355`，`balance charge 0`；`1 attempt / 1 completed / unknown 0 / 0 tool / 0 permission`；严格 macOS 沙箱仅精确绑定 broker port，parent 持有 key，child 仅持临时 cap，无宿主登录会话。
+- **零供应商原生工具**：固定代理在收窄外层 Seatbelt 中完成读取 Input/Skill/Wiki、写入/编辑声明输出与 Node TAP 2/2，18 个边界断言通过。4 次本地 Responses、3 个原生命令均完成，0 次供应商请求；夹具采用内置 gpt-5.5 普通函数协议，不替代 gpt-6-luna 的 Code Mode 或真实模型工具验收。复现入口 `scripts/acp-native-tools-preflight.mjs`，不接受 `--live`，生产路径未接入。
+- **私有现场与不可重跑约束**：`data/acp-live-preflight` 持久化保存 claim 与 receipts，**不可删除后重试**。
+- **未验边界**：上述单次 `echo` **仅证明原生模型出口与计费，不证明工具循环、活动 cancel 或飞书链**；生产门禁 `ACP_ONLINE_SANDBOX_UNVERIFIED` 继续有效。详见[原生回声记录](../archive/acceptance/2026-12-02-acp-broker-native-echo.md)。
 
-用户在本轮测试前确认另一主机的所有 Bot 已暂停。本机候选现在已退出，不再占用同一应用的长连接；另一主机常驻 Bot 的恢复、服务状态和主库计数尚需在该主机执行并核对，本轮不能宣称已恢复。拟部署服务器的 root SSH 密钥授权仍未打通，用户已要求暂停此排障，本轮没有部署服务器。
+### Gateway 零模型预检与沙箱镜像（预检中，未完成）
 
-## PR13 验收结果（最新）
+- **规则来源**：[模块 04](../modules/04-openclaw-bridge.md)。
+- **已验证项**：固定 `2026.11.12` 已通过真实 0 模型握手、2 个 canonical session、幂等与零费用查询验证。
+- **已修复的真实差异**：`toolOverrides` 的 admin scope、canonical key 与首次 `usage refreshing` 已修；独审发现的旧会话覆写、缓存旧政策、物理会话替换、连接取消后晚到 RPC 和隐式 Codex 运行器绕行也已封堵。修复随 `3b86cc6` 推送并通过 CI。
+- **官方 SDK 的真实隔离**：原 Colima 卷满后，在不切全局 context 的 `crewos-pr13` 独立 profile 构建官方镜像。公开 SDK 在两个真实容器中完成私有读写，跨会话/宿主/符号链接越界拒绝，容器公网 socket 返回 `ENETUNREACH`；Gateway 文件 API 可回收相同 hash/content。它证明 SDK 工具与沙箱，不能代替远端 `agent` 调度。私有环境在 `data/pr13-gateway-live/`。
+- **进行中与未验边界**：第一次零工具 echo 在供应商外发前被护栏挡住（0 forwards，保留本地 unknown claim）；实际请求包含默认 Tool Search 控制函数。协议夹具已验证 `tools.toolSearch=false` 后实际 0 工具，并拒绝直接或包装的 exec 调用。随后一次真实零工具回声完成 `agent → wait → GATEWAY_OK`。供应商原始回执独立确认输入 3、缓存写入 4939、输出 8、list cost $0.00062167；Gateway 采用较高缓存价估算为 $0.00123905。候选已补四类 token、价格版本/hash及基线/最终计量事件，使用已核 Go 价表计算预算保守上界；原 Gateway 报价只作审计，供应商实收另列且不二次加账。未知路由、计量基线或价格变化会阻断，不能把估价写成实收；模型工具与飞书链仍未验。详见[Gateway 实测记录](../archive/acceptance/2026-12-02-gateway-zero-model-preflight.md)。
 
-- 8 处主线冲突已组合解决；保留主线终审、outbox、预览、管理员造队与包激活门禁。现场修复了 Pi 首关打回意见漏读，以及已通过的未修改输出没有重提交时的有界补齐反馈，完整回归为 342/342。
-- 五个 Pi 角色、两道人审、独立 Docker 测试 10/10、审计 PASS、交付 Docx 与终审打回后的原位修订均通过真实飞书核对。页面的报名、防重、12 人上限、刷新和服务重启后持久化已在 Chrome 实测；这是本机交付应用，没有自动预览或服务器部署。
-- 终审文档返工于北京时间 2026-12-02 01:53–02:09 触发 `PI_TIME_LIMIT`，曾以未知结果阻断重试。供应商回执证明三段远端请求成功，前两段与已入账用量匹配，第三段补记 $0.00311360 后恢复。09:08 从真实飞书重试，09:10 终审批准，当前为 done / done，累计记账额 $0.08815390；此前失败及保守估算保留。
-- 当前 **5 个 Pi 完成书签**；前四个节点血缘、成本与书签时间未因文档重试而改变。正式产物修订 14 条，文档绑定仍为 1 个，v2 / revision 25；两条 outbox 均 delivered，执行与预览租约、未闭合模型尝试均为 0，`quick_check=ok`。飞书原话题已回帖同一交付链接及约 $0.0882 费用。
-- 候选长连接曾间断收不到帧，重启后恢复；根因未确认。Pi 请求超时的供应商侧原因也未确认。不能用加大时限或清理尝试标记代替核账。
+## 3. 有效用户授权、暂停指令与工程约束
 
-完整证据见[PR13 主线整合与现场记录](pr13-main-integration-2026-12-02.md)。
+1. **已获得的本轮授权**：用户确认其他电脑 Bot 全部下线，已授权本机恢复双常驻 Bot 并由 Agent 操作已登录飞书桌面端自动完成真实测试（不让用户逐条发送测试话术）。需要独占同应用长连接执行候选实测时，已有授权先暂停本机主业务 Bot，测试结束必须恢复常驻并再次核对主库计数。
+2. **仍有效的暂停指令**：拟部署服务器的 root SSH 密钥授权排障**仍按用户要求暂停**，本轮未部署服务器。
+3. **禁止重跑与禁止改账**：严禁重跑已完成付费项目（含另一主机 `$0.08815390` 五角色项目、本机 `$0.00137284` 急停项目与 `data/acp-live-preflight` 单次 echo），严禁重复调账、人工改状态或对已完成付费项目再次发起执行；不得用加大时限或清理尝试标记代替供应商核账。
+4. **禁止在主目录切分支或污染生产库**：严禁在本机主目录（`c2a2e1b`）或另一主机主目录（`/Users/juliya/crewOS`）切分支、跑候选测试或修改生产库；隔离测试须使用独立工作树与隔离数据库。
+5. **禁止把模拟当实测**：所有飞书全链验收必须操作真实已登录飞书客户端跑通，不可用离线替身、合成调用或局部单测代替全链；不可把未提交候选或构建中镜像写为已完成/已过 CI。
+6. **保密与不可提交清单**：本机 `.env.local`（0600）、数据库、签名状态、草稿、导出 `.crew.zip`、`crews/pr13-resume-pi-canary/`、私有 `receipt.json` 中的 UUID / attempt ID / Docx ID / 精确本地路径均不得提交；复制进测试客机的凭据不得输出，测完删除客机。
+7. **恢复与迁移限制**：`crew_packs.storage_dir` 仍存绝对路径，换主机或换运行根恢复备份后旧项目会报 `PACK_STORAGE_PATH_INVALID`（连 `/stop` 都无法执行），因此不承诺搬到新主机即可续跑，当前工作树与私有现场暂勿移动或归档。
+8. **模型费用偏好**：用户要求多用免费模型。开发辅助优先本机免费模型和已确认免费的官方客户端，真实链路优先已有套餐额度；指定协议验收仍须相应模型。已用本机 `qwen3:8b-local` 做辅助审查，结论须经源码与测试核实；[OpenCode 免费聊天模型要求其官方客户端](https://opencode.ai/docs/console/models)，不直接冒充其他 API。
+9. **仓库与文档规范**：[公开 GitHub 仓库](https://github.com/pengcong2020520/crewOS)按 spec / plan / harness → PR → CI/CD → 回归 → 合并推进。`docs/source/` 仅存原附件原文，新判断写入 `docs/implementation/`；每次模块改动先更新对应 `docs/modules/` 文件再运行 `npm test`；新独立开发须从 `origin/main` 新建工作树。
 
-## 私有现场保存与恢复
+## 4. 历史记录摘要（另一主机与已合并 PR）
 
-本机 `data/handoff/pr13-2026-12-02/` 保存初次收尾备份；`provider-receipts/` 保存供应商回执、调和证明与调和后快照；`final/` 保存终审完成后的 SQLite backup、运行现场归档和最终哈希回执。目录为 0700，备份及回执为 0600。凭据只保留原 `.env.local`（0600），没有打进归档或提交。
+- **另一主机（`juliya`）PR13 五角色 Pi 终审与主线整合（已完成记录）**：
+  - 现场位于 `/Users/juliya/.codex/worktrees/pr13-runtime-main/crewOS`（分支 `codex/pr13-main-integration`；主目录 `/Users/juliya/crewOS` 留有旧 PR17 分支与未完成合并，勿在该主目录测试）。8 处主线冲突已解决，回归 `342/342`。
+  - 五个 Pi 角色、两道人审、Docker `10/10`、审计 PASS、Chrome 报名/防重/12 人上限/持久化及飞书交付均已实测；终审文档返工触发 `PI_TIME_LIMIT` 后，经供应商三段回执核对补记 `$0.00311360` 并从真实飞书原话题重试批准，最终 `done / done`，v2 / revision 25，5 个 Pi 完成书签，累计记账 `$0.08815390`，执行/预览租约与未闭合尝试均为 `0`，`quick_check=ok`。
+  - 该主机私有备份与回执存 `data/handoff/pr13-2026-12-02/`（含 `provider-receipts/`、`final/receipt.json`、`final/README.md`）及 `data/pr13-pi-live.sqlite` 等；该主机候选已退出，但**该主机常驻 Bot 的恢复、服务状态与主库计数须在该主机本地执行核对**，本轮不能宣称已恢复。未解根因参考：候选长连接曾间断收不到帧（重启恢复）、Pi 请求超时供应商侧原因均未确认。详情见[PR13 主线整合与现场记录](pr13-main-integration-2026-12-02.md)。
+- **已合并前置 PR 摘要**：
+  - [PR17](https://github.com/pengcong2020520/crewOS/pull/17)（`bd973b4`）：W-06 本机只读双版本逐行 Diff 与真实飞书文档修订，见[验收记录](../archive/acceptance/2026-11-30-web-artifact-revisions-live.md)。
+  - [PR16](https://github.com/pengcong2020520/crewOS/pull/16)（`158da64`）：飞书终审批准后独立账户 rootless 预览网关自动拉起预览容器（P-0003 Lima 客机全链路实测，团队包升至 0.2.3；预览部署仅限 Linux daemon 主机或同一 Linux VM，测试客机已删；业务服务与网关共用默认 `data/crewos.sqlite`），见[预览验收记录](preview-feishu-live-acceptance-2026-12-01.md)与[环境与拓扑](preview-feishu-live-acceptance-2026-12-01.md#环境与拓扑)。另注：`2026-12-01` 历史记录曾记载当时常驻目录未部署 PR17/PR16 且 LaunchAgent 重启遇 DNS 未就绪（`ENOTFOUND open.feishu.cn`）后由 `launchd` 拉起恢复。
 
-私有项目 UUID、未知 attempt ID、原 Docx ID 与精确路径在该目录的 `receipt.json` 和 `README.md`，不写入公开交接。原始 `data/pr13-pi-live.sqlite`、`workspace/`、团队包和配置也保留，正常接续使用原现场，不先覆盖为备份。跨根恢复尚有绝对 `storage_dir` 缺口，不承诺搬到新主机即可续跑。
+## 5. 未完成事项与门禁
 
-## 尚未完成
-
-| 事项 | 现状 | 下一步的门禁 |
+| 事项 | 现状 | 门禁与约束 |
 | --- | --- | --- |
-| [#13 · Pi / ACP / OpenClaw 适配器](https://github.com/pengcong2020520/crewOS/pull/13) | Draft，已整合当前 main；Pi 受控五角色飞书全链已完成，本机另验急停/预算/重启；ACP 真实无凭据离线初始化已修复，在线模型/出站未验；Gateway 正在隔离预检 | Pi 已完成项目无需重跑；ACP/Gateway、OS 隔离与生产常驻仍有独立门禁 |
-| 团队包快照绝对路径 | `crew_packs.storage_dir` 存绝对路径，换主机或换运行根恢复备份后旧项目报 `PACK_STORAGE_PATH_INVALID`，连 `/stop` 都不能执行 | 独立小 PR：改为相对路径或按包 ID 与哈希推导，并验证跨根恢复 |
-| 预算暂停提示 | 回帖只说“用 /budget 查看”，不给 `/budget raise … restart` 用法 | 独立小 PR，飞书实测提示文本 |
+| [#13 · Pi / ACP / OpenClaw 适配器](https://github.com/pengcong2020520/crewOS/pull/13) | Open / Draft；Pi 五角色（另一主机）与本机急停/核账已完成；ACP 离线初始化与单次真实 `echo` 已过；Gateway 会话与运行器修复已推送，官方 SDK 双容器文件隔离/无网已过，远端零工具真实回声已通，预算估价来源已补持久化，模型工具与飞书链继续施工 | 已完成 Pi 项目不重跑；ACP/Gateway 工具循环、活动 cancel/模型/计费、OS 隔离、飞书全链及生产常驻仍有独立门禁（含 `ACP_ONLINE_SANDBOX_UNVERIFIED`） |
+| 跨运行时费用未知账本 | Messages 已补请求前 intent、逐次 receipt 与可信 outcome，发布/结算核对全部请求，未知优先于预算/取消；Pi 保持兼容。ACP broker 尚未桥接项目，Gateway unknown 尚缺恢复入口 | Messages 需真实飞书回归；ACP 接线须采用共同契约，Gateway 另补恢复入口，不自动重派未知请求 |
+| 团队包快照绝对路径 | `crew_packs.storage_dir` 存绝对路径，跨根或换主机恢复报 `PACK_STORAGE_PATH_INVALID`，连 `/stop` 都不能执行 | 独立小 PR：改为相对路径或按包 ID 与哈希推导，并验证跨根恢复 |
+| 预算暂停提示 | 回帖只说“用 `/budget` 查看”，未给出 `/budget raise … restart` 用法 | 独立小 PR，飞书实测提示文本 |
 | 沙箱挂载检测 | 工作区不在 Docker 可见路径时，研发测试只报找不到文件 | 加固项 `SANDBOX_SOURCE_NOT_MOUNTED` |
-| 其他未验收 | 物理 Linux 主机与跨主机备份恢复、管理员热修的发布与续跑（只到“批准待发布”）、生产 Web 授权、跨机器签名信任 | 见[模块索引](../modules/README.md) |
+| 常驻 Docker 环境 | 默认 Colima 的 Docker 卷实测 100% 满；独立 crewos-pr13 测试 VM 已停、任务容器已回收 | 常驻构建测试前修复专属 Docker 环境；不清理其他项目的镜像、容器或卷 |
+| 其他未验收 | 物理 Linux 主机与跨主机备份恢复、管理员热修发布与续跑（只到“批准待发布”）、生产 Web 授权、跨机器签名信任 | 见[模块索引](../modules/README.md) |
 
-以上两个小 PR 与 PR13 的先后，用户尚未确定。
+> 上述两个独立小 PR 尚未排入当前 PR13 施工范围；当前继续收尾适配器及其基础账本。
 
-## 下一位 Agent 的起点
+## 6. 接续起点
 
-1. 先读[README](../../README.md)、本页、[模块索引](../modules/README.md)、[PR13 证据](pr13-main-integration-2026-12-02.md)和本机私有接续说明。`git fetch origin` 后核对 PR13 的 HEAD、检查与 Draft 状态，保留原工作树和私有数据。
-2. 读取本机 `final/receipt.json` 并只读核对原库 done / done、$0.08815390、5 个完成书签与原 Docx v2。原调和只发生一次，不重复加账，不对已完成项目再次 `/retry` 或人工改状态。
-3. Pi 终审已完成，后续先由用户确定 ACP/Gateway、生产隔离或 Pi 切片的范围。若再做现场测试，先确认另一主机业务连接暂停，同应用只保留唯一业务长连接；使用隔离库，不在生产主库重试。启动命令和核对命令见本机私有说明。
-4. 本机候选已退出；另一主机常驻服务恢复及主库计数仍须其本地核对。本轮未升级或部署，不能据此宣称 ACP/Gateway、OS 隔离或生产常驻已完成；升级前先备份再另行决定。
-5. 新的独立开发仍从 `origin/main` 新建工作树。旧 `preview-compose-isolation` 与 `web-artifact-revisions` 已合并且落后；换根恢复本现场须先解决包快照绝对路径问题。Linux 预览拓扑见[PR16 记录](preview-feishu-live-acceptance-2026-12-01.md#环境与拓扑)，业务服务与网关共用默认 `data/crewos.sqlite`。
+1. **读齐规范与核对远端状态**：依次阅读 [README](../../README.md)、本页、[模块索引](../modules/README.md)（重点核对 `module 04` 与 `module 12`）、[AGENTS.md](../../AGENTS.md) 与[配置参考](../reference/configuration.md)。进入本机工作树 `/Users/cleverless/.codex/worktrees/pr13-live-resume/crewOS`（分支 `codex/pr13-live-resume`），执行 `git fetch origin`，核对 `origin/main` 与 PR13 远端 HEAD、CI 检查、Draft 状态及本地未提交候选 diff。
+2. **确认本机常驻基线**：运行 `npm run service:status` 与 `npm run admin:service:status` 确认双 Bot 正常在线；另做只读 SQL 核对主库保持 `done 4 / stopped 6 / waiting_gate 4`、`channels 1`、`lease 0`、`quick_check=ok`。先只读核对，不删除、覆盖或重跑本机 `data/pr13-resume-live.sqlite`、`data/live-resume/provider-receipts`、`data/acp-live-preflight` 及另一主机已完结项目。
+3. **推进 Gateway / ACP 收尾**：先做 Messages 新账本的真实飞书正向回归；ACP 下一步补 gpt-6-luna Code Mode 的零供应商夹具，再把 broker/共同未知账本接入单节点候选。Gateway 已验证预算保守上界，下一步是模型驱动的文件工具、活动取消和恢复。每段更新模块、执行回归并推 PR 检查；继续 ACP/Gateway 在线工具循环与飞书全链实测（如需占用唯一业务长连接，须在隔离库执行并先停后恢复本机常驻业务 Bot、再核主库计数）。主目录升级前先完成验收、新备份与回滚准备；服务器排障继续暂停。
+4. **独立新开发规则**：若开展与 PR13 无关的独立开发，须从 `origin/main` 新建工作树，勿复用已合并且落后的 `preview-compose-isolation` 与 `web-artifact-revisions`。
