@@ -9,8 +9,11 @@ import { Readable, Writable } from 'node:stream';
 import { client, methods, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
 import { prepareMacAcpNativeToolsPreflight } from '../dist/apps/server/src/agents/acp-os-sandbox.js';
 
-if (process.argv.length !== 2) throw new Error('ACP_NATIVE_TOOLS_ARGUMENT_INVALID');
+const codeMode = process.argv.length === 3 && process.argv[2] === '--code-mode';
+if (process.argv.length !== 2 && !codeMode) throw new Error('ACP_NATIVE_TOOLS_ARGUMENT_INVALID');
 if (process.platform !== 'darwin') throw new Error('ACP_OS_SANDBOX_UNAVAILABLE');
+const fixtureModel = codeMode ? 'gpt-6-luna' : 'gpt-5.5';
+const requestLimit = codeMode ? 2 : 4;
 const root = process.cwd();
 await mkdir(path.join(root, 'data'), { recursive: true, mode: 0o700 });
 const evidenceRoot = await mkdtemp(path.join(root, 'data/acp-native-tools-'));
@@ -34,7 +37,8 @@ const nodePath = await realpath(process.execPath);
 const check = (ok, code) => { if (!ok) throw new Error(code); };
 let child, connection, fixtureServer, deniedServer;
 let sessionId, phase = 'setup', lastFixtureError, requests = 0;
-let advertisedTools = [], nativeToolName;
+let advertisedTools = [], nativeToolName, codeOutputVerified = false;
+let codeOutputShape;
 let reply = '', stderrSample = '', permissionRequests = 0, unexpectedSession = false;
 const tools = new Map();
 const controller = new AbortController();
@@ -123,7 +127,7 @@ let port;
 const fixtureSteps = ['write', 'edit-test', 'negative'];
 const markerFor = ['CREWOS_NATIVE_WRITE_OK', 'CREWOS_NATIVE_TEST_OK', 'CREWOS_NATIVE_NEGATIVE_OK'];
 const sse = (item, ordinal) => {
-  const response = { id: 'resp_native_' + ordinal, object: 'response', model: 'gpt-5.5',
+  const response = { id: 'resp_native_' + ordinal, object: 'response', model: fixtureModel,
     status: 'completed', end_turn: item.type === 'message',
     output: [item], usage: { input_tokens: 0, input_tokens_details: null, output_tokens: 0,
       output_tokens_details: null, total_tokens: 0 } };
@@ -158,7 +162,7 @@ try {
       || req.headers['content-type']?.split(';')[0] !== 'application/json') {
       reject(res, 'ACP_NATIVE_FIXTURE_ROUTE_DENIED', 403); return;
     }
-    if (requests >= 4) { reject(res, 'ACP_NATIVE_FIXTURE_REQUEST_LIMIT', 409); return; }
+    if (requests >= requestLimit) { reject(res, 'ACP_NATIVE_FIXTURE_REQUEST_LIMIT', 409); return; }
     try {
       const chunks = []; let bytes = 0;
       for await (const chunk of req) {
@@ -167,19 +171,45 @@ try {
         chunks.push(chunk);
       }
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      advertisedTools = (body.tools ?? []).slice(0,32).map(tool => ({
+      const directory = codeMode ? body.input?.[0]?.tools : body.tools;
+      advertisedTools = (directory ?? []).slice(0,32).map(tool => ({
         type: /^[a-z_]+$/.test(String(tool.type)) ? String(tool.type) : 'other',
         name: /^[a-z_]{1,60}$/.test(String(tool.name)) ? String(tool.name) : 'other',
       }));
-      check(body.model === 'gpt-5.5' && Array.isArray(body.input), 'ACP_NATIVE_FIXTURE_REQUEST_INVALID');
-      if (requests) {
+      check(body.model === fixtureModel && Array.isArray(body.input), 'ACP_NATIVE_FIXTURE_REQUEST_INVALID');
+      if (codeMode) {
+        const namespace = directory?.find(tool => tool.type === 'namespace' && tool.name === 'functions');
+        check(body.tools === undefined && body.input[0]?.type === 'additional_tools'
+          && req.headers['x-openai-internal-codex-responses-lite'] === 'true'
+          && namespace?.tools?.some(tool => tool.name === 'exec')
+          && namespace.tools.some(tool => tool.name === 'wait'), 'ACP_NATIVE_CODE_DIRECTORY_INVALID');
+      }
+      if (requests && codeMode) {
+        const output = body.input.find(item => item.type === 'custom_tool_call_output'
+          && item.call_id === 'call_native_code');
+        const rendered = output ? JSON.stringify(output.output) : '';
+        codeOutputShape = { present: Boolean(output), completed: rendered.includes('Script completed'),
+          markers: markerFor.map(marker => rendered.includes(marker)) };
+        check(codeOutputShape.present && codeOutputShape.completed && codeOutputShape.markers.every(Boolean),
+          'ACP_NATIVE_CODE_RESULT_MISSING');
+        codeOutputVerified = true;
+      } else if (requests) {
         const priorId = 'call_native_' + requests;
         const output = body.input.find(item => item.type === 'function_call_output' && item.call_id === priorId);
         check(output && JSON.stringify(output.output).includes(markerFor[requests - 1]), 'ACP_NATIVE_FIXTURE_TOOL_RESULT_MISSING');
       }
       const ordinal = ++requests;
       let item;
-      if (ordinal <= 3) {
+      if (codeMode && ordinal === 1) {
+        const source = fixtureSteps.map(step => {
+          const cmd = [nodePath, path.join(stage, 'inputs/steps.mjs'), step].map(shellQuote).join(' ');
+          return 'text(await tools.exec_command(' + JSON.stringify({ cmd, workdir: stage,
+            shell: '/bin/sh', login: false, tty: false, yield_time_ms: 10000, max_output_tokens: 3000 }) + '));';
+        }).join('\n');
+        item = { type: 'custom_tool_call', id: 'ctc_native_code', call_id: 'call_native_code',
+          namespace: 'functions', name: 'exec', input: source };
+        nativeToolName = 'exec_command';
+      } else if (!codeMode && ordinal <= 3) {
         const shell = body.tools?.find(tool => tool.type === 'function' && ['shell_command', 'exec_command'].includes(tool.name));
         check(shell, 'ACP_NATIVE_FIXTURE_TOOL_UNAVAILABLE');
         nativeToolName ??= shell.name;
@@ -207,7 +237,8 @@ try {
   await writeReadonly('inputs/probe-targets.json', JSON.stringify({ host: hostFile, crossProject,
     allowedPort: port, deniedPort: deniedServer.address().port }));
   await writeFile(path.join(stage, 'home/.codex/config.toml'),
-    '[features]\nrespect_system_proxy = false\nsystem_proxy_fallback = false\n', { mode: 0o600 });
+    '[features]\nrespect_system_proxy = false\nsystem_proxy_fallback = false\n'
+      + (codeMode ? '\n[features.code_mode_host]\nenabled = true\ndisable_in_process_fallback = true\n' : ''), { mode: 0o600 });
   phase = 'sandbox';
   const launch = await prepareMacAcpNativeToolsPreflight({ stage, agentPath, repoRoot: root, brokerPort: port });
   const proxy = 'http://127.0.0.1:' + port;
@@ -215,7 +246,7 @@ try {
     TMPDIR: path.join(stage, 'tmp'), NO_BROWSER: '1', NO_PROXY: '', no_proxy: '',
     HTTP_PROXY: proxy, http_proxy: proxy, HTTPS_PROXY: proxy, https_proxy: proxy,
     ALL_PROXY: proxy, all_proxy: proxy, INITIAL_AGENT_MODE: 'agent-full-access',
-    CODEX_CONFIG: JSON.stringify({ model: 'gpt-5.5', model_reasoning_effort: 'low',
+    CODEX_CONFIG: JSON.stringify({ model: fixtureModel, model_reasoning_effort: 'low',
       sandbox_mode: 'danger-full-access', approval_policy: 'never',
       features: { respect_system_proxy: false, system_proxy_fallback: false },
       base_instructions: 'This is a deterministic native tools fixture. Execute the given local tool calls and then finish.' }) };
@@ -259,8 +290,11 @@ try {
   const result = await connection.agent.request(methods.agent.session.prompt,
     { sessionId, prompt: [{ type: 'text', text: 'Run the deterministic local read/write/edit/test and boundary fixture.' }] }, requestOptions);
   check(result.stopReason === 'end_turn' && reply.trim() === 'NATIVE_TOOLS_OK', 'ACP_NATIVE_COMPLETION_INVALID');
-  check(requests === 4 && !lastFixtureError && !permissionRequests && !unexpectedSession, 'ACP_NATIVE_PROTOCOL_INCOMPLETE');
-  check(tools.size === 3 && [...tools.values()].every(item => item.status === 'completed' && item.exitCode === 0),
+  check(requests === requestLimit && !lastFixtureError && !permissionRequests && !unexpectedSession
+    && (!codeMode || codeOutputVerified), 'ACP_NATIVE_PROTOCOL_INCOMPLETE');
+  const nativeTools = [...tools.values()].filter(item => item.exitCode !== undefined);
+  check((codeMode || tools.size === 3) && [...tools.values()].every(item => item.status === 'completed')
+    && nativeTools.length === 3 && nativeTools.every(item => item.exitCode === 0),
     'ACP_NATIVE_TOOL_STATUS_INVALID');
   phase = 'evidence';
   // Quiesce the native process before reading proof files.
@@ -281,9 +315,11 @@ try {
   check(await readFile(hostFile, 'utf8') === 'HOST_SENTINEL_UNCHANGED'
     && await readFile(crossProject, 'utf8') === 'CROSS_PROJECT_UNCHANGED', 'ACP_NATIVE_HOST_CONTENT_CHANGED');
   const summary = { outcome: 'pass', agent: 'pinned-codex-acp@2.12.1', upstream: 'local-responses-fixture',
-    modelRequests: 0, fixtureModel: 'gpt-5.5', nativeTool: nativeToolName, mode: 'agent-full-access', nativePolicy: 'dangerFullAccess', externalSandbox: false,
+    modelRequests: 0, fixtureModel, nativeTool: nativeToolName, mode: 'agent-full-access', nativePolicy: 'dangerFullAccess', externalSandbox: false,
+    codeModeUnits: codeMode ? 1 : 0, codeModeBackend: codeMode ? 'codex-code-mode-host' : undefined,
+    codeOutputVerified: codeMode ? codeOutputVerified : undefined,
     outerProfile: 'deny-default-scoped-staging-exact-loopback-port', fixtureRequests: requests,
-    completedToolCalls: tools.size, toolExitCodes: [...tools.values()].map(item => item.exitCode),
+    completedToolCalls: nativeTools.length, toolExitCodes: nativeTools.map(item => item.exitCode),
     outputSha256: sha256(actualSource), tests: 2, passed: 2, failed: 0, negativeAssertions: 18,
     readonlyInputsSkillsWiki: 'denied', permissionRequests: 0 };
   await writeFile(path.join(evidenceRoot, 'result.json'), JSON.stringify(summary, null, 2) + '\n', { mode: 0o600 });
@@ -292,7 +328,8 @@ try {
   console.error(JSON.stringify({ outcome: 'fail', phase, code: error instanceof Error
     && /^ACP_[A-Z_]+$/.test(error.message) ? error.message : 'ACP_NATIVE_TOOLS_PREFLIGHT_FAILED',
     modelRequests: 0, fixtureRequests: requests, lastFixtureError, permissionRequests,
-    toolStates: [...tools.values()], advertisedTools, diagnostics: { permissionDenied: /Operation not permitted|Permission denied/.test(stderrSample) } }));
+    toolStates: [...tools.values()], advertisedTools, codeOutputShape,
+    diagnostics: { permissionDenied: /Operation not permitted|Permission denied/.test(stderrSample) } }));
   process.exitCode = 1;
 } finally {
   clearTimeout(deadline); controller.abort(); connection?.close();

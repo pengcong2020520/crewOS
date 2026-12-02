@@ -59,3 +59,31 @@ test('macOS pinned native tools read, write, edit and test behind the scoped OS 
     assert.equal(summary.readonlyInputsSkillsWiki, 'denied');
     assert.match(summary.outputSha256, /^[0-9a-f]{64}$/);
   });
+
+test('macOS pinned Luna Code Mode executes nested native tools through its V8 host',
+  { skip: process.platform !== 'darwin', timeout: 65_000 }, async () => {
+    const result = await run(process.execPath, [script, '--code-mode'], {
+      cwd: process.cwd(), timeout: 63_000, maxBuffer: 6000, env: { PATH: '/usr/bin:/bin' },
+    });
+    const summary = JSON.parse(result.stdout.trim());
+    assert.equal(summary.outcome, 'pass');
+    assert.equal(summary.agent, 'pinned-codex-acp@2.12.1');
+    assert.equal(summary.upstream, 'local-responses-fixture');
+    assert.equal(summary.modelRequests, 0);
+    assert.equal(summary.fixtureModel, 'gpt-6-luna');
+    assert.equal(summary.codeModeUnits, 1);
+    assert.equal(summary.codeModeBackend, 'codex-code-mode-host');
+    assert.equal(summary.codeOutputVerified, true);
+    assert.equal(summary.fixtureRequests, 2);
+    assert.equal(summary.completedToolCalls, 3);
+    assert.deepEqual(summary.toolExitCodes, [0, 0, 0]);
+    assert.equal(summary.mode, 'agent-full-access');
+    assert.equal(summary.externalSandbox, false);
+    assert.equal(summary.tests, 2);
+    assert.equal(summary.passed, 2);
+    assert.equal(summary.failed, 0);
+    assert.equal(summary.negativeAssertions, 18);
+    assert.equal(summary.readonlyInputsSkillsWiki, 'denied');
+    assert.equal(summary.permissionRequests, 0);
+    assert.equal(summary.outputSha256, 'a2098bd92b10bf8b816d24b7556b1ce8c49a879d130489065ef1051c17e042f6');
+  });
