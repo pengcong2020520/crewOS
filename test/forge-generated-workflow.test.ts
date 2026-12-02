@@ -74,7 +74,7 @@ test('generated three-to-five role identities render distinct readable gate-card
         const card = renderGateCard({ project: { id: 'synthetic-project', current_node_id: 'gate' } as
           Parameters<typeof renderGateCard>[0]['project'], projectLabel: 'P-TEST', summary: '范围待确认',
           visual, token: 'synthetic-token', questions: [] }) as { header: { title: { content: string }; template: string } };
-        assert.equal(card.header.title.content, `${visual.emoji} ${visual.name} · 待确认`);
+        assert.equal(card.header.title.content, `P-TEST · 待你确认｜${visual.emoji} ${visual.name}`);
         assert.equal(card.header.template, visual.color);
       }
     }

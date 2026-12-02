@@ -40,12 +40,13 @@ function cardContainsToken(value: unknown, token: string, depth = 0): boolean {
 
 export function renderGateCard(input: { project: ProjectRow; summary: string; visual: RoleVisual; questions: Question[];
   token: string; projectLabel: string; finalReview?: boolean; avatarImageKey?: string;
+  stageLabel?: string;
   documentLinks?: Array<{ label: string; url: string }> }): object {
   const { project, summary, visual, questions, token } = input;
   const summaryBody = summary.startsWith(input.projectLabel)
     ? summary.slice(input.projectLabel.length).replace(/^[:：]\s*/, '') : summary;
   const bodyWithoutFallback = summaryBody.split(/\n(?:澄清题：|确认：|等待负责人验收：)/)[0]!.trim();
-  const limit = input.finalReview ? 2000 : 260;
+  const limit = input.finalReview ? 1200 : 260;
   const excerpt = bodyWithoutFallback.length > limit
     ? `${bodyWithoutFallback.slice(0, limit - 1).trimEnd()}…` : bodyWithoutFallback;
   if (questions.length > 3 || questions.some((q) => !q.options.some((option) => option.key === q.default_option))) {
@@ -66,17 +67,19 @@ export function renderGateCard(input: { project: ProjectRow; summary: string; vi
   ]);
   const approval = questions.length
     ? { tag: 'form', name: 'gate_answers', elements: [...questionElements, button('确认并继续', 'approve', true)] }
-    : button('确认并继续', 'approve');
+    : button(input.finalReview ? '确认交付' : '确认并继续', 'approve');
   const rejection = input.finalReview
     ? { tag: 'markdown', content: '需要修改时，请在本话题发送 `/reject 具体修改意见`；系统会重新整理范围、方案和审计。' }
     : button('打回修改', 'reject');
+  const clip = (text: string, size: number) => Array.from(text.replace(/[\u0000-\u001f\u007f]/g, ' ')).slice(0, size).join('');
+  const title = `${clip(input.projectLabel, 42)} · ${clip(input.stageLabel ?? (input.finalReview ? '交付验收' : '待你确认'), 18)}｜${clip(rolePrefix(visual), 30)}`;
   return { schema: '2.0', config: { update_multi: true },
-    header: { title: { tag: 'plain_text', content: `${rolePrefix(visual)} · 待确认` }, template: visual.color,
+    header: { title: { tag: 'plain_text', content: title }, template: visual.color,
       ...(input.avatarImageKey ? { icon: { tag: 'custom_icon', img_key: input.avatarImageKey } } : {}) },
     body: { elements: [
       { tag: 'markdown', content: `${safeMarkdown(input.projectLabel)}\n\n${safeMarkdown(excerpt)}` },
       ...(input.documentLinks?.length ? [{ tag: 'markdown',
-        content: `**${input.finalReview ? '待验收工作文档' : '待确认范围文档'}**\n${input.documentLinks.map((item) =>
+        content: `**${input.finalReview ? '待验收工作文档' : '待确认范围文档'}**\n查看文档不会确认或推进流程。\n${input.documentLinks.map((item) =>
           `- [${safeMarkdown(item.label)}](${item.url})`).join('\n')}` }] : []),
       approval,
       rejection,
@@ -246,6 +249,7 @@ export class FeishuGateCards {
         catch { console.warn('CrewOS role avatar upload failed; using the role emoji.'); }
       }
       const card = renderGateCard({ project, projectLabel: this.db.projectLabel(project), summary, visual,
+        ...(node.label ? { stageLabel: node.label } : {}),
         finalReview: predecessor.type === 'review',
         questions: await this.questions(project, pack), token, documentLinks,
         ...(avatarImageKey ? { avatarImageKey } : {}) });

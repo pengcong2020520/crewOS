@@ -101,6 +101,7 @@ test('Card JSON 2.0 uses pinned role identity, one form submission and recommend
     ] }) as { schema: string; header: { title: { content: string } }; body: { elements: Array<Record<string, unknown>> } };
     assert.equal(card.schema, '2.0');
     assert.match(card.header.title.content, /总协调官/);
+    assert.ok(card.header.title.content.startsWith(db.projectCode(project.id)));
     assert.doesNotMatch(String(card.body.elements[0]?.content), new RegExp(project.id));
     const form = card.body.elements.find((item) => item.tag === 'form') as { elements: Array<Record<string, unknown>> };
     assert.ok(form);
@@ -113,6 +114,13 @@ test('Card JSON 2.0 uses pinned role identity, one form submission and recommend
       { body: { elements: Array<{ content?: string }> } };
     assert.ok(compact.body.elements[0]!.content!.length < 320);
     assert.doesNotMatch(compact.body.elements[0]!.content!, /\/approve|澄清题：/);
+    const delivery = renderGateCard({ project, projectLabel: db.projectLabel(project), summary: '审计已通过',
+      visual, token: 'token', questions: [], finalReview: true, stageLabel: '验收最终交付',
+      documentLinks: [{ label: '方案', url: 'https://feishu.cn/docx/example' }] });
+    assert.match(JSON.stringify(delivery), /验收最终交付.*总协调官/);
+    assert.match(JSON.stringify(delivery), /查看文档不会确认或推进流程/);
+    assert.match(JSON.stringify(delivery), /确认交付/);
+    assert.match(JSON.stringify(delivery), /\/reject 具体修改意见/);
     assert.throws(() => renderGateCard({ project, projectLabel: db.projectLabel(project), summary: '', visual, token: 'x', questions: Array(4).fill({ id: 'x', question: 'x', options: [{ key: 'A', label: 'A' }], default_option: 'A' }) }), /GATE_CARD_QUESTIONS_INVALID/);
   } finally { db.close(); }
 });

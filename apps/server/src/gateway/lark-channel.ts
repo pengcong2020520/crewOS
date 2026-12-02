@@ -20,6 +20,11 @@ import { publicFailureSummary } from './public-error.js';
 import { IntakeParser } from './intake/intake-parser.js';
 import { downloadFeishuMessageResource } from './intake/feishu-resource.js';
 import { IntakeError, type IntakeResult } from './intake/types.js';
+import type { ChannelDiscussion } from '../agents/channel-discussion.js';
+import type { BusinessExperience } from './business-experience.js';
+import type { ConsoleActor, ConsoleCommand, ConsoleControlResult } from '../web/console-sessions.js';
+import { larkTransportSettings } from './lark-transport-settings.js';
+import { renderDiscussionBudgetCard } from './business-cards.js';
 
 const MAX_MESSAGE_ATTACHMENTS = 8;
 
@@ -117,6 +122,8 @@ export interface BusinessChannelOptions {
   onIngressTrace?: (event: IngressTrace) => void;
   gateCardsEnabled?: boolean;
   roleDiscussion?: RoleDiscussion;
+  channelDiscussion?: ChannelDiscussion;
+  businessExperience?: BusinessExperience;
   intake?: IntakeParser;
   resourceLoader?: (messageId: string, resource: ResourceDescriptor, signal: AbortSignal) => Promise<Buffer>;
   channelFactory?: typeof createLarkChannel;
@@ -139,6 +146,7 @@ export interface BusinessChannelConnection {
   drain(): Promise<void>;
   closeTransport(): Promise<void>;
   disconnect(): Promise<void>;
+  executeControl(actor: ConsoleActor, command: ConsoleCommand): Promise<ConsoleControlResult>;
 }
 
 export async function runtimeForInbound(options: BusinessChannelOptions, inbound: InboundGroupMessage): Promise<PackRuntime<WorkflowRunner>> {
@@ -236,6 +244,18 @@ export function commandReplyOptions(db: CrewDb, inbound: InboundGroupMessage): S
 // its in-memory duplicate filter. SQLite remains the durable idempotency layer.
 export async function connectBusinessChannel(options: BusinessChannelOptions): Promise<BusinessChannelConnection> {
   const active = new Map<string, Promise<void>>();
+  const channelChats = new Set<Promise<void>>();
+  const controlTasks = new Set<Promise<unknown>>();
+  const trackControl = <T>(task: Promise<T>): Promise<T> => {
+    controlTasks.add(task);
+    void task.finally(() => controlTasks.delete(task)).catch(() => {});
+    options.lifecycle?.track(task);
+    return task;
+  };
+  const presentationTasks = new Set<Promise<boolean>>();
+  const presentationRetries = new DocDeliveryRetryTimers(options.deliveryRetryDelaysMs?.initial,
+    options.deliveryRetryDelaysMs?.max);
+  let discussionDrain: Promise<void> | undefined;
   const intakeTasks = new Map<string, Promise<void>>();
   const intakeTails = new Map<string, Promise<void>>();
   const intakeControllers = new Map<string, Set<AbortController>>();
@@ -336,6 +356,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     appSecret: options.appSecret,
     domain: options.domain === 'feishu' ? Domain.Feishu : Domain.Lark,
     includeRawEvent: true,
+    ...larkTransportSettings(),
     policy: {
       requireMention: false, // Root demands still require @Bot in our durable ingress.
       dmMode: 'disabled',
@@ -343,6 +364,34 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       respondToMentionAll: false,
     },
   });
+  const syncSummary = async (projectId: string): Promise<boolean> => {
+    if (!options.businessExperience || stopping) return !stopping;
+    const task = options.businessExperience.sync(projectId, channel).then(() => true, () => false);
+    presentationTasks.add(task);
+    options.lifecycle?.track(task);
+    let success: boolean;
+    try { success = await task; } finally { presentationTasks.delete(task); }
+    if (stopping) return success;
+    if (success) {
+      presentationRetries.reset(projectId);
+    } else {
+      presentationRetries.schedule(projectId, () => { void syncSummary(projectId); });
+      console.error('CrewOS project summary pending: SUMMARY_SYNC_PENDING');
+    }
+    return success;
+  };
+  const recoverConfigurationCards = async (): Promise<void> => {
+    if (!options.businessExperience || stopping) return;
+    const task = options.businessExperience.reconcile(channel).then(
+      () => !options.businessExperience!.hasPendingConfiguration(), () => false);
+    presentationTasks.add(task); options.lifecycle?.track(task);
+    let complete: boolean;
+    try { complete = await task; } finally { presentationTasks.delete(task); }
+    if (stopping) return;
+    if (complete) presentationRetries.reset('channel-configuration');
+    else presentationRetries.schedule('channel-configuration', () => { void recoverConfigurationCards(); });
+    for (const projectId of options.businessExperience.pendingSummaryIds()) void syncSummary(projectId);
+  };
   const abortIntakes = (projectId: string) => {
     for (const controller of intakeControllers.get(projectId) ?? []) controller.abort();
   };
@@ -365,9 +414,11 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   const hasIntakeReport = (projectId: string, messageId: string): boolean => Boolean(options.db.raw.prepare(`SELECT 1
     FROM project_events WHERE project_id=? AND kind='attachment_reported'
       AND json_extract(payload_json,'$.messageId')=? LIMIT 1`).get(projectId, messageId));
-  const sendDurableReply = async (chatId: string, text: string, reply: SendOptions, uuid: string): Promise<void> => {
+  const sendDurableReply = async (chatId: string, text: string, reply: SendOptions, uuid: string,
+    onSent?: (messageId: string) => void): Promise<void> => {
     if (!channel.rawClient) {
-      await channel.send(chatId, { text }, reply);
+      const sent = await channel.send(chatId, { text }, reply);
+      onSent?.(sent.messageId);
       return;
     }
     // The reply API accepts a UUID. Ambiguous retries use the same value.
@@ -379,6 +430,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     if ((response.code && response.code !== 0) || !response.data?.message_id) {
       throw new IntakeError('INTAKE_REPORT_SEND_UNCONFIRMED');
     }
+    onSent?.(response.data.message_id);
   };
   const processIntake = async (projectId: string, chatId: string, messageId: string,
     resources: ResourceDescriptor[], signal: AbortSignal): Promise<void> => {
@@ -563,13 +615,18 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     const reply = projectReplyOptions(options.db, chatId, projectId);
     const prior = active.get(projectId) ?? Promise.resolve();
     const execute = async () => {
-      if (!shouldDispatch(projectId)) return;
+      if (stopping || !shouldDispatch(projectId)) return;
+      if (options.businessExperience) void syncSummary(projectId);
       let cursor = (options.db.raw.prepare('SELECT coalesce(max(seq),0) AS seq FROM project_events WHERE project_id=?').get(projectId) as { seq: number }).seq;
       let progressQueue = Promise.resolve();
       const sendProgress = () => {
-        if (options.db.getProject(projectId)?.status === 'stopped') return progressQueue;
+        if (stopping || options.db.getProject(projectId)?.status === 'stopped') return progressQueue;
         progressQueue = progressQueue.then(async () => {
-          if (options.db.getProject(projectId)?.status === 'stopped') return;
+          if (stopping || options.db.getProject(projectId)?.status === 'stopped') return;
+          if (options.businessExperience) {
+            void syncSummary(projectId);
+            return;
+          }
           const rows = options.db.raw.prepare("SELECT seq,kind,payload_json FROM project_events WHERE project_id=? AND seq>? AND kind IN ('step_completed','audit_blocked') ORDER BY seq")
             .all(projectId, cursor) as Array<{ seq: number; kind: string; payload_json: string }>;
           for (const row of rows) {
@@ -590,22 +647,27 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         let pending = intakeTails.get(projectId);
         while (pending) {
           await pending;
+          if (stopping) return;
           const latest = intakeTails.get(projectId);
           if (latest === pending) break;
           pending = latest;
         }
         await options.roleDiscussion?.abortAndDrain(projectId);
-        const finished = await (options.runtimes ? (await options.runtimes.forProject(projectId)).runner : options.runner).resume(projectId);
+        if (stopping || !shouldDispatch(projectId)) return;
+        const runner = options.runtimes ? (await options.runtimes.forProject(projectId)).runner : options.runner;
+        if (stopping || !shouldDispatch(projectId)) return;
+        const finished = await runner.resume(projectId);
         deliveryRetries.reset(projectId);
-        if (finished?.status === 'stopped' || options.db.getProject(projectId)?.status === 'stopped') return;
+        if (stopping || finished?.status === 'stopped' || options.db.getProject(projectId)?.status === 'stopped') return;
         if (finished?.status === 'failed' && options.onWorkflowFailure) {
           try { await options.onWorkflowFailure(finished, new Error(finished.error_message ?? 'WORKFLOW_FAILED')); }
           catch (reportError) { console.error('CrewOS incident report failed:', reportError); }
         }
       }
       finally { clearInterval(timer); await sendProgress(); }
-      if (options.db.getProject(projectId)?.status === 'stopped') return;
+      if (stopping || options.db.getProject(projectId)?.status === 'stopped') return;
       const current = options.db.getProject(projectId);
+      if (options.businessExperience) void syncSummary(projectId);
       const status = await projectStatusText(projectId);
       if (gateCards && current?.status === 'waiting_gate') {
         try {
@@ -616,11 +678,11 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
           console.error('CrewOS gate card send failed:', error instanceof Error ? error.message : String(error));
         }
       }
-      await channel.send(chatId, { text: status }, reply);
+      if (!options.businessExperience) await channel.send(chatId, { text: status }, reply);
     };
     const task = prior.catch(() => {}).then(() => options.workGate ? options.workGate.runWork(execute) : execute()).catch(async (error: unknown) => {
       const project = options.db.getProject(projectId);
-      if (project?.status === 'stopped') return;
+      if (stopping || project?.status === 'stopped') return;
       const pendingDelivery = project?.status === 'queued' && hasPendingDocDeliveries(options.db, projectId);
       if (pendingDelivery) deliveryRetries.schedule(projectId, () => {
         const current = options.db.getProject(projectId);
@@ -656,11 +718,23 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       return;
     }
     gateCards?.rememberIdentity(inbound.senderOpenId, inbound.senderUnionId);
+    const linkedRoot = options.businessExperience?.projectRootForMessage(inbound.chatId,
+      inbound.rootId || inbound.replyToMessageId || '');
+    if (linkedRoot) inbound.rootId = linkedRoot;
+    if (options.businessExperience && await options.businessExperience.command(inbound, channel)) return;
+    if (stopping) return;
     const resources = intakeResources(message);
-    const root = inbound.rootId || inbound.replyToMessageId || inbound.messageId;
+    let root = inbound.rootId || inbound.replyToMessageId || inbound.messageId;
+    const replyingToDiscussion = options.businessExperience?.isOwnGroupReply(inbound.chatId, inbound.senderUnionId, inbound.rootId)
+      || options.businessExperience?.isOwnGroupReply(inbound.chatId, inbound.senderUnionId, inbound.replyToMessageId);
     if (root !== inbound.messageId && !options.db.getProjectByThread(inbound.chatId, root)) {
-      trace({ stage: 'filtered', reason: 'UNKNOWN_THREAD' });
-      return;
+      if (options.businessExperience && (inbound.mentionedBusinessBot || replyingToDiscussion) && !inbound.text.trim().startsWith('/')) {
+        // A quote or unrelated discussion is read-only; it cannot become a guessed project.
+        inbound.rootId = undefined; inbound.replyToMessageId = undefined; root = inbound.messageId;
+      } else {
+        trace({ stage: 'filtered', reason: 'UNKNOWN_THREAD' });
+        return;
+      }
     }
     if ((message.resources ?? []).some((resource) => (resource.type === 'image' || resource.type === 'file')
       && (!resource.fileKey || resource.fileKey.length > 512))) {
@@ -679,11 +753,60 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       inbound.text = `[附件 ${resources.length} 项]`;
     }
     const text = inbound.text.trim();
-    if (root === inbound.messageId && !inbound.mentionedBusinessBot
-      && !/^\/(?:status|budget|stop|help|role|approve|reject|retry|new|ask)(?:\s|$)/i.test(text)) {
+    if (root === inbound.messageId && !inbound.mentionedBusinessBot && !replyingToDiscussion
+      && !/^\/(?:status|budget|stop|help|role|approve|reject|retry|new|ask|bind|console)(?:\s|$)/i.test(text)) {
       trace({ stage: 'filtered', reason: 'BOT_NOT_MENTIONED_OR_COMMAND' });
       return;
     }
+    if (options.businessExperience && options.channelDiscussion && /^\/budget(?:\s+chat)?\s*$/i.test(text)
+      && (root === inbound.messageId || /^\/budget\s+chat\s*$/i.test(text))) {
+      await channel.send(inbound.chatId, { card: renderDiscussionBudgetCard(options.channelDiscussion.budget(inbound.chatId)) },
+        commandReplyOptions(options.db, inbound));
+      return;
+    }
+    if (options.businessExperience && root === inbound.messageId && (inbound.mentionedBusinessBot || replyingToDiscussion)
+      && !text.startsWith('/')) {
+      if (/^(?:谢谢|多谢|好的|好|收到|明白|辛苦了|不客气)[。！!\s]*$/.test(text)) return;
+      if (/^(?:你好|您好|hi|hello)[。！!\s]*$/i.test(text)) {
+        await channel.send(inbound.chatId, { text: '你好，可以直接在群里交流。需要正式推进一件事时，用 /new 和需求立项即可。' });
+        return;
+      }
+      if (resources.length) {
+        await channel.send(inbound.chatId, { text: '这条消息带有附件，目前还没有解析。请用 /new 说明要怎么处理，并携带附件立项；之后会在该项目内处理。' });
+        return;
+      }
+      if (!options.channelDiscussion) {
+        await channel.send(inbound.chatId, { text: '可以直接在群里交流。需要正式推进时，请发送 /new 和需求。' });
+        return;
+      }
+      const discuss = async () => {
+        if (stopping) return;
+        let reply: string;
+        try {
+          const pack = options.runtimes ? (await options.runtimes.forChat(inbound.chatId)).pack : options.ingress.pack;
+          if (stopping) return;
+          reply = await options.channelDiscussion!.ask({ chatId: inbound.chatId, actorUnionId: inbound.senderUnionId,
+            messageId: inbound.messageId, text, pack });
+        } catch (error) {
+          const code = error instanceof Error ? error.message : '';
+          reply = code.includes('UNKNOWN') || code.includes('PENDING')
+            ? '上一轮讨论尚未确认完成，暂不重复请求。若持续未恢复，请联系管理员核对用量；项目命令仍可使用。'
+            : code.includes('BUDGET') ? '本群讨论额度已达上限。你仍可查看项目、预算和处理审批。'
+              : '这次讨论未能完成。需要正式推进时，请用 /new 明确立项；项目控制命令仍可使用。';
+        }
+        if (!stopping) await sendDurableReply(inbound.chatId, reply,
+          { replyTo: inbound.messageId, replyInThread: false }, durableReplyUuid('channel-chat', inbound.chatId, inbound.messageId),
+          messageId => options.businessExperience!.rememberGroupReply(inbound.chatId, inbound.senderUnionId, inbound.messageId, messageId));
+      };
+      const task = (options.workGate ? options.workGate.runWork(discuss) : discuss())
+        .catch(() => { console.error('CrewOS group reply pending: CHANNEL_REPLY_UNCONFIRMED'); });
+      channelChats.add(task);
+      void task.finally(() => channelChats.delete(task)).catch(() => {});
+      options.lifecycle?.track(task);
+      return;
+    }
+    if (options.businessExperience && root !== inbound.messageId
+      && /^(?:谢谢|多谢|好的|好|收到|明白|辛苦了|不客气)[。！!\s]*$/.test(text)) return;
     const request = options.roleDiscussion ? parseRoleChat(text) : undefined;
     if (request) {
       const project = root !== inbound.messageId
@@ -758,14 +881,20 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       options.lifecycle?.track(work);
       return;
     }
+    if (options.businessExperience && root === inbound.messageId && !/^\/(?:new|status|budget|stop|help|role|approve|reject|retry)(?:\s|$)/i.test(text)) {
+      await channel.send(inbound.chatId, { text: '这条指令未执行。直接 @我可简短交流；正式立项用 /new 需求，设置用 /bind，项目讨论用 /ask 编号 角色 问题。' });
+      return;
+    }
     trace({ stage: 'admitted' });
     const runtime = await runtimeForInbound(options, inbound);
+    if (stopping) return;
     trace({ stage: 'pack_resolved' });
     const channelSettings = options.runtimes?.getChannel(inbound.chatId);
     const { result, firstIntent } = options.db.transaction(() => {
       const result = ingestBusinessMessage(options.db, options.lanes, {
         ...options.ingress, pack: runtime.pack, packHash: runtime.packHash, runner: runtime.runner,
-        ...(channelSettings ? { projectBudgetUsd: channelSettings.default_budget_usd, stepBudgetUsd: channelSettings.step_budget_usd } : {}),
+        ...(channelSettings ? { projectBudgetUsd: channelSettings.default_budget_usd, stepBudgetUsd: channelSettings.step_budget_usd,
+          channelContext: channelSettings.channel_context } : {}),
       }, inbound);
       // A root project and every source intent commit together before the first ACK.
       const firstIntent = result.kind === 'project' ? reserveMessageIntake(result.project.id, inbound.messageId, resources) : false;
@@ -799,11 +928,12 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       }
     } else if (result.kind === 'project') {
       if (result.isRoot) {
-        if (result.shouldReply || firstIntent) await channel.send(message.chatId,
+        if (options.businessExperience) void syncSummary(result.project.id);
+        else if (result.shouldReply || firstIntent) await channel.send(message.chatId,
           { text: `${options.db.projectLabel(result.project)} 已接收。${resources.length ? '附件处理中；' : '正在整理范围；'}后续进展会回到此话题。` },
           projectReplyOptions(options.db, message.chatId, result.project.id));
       } else {
-        if (result.shouldReply || firstIntent) await channel.send(message.chatId,
+        if ((result.shouldReply || firstIntent) && (!options.businessExperience || resources.length)) await channel.send(message.chatId,
           { text: `已记入 ${options.db.projectLabel(result.project)}${resources.length ? '，附件处理中；当前步骤若已开始，附件供后续步骤引用。' : '。'}` },
           projectReplyOptions(options.db, message.chatId, result.project.id));
       }
@@ -817,8 +947,34 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       }
     }
   };
-  if (gateCards) channel.on('cardAction', (event: CardActionEvent) => {
+  if (gateCards || options.businessExperience) channel.on('cardAction', (event: CardActionEvent) => {
     if (stopping || !options.ingress.allowedGroupChats.has(event.chatId)) return;
+    const action = event.action.value as { action?: unknown } | undefined;
+    if (options.businessExperience && (action?.action === 'crewos_channel_config' || action?.action === 'crewos_project_control')) {
+      const raw = event.raw as { operator?: { union_id?: unknown } } | undefined;
+      const known = options.db.raw.prepare('SELECT union_id FROM feishu_user_identities WHERE app_id=? AND open_id=?')
+        .get(options.appId, event.operator.openId) as { union_id: string } | undefined;
+      const supplied = typeof raw?.operator?.union_id === 'string' ? raw.operator.union_id : undefined;
+      if (known && supplied && known.union_id !== supplied) return;
+      const actor = supplied ?? known?.union_id;
+      if (!actor) return;
+      const task = options.businessExperience.callback(event, actor, channel, (projectId, result, operation) => {
+        if (result.ok && operation === 'stop' && options.db.getProject(projectId)?.status === 'stopped') {
+          options.roleDiscussion?.abort(projectId); abortIntakes(projectId);
+        }
+        if (result.resumeProjectId) schedule(result.resumeProjectId, event.chatId);
+        void syncSummary(projectId);
+      }).then(async result => {
+        if (!result) return;
+        if (!result.ok || action.action === 'crewos_project_control' || result.message.includes('稍后同步')) {
+          await channel.send(event.chatId, { text: result.message });
+        }
+        if (action.action === 'crewos_channel_config') void recoverConfigurationCards();
+      }).catch(() => { console.error('CrewOS business card action failed: BUSINESS_ACTION_FAILED'); });
+      trackControl(task);
+      return;
+    }
+    if (!gateCards) return;
     const value = event.action.value as { projectId?: unknown } | undefined;
     const projectId = typeof value?.projectId === 'string' ? value.projectId : undefined;
     const project = projectId ? options.db.getProject(projectId) : undefined;
@@ -865,9 +1021,9 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         schedule(project.id, project.feishu_chat_id);
       }
     })().catch((error: unknown) => { console.error('CrewOS card action failed:', error instanceof Error ? error.message : String(error)); });
-    options.lifecycle?.track(task);
+    trackControl(task);
   });
-  channel.on('message', async (message) => {
+  const receiveMessage = async (message: NormalizedMessage) => {
     const rawText = message.content.trim();
     trace({ stage: 'sdk', chatType: message.chatType, allowlisted: options.ingress.allowedGroupChats.has(message.chatId),
       hasRootLink: Boolean(message.rootId || message.replyToMessageId), mentionedBot: message.mentionedBot,
@@ -877,7 +1033,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     const task = () => options.workGate ? options.workGate.runWork(() => handleMessage(message)) : handleMessage(message);
     try { if (options.lifecycle) await options.lifecycle.run(task); else await task(); }
     catch (error) {
-      if ((error as Error).message === 'SERVER_SHUTTING_DOWN') return;
+      if (stopping || (error as Error).message === 'SERVER_SHUTTING_DOWN') return;
       trace({ stage: 'error', reason: error instanceof Error ? error.name : 'UNKNOWN' });
       console.error('CrewOS inbound handling failed:', error instanceof Error ? error.message : String(error));
       const inbound = fromLarkMessage(message, options.domain);
@@ -895,11 +1051,18 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         project ? projectReplyOptions(options.db, inbound.chatId, project.id) : { replyTo: inbound.messageId, replyInThread: true });
       } catch (sendError) { console.error('CrewOS inbound failure reply failed:', sendError); }
     }
+  };
+  channel.on('message', message => {
+    if (stopping) return;
+    return trackControl(receiveMessage(message));
   });
   await channel.connect();
   const closureRecovery = gateCards?.reconcileClosures(channel, options.ingress.allowedGroupChats)
     .catch((error: unknown) => { console.error('CrewOS card close recovery failed:', error instanceof Error ? error.message : String(error)); });
   if (closureRecovery) options.lifecycle?.track(closureRecovery);
+  const businessRecovery = options.businessExperience ? recoverConfigurationCards()
+    .catch(() => { console.error('CrewOS business card recovery pending: BUSINESS_CARD_SYNC_PENDING'); }) : undefined;
+  if (businessRecovery) options.lifecycle?.track(businessRecovery);
   const intakeRecovery = options.intake ? (async () => {
     const chats = [...options.ingress.allowedGroupChats];
     if (!chats.length) return;
@@ -978,18 +1141,34 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   }, 5000);
   previewNoticeTimer.unref();
   let closing: Promise<void> | undefined;
-  const stopAccepting = () => { stopping = true; deliveryRetries.stop(); clearInterval(previewNoticeTimer); };
+  const stopAccepting = () => {
+    stopping = true; deliveryRetries.stop(); presentationRetries.stop(); clearInterval(previewNoticeTimer);
+    discussionDrain ??= options.channelDiscussion?.abortAllAndDrain().catch(() => {});
+  };
   const drain = async () => {
     if (previewNoticeTick) await previewNoticeTick;
     if (intakeRecovery) await intakeRecovery;
     if (roleRecovery) await roleRecovery;
-    while (active.size || intakeTasks.size || roleAttachmentTasks.size) {
-      await Promise.allSettled([...active.values(), ...intakeTasks.values(), ...roleAttachmentTasks.values()]);
-    }
     if (closureRecovery) await closureRecovery;
+    if (businessRecovery) await businessRecovery;
+    if (discussionDrain) await discussionDrain;
+    while (active.size || intakeTasks.size || roleAttachmentTasks.size || channelChats.size || presentationTasks.size || controlTasks.size) {
+      await Promise.allSettled([...active.values(), ...intakeTasks.values(), ...roleAttachmentTasks.values(),
+        ...channelChats, ...presentationTasks, ...controlTasks]);
+    }
   };
   const closeTransport = () => { closing ??= channel.disconnect(); return closing; };
-  return { stopAccepting, drain, closeTransport, disconnect: async () => {
+  return { stopAccepting, drain, closeTransport,
+    executeControl: (actor, command) => trackControl((async () => {
+      if (!options.businessExperience || stopping) return { ok: false, message: '操作通路暂不可用。' };
+      const result = await options.businessExperience.actions.execute(actor, command);
+      if (result.resumeProjectId) schedule(result.resumeProjectId, actor.chatId);
+      if (result.ok && 'projectId' in command && options.db.getProject(command.projectId)?.feishu_chat_id === actor.chatId) {
+        if (command.action === 'stop') { options.roleDiscussion?.abort(command.projectId); abortIntakes(command.projectId); }
+        void syncSummary(command.projectId);
+      }
+      return result;
+    })()), disconnect: async () => {
     stopAccepting();
     await drain();
     await closeTransport();

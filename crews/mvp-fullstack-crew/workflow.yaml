@@ -4,6 +4,7 @@ maxSteps: 36
 
 nodes:
   - id: clarify_scope
+    label: 整理需求与范围
     type: task
     role: coordinator
     skills: [scope-clarify-and-dispatch]
@@ -15,11 +16,13 @@ nodes:
       输出具体范围、边界和最多三道有选项的澄清题；不把讨论当作已批准的需求。本团队包的交付形态固定为 Node.js 24 内置模块实现的本地 Web 服务：app/server.mjs 提供页面与 JSON 接口，app/public/index.html 为单页界面，业务数据持久化到服务端磁盘。范围确认书以此为既定形态，不得把纯前端、浏览器本地存储或“不建服务端”写成默认假设、澄清选项或不做边界。
     next: gate_kickoff
   - id: gate_kickoff
+    label: 确认本轮范围
     type: human_gate
     role: coordinator
     next: design_contract
     rejectTarget: clarify_scope
   - id: design_contract
+    label: 设计方案与验收契约
     type: task
     role: spec-architect
     skills: [executable-prd-and-contract]
@@ -30,6 +33,7 @@ nodes:
       系统契约须包含可执行的 z.object(...) 或 JSON Schema 对象约束、闭合的 Mermaid 图和至少五条 Given/When/Then 验收用例；遵守负责人已确认的选项。运行架构固定为 Node.js 24 内置模块的本地 Web 服务：定义 app/server.mjs 的 HTTP 接口、请求与响应约束及服务端磁盘持久化，app/public/index.html 经该服务访问；不得改为纯前端或浏览器本地存储。运行约定不得写死：服务监听 process.env.HOST 与 process.env.PORT（未设置时为 127.0.0.1 与 3000），数据文件位于 process.env.CREWOS_DATA_DIR 指向的目录（未设置时为 app/data），首次写入前自动创建。
     next: implement_app
   - id: implement_app
+    label: 开发与自动化测试
     type: task
     role: fullstack-builder
     skills: [tdd-slice-implementation]
@@ -63,6 +67,7 @@ nodes:
     onPass: compose_delivery_doc
     onFailRetry: implement_app
   - id: compose_delivery_doc
+    label: 整理交付说明
     type: task
     role: docs-growth-specialist
     skills: [feishu-doc-and-diagram-delivery]
@@ -75,6 +80,7 @@ nodes:
       交付手册包含完成范围、闭合 Mermaid 架构图、运行方式、真实测试与审计结果、预算和验收清单。只引用已读取的产物及回执；飞书云文档同步状态由系统在写入后回执，正文不猜测。
     next: gate_release_accept
   - id: gate_release_accept
+    label: 确认交付结果
     type: human_gate
     role: coordinator
     next: done
@@ -86,4 +92,5 @@ nodes:
       auditArtifactId: audit_report
       documentArtifactId: delivery_handbook
   - id: done
+    label: 项目归档
     type: done

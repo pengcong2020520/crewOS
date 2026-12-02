@@ -15,6 +15,11 @@ import { DailyMaintenanceScheduler, ServiceWorkGate } from './ops/service-work-g
 import { RoleDiscussion } from './agents/role-discussion.js';
 import { consoleEnabled, startConsoleServer, type ConsoleHandle } from './web/console-server.js';
 import { IntakeParser } from './gateway/intake/intake-parser.js';
+import { ChannelDiscussion } from './agents/channel-discussion.js';
+import { ChannelConfiguration } from './gateway/channel-configuration.js';
+import { BusinessActions } from './gateway/business-actions.js';
+import { BusinessExperience } from './gateway/business-experience.js';
+import { ConsoleSessions } from './web/console-sessions.js';
 
 async function main(): Promise<void> {
   const appId = process.env.FEISHU_APP_ID;
@@ -47,6 +52,7 @@ async function main(): Promise<void> {
   const roleModels = process.env.MODEL_BUILDER_NAME ? { 'fullstack-builder': process.env.MODEL_BUILDER_NAME } : undefined;
   const executor = new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels, sandbox });
   const roleDiscussion = new RoleDiscussion(db, { baseUrl, apiKey, model, repoRoot });
+  const channelDiscussion = new ChannelDiscussion(db, { baseUrl, apiKey, model, lanes });
   const intake = new IntakeParser(db, { snapshotRoot: path.join(repoRoot, 'data', 'intake') });
   const docSink = new FeishuDocSink(db, appId, appSecret, domain);
   const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, executor, lanes, sandbox, docSink), host);
@@ -65,6 +71,11 @@ async function main(): Promise<void> {
   const initial = await runtimes.forChat(chatIds[0]!);
   for (const chatId of chatIds.slice(1)) await runtimes.forChat(chatId);
   await initial.runner.recoverPendingPublications();
+  const sessions = consoleEnabled(process.env.CREWOS_CONSOLE_ENABLED) ? new ConsoleSessions(new Set(chatIds)) : undefined;
+  const configuration = new ChannelConfiguration(db, runtimes, { allowedChatIds: new Set(chatIds),
+    adminUnionIds: new Set((process.env.FEISHU_ADMIN_UNION_IDS ?? '').split(',').map(value => value.trim()).filter(Boolean)) });
+  const actions = new BusinessActions(db, configuration, runtimes, lanes);
+  const businessExperience = new BusinessExperience(db, actions, runtimes, sessions);
   const workGate = new ServiceWorkGate();
   const healer = new IncidentHealer(db, repoRoot, { upsert: async (notice) => {
     console.error('CrewOS local incident:', JSON.stringify(notice));
@@ -94,7 +105,7 @@ async function main(): Promise<void> {
   maintenance = new DailyMaintenanceScheduler(db, repoRoot, workGate, lifecycle);
   channel = await connectBusinessChannel({
     appId, appSecret, domain, db, lanes, runner: initial.runner, runtimes, lifecycle, workGate,
-    gateCardsEnabled: true, roleDiscussion, intake,
+    gateCardsEnabled: true, roleDiscussion, channelDiscussion, businessExperience, intake,
     ingress: { allowedGroupChats: new Set(chatIds), pack: initial.pack, packHash: initial.packHash, runner: initial.runner },
     onIngressTrace: process.env.CREWOS_INGRESS_TRACE === '1'
       ? (event) => console.info('CrewOS ingress trace:', JSON.stringify(event)) : undefined,
@@ -109,7 +120,8 @@ async function main(): Promise<void> {
   });
   if (consoleEnabled(process.env.CREWOS_CONSOLE_ENABLED)) {
     try {
-      consoleHandle = await startConsoleServer({ db, repoRoot, lanes, allowedChatIds: new Set(chatIds) });
+      consoleHandle = await startConsoleServer({ db, repoRoot, lanes, allowedChatIds: new Set(chatIds), sessions,
+        executeControl: (actor, command) => channel.executeControl(actor, command) });
       console.log(`CrewOS console listening at ${consoleHandle.address}`);
     } catch (error) {
       console.error('CrewOS console unavailable:', error instanceof Error ? error.message : String(error));

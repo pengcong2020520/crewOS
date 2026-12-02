@@ -30,6 +30,7 @@ export interface IngressConfig {
   packHash: string;
   projectBudgetUsd?: number;
   stepBudgetUsd?: number;
+  channelContext?: string;
   runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> & Partial<Pick<WorkflowRunner, 'abort' | 'restartBudgetPaused'>>;
 }
 
@@ -90,5 +91,7 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
     stepLimitUsd: config.stepBudgetUsd ?? pack.budget.defaultStepLimitUsd,
   });
   db.emitEvent(project.id, 'project_message', { messageId: message.messageId, actorUnionId: message.senderUnionId, text: demand }, `message:${message.messageId}`);
+  if (!existing && config.channelContext) db.emitEvent(project.id, 'channel_context_snapshot',
+    { context: config.channelContext.slice(0, 1000) }, `channel-context:${project.id}`);
   return { kind: 'project', project, isRoot: true, inThread: false, shouldReply: !existing };
 }
