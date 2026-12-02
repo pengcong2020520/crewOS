@@ -13,7 +13,7 @@
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，压力及取消未测。 |
 | [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：五角色与生成三角色包均完成真实飞书项目；生成包两道人审、终审打回、失败后 `/retry`、三文档原位修订与最终完成已测。重叠进程修复与真实重启恢复仍待现场复测；pi-durable、完整多实例和其他外部 outbox 未验收。 |
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型费用入账、群内 `/budget`、发布前熔断及负责人预算重启后的五角色交付已在测试群实测；服务商账单对账未做。 |
-| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：业务 Bot 的 Card 2.0、虚拟角色讨论、主屏预算/问答及五角色交付已实测；第二管理员应用在隔离群完成造队与审批。两个独立 LaunchAgent 已运行，管理员重启后群内回帖已实测；真实生产故障与独立角色账号仍待验收。 |
+| [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：既有五角色交付与独立管理员造队已实测。新增群聊/显式立项分离、管理员群设置、独立讨论账本及原位摘要，通过自动化和真实卡片 API；新路由/卡片的桌面点击与常驻升级待验，独立角色账号未做。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 部分：PDF/Word/Excel/图片在真实飞书原话题完成下载、账本及角色引用验收；图片无视觉 provider 时只入 `needs_vision`。现场故障恢复与生产无网隔离待验。 |
 | [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 未开始。 |
 | [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 单机生产形态已真实验收：飞书终审批准后在独立账户的专用 rootless daemon 自动启动预览并回帖原话题；租约隔离、回收、重启与备份恢复已实测。独立物理主机与跨主机恢复未覆盖。 |
@@ -22,5 +22,5 @@
 | [16-board-and-surgery · 公共事实黑板与局部修订](16-board-and-surgery.md) | L4 | M2 | 未开始。 |
 | [17-incident-healer · 线上故障聚合与热修](17-incident-healer.md) | L2 | M2 | 部分：故障聚合、去敏黑匣子、通知幂等与管理员热修“批准待发布”入口已测，隔离群实证告警卡、审阅和一次性批准；自动补丁评测、版本发布和续跑未完成。 |
 | [18-agent-wiki · 角色专属知识库](18-agent-wiki.md) | L4 | M3 | 部分：五角色分别加载声明的 Skill 与私有 Wiki；编译、检索和引用证据未做。 |
-| [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 施工中：本机只读看板、SSE、正式产物快照与受限 API 已合并；W-06 本机只读双版本逐行 Diff 与 W-07 真实租约预览已在真实飞书项目中验收。来源引用、生产 SSO 授权与管理操作未完成。 |
+| [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 施工中：既有 Diff/预览已验；新增可信飞书配对、项目/群配置控件及只读 Skill/Wiki/评测/发布门禁快照，通过自动化与合成本机浏览器。真实配对交互、生产 SSO、来源引用、Web 编辑/模型评测/发布未验或未实现。 |
 | [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：本机 CLI 发布链和隔离飞书 CrewForge 四步已验；F-0003 的 6/6 基础模型评测、正式包发布及生成团队三文档/两关口真实业务链已验。自动语义造队、跨机器信任、卸载及真实热修仍未完成。 |

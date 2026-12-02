@@ -1,9 +1,15 @@
 import { createRefreshCoordinator } from './refresh-coordinator.js';
 import { diffLines } from './revision-diff.js';
 import { createRevisionViewState, groupArtifactRevisions, reconcileVisibleSelection, revisionPair } from './revision-selection.js';
+import { createConsolePrivateState } from './private-state.js';
 
 const state = { snapshot: null, chatId: null, projectId: null, detail: null, source: null,
-  latestLanes: null, detailRequest: 0, previewKey: null };
+  latestLanes: null, detailRequest: 0, previewKey: null, auth: null, studio: null, studioKey: null,
+  pairing: null, pairingTimer: null, pendingCommand: null, controlling: false, controlsKey: null, configKey: null,
+  authRevision: 0, sessionTimer: null };
+let tabStorage;
+try { tabStorage = globalThis.sessionStorage; } catch { /* Unavailable storage keeps mutations disabled. */ }
+const privateState = createConsolePrivateState({ storage: tabStorage });
 const revisionView = createRevisionViewState();
 const $ = (id) => document.getElementById(id);
 
@@ -19,10 +25,9 @@ function statusLabel(status) {
   return ({ queued: '排队', running: '执行中', waiting_gate: '待确认', budget_paused: '预算暂停', done: '已完成', failed: '异常', stopped: '已停止' })[status] || status;
 }
 function columnFor(status) {
-  if (status === 'queued') return 0;
-  if (status === 'running') return 1;
-  if (status === 'waiting_gate' || status === 'budget_paused') return 2;
-  return 3;
+  if (status === 'queued' || status === 'running') return 0;
+  if (status === 'waiting_gate') return 1;
+  return status === 'done' ? 3 : 2;
 }
 function statusClass(status) {
   return status === 'done' ? 'done' : status === 'failed' || status === 'stopped' ? 'failed'
@@ -119,7 +124,7 @@ function renderBoard() {
   for (const project of projects) groups[columnFor(project.status)].push(project);
   const board = $('board');
   board.replaceChildren();
-  const labels = ['澄清 / 立项', '执行中', '待确认', '归档 / 异常'];
+  const labels = ['进行中', '等你确认', '需处理', '已完成'];
   groups.forEach((group, index) => {
     const column = element('div', 'board-column');
     const heading = element('div', 'board-heading');
@@ -154,6 +159,8 @@ function clearDetail() {
   $('project-meta').textContent = state.projectId ? '正在读取已授权的项目详情。' : '从看板选择项目，查看锁定的步骤、产物与账单。';
   $('project-state').textContent = '';
   for (const id of ['workflow', 'budget', 'traces', 'artifacts', 'artifact-diff', 'preview', 'roles']) $(id).replaceChildren();
+  $('project-controls').replaceChildren();
+  state.controlsKey = null;
 }
 
 // SSE refreshes re-render the detail; rebuilding an unchanged iframe would reload the preview.
@@ -181,8 +188,10 @@ function renderDetail() {
   const detail = state.detail;
   if (!detail) return;
   const project = detail.project;
+  renderControls();
   $('project-title').textContent = `${shortId(project)} ${project.title}`;
-  $('project-meta').textContent = `${project.packId} · ${project.packVersion} · 当前步骤 ${project.nodeId} · 最近更新 ${new Date(project.updatedAt).toLocaleString('zh-CN')}`;
+  const currentStep = detail.workflow.nodes?.find((node) => node.id === project.nodeId);
+  $('project-meta').textContent = `${project.packId} · ${project.packVersion} · 当前步骤 ${currentStep?.label || project.nodeId} · 最近更新 ${new Date(project.updatedAt).toLocaleString('zh-CN')}`;
   const stateNode = $('project-state');
   stateNode.className = `status-pill ${statusClass(project.status)}`;
   stateNode.textContent = statusLabel(project.status);
@@ -195,7 +204,8 @@ function renderDetail() {
     if (index) steps.append(element('span', 'workflow-arrow', '→'));
     const checkpoint = detail.steps.find((item) => item.node_id === node.id && item.status === 'done');
     const box = element('div', `workflow-step${node.id === project.nodeId ? ' current' : checkpoint ? ' done' : ''}`);
-    box.append(element('strong', '', node.id), element('span', '', `${node.type} · ${node.role || '系统'}${checkpoint ? ' · 已完成' : ''}`));
+    const typeLabel = ({ task: '执行', review: '审查', human_gate: '确认', done: '结束' })[node.type] || node.type;
+    box.append(element('strong', '', node.label || node.id), element('span', '', `${typeLabel} · ${node.role || '系统'}${checkpoint ? ' · 已完成' : ''}`));
     steps.append(box);
   });
 
@@ -325,6 +335,7 @@ async function applySnapshot(snapshot) {
   if (changed) clearDetail();
   renderChannels();
   renderBoard();
+  renderChannelConfig();
   $('event-seq').textContent = `seq ${state.snapshot.seq}`;
   if (state.projectId) await loadDetail();
 }
@@ -354,5 +365,251 @@ $('channel-select').addEventListener('change', (event) => {
   clearDetail();
   renderChannels();
   renderBoard();
+  renderChannelConfig();
 });
+function button(label, callback, disabled = false) {
+  const node = element('button', 'action-button', label);
+  node.type = 'button'; node.disabled = disabled;
+  node.addEventListener('click', callback); return node;
+}
+function input(label, value, type = 'text') {
+  const box = element('label', 'field', label);
+  const control = element('input'); control.type = type; control.value = value;
+  if (type === 'number') { control.min = '.01'; control.step = '.01'; control.max = '10'; }
+  box.append(control); return { box, control };
+}
+async function postJson(url, value, csrf) {
+  const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json',
+    ...(csrf ? { 'x-csrf-token': csrf } : {}) }, body: JSON.stringify(value) });
+  const result = await response.json();
+  return { response, result };
+}
+function renderAccess() {
+  const auth = state.auth;
+  $('access-status').textContent = auth?.paired ? '飞书身份已连接' : '当前为只读浏览';
+  $('access-help').textContent = auth?.paired
+    ? `本次身份仅能操作确认的业务群；${new Date(auth.expiresAt).toLocaleTimeString('zh-CN')} 到期。`
+    : auth?.enabled === false ? '本服务尚未启用身份配对；所有管理操作保持关闭。' : '点击连接后，在飞书业务群发送显示的配对指令。';
+  $('pair-button').hidden = Boolean(auth?.paired);
+  $('pair-button').disabled = auth?.enabled === false || Boolean(state.pairing);
+  $('logout-button').hidden = !auth?.paired;
+  renderControls(); renderChannelConfig();
+}
+function applySession(auth, { preserveIntent = false } = {}) {
+  const same = auth?.paired && state.auth?.paired && auth.identityDigest === state.auth.identityDigest;
+  state.auth = auth;
+  if (preserveIntent) privateState.suspend(); else privateState.bind(auth);
+  state.pendingCommand = preserveIntent ? null : privateState.pending();
+  clearTimeout(state.sessionTimer);
+  if (!same) {
+    state.studio = null; state.studioKey = null;
+    for (const channel of state.snapshot?.channels || []) channel.context = '';
+    clearDetail(); renderStudio();
+  }
+  if (auth?.paired && privateState.isCurrent(privateState.capture())) {
+    state.sessionTimer = setTimeout(() => {
+      state.authRevision++;
+      applySession({ enabled: auth.enabled, paired: false }); renderAccess();
+    }, Math.max(0, auth.expiresAt - Date.now()));
+  }
+}
+async function loadSession() {
+  const revision = ++state.authRevision;
+  let auth;
+  try {
+    const response = await fetch('/api/session');
+    if (!response.ok) throw new Error('SESSION_UNAVAILABLE');
+    auth = await response.json();
+  } catch (error) {
+    if (revision === state.authRevision) { applySession({ enabled: false, paired: false }, { preserveIntent: true }); renderAccess(); }
+    throw error;
+  }
+  if (revision !== state.authRevision) return;
+  applySession(auth); renderAccess();
+  const ticket = privateState.capture();
+  // Pairing changes which channel context is visible; do not edit an anonymous snapshot.
+  if (state.snapshot) await refresh.request().catch(showError);
+  if (revision !== state.authRevision) return;
+  if (state.projectId) await loadDetail();
+  if (privateState.isCurrent(ticket)) await loadStudio();
+}
+async function pollPairing() {
+  const pair = state.pairing;
+  if (!pair) return;
+  if (Date.now() >= pair.expiresAt) { state.pairing = null; $('pairing-code').hidden = true; renderAccess(); return; }
+  try {
+    const { response, result } = await postJson('/api/pairing/exchange', { pollToken: pair.pollToken });
+    if (state.pairing !== pair) return;
+    if (response.ok && result.paired) {
+      state.pairing = null; $('pairing-code').hidden = true;
+      await loadSession(); return;
+    }
+    if (result.status === 'invalid') { state.pairing = null; $('pairing-code').hidden = true; renderAccess(); return; }
+  } catch { /* The private poll token stays in memory and never enters the URL. */ }
+  state.pairingTimer = setTimeout(() => void pollPairing(), 1800);
+}
+$('pair-button').addEventListener('click', async () => {
+  $('pair-button').disabled = true;
+  try {
+    const { response, result } = await postJson('/api/pairing', {});
+    if (!response.ok) throw new Error('PAIRING_UNAVAILABLE');
+    state.pairing = result;
+    $('pairing-code').textContent = `/console ${result.code}`; $('pairing-code').hidden = false;
+    renderAccess(); void pollPairing();
+  } catch { $('access-help').textContent = '暂时无法开始配对，请稍后重试。'; $('pair-button').disabled = false; }
+});
+$('logout-button').addEventListener('click', async () => {
+  const csrf = state.auth?.csrf;
+  state.authRevision++;
+  applySession({ enabled: true, paired: false }); renderAccess();
+  try { const { response } = await postJson('/api/logout', {}, csrf); if (!response.ok) throw new Error('LOGOUT_FAILED'); }
+  catch { $('access-help').textContent = '退出尚未确认；私有内容已收起，请重新连接身份后核对。'; return; }
+  void refresh.request().catch(showError);
+});
+async function runControl(command) {
+  if (state.controlling || !state.auth?.paired) return;
+  const mutating = !['status', 'budget'].includes(command.action);
+  if (mutating && state.pendingCommand && command.requestId !== state.pendingCommand.requestId) {
+    $('control-result').textContent = '上一条操作尚待确认，请先重试原操作或在飞书核对。'; return;
+  }
+  const request = { ...command, requestId: command.requestId || crypto.randomUUID() };
+  const ticket = privateState.capture();
+  if (!privateState.isCurrent(ticket)) { applySession({ enabled: true, paired: false }); renderAccess(); return; }
+  if (mutating) {
+    if (!privateState.remember(request)) { $('control-result').textContent = '无法安全保留这条操作编号，尚未发送；请检查浏览器会话存储后再试。'; return; }
+    state.pendingCommand = privateState.pending();
+  }
+  state.controlling = true; renderControls();
+  $('control-result').textContent = '正在核对并执行操作…';
+  try {
+    const { response, result } = await postJson('/api/control', request, state.auth.csrf);
+    if (!privateState.isCurrent(ticket)) return;
+    if (mutating && !result.uncertain && response.status < 500) { privateState.settle(request.requestId); state.pendingCommand = privateState.pending(); }
+    $('control-result').textContent = result.message || ({ PAIRING_REQUIRED: '身份已到期，请重新连接。',
+      PROJECT_OWNER_REQUIRED: '只有项目负责人可以操作。', CSRF_REQUIRED: '身份校验已失效，请重新连接。' })[result.error]
+      || '操作未执行，请刷新项目状态。';
+    if (response.status === 401 || response.status === 403 && result.error === 'CSRF_REQUIRED') await loadSession();
+    await refresh.request();
+  } catch {
+    if (privateState.isCurrent(ticket)) $('control-result').textContent = mutating ? '未能确认操作结果；原操作编号已保留，请用“核对原操作”确认，刷新页面后仍可继续核对。' : '查询暂不可用，请稍后重试。';
+  } finally { state.controlling = false; renderControls(); }
+}
+function renderControls() {
+  const detail = state.detail;
+  const key = JSON.stringify([detail?.project.id, detail?.project.status, detail?.project.budgetUsd, detail?.stepBudgetUsd,
+    detail?.controls, state.auth?.paired, state.auth?.chatId, state.auth?.identityDigest, state.auth?.controlsAvailable, state.controlling, state.pendingCommand?.requestId]);
+  if (key === state.controlsKey) return;
+  state.controlsKey = key;
+  const box = $('project-controls'); box.replaceChildren();
+  if (state.pendingCommand) {
+    const target = state.snapshot?.projects.find((item) => item.id === state.pendingCommand.projectId)?.code || '群配置';
+    box.append(button(`核对原操作 · ${target}`, () => void runControl(state.pendingCommand), state.controlling));
+  }
+  if (!detail) return;
+  if (!state.auth?.paired) { box.append(element('p', 'muted', '连接飞书身份后，可管理自己负责的项目。')); return; }
+  if (!state.auth.controlsAvailable) { box.append(element('p', 'muted', '本服务尚未连接项目操作入口。')); return; }
+  const project = detail.project;
+  if (project.chatId !== state.auth.chatId) { box.append(element('p', 'muted', '本次身份未连接这个业务群，项目仅可浏览。')); return; }
+  const busy = state.controlling;
+  box.append(button('查看状态', () => void runControl({ action: 'status', projectId: project.id }), busy),
+    button('核对预算', () => void runControl({ action: 'budget', projectId: project.id }), busy));
+  if (!detail.controls?.owner) box.append(element('span', 'muted', '仅项目负责人可停止、重试或提高预算。'));
+  else {
+    if (!['done', 'stopped'].includes(project.status)) box.append(button('停止项目', () => {
+      if (confirm(`停止 ${project.code}？已发生的费用会保留。`)) void runControl({ action: 'stop', projectId: project.id });
+    }, busy));
+    if (project.status === 'failed') box.append(button('从失败步骤重试', () => {
+      if (confirm(`重新执行 ${project.code} 的失败步骤？可能产生新的模型费用。`)) void runControl({ action: 'retry', projectId: project.id });
+    }, busy));
+    if (project.status === 'budget_paused') {
+      const form = element('form', 'inline-form');
+      const step = input('单步额度（USD）', Math.min(2, (detail.stepBudgetUsd || .4) + .1).toFixed(2), 'number');
+      step.control.max = '2';
+      const total = input('项目总额（USD）', Math.min(10, project.budgetUsd + 1).toFixed(2), 'number');
+      const submit = element('button', 'action-button', '提高预算并重新执行'); submit.type = 'submit'; submit.disabled = busy;
+      form.append(step.box, total.box, submit, element('span', 'muted', '保留原费用；新尝试可能计费。'));
+      form.addEventListener('submit', (event) => { event.preventDefault();
+        if (confirm('确认按填写的新额度重新执行？')) void runControl({ action: 'budget_raise', projectId: project.id,
+          stepCents: Math.round(Number(step.control.value) * 100), totalCents: Math.round(Number(total.control.value) * 100) });
+      }); box.append(form);
+    }
+  }
+}
+async function loadStudio() {
+  const ticket = privateState.capture();
+  if (!state.auth?.paired || !privateState.isCurrent(ticket)) return;
+  try {
+    const response = await fetch('/api/studio');
+    if (!response.ok) throw new Error('STUDIO_UNAVAILABLE');
+    const studio = await response.json();
+    if (!privateState.isCurrent(ticket)) return;
+    state.studio = studio; renderStudio();
+  } catch { if (privateState.isCurrent(ticket)) $('studio-status').textContent = '已登记团队版本暂不可读取，请稍后刷新。'; }
+}
+function renderStudio() {
+  if (!state.auth?.paired || !privateState.isCurrent(privateState.capture())) state.studio = null;
+  const studio = state.studio;
+  const select = $('studio-pack'); select.replaceChildren();
+  for (const id of ['studio-roles', 'studio-workflow', 'studio-evals', 'studio-release']) $(id).replaceChildren();
+  if (!studio) { $('studio-status').textContent = '连接飞书身份后，只读查看本群已登记版本；不会读取工作区草稿。'; return; }
+  for (const pack of studio.packs) {
+    const option = element('option', '', `${pack.id} · ${pack.version} · ${pack.objects.join(' / ')}`);
+    option.value = pack.hash; select.append(option);
+  }
+  state.studioKey = studio.packs.some((pack) => pack.hash === state.studioKey) ? state.studioKey : studio.packs[0]?.hash;
+  select.value = state.studioKey || ''; select.disabled = !studio.packs.length;
+  $('studio-status').textContent = studio.unavailable || '只读已登记快照；群默认团队与项目锁定版本分别显示。';
+  const pack = studio.packs.find((item) => item.hash === state.studioKey);
+  if (!pack) return;
+  if (pack.unavailable) { $('studio-roles').append(element('p', 'muted', pack.unavailable)); return; }
+  for (const role of pack.roles) {
+    const section = element('details', 'role-doc'); section.append(element('summary', '', `${role.name} · ${role.runtime}`));
+    section.append(element('p', 'muted', `可读：${role.readDirs.join('、')}；可写：${role.writeDirs.join('、')}`));
+    for (const page of [{ title: '身份', content: role.identity }, { title: '工作原则', content: role.soul },
+      { title: '角色说明', content: role.instructions }, ...role.skills.map((item) => ({ title: `Skill · ${item.id}`, content: item.content })),
+      ...role.wiki.map((item) => ({ title: `Wiki · ${item.path}`, content: item.content }))]) {
+      section.append(element('strong', '', page.title), element('pre', 'studio-text', page.content));
+    }
+    $('studio-roles').append(section);
+  }
+  $('studio-workflow').append(element('p', 'muted', `${pack.objects.join(' / ')} · ${pack.hash.slice(0, 12)} · 只读`),
+    element('pre', 'studio-text', pack.workflow.map((node) => `${node.label || node.id} [${node.type}] ${node.role || '系统'} → ${pack.workflow.find((next) => next.id === (node.next || node.onPass))?.label || node.next || node.onPass || '结束'}`).join('\n')));
+  $('studio-evals').append(element('p', 'muted', pack.cases.length ? `${pack.cases.length} 道已声明评测题` : '当前快照未提供可展示的评测题。'));
+  for (const item of pack.cases) { const section = element('details', 'role-doc');
+    section.append(element('summary', '', item.description || '评测场景'), element('pre', 'studio-text', item.question)); $('studio-evals').append(section); }
+  const report = pack.release.report;
+  $('studio-evals').append(element('p', 'muted', Number.isFinite(report?.total)
+    ? `报告：${report.passed}/${report.total} · ${report.evaluatedAt || '时间未登记'} · ${report.scope || '范围未登记'}` : '暂无已登记评测报告；未自动调用模型。'));
+  $('studio-release').append(element('p', '', `登记状态：${pack.release.status === 'active' ? '已发布' : pack.release.status === 'canary' ? '候选' : '归档'}`),
+    element('p', '', `反空壳检查：${pack.release.antiHollowPassed ? '通过' : '未通过'}；评测门禁：${pack.release.evalPassed ? '通过' : '未通过'}`),
+    element('p', 'muted', studio.editing.reason));
+}
+function renderChannelConfig() {
+  const channel = state.snapshot?.channels.find((item) => item.chatId === state.chatId);
+  const key = JSON.stringify([channel?.chatId, channel?.configHash, channel?.context, state.auth?.paired, state.auth?.chatId, state.auth?.controlsAvailable]);
+  if (key === state.configKey) return;
+  state.configKey = key;
+  const box = $('channel-config'); box.replaceChildren();
+  if (!channel) return;
+  box.append(element('h4', '', '本群新项目配置'), element('p', 'muted', '只影响以后明确创建的项目，已有项目继续使用原锁定团队和预算。'));
+  if (!state.auth?.paired || state.auth.chatId !== channel.chatId || !state.auth.controlsAvailable) {
+    box.append(element('p', 'muted', `默认团队：${channel.packId} · 项目额度 ${money(channel.defaultBudgetUsd)}`)); return;
+  }
+  const form = element('form', 'config-form');
+  const pack = input('默认团队 ID', channel.packId);
+  const budget = input('新项目总额（USD）', Number(channel.defaultBudgetUsd).toFixed(2), 'number');
+  const step = input('新项目单步额度（USD）', Number(channel.stepBudgetUsd).toFixed(2), 'number'); step.control.max = '2';
+  const context = element('label', 'field', '群背景（最多1000字）');
+  const area = element('textarea'); area.value = channel.context || ''; area.maxLength = 1000; context.append(area);
+  const submit = element('button', 'action-button', '更新群配置（需管理员）'); submit.type = 'submit';
+  form.append(pack.box, budget.box, step.box, context, submit);
+  form.addEventListener('submit', (event) => { event.preventDefault();
+    if (confirm('更新本群未来新项目的配置？已有项目保持原设置。')) void runControl({ action: 'channel_config',
+      defaultPackId: pack.control.value.trim(), defaultBudgetCents: Math.round(Number(budget.control.value) * 100),
+      stepBudgetCents: Math.round(Number(step.control.value) * 100), expectedConfigHash: channel.configHash, context: area.value });
+  }); box.append(form);
+}
+$('studio-refresh').addEventListener('click', () => void loadStudio());
+$('studio-pack').addEventListener('change', (event) => { state.studioKey = event.target.value; renderStudio(); });
+void loadSession().catch(() => {});
 void refresh.request().then(() => connect(state.snapshot.seq)).catch(showError);

@@ -21,9 +21,9 @@
 | `CREWOS_SANDBOX_IMAGE` | 源码锁定的 `node@sha256` 镜像 | 否 | 无网 Node 沙箱镜像，必须写完整 SHA256 引用。 |
 | `CREWOS_DOCKER_BIN` | `docker` | 否 | Docker CLI 路径；macOS 服务安装脚本会写入找到的绝对路径。 |
 | `CREWOS_INGRESS_TRACE` | 关闭 | 否 | 设为 `1` 时输出 SDK 入站、白名单/话题过滤、装包与入库阶段的元数据，不输出消息正文或 ID；用于联调定位早退。 |
-| `CREWOS_CONSOLE_ENABLED` | 关闭 | 否 | 仅显式设为 `1` 才启动本机 `127.0.0.1:4870` 只读指挥台。尚无登录鉴权，不能向其他用户或公网开放。 |
+| `CREWOS_CONSOLE_ENABLED` | 关闭 | 否 | 仅显式设为 `1` 才启动本机 `127.0.0.1:4870` 指挥台；未配对只读，写操作须由可信飞书身份配对后授权。不是生产 SSO，不能绑定公网。 |
 
-`channels` 表是现有群的运行时配置来源。服务启动时只给尚未登记的准入群写入初始包及该包预算；后续新项目读取该群当前的 `default_pack_id`、`default_budget_usd` 和 `step_budget_usd`。若包属于 CrewForge 已发布会话，运行时从固定正式 ZIP 复验并安装只含审批文件的快照，草稿目录的后来改动不会成为新项目本体；ZIP 缺失、篡改或宿主不兼容均拒绝立项。旧项目继续使用立项时锁定的包版本和哈希。当前没有管理员界面修改这些字段；维护者可在停服务后备份数据库并更新 `channels`，重新启动时服务会验证每个准入群所选包是否可执行。
+`channels` 表是现有群的运行时配置来源。服务启动时只给尚未登记的准入群写入初始包及该包预算；后续新项目读取该群当前的 `default_pack_id`、`default_budget_usd` 和 `step_budget_usd`。若包属于 CrewForge 已发布会话，运行时从固定正式 ZIP 复验并安装只含审批文件的快照，草稿目录的后来改动不会成为新项目本体；ZIP 缺失、篡改或宿主不兼容均拒绝立项。旧项目继续使用立项时锁定的包版本和哈希。配置管理员通过 `/bind` 或已配对 Web 更新团队、默认预算和业务背景，采用版本比较与审计；仅影响新项目，不扩大环境变量准入白名单。具体用法见[业务交互说明](feishu-business.md)。
 
 同一飞书应用在联调和常驻运行期间应只有一个长连接消费者。启动前检查原服务是否仍加载、是否配置自动重启；切换应用时先停原服务并禁用其自动重启，再启动 CrewOS。双消费者会分流或抢收群消息，表现为 `/new` 和普通群消息偶发无回执；这不是群消息权限的替代配置。当前本机检查记录见[服务路由验收记录](../implementation/service-guard-pack-routing-acceptance.md)。
 
@@ -39,7 +39,7 @@
 | --- | --- | --- | --- |
 | `FEISHU_ADMIN_APP_ID` | 无 | 启动管理员入口时是 | 独立管理员应用 ID；必须不同于 `FEISHU_APP_ID`。 |
 | `FEISHU_ADMIN_APP_SECRET` | 无 | 启动管理员入口时是 | 独立管理员应用密钥。 |
-| `FEISHU_ADMIN_UNION_IDS` | 无 | 启动管理员入口时是 | 逗号分隔的管理员 `union_id` 白名单。缺失 `union_id` 的事件不处理。 |
+| `FEISHU_ADMIN_UNION_IDS` | 无 | 启动管理员入口或使用业务群配置时是 | 逗号分隔的管理员 `union_id` 白名单；业务 `/bind` 和 Web 群配置也使用此名单。缺失 `union_id` 的事件不处理。 |
 | `FEISHU_ADMIN_OPS_CHAT_IDS` | 无 | 启动管理员入口时是 | 逗号分隔的运维群 ID；只有这些群的 @管家或显式命令会进入入口。 |
 | `FEISHU_ADMIN_NOTIFY_CHAT_ID` | 无 | 启动管理员入口时是 | 接收聚合告警卡的运维群 ID；必须包含于 `FEISHU_ADMIN_OPS_CHAT_IDS`。管理员私聊仍可使用 `/forge`。 |
 
