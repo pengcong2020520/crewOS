@@ -17,6 +17,7 @@ export interface CrewManifest {
 }
 export interface WorkflowNode {
   id: string;
+  label?: string;
   type: 'task' | 'review' | 'human_gate' | 'done';
   role?: string;
   skills?: string[];
@@ -112,6 +113,8 @@ export function validateCrewDefinition(manifest: CrewManifest, workflow: Workflo
   for (const node of workflow.nodes) {
     required(idPattern.test(node.id.replaceAll('_', '-')) && !nodes.has(node.id), `invalid/duplicate node ${node.id}`);
     required(['task', 'review', 'human_gate', 'done'].includes(node.type), `invalid node type ${node.id}`);
+    if (node.label !== undefined) required(typeof node.label === 'string' && node.label.trim().length > 0
+      && node.label.length <= 60 && !/[\u0000-\u001f\u007f]/.test(node.label), `invalid node label ${node.id}`);
     required(node.type === 'done' || (node.role && roles.has(node.role)), `invalid role on ${node.id}`);
     const role = manifest.roles.find((item) => item.id === node.role);
     for (const skill of node.skills ?? []) required(role?.skills?.includes(skill), `undeclared skill ${skill} on ${node.id}`);

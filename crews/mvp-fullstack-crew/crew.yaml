@@ -1,7 +1,7 @@
 schemaVersion: 1
 id: mvp-fullstack-crew
 name: 五角色真实交付 MVP
-version: 0.2.3
+version: 0.2.5
 description: 从原五角色标杆本体裁出的可执行 Web 交付路线；运行时为受限 Messages 工具适配器，非 OpenClaw/ACP
 
 environmentContract:

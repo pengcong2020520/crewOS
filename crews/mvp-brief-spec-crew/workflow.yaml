@@ -4,6 +4,7 @@ maxSteps: 8
 
 nodes:
   - id: clarify_scope
+    label: 整理需求与范围
     type: task
     role: coordinator
     skills: [scope-clarify-and-dispatch]
@@ -15,11 +16,13 @@ nodes:
       输出具体范围、边界和最多三道有选项的澄清题；不把讨论当作已批准的需求。
     next: gate_kickoff
   - id: gate_kickoff
+    label: 确认本轮范围
     type: human_gate
     role: coordinator
     next: design_contract
     rejectTarget: clarify_scope
   - id: design_contract
+    label: 设计方案与验收契约
     type: task
     role: spec-architect
     skills: [executable-prd-and-contract]
@@ -30,4 +33,5 @@ nodes:
       系统契约须包含 z.object(...) 或 JSON Schema {"type":"object"} 对象约束、闭合 Mermaid 图和可验收用例；仅有 TypeScript Interface 不满足校验，须遵守负责人确认的选项。
     next: done
   - id: done
+    label: 项目归档
     type: done

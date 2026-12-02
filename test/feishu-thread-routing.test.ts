@@ -96,7 +96,7 @@ test('normalized direct replies preserve their parent ID for deterministic routi
   assert.equal(fromLarkMessage(event, 'feishu')?.replyToMessageId, 'root');
 });
 
-test('stopped workflow sends only the slash acknowledgement; genuine failure still gets a reply', async () => {
+test('stopped workflow sends only the slash acknowledgement; genuine failure still gets a reply', { timeout: 5000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-stop-reply-'));
   const db = new CrewDb(path.join(root, 'db.sqlite'));
   const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
@@ -105,11 +105,14 @@ test('stopped workflow sends only the slash acknowledgement; genuine failure sti
   let rejectRunning!: (error: Error) => void;
   let started!: () => void;
   const runningStarted = new Promise<void>((resolve) => { started = resolve; });
+  let failureReplySent!: () => void;
+  const failureReply = new Promise<void>((resolve) => { failureReplySent = resolve; });
   const fakeChannel = {
     on: (_name: string, handler: typeof onMessage) => { onMessage = handler; return () => {}; },
     connect: async () => {}, disconnect: async () => {},
     send: async (_chatId: string, input: { text: string }, options?: SendOptions) => {
       sent.push({ text: input.text, options });
+      if (input.text.includes('执行失败：MODEL_HTTP_500')) failureReplySent();
       return { messageId: `bot-${sent.length}` };
     },
   } as unknown as LarkChannel;
@@ -140,6 +143,9 @@ test('stopped workflow sends only the slash acknowledgement; genuine failure sti
     await runningStarted;
     await onMessage(message('stop-command', '/stop', false, 'stop-root'));
     await onMessage(message('failed-root', '测试真实失败', true));
+    // Shutdown now intentionally prevents queued work from starting. Exercise
+    // the genuine failure while accepting work, before requesting shutdown.
+    await failureReply;
     await connection.disconnect();
     assert.equal(sent.length, 4);
     assert.match(sent[0]!.text, /已接收/);

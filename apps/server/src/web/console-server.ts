@@ -8,12 +8,18 @@ import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import type { Lanes } from '../engine/lanes.js';
 import { PreviewLeaseStore } from '../preview/lease-store.js';
 import { readArtifactRevision } from '../engine/artifact-revisions.js';
+import { ConsoleSessions, type ConsoleActor, type ConsoleCommand, type ConsoleControlResult } from './console-sessions.js';
+import { channelConfigSnapshot } from '../gateway/channel-configuration.js';
+import { studioSnapshot } from './studio-snapshot.js';
 
 interface ChannelView {
   chatId: string;
   name: string;
   packId: string;
   defaultBudgetUsd: number;
+  stepBudgetUsd: number;
+  configHash: string;
+  context: string;
 }
 
 interface ProjectView {
@@ -40,6 +46,8 @@ export interface ConsoleOptions {
   lanes?: Lanes;
   host?: '127.0.0.1';
   port?: number;
+  sessions?: ConsoleSessions;
+  executeControl?: (actor: ConsoleActor, command: ConsoleCommand) => Promise<ConsoleControlResult>;
 }
 
 export interface ConsoleHandle {
@@ -70,12 +78,15 @@ function minSeq(db: CrewDb): number {
   return Number((db.raw.prepare('SELECT coalesce(min(seq),0) AS n FROM project_events').get() as { n: number }).n);
 }
 
-function listChannels(options: ConsoleOptions): ChannelView[] {
-  const rows = options.db.raw.prepare('SELECT chat_id,name,default_pack_id,default_budget_usd FROM channels ORDER BY name').all() as
-    Array<{ chat_id: string; name: string; default_pack_id: string; default_budget_usd: number }>;
-  return rows.filter((row) => options.allowedChatIds.has(row.chat_id)).map((row) => ({
-    chatId: row.chat_id, name: row.name, packId: row.default_pack_id, defaultBudgetUsd: row.default_budget_usd,
-  }));
+function listChannels(options: ConsoleOptions, actor?: ConsoleActor): ChannelView[] {
+  return options.db.transaction(() => {
+    const rows = options.db.raw.prepare('SELECT chat_id FROM channels ORDER BY name').all() as Array<{ chat_id: string }>;
+    return rows.filter((row) => options.allowedChatIds.has(row.chat_id)).map((row) => {
+      const config = channelConfigSnapshot(options.db, row.chat_id);
+      return { chatId: config.chatId, name: config.name, packId: config.defaultPackId, defaultBudgetUsd: config.projectBudgetUsd,
+        stepBudgetUsd: config.stepBudgetUsd, configHash: config.configHash, context: actor?.chatId === row.chat_id ? config.context : '' };
+    });
+  });
 }
 
 function projectView(db: CrewDb, row: Record<string, unknown>): ProjectView {
@@ -115,7 +126,7 @@ async function pinnedPack(options: ConsoleOptions, project: ProjectRow): Promise
   return undefined;
 }
 
-async function projectDetail(options: ConsoleOptions, projectId: string): Promise<unknown | undefined> {
+async function projectDetail(options: ConsoleOptions, projectId: string, actor?: ConsoleActor): Promise<unknown | undefined> {
   const project = options.db.getProject(projectId);
   if (!project || !options.allowedChatIds.has(project.feishu_chat_id)) return undefined;
   const steps = options.db.raw.prepare(`SELECT node_id,status,agent_id,runtime_kind,model_used,input_tokens,cache_read_tokens,
@@ -140,7 +151,107 @@ async function projectDetail(options: ConsoleOptions, projectId: string): Promis
     expiresAt: previewLease.expires_at,
   } : null;
   return { project: projectView(options.db, project as unknown as Record<string, unknown>),
-    workflow, roles, steps, artifacts, documents, preview };
+    workflow, roles, steps, artifacts, documents, preview, stepBudgetUsd: project.step_limit_usd,
+    controls: { available: Boolean(options.executeControl), owner: Boolean(actor && actor.chatId === project.feishu_chat_id
+      && actor.actorUnionId === project.owner_union_id) } };
+}
+
+const cookieName = 'crewos_console_session';
+function sessionToken(req: IncomingMessage): string | undefined {
+  const matches = (req.headers.cookie ?? '').split(';').map((item) => item.trim())
+    .filter((item) => item.startsWith(`${cookieName}=`));
+  return matches.length === 1 ? matches[0]!.slice(cookieName.length + 1) : undefined;
+}
+async function jsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new Error('JSON_REQUIRED');
+  const chunks: Buffer[] = [];
+  let size = 0;
+  req.setTimeout(5000, () => req.destroy());
+  try {
+    for await (const chunk of req) {
+      const bytes = Buffer.from(chunk); size += bytes.length;
+      if (size > 8192) throw new Error('BODY_TOO_LARGE');
+      chunks.push(bytes);
+    }
+    const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('JSON_OBJECT_REQUIRED');
+    return value as Record<string, unknown>;
+  } finally { req.setTimeout(0); }
+}
+function commandFrom(value: Record<string, unknown>): ConsoleCommand | undefined {
+  const action = value.action;
+  if (typeof value.requestId !== 'string' || !/^[A-Za-z0-9:_-]{8,120}$/.test(value.requestId)) return;
+  const common = ['action', 'requestId'];
+  if (['status', 'budget', 'stop', 'retry', 'budget_raise'].includes(String(action))) {
+    if (typeof value.projectId !== 'string' || !/^[a-f0-9-]{36}$/.test(value.projectId)) return;
+    const keys = [...common, 'projectId', ...(action === 'budget_raise' ? ['stepCents', 'totalCents'] : [])];
+    if (Object.keys(value).some((key) => !keys.includes(key))) return;
+    if (action === 'budget_raise' && (![value.stepCents, value.totalCents].every((item) =>
+      typeof item === 'number' && Number.isSafeInteger(item) && item > 0 && item <= 1000)
+      || Number(value.stepCents) > 200 || Number(value.stepCents) > Number(value.totalCents))) return;
+    return value as unknown as ConsoleCommand;
+  }
+  if (action === 'channel_config') {
+    if (Object.keys(value).some((key) => ![...common, 'defaultPackId', 'defaultBudgetCents', 'stepBudgetCents', 'expectedConfigHash', 'context'].includes(key))
+      || typeof value.defaultPackId !== 'string' || !/^[a-z][a-z0-9-]{0,79}$/.test(value.defaultPackId)
+      || typeof value.expectedConfigHash !== 'string' || !/^[a-f0-9]{64}$/.test(value.expectedConfigHash)
+      || ![value.defaultBudgetCents, value.stepBudgetCents].every((item) => typeof item === 'number'
+        && Number.isSafeInteger(item) && item > 0 && item <= 1000)
+      || Number(value.stepBudgetCents) > 200 || Number(value.stepBudgetCents) > Number(value.defaultBudgetCents)
+      || (value.context !== undefined && (typeof value.context !== 'string' || value.context.length > 1000 || value.context.includes('\0')))) return;
+    return value as unknown as ConsoleCommand;
+  }
+  return;
+}
+
+async function post(options: ConsoleOptions, req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+  if (!options.sessions) { respond(res, 405, { error: 'READ_ONLY' }); return; }
+  if (req.headers.origin !== `http://${req.headers.host}`) { respond(res, 403, { error: 'SAME_ORIGIN_REQUIRED' }); return; }
+  let body: Record<string, unknown>;
+  try { body = await jsonBody(req); } catch { respond(res, 400, { error: 'INVALID_REQUEST' }); return; }
+  if (url.pathname === '/api/pairing') {
+    if (Object.keys(body).length) { respond(res, 400, { error: 'INVALID_REQUEST' }); return; }
+    try { respond(res, 201, options.sessions.beginPairing()); }
+    catch { respond(res, 429, { error: 'PAIRING_LIMIT' }); }
+    return;
+  }
+  if (url.pathname === '/api/pairing/exchange') {
+    if (Object.keys(body).some((key) => key !== 'pollToken') || typeof body.pollToken !== 'string') {
+      respond(res, 400, { error: 'INVALID_REQUEST' }); return;
+    }
+    const result = options.sessions.exchange(body.pollToken);
+    if (result.status !== 'authorized') { respond(res, result.status === 'pending' ? 202 : 400, { status: result.status }); return; }
+    res.setHeader('Set-Cookie', `${cookieName}=${result.sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.max(0, Math.floor((result.expiresAt - Date.now()) / 1000))}`);
+    respond(res, 200, { paired: true, csrf: result.csrf, chatId: result.actor.chatId, expiresAt: result.expiresAt });
+    return;
+  }
+  const token = sessionToken(req);
+  const session = options.sessions.resolve(token);
+  if (!session || !options.allowedChatIds.has(session.chatId)) { respond(res, 401, { error: 'PAIRING_REQUIRED' }); return; }
+  const csrf = req.headers['x-csrf-token'];
+  if (typeof csrf !== 'string' || !options.sessions.verifyCsrf(token, csrf)) { respond(res, 403, { error: 'CSRF_REQUIRED' }); return; }
+  if (url.pathname === '/api/logout') {
+    if (Object.keys(body).length) { respond(res, 400, { error: 'INVALID_REQUEST' }); return; }
+    options.sessions.revoke(token);
+    res.setHeader('Set-Cookie', `${cookieName}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+    respond(res, 200, { paired: false }); return;
+  }
+  if (url.pathname !== '/api/control') { respond(res, 404, { error: 'NOT_FOUND' }); return; }
+  if (!options.executeControl) { respond(res, 503, { error: 'CONTROLS_UNAVAILABLE' }); return; }
+  const command = commandFrom(body);
+  if (!command) { respond(res, 400, { error: 'INVALID_COMMAND' }); return; }
+  if ('projectId' in command) {
+    const project = options.db.getProject(command.projectId);
+    if (!project || project.feishu_chat_id !== session.chatId) { respond(res, 404, { error: 'PROJECT_NOT_FOUND' }); return; }
+    if (!['status', 'budget'].includes(command.action) && project.owner_union_id !== session.actorUnionId) {
+      respond(res, 403, { error: 'PROJECT_OWNER_REQUIRED' }); return;
+    }
+  }
+  try {
+    const result = await options.executeControl({ actorUnionId: session.actorUnionId, chatId: session.chatId }, command);
+    respond(res, result.ok ? 200 : 409, result);
+  } catch { respond(res, 503, { ok: false, uncertain: true, requestId: command.requestId,
+    message: '操作结果尚未确认；请保留原操作编号并刷新状态。' }); }
 }
 
 function validOrigin(req: IncomingMessage, port: number): boolean {
@@ -208,10 +319,25 @@ function stream(options: ConsoleOptions, req: IncomingMessage, res: ServerRespon
 
 async function route(options: ConsoleOptions, port: number, req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (!validOrigin(req, port)) { respond(res, 403, { error: 'LOCAL_ORIGIN_REQUIRED' }); return; }
-  if (req.method !== 'GET') { respond(res, 405, { error: 'READ_ONLY' }); return; }
   const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+  if (req.method === 'POST') { await post(options, req, res, url); return; }
+  if (req.method !== 'GET') { respond(res, 405, { error: 'READ_ONLY' }); return; }
+  const session = options.sessions?.resolve(sessionToken(req));
+  if (url.pathname === '/api/session') {
+    respond(res, 200, { enabled: Boolean(options.sessions), controlsAvailable: Boolean(options.executeControl), paired: Boolean(session),
+      ...(session ? { csrf: session.csrf, chatId: session.chatId, expiresAt: session.expiresAt, identityDigest: session.identityDigest } : {}) }); return;
+  }
+  if (url.pathname === '/api/studio') {
+    if (!session || !options.allowedChatIds.has(session.chatId)) { respond(res, 401, { error: 'PAIRING_REQUIRED' }); return; }
+    const snapshot = await studioSnapshot(options.db, options.repoRoot, session.chatId);
+    const current = options.sessions?.resolve(sessionToken(req));
+    if (!current || current.identityDigest !== session.identityDigest || !options.allowedChatIds.has(current.chatId)) {
+      respond(res, 401, { error: 'PAIRING_REQUIRED' }); return;
+    }
+    respond(res, 200, snapshot); return;
+  }
   if (url.pathname === '/api/snapshot') {
-    respond(res, 200, { seq: maxSeq(options.db), channels: listChannels(options), projects: listProjects(options),
+    respond(res, 200, { seq: maxSeq(options.db), channels: listChannels(options, session), projects: listProjects(options),
       lanes: options.lanes?.snapshot() ?? null });
     return;
   }
@@ -234,13 +360,14 @@ async function route(options: ConsoleOptions, port: number, req: IncomingMessage
   }
   const match = /^\/api\/projects\/([a-f0-9-]{36})$/.exec(url.pathname);
   if (match) {
-    const detail = await projectDetail(options, match[1]!);
+    const detail = await projectDetail(options, match[1]!, session);
     respond(res, detail ? 200 : 404, detail ?? { error: 'PROJECT_NOT_FOUND' });
     return;
   }
   const asset = url.pathname === '/' ? 'index.html' : url.pathname === '/console.css' ? 'console.css'
     : url.pathname === '/console.js' ? 'console.js' : url.pathname === '/refresh-coordinator.js' ? 'refresh-coordinator.js'
     : url.pathname === '/revision-diff.js' ? 'revision-diff.js'
+    : url.pathname === '/private-state.js' ? 'private-state.js'
       : url.pathname === '/revision-selection.js' ? 'revision-selection.js' : undefined;
   if (asset) {
     const contents = await readFile(new URL(`./public/${asset}`, import.meta.url));
