@@ -10,7 +10,7 @@ const sandboxExec = '/usr/bin/sandbox-exec';
 export interface AcpSandboxLaunch {
   command: string;
   args: string[];
-  profileKind: 'offline-preflight' | 'brokered-preflight';
+  profileKind: 'offline-preflight' | 'brokered-preflight' | 'native-tools-preflight';
 }
 
 function sbString(value: string): string {
@@ -80,11 +80,11 @@ process.stdout.write(JSON.stringify({ stageRead: canRead(stageFile), stageWrite:
 `;
 
 export async function probeMacAcpProfile(profile: string, stage: string, nodePath: string,
-  repoRoot: string): Promise<void> {
+  repoRoot: string, writableDir = stage): Promise<void> {
   await mkdir(path.join(repoRoot, 'data'), { recursive: true, mode: 0o700 });
   const probeRoot = await mkdtemp(path.join(repoRoot, 'data', 'acp-os-probe-'));
   const siblingFile = path.join(path.dirname(stage), `.acp-sibling-${randomUUID()}`);
-  const stageFile = path.join(stage, `.acp-stage-${randomUUID()}`);
+  const stageFile = path.join(writableDir, `.acp-stage-${randomUUID()}`);
   const hostFile = path.join(probeRoot, 'host-sentinel');
   const linkFile = path.join(stage, `.acp-link-${randomUUID()}`);
   try {
@@ -210,4 +210,48 @@ const connect = (host,port) => new Promise(resolve => {
   } catch { throw new Error('ACP_BROKER_NETWORK_PROBE_FAILED'); }
   finally { deniedServer.close(); }
   return { ...launch, args: ['-p', profile, ...launch.args.slice(2)], profileKind: 'brokered-preflight' };
+}
+
+
+/** More restrictive deterministic tools fixture; never selected by production. */
+export function nativeToolsMacAcpProfile(stage: string, nodePath: string, agentPath: string,
+  modulesPath: string): string {
+  const original = offlineMacAcpProfile(stage, nodePath, agentPath, modulesPath);
+  const broadWrite = `(allow file-write* (subpath ${sbString(stage)}))`;
+  if (!original.endsWith(broadWrite)) throw new Error('ACP_NATIVE_TOOLS_PROFILE_INVALID');
+  const writable = ['outputs', 'scratch', 'home', 'tmp']
+    .map((name) => `(subpath ${sbString(path.join(stage, name))})`).join(' ');
+  return original.slice(0, -broadWrite.length) + `(allow file-write* ${writable})`;
+}
+
+export async function prepareMacAcpNativeToolsPreflight(options: { stage: string; agentPath: string;
+  repoRoot: string; brokerPort: number }): Promise<AcpSandboxLaunch> {
+  const launch = await prepareMacAcpBrokerPreflight(options);
+  const stage = await realpath(options.stage);
+  const nodePath = await realpath(process.execPath);
+  const agentPath = await realpath(options.agentPath);
+  const modulesPath = await realpath(nodeModulesPath(agentPath));
+  const original = offlineMacAcpProfile(stage, nodePath, agentPath, modulesPath);
+  if (!launch.args[1]?.startsWith(original)) throw new Error('ACP_NATIVE_TOOLS_PROFILE_INVALID');
+  const profile = nativeToolsMacAcpProfile(stage, nodePath, agentPath, modulesPath)
+    + launch.args[1].slice(original.length);
+  await probeMacAcpProfile(profile, stage, nodePath, await realpath(options.repoRoot), path.join(stage, 'scratch'));
+  const script = String.raw`
+const fs=require('node:fs');
+const denied=op=>{try{op();return false}catch(e){return ['EPERM','EACCES'].includes(e.code)}};
+const result={};
+for(const dir of ['inputs','skills','wiki']){
+ result[dir]={writeDenied:denied(()=>fs.writeFileSync(dir+'/.forbidden-probe','probe')),
+  chmodDenied:denied(()=>fs.chmodSync(dir,0o777))};
+}
+console.log(JSON.stringify(result));`;
+  try {
+    const { stdout } = await execFileAsync(sandboxExec, ['-p', profile, nodePath, '-e', script],
+      { cwd: stage, timeout: 5000, maxBuffer: 1000, env: { PATH: '/usr/bin:/bin' } });
+    const result = JSON.parse(stdout) as Record<string, { writeDenied: boolean; chmodDenied: boolean }>;
+    if (['inputs', 'skills', 'wiki'].some((name) => !result[name]?.writeDenied || !result[name]?.chmodDenied)) {
+      throw new Error('ACP_NATIVE_TOOLS_READONLY_PROBE_FAILED');
+    }
+  } catch { throw new Error('ACP_NATIVE_TOOLS_READONLY_PROBE_FAILED'); }
+  return { ...launch, args: ['-p', profile, ...launch.args.slice(2)], profileKind: 'native-tools-preflight' };
 }
