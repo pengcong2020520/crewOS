@@ -13,6 +13,7 @@ import { priceOpenCodeGoUsage, type TokenUsage } from './model-pricing.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { inspectBudgetRestartDraft } from './budget-restart-draft.js';
 import { workflowGateContext } from './workflow-gate-context.js';
+import { RuntimeExecutionError, type RuntimeAttemptOutcome } from './runtime-error.js';
 
 interface ToolBlock { type: 'tool_use'; id: string; name: string; input: unknown }
 interface ModelBody {
@@ -23,10 +24,10 @@ interface ModelBody {
 }
 type Message = { role: 'user' | 'assistant'; content: string | Array<Record<string, unknown>> };
 
-export class ToolExecutionError extends Error {
-  constructor(message: string, readonly incurredCostUsd: number, readonly inputTokens: number, readonly outputTokens: number,
-    readonly cacheReadTokens = 0, readonly modelUsed?: string) {
-    super(message);
+export class ToolExecutionError extends RuntimeExecutionError {
+  constructor(message: string, incurredCostUsd: number, inputTokens: number, outputTokens: number,
+    cacheReadTokens = 0, modelUsed?: string, attempt?: RuntimeAttemptOutcome) {
+    super(message, incurredCostUsd, modelUsed ?? 'unknown', inputTokens, outputTokens, cacheReadTokens, attempt);
   }
 }
 
@@ -213,7 +214,12 @@ export class ModelToolExecutor implements RoleExecutor {
     const selectedModel = this.options.roleModels?.[node.role] ?? this.options.model;
     let modelUsed = selectedModel;
     const sessionId = `crewos-${randomUUID()}`;
-    const failure = (message: string) => new ToolExecutionError(message, costUsd, inputTokens, outputTokens, cacheReadTokens, modelUsed);
+    let attemptId: string | undefined;
+    let requestCount = 0;
+    let sentRequests = 0;
+    let awaitingUsage = false;
+    const failure = (message: string) => new ToolExecutionError(message, costUsd, inputTokens, outputTokens,
+      cacheReadTokens, modelUsed, { attemptId, outcome: !sentRequests ? 'not_started' : awaitingUsage ? 'unknown' : 'settled' });
     const assertActive = () => {
       if (input.signal.aborted) throw failure('MODEL_ABORTED');
       if (duration.aborted) throw failure('AGENT_TIME_LIMIT');
@@ -221,8 +227,32 @@ export class ModelToolExecutor implements RoleExecutor {
     const callModel = async (): Promise<ModelBody> => {
       assertActive();
       const perRequestTimeout = AbortSignal.timeout(180_000);
+      // Serialize before the intent: a local rejection must not look like a
+      // possibly billed request. No asynchronous work separates intent and send.
+      const requestBody = JSON.stringify({ model: selectedModel, max_tokens: 16000, system, messages, tools, tool_choice: { type: 'auto' } });
+      const requestId = randomUUID();
+      const nextAttemptId = attemptId ?? randomUUID();
+      const ordinal = requestCount + 1;
+      try {
+        this.db.transaction(() => {
+          if (!attemptId) this.db.emitEvent(project.id, 'agent_attempt_started', {
+            attemptId: nextAttemptId, nodeId: node.id, roleId: node.role, runtime: 'messages-tool-use',
+            idempotencyKey: input.idempotencyKey, packId: project.pack_id,
+            packVersion: project.pack_version, packHash: project.pack_hash,
+          }, `agent-attempt-started:${nextAttemptId}`);
+          this.db.emitEvent(project.id, 'agent_model_request_started', {
+            attemptId: nextAttemptId, requestId, ordinal, nodeId: node.id, roleId: node.role,
+            runtime: 'messages-tool-use', idempotencyKey: input.idempotencyKey, packHash: project.pack_hash,
+          }, `agent-model-request:${requestId}`);
+        });
+      } catch { throw failure('MODEL_REQUEST_INTENT_FAILED'); }
+      attemptId = nextAttemptId;
+      requestCount = ordinal;
+      assertActive();
       let body: ModelBody;
       try {
+        awaitingUsage = true;
+        sentRequests++;
         const response = await (this.options.fetchImpl ?? fetch)(`${this.options.baseUrl.replace(/\/+$/, '')}/v1/messages`, {
           method: 'POST', signal: AbortSignal.any([runSignal, perRequestTimeout]),
           headers: {
@@ -231,7 +261,7 @@ export class ModelToolExecutor implements RoleExecutor {
             ...(/^https:\/\/opencode\.ai\/(?:inference|zen)\/go(?:\/|$)/.test(this.options.baseUrl)
               ? { 'user-agent': 'crewos/0.1', 'x-opencode-session': sessionId } : {}),
           },
-          body: JSON.stringify({ model: selectedModel, max_tokens: 16000, system, messages, tools, tool_choice: { type: 'auto' } }),
+          body: requestBody,
         });
         if (!response.ok) throw failure(`MODEL_HTTP_${response.status}`);
         const raw = await response.text();
@@ -242,6 +272,7 @@ export class ModelToolExecutor implements RoleExecutor {
         throw failure(input.signal.aborted ? 'MODEL_ABORTED' : duration.aborted ? 'AGENT_TIME_LIMIT'
           : perRequestTimeout.aborted ? 'MODEL_TIMEOUT' : 'MODEL_REQUEST_FAILED');
       }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw failure('MODEL_RESPONSE_INVALID');
       if (body.model !== undefined && (typeof body.model !== 'string' || !body.model)) throw failure('MODEL_ID_INVALID');
       modelUsed = body.model ?? modelUsed;
       const reported = body.usage?.opencode?.list_cost ?? body.usage?.cost;
@@ -257,6 +288,15 @@ export class ModelToolExecutor implements RoleExecutor {
         throw failure('MODEL_COST_UNKNOWN');
       }
       costUsd += price;
+      try {
+        this.db.emitEvent(project.id, 'agent_model_usage_receipt', {
+          attemptId, requestId, ordinal, nodeId: node.id, roleId: node.role, runtime: 'messages-tool-use',
+          model: modelUsed, costUsd: price, inputTokens: token(body.usage?.input_tokens),
+          outputTokens: token(body.usage?.output_tokens), cacheReadTokens: token(body.usage?.cache_read_input_tokens),
+          usageSource: reported !== undefined ? 'provider_reported' : 'verified_fallback',
+        }, `agent-model-receipt:${requestId}`);
+      } catch { throw failure('MODEL_RECEIPT_PERSIST_FAILED'); }
+      awaitingUsage = false;
       assertActive();
       if (costUsd > limits.maxCostUsd || project.spent_usd + costUsd >= project.budget_limit_usd) throw failure('BUDGET_CIRCUIT_OPEN');
       return body;

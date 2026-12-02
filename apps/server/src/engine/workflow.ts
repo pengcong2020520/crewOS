@@ -18,6 +18,10 @@ import { inspectBudgetRestartDraft } from '../agents/budget-restart-draft.js';
 import { commitArtifactRevisions, discardOrphanRevisionSnapshots, discardUncommittedSnapshots, prepareArtifactRevisions,
   type PreparedArtifactRevision } from './artifact-revisions.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
+import { RuntimeExecutionError } from '../agents/runtime-error.js';
+
+interface AttemptMarker { attemptId: string; runtime?: string; roleId?: string;
+  idempotencyKey?: string; packId?: string; packVersion?: string; packHash?: string }
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
   inputTokens?: number; outputTokens?: number; cacheReadTokens?: number }
@@ -54,18 +58,70 @@ export class WorkflowRunner {
     return ids;
   }
 
-  private unclosedAttempt(projectId: string, nodeId: string): { attemptId: string; runtime?: string; roleId?: string } | undefined {
+  private unclosedAttempt(projectId: string, nodeId: string): AttemptMarker | undefined {
     const started = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
       AND kind='agent_attempt_started' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1`)
       .get(projectId, nodeId) as { payload_json: string } | undefined;
     if (!started) return undefined;
-    const marker = JSON.parse(started.payload_json) as { attemptId?: string; runtime?: string; roleId?: string };
+    const marker = JSON.parse(started.payload_json) as AttemptMarker;
     const attemptId = marker.attemptId;
     if (!attemptId) throw new Error('AGENT_ATTEMPT_MARKER_INVALID');
     const closed = this.db.raw.prepare(`SELECT 1 FROM project_events WHERE project_id=?
       AND kind='agent_attempt_closed' AND json_extract(payload_json,'$.attemptId')=? LIMIT 1`)
       .get(projectId, attemptId);
-    return closed ? undefined : { attemptId, runtime: marker.runtime, roleId: marker.roleId };
+    return closed ? undefined : marker;
+  }
+
+  private boundAttempt(marker: AttemptMarker, project: ProjectRow, node: WorkflowNode,
+    runtime: string, idempotencyKey?: string): boolean {
+    return marker.runtime === runtime && marker.roleId === node.role
+      && marker.packId === project.pack_id && marker.packVersion === project.pack_version
+      && marker.packHash === project.pack_hash && typeof marker.idempotencyKey === 'string'
+      && marker.idempotencyKey.length > 0 && (!idempotencyKey || marker.idempotencyKey === idempotencyKey);
+  }
+
+  private hasMessagesRequest(marker: AttemptMarker, project: ProjectRow, node: WorkflowNode): boolean {
+    const row = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
+      AND kind='agent_model_request_started' AND json_extract(payload_json,'$.attemptId')=? ORDER BY seq DESC LIMIT 1`)
+      .get(project.id, marker.attemptId) as { payload_json: string } | undefined;
+    if (!row) return false;
+    const request = JSON.parse(row.payload_json) as Record<string, unknown>;
+    return request.nodeId === node.id && request.roleId === node.role && request.runtime === 'messages-tool-use'
+      && request.packHash === project.pack_hash && request.idempotencyKey === marker.idempotencyKey
+      && typeof request.requestId === 'string' && request.requestId.length > 0;
+  }
+
+  private completeMessagesReceipts(marker: AttemptMarker, project: ProjectRow, node: WorkflowNode,
+    expectedCostUsd: number): boolean {
+    try {
+      const records = (kind: string): Array<Record<string, unknown>> => {
+        const rows = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=? AND kind=?
+          AND json_extract(payload_json,'$.attemptId')=? ORDER BY seq`).all(project.id, kind, marker.attemptId) as Array<{ payload_json: string }>;
+        return rows.map((row) => JSON.parse(row.payload_json) as Record<string, unknown>);
+      };
+      const requests = records('agent_model_request_started');
+      const receipts = records('agent_model_usage_receipt');
+      if (!requests.length || requests.length !== receipts.length || !Number.isFinite(expectedCostUsd)
+        || expectedCostUsd < 0) return false;
+      const seen = new Set<string>();
+      let total = 0;
+      for (const [index, request] of requests.entries()) {
+        const id = request.requestId;
+        if (typeof id !== 'string' || !id || seen.has(id) || request.ordinal !== index + 1
+          || request.attemptId !== marker.attemptId || request.nodeId !== node.id || request.roleId !== node.role
+          || request.runtime !== 'messages-tool-use' || request.packHash !== project.pack_hash
+          || request.idempotencyKey !== marker.idempotencyKey) return false;
+        seen.add(id);
+        const matching = receipts.filter((receipt) => receipt.requestId === id);
+        if (matching.length !== 1) return false;
+        const receipt = matching[0]!;
+        if (receipt.attemptId !== marker.attemptId || receipt.nodeId !== node.id || receipt.roleId !== node.role
+          || receipt.runtime !== 'messages-tool-use' || receipt.ordinal !== request.ordinal
+          || typeof receipt.costUsd !== 'number' || !Number.isFinite(receipt.costUsd) || receipt.costUsd < 0) return false;
+        total += receipt.costUsd;
+      }
+      return Number.isFinite(total) && Math.abs(total - expectedCostUsd) <= 1e-12;
+    } catch { return false; }
   }
 
   private closeAttempt(projectId: string, nodeId: string, outcome: string): void {
@@ -198,6 +254,7 @@ export class WorkflowRunner {
       return;
     }
     const lane = role.runtime.startsWith('acp:') ? 'heavy_acp' : 'standard';
+    const idempotencyKey = `${project.id}:${node.id}:${lineage}`;
     const started = performance.now();
     let result: ExecutionResult;
     try {
@@ -212,9 +269,16 @@ export class WorkflowRunner {
         if (tested.exitCode !== 0 || tested.timedOut) throw new Error(`AUDIT_SANDBOX_TEST_FAILED: ${sandboxFailureSummary(tested.output, tested.timedOut)}`);
       }
       result = await this.lanes.runInLane(lane, () => this.executor.execute({
-        project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`, signal,
+        project, node, workspace, pack: this.pack, idempotencyKey, signal,
       }), signal);
       if (!Number.isFinite(result.costUsd) || result.costUsd < 0) throw new Error('INVALID_COST');
+      const open = role.runtime === 'messages-tool-use' ? this.unclosedAttempt(project.id, node.id) : undefined;
+      if (open && (!this.boundAttempt(open, project, node, role.runtime, idempotencyKey)
+        || !this.completeMessagesReceipts(open, project, node, result.costUsd))) {
+        throw new RuntimeExecutionError('MODEL_RECEIPT_LEDGER_INCOMPLETE', result.costUsd,
+          result.modelUsed ?? 'unknown', result.inputTokens, result.outputTokens, result.cacheReadTokens,
+          { attemptId: open.attemptId, outcome: 'unknown' });
+      }
     } catch (error) {
       const budgetCircuit = String(error).includes('BUDGET_CIRCUIT_OPEN');
       this.db.transaction(() => {
@@ -227,6 +291,31 @@ export class WorkflowRunner {
             inputTokens: Number(error.inputTokens) || 0, outputTokens: Number(error.outputTokens) || 0,
             cacheReadTokens: 'cacheReadTokens' in error ? Number(error.cacheReadTokens) || 0 : 0,
             model: 'modelUsed' in error ? error.modelUsed : undefined, costUsd: billed });
+        }
+        const open = this.unclosedAttempt(project.id, node.id);
+        const trusted = error instanceof RuntimeExecutionError && open !== undefined && open.attemptId === error.attemptId
+          && this.boundAttempt(open, project, node, role.runtime, idempotencyKey)
+          && (role.runtime !== 'messages-tool-use' || this.hasMessagesRequest(open, project, node));
+        const declaredUnknown = error instanceof RuntimeExecutionError && error.outcome === 'unknown';
+        const settled = trusted && error.outcome === 'settled'
+          && (role.runtime !== 'messages-tool-use' || this.completeMessagesReceipts(open, project, node, billed));
+        const notStarted = trusted && error.outcome === 'not_started' && billed === 0;
+        // Unknown final usage takes precedence over budget or cancellation. A
+        // malformed/missing trusted intent is a contract failure, never a replay
+        // permission. Pi's older conservative path remains below unchanged.
+        const unknown = declaredUnknown || role.runtime === 'messages-tool-use' && open
+          && !(settled || notStarted);
+        if (unknown) {
+          if (!trusted) this.db.emitEvent(project.id, 'agent_attempt_contract_error', { nodeId: node.id,
+            roleId: role.id, runtime: role.runtime, reason: 'ATTEMPT_OUTCOME_INTENT_MISMATCH' });
+          if (this.db.getProject(project.id)?.status !== 'stopped')
+            this.db.setProjectState(project.id, node.id, 'failed', 'MODEL_ATTEMPT_UNKNOWN_OUTCOME');
+          this.db.emitEvent(project.id, 'agent_attempt_unknown_outcome', { nodeId: node.id,
+            attemptId: open?.attemptId, runtime: role.runtime, contractVerified: trusted },
+          open ? `agent-attempt-unknown:${open.attemptId}` : undefined);
+          this.db.emitEvent(project.id, cancelled ? 'step_cancelled' : 'step_failed', {
+            nodeId: node.id, message: String(error), incurredCostUsd: billed });
+          return;
         }
         if (cancelled) {
           if (role.runtime !== 'pi') this.closeAttempt(project.id, node.id, 'cancelled');
@@ -639,7 +728,8 @@ export class WorkflowRunner {
       if (!project) throw new Error('PROJECT_NOT_FOUND');
       if (project.owner_union_id !== actorId) throw new Error('RETRY_FORBIDDEN');
       if (project.status !== 'failed') throw new Error('RETRY_NOT_FAILED');
-      if (this.unclosedAttempt(projectId, project.current_node_id)) throw new Error('RETRY_UNKNOWN_OUTCOME_REQUIRES_RECONCILIATION');
+      if (project.error_message === 'MODEL_ATTEMPT_UNKNOWN_OUTCOME'
+        || this.unclosedAttempt(projectId, project.current_node_id)) throw new Error('RETRY_UNKNOWN_OUTCOME_REQUIRES_RECONCILIATION');
       if (project.spent_usd >= project.budget_limit_usd) throw new Error('RETRY_BUDGET_EXHAUSTED');
       const failedNode = nodeById(this.pack, project.current_node_id);
       const auditRepair = failedNode.type === 'review' && Boolean(failedNode.onFailRetry) && project.error_message === 'AUDIT_RETRY_EXHAUSTED';
@@ -681,10 +771,15 @@ export class WorkflowRunner {
         || project.pack_hash !== hashPackSync(this.pack.dir)) throw new Error('ATTEMPT_RECONCILIATION_STATE_INVALID');
       const open = this.unclosedAttempt(projectId, project.current_node_id);
       if (open?.attemptId !== attemptId) throw new Error('ATTEMPT_RECONCILIATION_ID_MISMATCH');
+      const node = this.pack.workflow.nodes.find((item) => item.id === project.current_node_id);
+      const role = this.pack.manifest.roles.find((item) => item.id === node?.role);
+      if (open.runtime === 'messages-tool-use' && (!node || role?.runtime !== 'messages-tool-use'
+        || !this.boundAttempt(open, project, node, role.runtime) || !this.hasMessagesRequest(open, project, node))) {
+        throw new Error('ATTEMPT_RECONCILIATION_STATE_INVALID');
+      }
       if (stopped) {
-        const node = this.pack.workflow.nodes.find((item) => item.id === project.current_node_id);
-        const role = this.pack.manifest.roles.find((item) => item.id === node?.role);
-        if (open.runtime !== 'pi' || role?.runtime !== 'pi' || open.roleId !== role.id) {
+        if (!role || open.runtime !== role.runtime || open.roleId !== role.id
+          || !['pi', 'messages-tool-use'].includes(role.runtime)) {
           throw new Error('ATTEMPT_RECONCILIATION_STATE_INVALID');
         }
       }
