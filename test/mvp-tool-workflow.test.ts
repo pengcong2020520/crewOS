@@ -114,6 +114,28 @@ test('model request uses versioned node instructions without the previous regist
   } finally { db.close(); }
 });
 
+test('real Messages system applies the canonical writing summary only to this node Markdown outputs', async () => {
+  const fake = fakeModel();
+  const captured: string[] = [];
+  const { db, project, runner } = await setup((async (url, init) => {
+    const body = JSON.parse(String(init?.body)) as { system: string };
+    captured.push(body.system);
+    return fake.fetchImpl(url, init);
+  }) as typeof fetch);
+  try {
+    assert.equal((await runner.resume(project.id)).status, 'waiting_gate');
+    assert.ok(captured.length > 0);
+    for (const system of captured) {
+      const writing = system.slice(system.indexOf('## 本节点 Markdown 产物写作指引'));
+      assert.match(writing, /项目文档写作标准 v1/);
+      assert.match(writing, /"artifactId":"scope_brief","path":"brief\/scope-brief.md"/);
+      assert.doesNotMatch(writing, /"artifactId":"clarify_questions"|"path":"brief\/questions.json"/);
+      assert.match(writing, /本节点具体格式、必需字段与验收契约优先/);
+      assert.match(writing, /VERDICT 首行/);
+    }
+  } finally { db.close(); }
+});
+
 test('text-only model response is a billed failure, never a completed artifact', async () => {
   const fake = (async () => new Response(JSON.stringify({ stop_reason: 'end_turn', content: [{ type: 'text', text: '我已完成' }], usage: { input_tokens: 10, output_tokens: 4, cost: .01 } }), { status: 200 })) as typeof fetch;
   const { root, db, project, runner } = await setup(fake);

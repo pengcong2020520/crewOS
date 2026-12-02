@@ -10,6 +10,7 @@
 
 ## 修改规则
 
+- 项目输出文档按[交付规范](docs/reference/project-document-standard.md)写作与评审；通用规则只有这一处来源。运行时读取其有界摘要，正文面向业务读者，不复制 Agent 执行禁令。结构、内容与真实飞书外观分别验收，示例不冒充已实现业务。
 - `docs/source/` 保存原始附件，不在这里改写需求；解释、差异和新决策放在 `docs/implementation/`。
 - 开发平台内核可以修改 `packages/`、`apps/`。运行时的 CrewForge 和管理员热调必须只写 `crews/<packId>/`，并经过本体围栏、评测和审计。
 - 每个模块先更新其 `docs/modules/<module>.md`，再实现并留下 harness 证据；任何改动后执行 `npm test`。

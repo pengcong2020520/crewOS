@@ -9,11 +9,13 @@ import { CrewDb } from '../apps/server/src/store/db.js';
 import { FeishuDocSink } from '../apps/server/src/gateway/feishu-doc-sink.js';
 
 function sha(value: string): string { return createHash('sha256').update(value).digest('hex'); }
-interface FakeBlock { block_id: string; block_type: number; text: { elements: Array<{ text_run: { content: string } }> }; heading1?: { elements: Array<{ text_run: { content: string } }> }; image?: { token?: string } }
+interface FakeText { elements: Array<{ text_run: { content: string } }> }
+interface FakeBlock { block_id: string; block_type: number; text: FakeText; [heading: `heading${number}`]: FakeText | undefined; image?: { token?: string } }
 function block(id: string, content: string, parseHeading = true): FakeBlock {
-  const heading = parseHeading ? /^# ([^#].*)$/.exec(content) : null;
-  const text = { elements: [{ text_run: { content: heading?.[1] ?? content } }] };
-  return { block_id: id, block_type: heading ? 3 : 2, text, ...(heading ? { heading1: text } : {}) };
+  const heading = parseHeading ? /^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/.exec(content) : null;
+  const text = { elements: [{ text_run: { content: heading?.[2] ?? content } }] };
+  return { block_id: id, block_type: heading ? heading[1]!.length + 2 : 2, text,
+    ...(heading ? { [`heading${heading[1]!.length}`]: text } : {}) };
 }
 class FakeDocx {
   revision = 1;
@@ -21,6 +23,7 @@ class FakeDocx {
   rootBlocks: FakeBlock[] = [];
   creates = 0;
   titles: string[] = [];
+  convertContents: string[] = [];
   shares = 0;
   inserts = 0;
   deletes = 0;
@@ -44,13 +47,14 @@ class FakeDocx {
       get: async () => { this.gets++; return { code: 0, data: { document: { revision_id: this.revision } } }; },
       rawContent: async () => ({ code: 0, data: { content: this.rootBlocks.map((item) => item.text.elements[0]!.text_run.content).join('\n') } }),
       convert: async ({ data }: { data: { content: string } }) => {
-        let fence: string | undefined;
+        this.convertContents.push(data.content);
+        let fence: { char: string; width: number } | undefined;
         const blocks = data.content.split('\n').filter((line) => line.trim()).map((line) => {
           const opener = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
           const parseHeading = !fence && !opener;
           if (opener) {
-            if (!fence) fence = opener[0];
-            else if (opener[0] === fence && line.slice(line.indexOf(opener) + opener.length).trim() === '') fence = undefined;
+            if (!fence) fence = { char: opener[0]!, width: opener.length };
+            else if (opener[0] === fence.char && opener.length >= fence.width && line.slice(line.indexOf(opener) + opener.length).trim() === '') fence = undefined;
           }
           return block(`temp-${this.nextTempId++}`, line, parseHeading);
         });
@@ -145,7 +149,8 @@ async function setup() {
       section_map_json: string; last_synced_ver: number; last_doc_rev_id: number;
     };
     return { ...row, map: JSON.parse(row.section_map_json) as { sections: Array<{ anchorKey: string; sha256: string; blockIds: string[];
-      diagrams?: Array<{ sha256: string; blockId: string }> }>; pending?: unknown; lastHash?: string; markerless?: boolean } };
+      diagrams?: Array<{ sha256: string; blockId: string }> }>; pending?: unknown; lastHash?: string; markerless?: boolean;
+      mermaidImageOnly?: boolean; visualRequired?: boolean } };
   };
   return { db, project, fake, sink, sync, state };
 }
@@ -175,7 +180,7 @@ test('one document, one changed section, unchanged block ids and hashes, idempot
   const initial = await sync(first);
   assert.equal(initial.url, 'https://feishu.cn/docx/doc-one');
   assert.deepEqual([fake.creates, fake.shares, fake.inserts, fake.deletes], [1, 1, 1, 0]);
-  assert.match(fake.titles[0]!, /delivery_handbook/);
+  assert.equal(fake.titles[0], '测试文档 · 第一节');
   const before = state();
   assert.equal(before.map.sections.length, 3);
   await sync(first);
@@ -192,6 +197,64 @@ test('one document, one changed section, unchanged block ids and hashes, idempot
   assert.deepEqual([fake.creates, fake.shares, fake.inserts, fake.deletes], [1, 1, 2, 1]);
   assert.deepEqual(fake.ids(), after.map.sections.flatMap((section) => section.blockIds));
   db.close();
+});
+
+test('a new cloud title uses the first body H1 rather than headings inside code or Mermaid source', async () => {
+  const { db, fake, project, sink } = await setup();
+  try {
+    const markdown = ['~~~markdown', '# 代码中的伪标题', '~~~', '', '```mermaid', '# 图代码中的伪标题',
+      'flowchart TD', 'A-->B', '```', '', '## 前言', '说明。', '', '# 正式交付说明', '正文。', '', '# 后续标题', '更多正文。'].join('\n');
+    await sink.sync({ ...project, title: '读书会报名页' }, 'delivery_handbook', markdown, sha(markdown));
+    assert.deepEqual(fake.titles, ['读书会报名页 · 正式交付说明']);
+    assert.ok(!fake.titles[0]!.includes(project.id.slice(0, 8)));
+    assert.doesNotMatch(fake.titles[0]!, /delivery_handbook|伪标题/);
+  } finally { db.close(); }
+});
+
+test('technical documents without an H1 use a readable fallback and matching project/H1 names are not repeated', async () => {
+  for (const [projectTitle, markdown, expected] of [
+    ['接口方案', '## 认证与错误契约\n\n```typescript\n# 代码示例\n```', '接口方案 · 交付文档'],
+    ['读书会方案', '# 读书会方案\n\n说明。', '读书会方案'],
+    ['  读书会方案\n', '# 读书会方案 ###\n\n说明。', '读书会方案'],
+  ]) {
+    const { db, fake, project, sink } = await setup();
+    try {
+      await sink.sync({ ...project, title: projectTitle! }, 'delivery_handbook', markdown!, sha(markdown!));
+      assert.equal(fake.titles[0], expected);
+    } finally { db.close(); }
+  }
+});
+
+test('new cloud titles remove controls and bound mixed Unicode without splitting surrogate pairs', async () => {
+  const { db, fake, project, sink } = await setup();
+  try {
+    const projectTitle = `\u0000项目🚀é\n${'研讨🧑‍💻'.repeat(40)}\u202e`;
+    const markdown = `# \u007f系统交付📘${'接口🌐规范'.repeat(40)}\u0085\n\n正文。`;
+    await sink.sync({ ...project, title: projectTitle }, 'delivery_handbook', markdown, sha(markdown));
+    const title = fake.titles[0]!;
+    assert.ok(Array.from(title).length <= 120);
+    assert.match(title, /项目🚀é.* · 系统交付📘/);
+    assert.doesNotMatch(title, /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/);
+    assert.equal(Buffer.from(title, 'utf8').toString('utf8'), title);
+    assert.doesNotMatch(title, /delivery_handbook/);
+  } finally { db.close(); }
+});
+
+test('later revisions and a restarted sink preserve an existing document identity and its historical title', async () => {
+  const { db, fake, project, sink } = await setup();
+  try {
+    const initial = '# 初版说明\n\n原正文。';
+    const firstBinding = await sink.sync(project, 'delivery_handbook', initial, sha(initial));
+    // Simulate a title retained from an older deployment, including its old format.
+    fake.titles[0] = 'CrewOS · 历史原标题 · delivery_handbook';
+    const revised = '# 新版说明\n\n已修订正文。';
+    const restarted = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client);
+    const updated = await restarted.sync({ ...project, title: '改过的项目名称' }, 'delivery_handbook', revised, sha(revised));
+    assert.equal(updated.docId, firstBinding.docId);
+    assert.equal(fake.creates, 1);
+    assert.deepEqual(fake.titles, ['CrewOS · 历史原标题 · delivery_handbook']);
+    assert.ok(visibleText(fake).includes('新版说明'));
+  } finally { db.close(); }
 });
 
 test('new document contains only readable content and keeps its markerless map after restart', async () => {
@@ -774,4 +837,118 @@ test('a failed visual render cannot be finalized by retrying without its rendere
   await assert.rejects(sink.sync(project, 'delivery_handbook', withMermaid, sha(withMermaid)), /FEISHU_DOC_MERMAID_RENDERER_UNAVAILABLE/);
   assert.equal(fake.imageCreates, 0);
   db.close();
+});
+
+test('new image mode omits real Mermaid source from CONVERT while retaining ordinary and nested literal code and source hashes', async () => {
+  const { db, fake, project, state } = await setup();
+  const renderedCodes: string[] = [];
+  const visual = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, { render: async code => {
+    renderedCodes.push(code); return tinyPng;
+  } });
+  const graph = 'graph TD\nREAL_START-->REAL_END';
+  const markdown = ['# 图片说明', '正文。', '', '```typescript', 'const keep = "普通代码";', '```', '',
+    '````markdown', '```mermaid', 'graph TD', 'LITERAL_START-->LITERAL_END', '```', '````', '',
+    '~~~Mermaid', graph, '~~~~'].join('\n');
+  try {
+    await visual.sync(project, 'delivery_handbook', markdown, sha(markdown));
+    assert.equal(state().map.mermaidImageOnly, true);
+    assert.deepEqual(renderedCodes, [graph]);
+    assert.ok(fake.convertContents.every(content => !content.includes('REAL_START')));
+    assert.ok(fake.convertContents.every(content => content.includes('const keep = "普通代码";') && content.includes('LITERAL_START-->LITERAL_END')));
+    assert.equal(state().map.sections[0]!.sha256, sha(markdown));
+    assert.equal(state().map.sections[0]!.diagrams![0]!.sha256, sha(graph));
+    assert.equal(state().map.lastHash, sha(markdown));
+    assert.equal(fake.rootBlocks.filter(item => item.block_type === 27).length, 1);
+  } finally { db.close(); }
+});
+
+test('a Mermaid-only preamble receives a visible figure label instead of an empty converted section', async () => {
+  const { db, fake, project, state } = await setup();
+  const visual = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, { render: async () => tinyPng });
+  const markdown = '```mermaid\ngraph TD\nA-->B\n```\n\n# 正文\n保留正文。';
+  try {
+    await visual.sync(project, 'delivery_handbook', markdown, sha(markdown));
+    assert.equal(visibleText(fake)[0], '图示');
+    assert.ok(visibleText(fake).includes('保留正文。'));
+    assert.ok(!visibleText(fake).some(text => text.includes('A-->B') || text.includes('CrewOS-')));
+    assert.equal(state().map.sections.length, 2);
+    assert.equal(fake.rootBlocks.filter(item => item.block_type === 27).length, 1);
+  } finally { db.close(); }
+});
+
+test('new image mode persists across lost initial responses and a pending section insert without changing unaffected sections', async () => {
+  const { db, fake, project, state } = await setup();
+  const visual = () => new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, { render: async () => tinyPng });
+  try {
+    fake.afterInsert = () => { throw new Error('lost initial response'); };
+    await assert.rejects(visual().sync(project, 'delivery_handbook', withMermaid, sha(withMermaid)), /FEISHU_DOC_INSERT_UNKNOWN/);
+    assert.equal(state().map.mermaidImageOnly, true);
+    assert.ok(state().map.pending);
+    fake.afterInsert = undefined;
+    await visual().sync(project, 'delivery_handbook', withMermaid, sha(withMermaid));
+    const before = state().map.sections;
+    const next = withMermaid.replace('A-->B', 'A-->C');
+    fake.beforeInsert = () => { throw new Error('crash before section insert'); };
+    await assert.rejects(visual().sync(project, 'delivery_handbook', next, sha(next)), /FEISHU_DOC_INSERT_UNKNOWN/);
+    fake.beforeInsert = undefined;
+    await visual().sync(project, 'delivery_handbook', next, sha(next));
+    await visual().sync(project, 'delivery_handbook', next, sha(next));
+    assert.equal(fake.creates, 1);
+    assert.equal(state().map.pending, undefined);
+    assert.deepEqual(state().map.sections[0], before[0]);
+    assert.deepEqual(state().map.sections[2], before[2]);
+    assert.equal(fake.rootBlocks.filter(item => item.block_type === 27).length, 1);
+    assert.ok(fake.convertContents.every(content => !content.includes('A-->B') && !content.includes('A-->C')));
+    assert.equal(state().map.sections[1]!.diagrams![0]!.sha256, sha('graph TD\nA-->C'));
+  } finally { db.close(); }
+});
+
+test('a missing-mode historical binding and its pending insert retain source layout when a renderer is enabled', async () => {
+  const { db, fake, project, sync, state } = await setup();
+  const visual = () => new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, { render: async () => tinyPng });
+  try {
+    await sync(withMermaid);
+    assert.equal(state().map.mermaidImageOnly, false);
+    assert.ok(fake.convertContents.some(content => content.includes('A-->B')));
+    db.raw.prepare("UPDATE feishu_doc_bindings SET section_map_json=json_remove(section_map_json,'$.mermaidImageOnly') WHERE project_id=?")
+      .run(project.id);
+    const next = withMermaid.replace('A-->B', 'A-->C');
+    fake.beforeInsert = () => { throw new Error('historical pending insert'); };
+    await assert.rejects(visual().sync(project, 'delivery_handbook', next, sha(next)), /FEISHU_DOC_INSERT_UNKNOWN/);
+    assert.ok(state().map.pending);
+    fake.beforeInsert = undefined;
+    await visual().sync(project, 'delivery_handbook', next, sha(next));
+    assert.equal(state().map.mermaidImageOnly, undefined);
+    assert.ok(visibleText(fake).includes('A-->C'));
+    assert.equal(fake.rootBlocks.filter(item => item.block_type === 27).length, 1);
+    assert.equal(fake.creates, 1);
+  } finally { db.close(); }
+});
+
+test('image mode created before any diagrams refuses a later diagram if its renderer disappears', async () => {
+  const { db, fake, project, sink, state } = await setup();
+  const visual = new FeishuDocSink(db, 'app', 'secret', 'feishu', fake.client, { render: async () => tinyPng });
+  try {
+    await visual.sync(project, 'delivery_handbook', first, sha(first));
+    assert.equal(state().map.mermaidImageOnly, true);
+    assert.equal(state().map.visualRequired, undefined);
+    const before = fake.ids(), conversions = fake.convertContents.length, revision = fake.revision;
+    await assert.rejects(sink.sync(project, 'delivery_handbook', withMermaid, sha(withMermaid)), /FEISHU_DOC_MERMAID_RENDERER_UNAVAILABLE/);
+    assert.deepEqual(fake.ids(), before);
+    assert.equal(fake.revision, revision);
+    assert.equal(fake.convertContents.length, conversions);
+    assert.equal(state().map.lastHash, sha(first));
+  } finally { db.close(); }
+});
+
+test('a malformed persisted image-mode flag fails closed before remote reads or writes', async () => {
+  const { db, fake, project, sync } = await setup();
+  try {
+    await sync(first);
+    db.raw.prepare("UPDATE feishu_doc_bindings SET section_map_json=json_set(section_map_json,'$.mermaidImageOnly','true') WHERE project_id=?")
+      .run(project.id);
+    const before = [fake.gets, fake.inserts, fake.deletes, fake.imageCreates];
+    await assert.rejects(sync(first), /FEISHU_DOC_SECTION_MAP_INVALID/);
+    assert.deepEqual([fake.gets, fake.inserts, fake.deletes, fake.imageCreates], before);
+  } finally { db.close(); }
 });
