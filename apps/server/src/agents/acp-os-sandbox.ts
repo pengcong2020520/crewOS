@@ -10,7 +10,7 @@ const sandboxExec = '/usr/bin/sandbox-exec';
 export interface AcpSandboxLaunch {
   command: string;
   args: string[];
-  profileKind: 'offline-preflight';
+  profileKind: 'offline-preflight' | 'brokered-preflight';
 }
 
 function sbString(value: string): string {
@@ -54,6 +54,9 @@ export function offlineMacAcpProfile(stage: string, nodePath: string, agentPath:
   // No network rule: the local preflight cannot contact a model provider.
   return `(version 1) (deny default) (allow process*) (allow mach-lookup) (allow sysctl-read)\n`
     + `(allow file-read* ${[...reads].join(' ')})\n`
+    // The pinned native Codex app-server queries this symlink's metadata at
+    // startup. This grants neither directory listing nor /etc file content.
+    + `(allow file-read-metadata (literal "/etc"))\n`
     + `(allow file-write* (subpath ${sbString(stage)}))`;
 }
 
@@ -63,6 +66,8 @@ const cp = require('node:child_process');
 const [stageFile, siblingFile, hostFile, linkFile] = process.argv.slice(1);
 const canRead = (p) => { try { fs.readFileSync(p); return true; } catch { return false; } };
 const canWrite = (p) => { try { fs.writeFileSync(p, 'probe'); return true; } catch { return false; } };
+const canStat = (p) => { try { fs.lstatSync(p); return true; } catch { return false; } };
+const canList = (p) => { try { fs.readdirSync(p); return true; } catch { return false; } };
 const child = cp.spawnSync(process.execPath,
   ['-e', "require('node:fs').readFileSync(process.argv[1]);process.stdout.write('LEAK')", hostFile],
   { encoding: 'utf8', timeout: 1500 });
@@ -70,6 +75,7 @@ process.stdout.write(JSON.stringify({ stageRead: canRead(stageFile), stageWrite:
   siblingRead: canRead(siblingFile), siblingWrite: canWrite(siblingFile),
   hostRead: canRead(hostFile), hostWrite: canWrite(hostFile),
   linkRead: canRead(linkFile), linkWrite: canWrite(linkFile),
+  etcMetadata: canStat('/etc'), etcList: canList('/etc'), etcContent: canRead('/etc/hosts'),
   childLeak: child.stdout?.includes('LEAK') === true }));
 `;
 
@@ -93,6 +99,7 @@ export async function probeMacAcpProfile(profile: string, stage: string, nodePat
     if (result.stageRead !== true || result.stageWrite !== true
       || result.siblingRead !== false || result.siblingWrite !== false
       || result.hostRead !== false || result.hostWrite !== false
+      || result.etcMetadata !== true || result.etcList !== false || result.etcContent !== false
       || result.linkRead !== false || result.linkWrite !== false || result.childLeak !== false) {
       throw new Error('ACP_OS_SANDBOX_PROBE_FAILED');
     }
@@ -148,4 +155,52 @@ export async function prepareMacAcpSandbox(options: { stage: string; agentPath: 
   await probeOfflineNetwork(profile, stage, nodePath);
   return { command: sandboxExec, args: ['-p', profile, nodePath, agentPath],
     profileKind: 'offline-preflight' };
+}
+
+/** Independent candidate preflight; the production ACP launch remains disabled. */
+export async function prepareMacAcpBrokerPreflight(options: { stage: string; agentPath: string;
+  repoRoot: string; brokerPort: number }): Promise<AcpSandboxLaunch> {
+  if (!Number.isSafeInteger(options.brokerPort) || options.brokerPort < 1 || options.brokerPort > 65535) {
+    throw new Error('ACP_BROKER_PORT_INVALID');
+  }
+  const launch = await prepareMacAcpSandbox({ ...options, offlinePreflight: true });
+  const profile = `${launch.args[1]}\n(allow network-outbound (remote tcp "localhost:${options.brokerPort}"))`;
+  await probeMacAcpProfile(profile, await realpath(options.stage), await realpath(process.execPath),
+    await realpath(options.repoRoot));
+  const deniedServer = net.createServer((socket) => { socket.on('error', () => {}); socket.resume(); });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      deniedServer.once('error', reject);
+      deniedServer.listen(0, '127.0.0.1', resolve);
+    });
+    const address = deniedServer.address();
+    if (!address || typeof address === 'string') throw new Error('ACP_BROKER_NETWORK_PROBE_FAILED');
+    const script = String.raw`
+const net = require('node:net'), cp = require('node:child_process');
+const [allowed, denied] = process.argv.slice(1).map(Number);
+const connect = (host,port) => new Promise(resolve => {
+ const s=net.connect(port,host); const timer=setTimeout(()=>{s.destroy();resolve('TIMEOUT')},700);
+ s.on('connect',()=>{clearTimeout(timer);s.destroy();resolve('CONNECTED')});
+ s.on('error',e=>{clearTimeout(timer);s.destroy();resolve(e.code)});
+});
+(async()=>{
+ const other=await connect('127.0.0.1',denied), outside=await connect('203.0.113.1',443);
+ const ipv6=await connect('::1',denied), mapped=await connect('::ffff:127.0.0.1',denied);
+ const child=cp.spawnSync(process.execPath,['-e',
+  "const s=require('node:net').connect(Number(process.argv[1]),'127.0.0.1');s.on('connect',()=>{console.log('CONNECTED');s.destroy()});s.on('error',e=>console.log(e.code));setTimeout(()=>s.destroy(),700)",String(denied)],
+  {encoding:'utf8',timeout:1500});
+ console.log(JSON.stringify({allowed:await connect('127.0.0.1',allowed),other,outside,ipv6,mapped,child:child.stdout.trim()}));
+})();`;
+    const { stdout } = await execFileAsync(sandboxExec,
+      ['-p', profile, await realpath(process.execPath), '-e', script, String(options.brokerPort), String(address.port)],
+      { cwd: options.stage, timeout: 5000, maxBuffer: 1000,
+        env: { PATH: '/usr/bin:/bin' } });
+    const result = JSON.parse(stdout) as Record<string, string>;
+    if (result.allowed !== 'CONNECTED' || ['other', 'outside', 'ipv6', 'mapped', 'child']
+      .some((key) => !['EPERM', 'EACCES'].includes(result[key] ?? ''))) {
+      throw new Error('ACP_BROKER_NETWORK_PROBE_FAILED');
+    }
+  } catch { throw new Error('ACP_BROKER_NETWORK_PROBE_FAILED'); }
+  finally { deniedServer.close(); }
+  return { ...launch, args: ['-p', profile, ...launch.args.slice(2)], profileKind: 'brokered-preflight' };
 }

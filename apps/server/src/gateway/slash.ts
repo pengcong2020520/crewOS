@@ -83,7 +83,12 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
         : '当前群没有活动项目。' };
     }
     const usage = db.modelUsage(target.id);
-    return { handled: true, text: `${db.projectLabel(target)}：模型估算费用 $${target.spent_usd.toFixed(4)} / $${target.budget_limit_usd.toFixed(2)}；单步上限 $${target.step_limit_usd.toFixed(2)}；${usage.replies} 次执行/回复，输入 ${usage.inputTokens}、输出 ${usage.outputTokens} token。实际费用以服务商账单为准。` };
+    const unsettled = ['failed', 'stopped'].includes(target.status) && db.raw.prepare(`SELECT 1 FROM project_events AS s
+      WHERE s.project_id=? AND s.kind='agent_attempt_started' AND NOT EXISTS (
+        SELECT 1 FROM project_events AS c WHERE c.project_id=s.project_id AND c.kind='agent_attempt_closed'
+          AND json_extract(c.payload_json,'$.attemptId')=json_extract(s.payload_json,'$.attemptId')) LIMIT 1`).get(target.id);
+    const pendingNotice = unsettled ? '\n存在尚未结清的模型请求，以上仅为已入账估算；最终费用待管理员核对。' : '';
+    return { handled: true, text: `${db.projectLabel(target)}：模型估算费用 $${target.spent_usd.toFixed(4)} / $${target.budget_limit_usd.toFixed(2)}；单步上限 $${target.step_limit_usd.toFixed(2)}；${usage.replies} 次执行/回复，输入 ${usage.inputTokens}、输出 ${usage.outputTokens} token。实际费用以服务商账单为准。${pendingNotice}` };
   }
   if (cmd === 'approve' || cmd === 'reject') {
     const arg = match[2]?.trim() ?? '';
@@ -132,6 +137,12 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
       if (!updated) return { handled: true, text: '这条重试指令已处理；不会再次执行或计费。' };
       return { handled: true, text: `${db.projectLabel(updated)}：从失败节点 ${updated.current_node_id} 重试，费用记录保留。`, resumeProjectId: updated.id };
     } catch (error) {
+      if (error instanceof Error && error.message === 'RETRY_NOT_FAILED') {
+        const stopped = db.getProject(target.id)?.status === 'stopped';
+        return { handled: true, text: stopped
+          ? `${db.projectLabel(target)}：项目已停止，不能重试。需要新任务请在群主输入框发送 /new 需求。`
+          : `${db.projectLabel(target)}：项目当前不是失败状态，无需重试。` };
+      }
       if (error instanceof Error && error.message === 'RETRY_UNKNOWN_OUTCOME_REQUIRES_RECONCILIATION') {
         return { handled: true, text: 'MODEL_ATTEMPT_UNKNOWN_OUTCOME：模型请求结果待核对，管理员核对费用前不能重试。' };
       }

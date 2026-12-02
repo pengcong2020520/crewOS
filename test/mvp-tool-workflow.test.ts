@@ -236,6 +236,14 @@ test('/stop aborts an in-flight model request and cannot be overwritten by failu
     assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_cancelled'").get(project.id)!.n, 1);
     assert.equal(db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?').get(project.id)!.n, 0);
     assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='step_cancelled'").get(project.id)!.n, 1);
+    const beforeRetry = db.raw.prepare('SELECT count(*) AS n FROM project_events WHERE project_id=?').get(project.id)!.n;
+    const retry = handleSlash(db, runner.lanes, { text: '/retry', chatId: 'chat-mvp', rootId: 'root-mvp',
+      messageId: 'retry-stopped', actorId: 'owner', runner });
+    assert.match(retry.text!, /项目已停止，不能重试/);
+    assert.match(retry.text!, /\/new 需求/);
+    assert.doesNotMatch(retry.text!, /WORKFLOW_FAILED|联系管理员/);
+    assert.equal(retry.resumeProjectId, undefined);
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM project_events WHERE project_id=?').get(project.id)!.n, beforeRetry);
     assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_cancelled'").get(project.id)!.n, 1);
     assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_execution_failed'").get(project.id)!.n, 0);
     await assert.rejects(access(path.join(root, 'workspace', project.id, 'artifacts/brief/scope-brief.md')));

@@ -6,6 +6,16 @@
 
 ## 有效目标与工作约定
 
+### 2026-12-02 本机接续
+
+用户确认其他电脑 Bot 全部下线，并授权本机恢复两套 Bot、通过已登录飞书补实测。工作树 `/Users/cleverless/.codex/worktrees/pr13-live-resume/crewOS` 从 `origin/main` 新建，再快进整合 PR13；主目录保留旧部署，未切分支。下方 `/Users/juliya/` 的 Pi 终审与私有备份记录属于另一台电脑，不可将其路径当成本机现场。
+
+- 本机管理员 `/forge help`、常驻业务群主屏 `/help` 已在飞书客户端收到回帖。候选测试按同应用唯一连接切换，主库计数基线保持 done 4 / stopped 6 / waiting_gate 4、1 群、0 执行租约。
+- 新独立 Pi 合成项目实测 `/stop`：本地取消记录延迟 8ms，保留已入账估算 $0.00108991，0 完成书签、0 正式修订、0 执行租约；供应商最终费用未核对，真实未闭合尝试保持原样。重启后 `/retry` 明确拒绝、费用不变，`/budget` 已实测显示待核账提示。停止项目安全调和已补合成回归，调和不能恢复执行。详见[本机实测记录](../archive/acceptance/2026-12-02-pi-stop-resident-resume.md)。
+- 固定真实 Codex ACP 的无凭据离线 `initialize` 已修通：只放行 `/etc` 字面路径元数据，文件内容、枚举、宿主读写和网络仍拒绝。线上 ACP、真实模型出站/计费与飞书链仍未验；见[离线初始化记录](../archive/acceptance/2026-12-02-acp-native-offline-preflight.md)。
+
+本轮 Gateway 与在线 ACP 出口仍在隔离预检中；实际 HEAD、CI 与运行服务状态须在接续时重新核对。
+
 - CrewOS 是[公开 GitHub 仓库](https://github.com/pengcong2020520/crewOS)。模块先有 spec / plan / harness，按 PR → CI/CD → 回归 → 合并推进。
 - **所有验收都在真实飞书里模拟负责人操作跑通**：由 Agent 操作已登录的飞书桌面端发命令、点卡片、打开链接，不让用户逐条发送测试话术，也不能用离线替身或合成调用代替。现场测试需要暂停常驻业务 Bot 时先征得用户同意，结束后恢复并对比主库计数。
 - `docs/source/` 保存原附件原文；新判断写入 `docs/implementation/`。每次模块改动先更新对应 `docs/modules/` 文件，之后运行 `npm test`。
@@ -49,7 +59,7 @@
 
 | 事项 | 现状 | 下一步的门禁 |
 | --- | --- | --- |
-| [#13 · Pi / ACP / OpenClaw 适配器](https://github.com/pengcong2020520/crewOS/pull/13) | Draft，已整合当前 main；Pi 受控五角色飞书全链、原位返工、核账恢复及终审完成；ACP 真实初始化失败，OpenClaw 仅假 Gateway | Pi 候选业务链无需重跑；ACP/Gateway、OS 隔离与生产常驻仍有独立门禁，后续范围由用户决定，可考虑独立 Pi 切片 |
+| [#13 · Pi / ACP / OpenClaw 适配器](https://github.com/pengcong2020520/crewOS/pull/13) | Draft，已整合当前 main；Pi 受控五角色飞书全链已完成，本机另验急停/预算/重启；ACP 真实无凭据离线初始化已修复，在线模型/出站未验；Gateway 正在隔离预检 | Pi 已完成项目无需重跑；ACP/Gateway、OS 隔离与生产常驻仍有独立门禁 |
 | 团队包快照绝对路径 | `crew_packs.storage_dir` 存绝对路径，换主机或换运行根恢复备份后旧项目报 `PACK_STORAGE_PATH_INVALID`，连 `/stop` 都不能执行 | 独立小 PR：改为相对路径或按包 ID 与哈希推导，并验证跨根恢复 |
 | 预算暂停提示 | 回帖只说“用 /budget 查看”，不给 `/budget raise … restart` 用法 | 独立小 PR，飞书实测提示文本 |
 | 沙箱挂载检测 | 工作区不在 Docker 可见路径时，研发测试只报找不到文件 | 加固项 `SANDBOX_SOURCE_NOT_MOUNTED` |

@@ -54,17 +54,18 @@ export class WorkflowRunner {
     return ids;
   }
 
-  private unclosedAttempt(projectId: string, nodeId: string): { attemptId: string } | undefined {
+  private unclosedAttempt(projectId: string, nodeId: string): { attemptId: string; runtime?: string; roleId?: string } | undefined {
     const started = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
       AND kind='agent_attempt_started' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1`)
       .get(projectId, nodeId) as { payload_json: string } | undefined;
     if (!started) return undefined;
-    const attemptId = (JSON.parse(started.payload_json) as { attemptId?: string }).attemptId;
+    const marker = JSON.parse(started.payload_json) as { attemptId?: string; runtime?: string; roleId?: string };
+    const attemptId = marker.attemptId;
     if (!attemptId) throw new Error('AGENT_ATTEMPT_MARKER_INVALID');
     const closed = this.db.raw.prepare(`SELECT 1 FROM project_events WHERE project_id=?
       AND kind='agent_attempt_closed' AND json_extract(payload_json,'$.attemptId')=? LIMIT 1`)
       .get(projectId, attemptId);
-    return closed ? undefined : { attemptId };
+    return closed ? undefined : { attemptId, runtime: marker.runtime, roleId: marker.roleId };
   }
 
   private closeAttempt(projectId: string, nodeId: string, outcome: string): void {
@@ -674,11 +675,19 @@ export class WorkflowRunner {
         }
         return project;
       }
-      if (project.status !== 'failed' || project.error_message !== 'MODEL_ATTEMPT_UNKNOWN_OUTCOME'
+      const stopped = project.status === 'stopped';
+      if ((!stopped && (project.status !== 'failed' || project.error_message !== 'MODEL_ATTEMPT_UNKNOWN_OUTCOME'))
         || project.pack_id !== this.pack.manifest.id || project.pack_version !== this.pack.manifest.version
         || project.pack_hash !== hashPackSync(this.pack.dir)) throw new Error('ATTEMPT_RECONCILIATION_STATE_INVALID');
       const open = this.unclosedAttempt(projectId, project.current_node_id);
       if (open?.attemptId !== attemptId) throw new Error('ATTEMPT_RECONCILIATION_ID_MISMATCH');
+      if (stopped) {
+        const node = this.pack.workflow.nodes.find((item) => item.id === project.current_node_id);
+        const role = this.pack.manifest.roles.find((item) => item.id === node?.role);
+        if (open.runtime !== 'pi' || role?.runtime !== 'pi' || open.roleId !== role.id) {
+          throw new Error('ATTEMPT_RECONCILIATION_STATE_INVALID');
+        }
+      }
       const activeLease = this.db.raw.prepare(`SELECT 1 FROM project_execution_leases
         WHERE project_id=? AND expires_at_ms>?`).get(projectId, Date.now());
       if (this.inFlight.has(projectId) || activeLease) throw new Error('ATTEMPT_RECONCILIATION_IN_FLIGHT');
@@ -688,6 +697,9 @@ export class WorkflowRunner {
         reference, spentUsd: updated.spent_usd,
       }, `agent-attempt-reconciled:${attemptId}`);
       this.closeAttempt(projectId, project.current_node_id, 'manually_reconciled');
+      // A billing correction cannot revoke an owner's stop, even if it crosses
+      // the budget limit: budget_paused would expose a restart path.
+      if (stopped) return this.db.getProject(projectId)!;
       if (updated.spent_usd >= updated.budget_limit_usd) {
         this.db.setProjectState(projectId, project.current_node_id, 'budget_paused', 'BUDGET_CIRCUIT_OPEN');
         this.db.emitEvent(projectId, 'agent_execution_budget_paused', {
