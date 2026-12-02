@@ -14,6 +14,10 @@
     <div class="topbar-center"><label for="channel-select">业务群</label><select id="channel-select" aria-label="选择业务群"></select><span id="pack-name" class="pack-pill"></span></div>
     <div class="connection"><span id="connection-dot" class="connection-dot"></span><span id="connection-text">连接中</span><span id="event-seq" class="seq"></span></div>
   </header>
+  <section class="access-strip" aria-label="飞书身份配对">
+    <div><strong id="access-status">当前为只读浏览</strong><p id="access-help">在飞书确认身份后，可操作自己负责的项目。</p><code id="pairing-code" hidden></code></div>
+    <div class="button-row"><button id="pair-button" class="action-button" type="button">连接飞书身份</button><button id="logout-button" class="action-button secondary" type="button" hidden>退出身份</button></div>
+  </section>
   <div class="lane-strip"><span class="section-label">W-02</span><strong>运行车道</strong><div id="lane-summary" class="lane-summary"></div></div>
   <main>
     <section class="overview">
@@ -23,6 +27,7 @@
     <section class="detail" aria-label="项目详情">
       <div class="section-heading detail-heading"><div><span class="section-label">W-05</span><h2 id="project-title">选择一个项目</h2></div><span id="project-state" class="status-pill"></span></div>
       <p id="project-meta" class="muted intro">从看板选择项目，查看锁定的步骤、产物与账单。</p>
+      <div id="project-controls" class="project-controls"></div><p id="control-result" class="control-result" role="status" aria-live="polite"></p>
       <div class="detail-grid">
         <section class="panel dag-panel"><div class="panel-title"><span class="section-label">W-05</span><h3>工作流步骤</h3></div><div id="workflow" class="workflow-list empty-state">选择项目后显示。</div></section>
         <section class="panel"><div class="panel-title"><span class="section-label">W-12</span><h3>预算与执行记录</h3></div><div id="budget" class="empty-state">选择项目后显示。</div><div id="traces" class="trace-list"></div></section>
@@ -32,6 +37,16 @@
     </section>
   </main>
   <section class="roles-strip"><div class="panel-title"><span class="section-label">W-04</span><h3>角色本体</h3></div><div id="roles" class="roles-list"><span class="muted">选择项目后显示锁定战队角色。</span></div></section>
-  <footer class="future"><span><b>W-08</b> 角色 Wiki · 尚未接通</span><span><b>W-09</b> 编排绑定 · 尚未接通</span><span><b>W-10</b> 评测矩阵 · 尚未接通</span><span><b>W-11</b> 发版门禁 · 尚未接通</span></footer>
+  <section class="studio" aria-label="团队工坊">
+    <div class="section-heading"><div><span class="section-label">工坊</span><h2>团队能力与版本</h2></div><button id="studio-refresh" class="action-button secondary" type="button">刷新已登记版本</button></div>
+    <p id="studio-status" class="muted">连接飞书身份后，只读查看本群绑定与项目锁定的团队版本。</p>
+    <label class="studio-picker">查看对象 <select id="studio-pack" aria-label="选择已登记团队版本"></select></label>
+    <div class="studio-grid">
+      <section class="panel"><div class="panel-title"><span class="section-label">W-08</span><h3>角色 Skill 与 Wiki</h3></div><div id="studio-roles" class="empty-state">尚未加载。</div></section>
+      <section class="panel"><div class="panel-title"><span class="section-label">W-09</span><h3>声明工作流与群配置</h3></div><div id="studio-workflow"></div><div id="channel-config"></div></section>
+      <section class="panel"><div class="panel-title"><span class="section-label">W-10</span><h3>评测题与报告摘要</h3></div><div id="studio-evals" class="empty-state">尚未加载。</div></section>
+      <section class="panel"><div class="panel-title"><span class="section-label">W-11</span><h3>发布门禁</h3></div><div id="studio-release" class="empty-state">尚未加载。</div></section>
+    </div>
+  </section>
 </body>
 </html>

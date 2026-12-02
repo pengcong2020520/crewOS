@@ -3,6 +3,7 @@
 | 需要做什么 | 阅读入口 |
 | --- | --- |
 | 从本地演练到飞书测试应用首个项目 | [README 快速开始](../README.md#本地运行) → [飞书联调手册](implementation/feishu-test-runbook.md) |
+| 在业务群讨论、立项、配对指挥台 | [飞书业务群与本机指挥台](reference/feishu-business.md) |
 | 创建、评测、打包并安装团队 | [CrewPack CLI 指南](reference/crewpack-cli.md) |
 | 查环境变量、文档同步配置 | [运行配置](reference/configuration.md)、[飞书文档配置](reference/feishu-doc-sync-config.md) |
 | 理解实施顺序与模块能力 | [施工总计划](implementation/roadmap.md)、[20 个模块规格与验收](modules/README.md) |

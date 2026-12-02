@@ -1,6 +1,6 @@
 # CrewOS
 
-CrewOS 是面向飞书 / Lark 业务协作的数字战队平台。它以常驻群中的独立话题承载项目，用确定性工作流调度角色本体，在人工关口、预算和安全边界内交付可追溯的产物。产品目标与工程边界来自[用户提供的四册原始规范](docs/source/00-总览导航与阅读索引.md)。
+CrewOS 是面向飞书 / Lark 业务协作的数字战队平台。群内先做简短讨论，明确立项后以独立话题承载项目；确定性工作流在人工关口、预算和安全边界内调度角色、交付可追溯产物。产品目标与工程边界来自[用户提供的四册原始规范](docs/source/00-总览导航与阅读索引.md)。
 
 ## 产品蓝图
 
@@ -35,6 +35,8 @@ npm run demo
 终端会打印离线项目的 `projectId`、状态变迁和事件。该演练使用 `LocalHarnessExecutor`；项目数据写入 Git 忽略的 `data/` 与 `workspace/`。规范中的 `fullstack-product-crew` 原样保存在 `crews/`，与离线演练使用的 `harness-crew` 分开。
 
 接入飞书测试应用、创建首个真实项目和常驻运行，按[飞书联调手册](docs/implementation/feishu-test-runbook.md)依次操作；环境变量见[配置参考](docs/reference/configuration.md)。
+
+群聊、项目摘要卡、群设置与 Web 身份配对的用法及验收范围，见[飞书业务群与本机指挥台](docs/reference/feishu-business.md)。
 
 创建自己的团队包并完成本机发布，按[CrewPack CLI 指南](docs/reference/crewpack-cli.md)执行。
 

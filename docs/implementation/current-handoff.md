@@ -1,41 +1,47 @@
-# CrewOS 当前交接 · 2026-12-01
+# CrewOS 当前交接 · 2026-12-02
 
-本页供下一位 Coding Agent 接手当前阶段。需求基线仍是[四册原始规范](../source/00-总览导航与阅读索引.md)，逐模块现状以[模块索引](../modules/README.md)为准；本页只记录最近的合并、运行证据和下一步。用户确认的推进顺序是 PR17 → PR16 → PR13，前两项已合并，PR13 仍是 Draft。
+本轮按用户确认的方向优化飞书业务体验，并给已有后端补 Web 组件。原始需求仍以[四册规范](../source/00-总览导航与阅读索引.md)为准；[模块索引](../modules/README.md)区分已实现、离线通过和真实验收，不将候选与常驻部署混为一谈。
 
-## 有效目标与工作约定
+## 用户已确认的行为
 
-- CrewOS 是[公开 GitHub 仓库](https://github.com/pengcong2020520/crewOS)。模块先有 spec / plan / harness，按 PR → CI/CD → 回归 → 合并推进。
-- **所有验收都在真实飞书里模拟负责人操作跑通**：由 Agent 操作已登录的飞书桌面端发命令、点卡片、打开链接，不让用户逐条发送测试话术，也不能用离线替身或合成调用代替。现场测试需要暂停常驻业务 Bot 时先征得用户同意，结束后恢复并对比主库计数。
-- `docs/source/` 保存原附件原文；新判断写入 `docs/implementation/`。每次模块改动先更新对应 `docs/modules/` 文件，之后运行 `npm test`。
-- 本机 `.env.local`、数据库、签名状态、草稿和导出的 `.crew.zip` 均不得提交；复制进测试客机的凭据不得输出，测完删除客机。权限与服务入口见[配置参考](../reference/configuration.md)，项目规则见[AGENTS.md](../../AGENTS.md)。
+- 参考 [feishu-ai-team-starter@9ba616b](https://github.com/pengcong2020520/feishu-ai-team-starter/tree/9ba616b) 的呈现方式；保留 CrewOS 同群多项目按根消息定位的模型。
+- 日常群聊用短文本；主屏 @Bot 不自动立项，只有 `/new` 明确开工。项目使用可读标题与一张原位摘要，详细补充、人工关口留在项目话题。
+- “外部端攻防”已澄清为 Web 工坊／指挥台；已有能力提供真实组件，未实现的编辑、评测执行、发布不画假按钮。
+- 按 PR → CI/CD → 回归 → 合并推进。真实联调由 Agent 操作已登录飞书，不让用户照抄话术代跑；用户已授权为联调暂停原服务，切换须唯一消费者、隔离数据，结束恢复。
+- 优先使用可用的免费模型协助开发；不能因此放松角色、费用、凭据或验收围栏。
 
-## 代码基线
+## 本轮代码与验证
 
-- `main` 为 `158da64`（[PR16](https://github.com/pengcong2020520/crewOS/pull/16)，2026-11-30 17:32 UTC 合并），其前一合并是 `bd973b4`（[PR17](https://github.com/pengcong2020520/crewOS/pull/17)）。`158da64` 的 GitHub CI 与 CD candidate 均通过；合并后本地回归 282/282。
-- PR17：W-06 本机只读双版本逐行 Diff，真实飞书文档修订证据见[验收记录](../archive/acceptance/2026-11-30-web-artifact-revisions-live.md)。
-- PR16：飞书终审批准后，独立账户的 rootless 预览网关自动启动预览容器，业务 Bot 在原话题回帖地址，W-07 显示同一租约。五角色项目 P-0003 在生产形态的 Lima 客机中走通了打回、同一 Docx 原位修订和预览全链路，实测发现的 6 处缺陷已随 PR 修复（团队包升至 0.2.3），详见[预览验收记录](preview-feishu-live-acceptance-2026-12-01.md)。预览部署只能在 Linux daemon 所在主机或同一 Linux VM 中执行；测试客机已删除。
+飞书和共享接口的基础为 [PR29](https://github.com/pengcong2020520/crewOS/pull/29)，已于 2026-12-02 合并为 `e08932c`，其 HEAD 的五项 GitHub CI/CD 检查全通过。本次配套提交增加 Web 控件、四列看板、只读工坊与修订后的使用说明；它不包含 PR13 适配器。
 
-## 常驻服务（未升级）
+- `/bind`：配置管理员选择可执行团队、默认预算与业务背景；CAS/版本、卡片绑定、撤权复核和审计；只影响未来新项目。
+- 群聊：独立持久账本，同群/用户/包隔离，已知单价预留、未知结果保持占额；不创建隐藏项目，不猜最近项目。
+- 摘要与控制：项目原卡更新；停止先取消执行与附件/角色请求；卡片恢复不重复模型；停收后的异步等待不得派发新任务。
+- Web：可信飞书配对、短期会话、CSRF/Origin/群与负责人授权，共用动作服务。未配对保持既有显式启用的本机只读边界；已配对可查询、停止/失败重试、预算暂停调额与管理员群配置。
+- 工坊：只读已登记且校验通过的团队快照、角色 Skill/Wiki、工作流、评测题/报告摘要和发布门禁；不读取可变草稿。Web 编辑、运行模型评测、发布和生产 SSO 仍未完成。
 
-- 主目录 `~/Documents/ChatGPT/crewOS` 仍是 `c2a2e1b`，服务从该提交构建的 `dist/` 运行，**PR17、PR16 尚未部署到常驻服务**。升级会改变用户正在用的 Bot，需用户决定。上一轮只读核对过：4 个停在关口的项目都保存了团队包快照，升级不会让它们找不到包。macOS 常驻服务升级后也不会有自动预览，预览网关需要 Linux。
-- 业务 `cn.crewos.feishu-business` 与管理员 `cn.crewos.feishu-admin` 是同一主目录的两个 LaunchAgent。2026-12-01 12:37 UTC 主机重启后两者自动启动：管理员首次启动时 DNS 未就绪（`ENOTFOUND open.feishu.cn`），以退出码 1 退出，被 launchd 拉起后连接成功；业务服务连接 1 个准入群。12:57 UTC 只读核对主库：`quick_check=ok`，done 4 / stopped 6 / waiting_gate 4，1 个群配置，0 执行租约，与 PR16 测试前基线一致。
-- 只读查看用 `npm run service:status`、`npm run admin:service:status`。不要在主目录切分支或跑候选测试；`data/` 是常驻运行数据。
-- **没有现成的回滚备份**：PR15 升级前放在 `/private/tmp` 的一致性备份已随重启清除。升级前须先做新的一致性备份。
+组合完整 `npm test` **355/355**、类型及差异检查通过。缓存 Chromium 的合成宽窄屏检查通过，包括真实静态模块加载、SSE 草稿保留、退出与迟到响应、同 nonce 刷新恢复。真实飞书卡片 API 完成创建、摘要 PATCH、读回和撤回共 10 次成功，主库仍为 14 项目 / 486 事件。**新路由、配对和卡片尚未完成真实飞书桌面点击，也未重新跑完整五角色链。** 详见[本轮验收记录](../archive/acceptance/2026-12-02-business-experience.md)和[业务使用说明](../reference/feishu-business.md)。
 
-## 尚未完成
+固定 SDK 1.77.0 忽略表单值去重，无效设置须重新 `/bind`；终审自由意见继续用原话题 `/reject`。不能声称同卡改值再次点击已经可用。
 
-| 事项 | 现状 | 下一步的门禁 |
-| --- | --- | --- |
-| [#13 · Pi / ACP / OpenClaw 适配器](https://github.com/pengcong2020520/crewOS/pull/13) | Draft，HEAD `8a444ec`，旧基线 CI 3/3；Pi 双角色隔离飞书链已完成，五角色 Pi 真实链停于审计 BLOCK；ACP 未完成真实初始化，OpenClaw 仅假 Gateway | 与当前 `main` 在 8 个文件冲突：`pack-runtime-registry.ts`、`workflow.ts`、`feishu-dev.ts`、`schema.sql`、`mvp-fullstack-crew` 的 `crew.yaml` 与 `workflow.yaml`、模块索引、配置参考。须手工组合（注意团队包 0.2.3 的交付约定），再按适配器分别完成真实飞书验收，可拆成更小的 Pi 切片 |
-| 团队包快照绝对路径 | `crew_packs.storage_dir` 存绝对路径，换主机或换运行根恢复备份后旧项目报 `PACK_STORAGE_PATH_INVALID`，连 `/stop` 都不能执行 | 独立小 PR：改为相对路径或按包 ID 与哈希推导，并验证跨根恢复 |
-| 预算暂停提示 | 回帖只说“用 /budget 查看”，不给 `/budget raise … restart` 用法 | 独立小 PR，飞书实测提示文本 |
-| 沙箱挂载检测 | 工作区不在 Docker 可见路径时，研发测试只报找不到文件 | 加固项 `SANDBOX_SOURCE_NOT_MOUNTED` |
-| 其他未验收 | 物理 Linux 主机与跨主机备份恢复、管理员热修的发布与续跑（只到“批准待发布”）、生产 Web 授权、跨机器签名信任 | 见[模块索引](../modules/README.md) |
+## 常驻服务：保持旧版本
 
-以上两个小 PR 与 PR13 的先后，用户尚未确定。
+2026-12-02 本轮结束前只读核实：主目录 `~/Documents/ChatGPT/crewOS` 为 `c2a2e1b`，工作树干净，业务 `cn.crewos.feishu-business` PID 1508、管理员 `cn.crewos.feishu-admin` PID 1503 均运行。本轮没有切换长连接、改主库配置或升级主目录。PR16/17、PR29 和本次 Web 组件均未部署到常驻服务；查看源码不代表登录飞书后就能使用新入口。
+
+旧主库维持 done 4 / stopped 6 / waiting_gate 4、1 个群、0 执行租约的最近基线。本轮 API 前后总数 14 项目 / 486 事件相同。PID、计数与版本仅代表上述核对时刻，下次先重新只读检查。升级前须制作新的一致性备份，不依赖 `/private/tmp` 中可能已清除的旧备份。保留旧团队快照，不能将旧项目强行升级为新团队哈希。
+
+## PR13 独立候选
+
+[#13](https://github.com/pengcong2020520/crewOS/pull/13) 仍是 Draft，HEAD `76e8229`，其 438/438 本地回归及五项 GitHub 检查通过，**没有合并或部署**。Pi 已完成受控单群五角色飞书链；ACP 只有严格离线及零工具真实回声，正式 broker/共同账本、工具/取消/飞书链未验；Gateway 已有真实控制面和零工具回声，真实文件工具、活动取消、unknown 恢复与飞书链未验。Messages 已有独立 attempt 账本的真实两角色回归，不能把其结果套到本轮主线入口。
+
+详细证据与交接在 [PR13 分支](https://github.com/pengcong2020520/crewOS/blob/codex/runtime-adapters-acp-openclaw/docs/implementation/current-handoff.md)。本轮改动与 PR13 的 `feishu-dev.ts`、`lark-channel.ts`、模型、团队包等存在组合风险：整合时保留新的群聊默认及共享授权，也保留 PR13 的意图/费用账本、取消和运行时门禁，不能直接覆盖。主线五角色团队升为 0.2.5、brief 为 0.1.2，保留旧包快照；PR13 的 0.2.4 不是部署版本。
 
 ## 下一位 Agent 的起点
 
-1. 先读[README](../../README.md)、本页、[模块索引](../modules/README.md)及相关模块 spec。只读核对 `git status`、`git log -1 origin/main`、两个服务状态和 PR13 的 CI/冲突状态；本页的运行状态与计数只代表 2026-12-01 的核对。
-2. 从 `origin/main` 新建工作树开发。Codex 旧工作树 `preview-compose-isolation`（`4f14e87`）和 `web-artifact-revisions`（`d18c201`）的内容已合并且落后，不要在其上继续。
-3. 现场测试继续使用隔离群、独立数据库和唯一飞书长连接；生产形态的客机拓扑、账户与 ACL 做法见[预览验收记录](preview-feishu-live-acceptance-2026-12-01.md#环境与拓扑)。业务服务与网关必须共用默认 `data/crewos.sqlite`，否则网关会静默读空库。
+1. `git fetch origin`，只读 `git show origin/main:docs/implementation/current-handoff.md`，核对 PR、两个服务和工作树。继续从 `origin/main` 新建工作树；不要在常驻主目录切分支，也不要在旧 PR13 工作树继续本轮前端。
+2. 当前没有电脑控制工具；飞书 CLI 未授权，插件检索无可访问本机飞书的入口。工具恢复后按[联调手册](feishu-test-runbook.md)独立操作飞书跑连续链，使用独立库/群及唯一业务连接。API、VM 或合成浏览器不能替代真实点击。
+3. 优先验 `/bind` 与旧项目不变、自然问答、显式 `/new`、原位摘要、两道人审、独立预算、停止、Web 配对与控制。遇不确定请求先核账，不再派发模型；结束恢复原服务并复核主库。
+4. UI 验收和备份完成后再升级常驻部署，按原服务脚本保留回滚路径。macOS 没有 Linux 预览网关，不能承诺自动预览；PR16 的 rootless 生产形态仍仅在 Linux 客机实测过。
+5. 后续再整合 PR13。默认 Colima 卷最近核对已满，专用测试 VM 已停止、任务容器已回收；不要为本任务清理其他项目资产。服务器 SSH 排障按用户要求仍暂停。
+
+其他缺口仍在模块索引：跨根团队快照恢复、Wiki 编译检索、局部批注修订、自动热修评测/发布/续跑、跨机器信任与生产 SSO。README 保留唯一上手路径，`docs/source/` 不改写；凭据、会话库、私有回执、草稿和导出的包不提交。
