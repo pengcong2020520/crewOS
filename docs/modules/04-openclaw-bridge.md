@@ -1,6 +1,6 @@
 # 04-openclaw-bridge · OpenClaw 角色调度
 
-状态：部分。固定真实 Gateway 已完成无模型握手、空会话、幂等重放、闲置取消与设备 token 重连预检；首次实测发现的 scope、规范 key 和用量缓存就绪差异已修复，宿主政策核验与两会话零模型回归通过。原 Colima 数据卷写满后，已在不激活全局 context 的独立测试 profile 构建官方原样沙箱镜像；尚未创建角色沙箱或进入真实模型、飞书 Gateway 链。Pi SDK 已在受控单群完成五角色、两道人审、独立 Docker 审计、文档原位返工与最终完成。Pi 常驻生产运行及 OS 级角色隔离仍待验收。
+状态：部分。固定真实 Gateway 已完成无模型握手、空会话、幂等重放、闲置取消与设备 token 重连预检；首次实测发现的 scope、规范 key 和用量缓存就绪差异已修复，宿主政策核验与两会话零模型回归通过。原 Colima 数据卷写满后，已在不激活全局 context 的独立测试 profile 构建官方原样沙箱镜像；官方公开 SDK 已在停网关的离线模式创建两会话独立容器，实测私有读写、跨会话/合成宿主/符号链接边界与无网，并经 Gateway 文件接口回收产物；远端 agent 已在独立零工具配置完成一次有界真实回声，已用同请求的供应商原始 JSON 核对四类 token，版本化保守估价可作为预算上界；该估价不冒充实收，真实模型工具循环及飞书 Gateway 角色链尚未验收。Pi SDK 已在受控单群完成五角色、两道人审、独立 Docker 审计、文档原位返工与最终完成。Pi 常驻生产运行及 OS 级角色隔离仍待验收。
 
 2026-12-02 候选补充：五个 Pi 角色在隔离飞书项目完成书签、独立无网 Docker 测试 10/10、审计 PASS 与交付 Docx 初次同步；首关口批准已实测。终审打回的文档节点触发 `PI_TIME_LIMIT`，保留未知结果尝试并阻断重发，原位修订和最终完成尚未通过。详见[现场接续记录](../implementation/pr13-main-integration-2026-12-02.md)。本次不改变 Gateway、ACP 或常驻生产运行的验收状态。
 
@@ -23,11 +23,15 @@ Gateway 主机须配置沙箱 `mode: all`、`scope: session`、`workspaceAccess:
 
 真实 Gateway 预检先在被 Git 忽略的私有任务目录安装与客户端同版的 `openclaw@2026.11.12`；不改根依赖、不安装系统 daemon。网关使用独立状态/配置/工作区、随机私有 token 和回环监听；不载入飞书通道或模型凭据。先验证固定客户端握手、真实 RPC 参数/响应、空会话及沙箱策略，再核对取消接口与跨会话文件边界。零模型预检不证明真实模型、费用、急停或飞书端到端通过；这些项目仅在后续有界模型与单群候选现场分别关闭。
 
-固定 Gateway 的 `toolOverrides` 需要管理员 scope，候选适配器仍只请求 read/write。省略该字段前，必须从真实 `config.get` 核对已应用配置哈希与当前版本一致、全会话私有无网沙箱、显式文件工具白名单、自身会话可见性与关闭跨 Agent 工具；每个目标 Agent 不得覆盖该围栏。创建空会话后，再通过 `tools.effective` 核对 live-session 工具仅有 read/write/edit/apply_patch。任一证明缺失、未应用或发生变化时，不发送模型任务。该候选只允许文件工具，shell、联网工具及其他运行时需要独立门禁。
+固定 Gateway 的 `toolOverrides` 需要管理员 scope，候选适配器仍只请求 read/write。省略该字段前，必须从真实 `config.get` 核对已应用配置哈希与当前版本一致、全会话私有无网沙箱、显式文件工具白名单、自身会话可见性与关闭跨 Agent 工具；每个目标 Agent 不得覆盖该围栏。创建空会话后，再通过 `tools.effective` 核对 live-session 工具仅有 read/write/edit/apply_patch。任一证明缺失、未应用或发生变化时，不发送模型任务。该候选只允许文件工具，shell、联网工具及其他运行时需要独立门禁。 固定版本默认的 Tool Search 目录控制器可使模型请求出现 dispatch_action/tool_describe/tool_search，`tools.effective` 的可执行工具集合不等于最终请求定义。独立零工具回声须再设 `tools.toolSearch: false` 与 `deny: ["*"]`，并核对实际请求无工具定义；目录控制器不能作为底层工具权限的放宽依据。
 
 会话 key 必须预先构造为 `agent:<agentId>:crewos:<projectId>:<roleId>` 并严格核对返回值。存量会话 key、物理 ID 或 Agent 归属不明时失败，不创建旁路新会话。用量缓存刷新中只在有限次数和短总时限内重查，服从项目急停与节点总时限；没有 fresh 且可核算的费用不得发布。
 
 派发和产物收集前须核对当前会话执行政策，拒绝 sandbox/exec/native runtime/工作区覆写及无法归属的活动 run。固定创建幂等键只用于恢复创建；当前会话行的已解析 agentRuntime.id 必须为 openclaw，不能按沙箱配置推定实际运行器；provider/model/目标 Agent 显式本体政策超出 OpenClaw 时拒绝。复核先读取当前活动态，再以新的只含 key/agentId 的采用请求取得未缓存 entry，核对物理 ID 不变；若远端会话消失，新建空会话也不得继续派发。已有未知历史费用不能被吸收为新 baseline。连接等待也必须服从调用的取消与总时限，晚到连接不得发出已取消的 RPC。
+
+Gateway 计量区分预算占用与供应商实收。首版只锁定 `models.mode: replace` 下单一声明的 `gpt-6-luna` 与 OpenCode Go Responses 路由，拒绝模型层 api/baseUrl/headers 覆盖；四类 token（普通输入、输出、缓存读取、缓存写入）均完整且用量 fresh 后，使用模型模块同一版本价格表计算保守预算上界；缓存时效未知沿用较高 12 小时价，累计 delta 触及长上下文档位时用较高档。`costUsd` 保持预算占用语义，来源明确为 `gateway_estimate`，不得把 Gateway `totalCost` 或余额扣款 0 当实收。可信供应商回执可独立核对，不重复加账；预算上界高于实收不阻断已知完成结果，也不宣称实收已经相等。
+
+Gateway 在现有事件表持久化 v1 计量快照：精确物理会话/请求/run、四类累计 token、原 Gateway 估价、价格版本/来源/规范化 hash 与路由。派发标记和 baseline 快照原子写入；重启时没有匹配快照、价格 hash/路由变更、未知模型/缺少 token/用量回退或仍不明的运行结果，都不重派请求。成功、失败及取消后的已知用量都保留 `cacheWriteTokens` 和估价来源；此元数据不成为第二笔费用。无需为计量快照新增数据库表或列。
 
 独立 Pi 路径显式建立每个项目 × 角色的 `createAgentSession`、私有 cwd 和内存会话，不自动发现宿主工具/Skill；只挂受控工具及资源加载器。`abort()` 后等待 `agent_settled`，检查费用和声明输出后才允许提交。这条路径不是 OpenClaw 内部的 Pi 别名，须单独验收。
 
@@ -76,6 +80,8 @@ Pi 增量回归：假会话先以未声明 artifact ID 请求 `read_file(input)`
 2026-11-30 证据：[独立运行时验收记录](../implementation/runtime-adapters-acceptance-2026-11-30.md)。Gateway 假服务验证请求/会话/文件/费用/取消及重启账本；Pi 固定 SDK 在私有目录无网络初始化并完成 OpenCode Go 真实模型首节点两次预检，合入最新主分支后 `npm test` 132/132。真实 Gateway 未具备，不能据此关闭本模块。
 
 PR06 先在直接 Messages 适配器内实现可选工具、多轮回执和有界循环，作为 PR07 OpenClaw/ACP 适配器的本地安全基线。该回归只证明内核工具围栏，不计入 Gateway 握手验收。
+
+Gateway 计量增量 harness：`test/openclaw-gateway-metering.test.ts` 复用真实回执的安全数值，证明 3 普通输入 + 4939 缓存写入、8 输出按既有 12 小时价得到 $0.00123905，覆盖供应商列表费用 $0.00062167；两者不重复加账，也不要求实收与预算上界相等。`test/openclaw-gateway-executor.test.ts` 另验证四类 token/价格 hash 事件留存、baseline 与派发标记原子提交、数据库重启后的缺失/变更快照零重派、零 token 但非零历史报价拒绝、模型路由覆盖拒绝。Gateway 与价格定向 30 项、工作树完整 430 项通过；没有新增模型请求或重启服务。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
 

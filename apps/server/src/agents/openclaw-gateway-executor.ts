@@ -8,6 +8,8 @@ import type { GatewayEvent, GatewayRpc } from './openclaw-gateway-transport.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verifyGatewayHostPolicy, verifyGatewaySessionEntry, verifyGatewaySessionIdle,
   verifyGatewaySessionTools } from './openclaw-host-policy.js';
+import { estimateGatewayDelta, gatewayTokenKeys, readGatewayPricingPolicy, restoreGatewaySnapshot,
+  type GatewayMeasuredUsage, type GatewayMeteringSnapshot, type GatewayPricingPolicy } from './openclaw-gateway-metering.js';
 
 type ExecuteInput = Parameters<RoleExecutor['execute']>[0];
 type SessionRow = { session_key: string; session_id: string | null; agent_id: string | null;
@@ -16,8 +18,10 @@ type SessionRow = { session_key: string; session_id: string | null; agent_id: st
 type SessionCreation = { ok: boolean; key: string; sessionId?: string; runStarted?: boolean; entry?: unknown };
 type AgentAck = { runId?: string; status?: string };
 type AgentWait = { runId: string; status: string; error?: string };
-type UsageRow = { key: string; sessionId?: string; model?: string; usage: null | {
-  input: number; output: number; cacheRead: number; totalCost: number; missingCostEntries: number;
+type UsageRow = { key: string; sessionId?: string; model?: string; modelProvider?: string; usage: null | {
+  input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number;
+  modelUsage?: Array<{ provider: string; model: string }>;
+  totalCost: number; missingCostEntries: number;
   staleSince?: number; refreshing?: boolean } };
 type UsageResponse = { sessions: UsageRow[]; partial?: unknown; cacheStatus?: { status?: string } };
 type FileResponse = { sessionKey: string; file: { path: string; workspacePath?: string; missing: boolean;
@@ -55,8 +59,7 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
   }
 
   private async usage(sessionKey: string, sessionId: string, agentId: string, allowEmpty: boolean,
-    signal: AbortSignal): Promise<{ costUsd: number; inputTokens: number; outputTokens: number;
-      cacheReadTokens: number; model?: string }> {
+    signal: AbortSignal, pricing?: GatewayPricingPolicy): Promise<GatewayMeasuredUsage> {
     const readinessTimeout = AbortSignal.timeout(8_000);
     const usageSignal = AbortSignal.any([signal, readinessTimeout]);
     let report: UsageResponse | undefined;
@@ -81,15 +84,30 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
     if (row?.sessionId && row.sessionId !== sessionId) throw new Error('GATEWAY_SESSION_CHANGED');
     if (!row?.usage) {
       if (allowEmpty && (!report.sessions.length || (row && !row.usage)))
-        return { costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
+        return { costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
       throw new Error('GATEWAY_COST_UNKNOWN');
     }
     const usage = row.usage;
     if (!safeMoney(usage.totalCost) || !safeTokens(usage.input) || !safeTokens(usage.output)
-      || !safeTokens(usage.cacheRead) || !safeTokens(usage.missingCostEntries)
+      || !safeTokens(usage.cacheRead) || !safeTokens(usage.cacheWrite) || !safeTokens(usage.totalTokens)
+      || usage.totalTokens !== usage.input + usage.output + usage.cacheRead + usage.cacheWrite
+      || !safeTokens(usage.missingCostEntries)
       || usage.missingCostEntries || usage.staleSince || usage.refreshing) throw new Error('GATEWAY_COST_UNKNOWN');
+    if (pricing && (row.model !== pricing.model || row.modelProvider !== pricing.providerId
+      || (usage.totalTokens > 0 && (!Array.isArray(usage.modelUsage) || usage.modelUsage.length !== 1
+        || usage.modelUsage[0]?.model !== pricing.model || usage.modelUsage[0]?.provider !== pricing.providerId))))
+      throw new Error('GATEWAY_PRICING_UNVERIFIED');
     return { costUsd: usage.totalCost, inputTokens: usage.input,
-      outputTokens: usage.output, cacheReadTokens: usage.cacheRead, model: row.model };
+      outputTokens: usage.output, cacheReadTokens: usage.cacheRead, cacheWriteTokens: usage.cacheWrite, model: row.model };
+  }
+
+  private meteringSnapshot(projectId: string, sessionId: string, requestKey?: string): unknown {
+    const row = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
+      AND kind=? AND json_extract(payload_json,'$.sessionId')=?
+      AND (? IS NULL OR json_extract(payload_json,'$.requestKey')=?) ORDER BY seq DESC LIMIT 1`)
+      .get(projectId, requestKey ? 'gateway_metering_baseline' : 'gateway_metering_final',
+        sessionId, requestKey ?? null, requestKey ?? null) as { payload_json: string } | undefined;
+    return row ? JSON.parse(row.payload_json) : undefined;
   }
 
   private async waitForRun(runId: string, signal: AbortSignal): Promise<void> {
@@ -148,10 +166,12 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
       node.agentLimits?.maxCostUsd ?? Infinity);
     const duration = AbortSignal.timeout(node.agentLimits?.maxDurationMs ?? 600_000);
     const runSignal = AbortSignal.any([signal, duration]);
-    let runId: string | undefined;
+    let runId: string | undefined = prior?.state === 'running' ? prior.active_run_id ?? undefined : undefined;
     let sessionId: string | undefined;
     let baseline: Awaited<ReturnType<OpenClawGatewayExecutor['usage']>> | undefined;
     let finalUsage: Awaited<ReturnType<OpenClawGatewayExecutor['usage']>> | undefined;
+    let pricing: GatewayPricingPolicy | undefined;
+    let accounting: ReturnType<typeof estimateGatewayDelta> | undefined;
     let eventGap = false;
     const seenEvents = new Set<number>();
     const unsubscribe = this.gateway.subscribe((event: GatewayEvent) => {
@@ -165,13 +185,24 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
       `openclaw:${runId}:${payload.seq}`);
     });
     const fail = (code: string) => new RuntimeExecutionError(code,
-      finalUsage && baseline ? Math.max(0, finalUsage.costUsd - baseline.costUsd) : 0,
+      accounting?.costUsd ?? 0,
       finalUsage?.model ?? 'openclaw',
       finalUsage && baseline ? Math.max(0, finalUsage.inputTokens - baseline.inputTokens) : 0,
       finalUsage && baseline ? Math.max(0, finalUsage.outputTokens - baseline.outputTokens) : 0,
       finalUsage && baseline ? Math.max(0, finalUsage.cacheReadTokens - baseline.cacheReadTokens) : 0);
+    const recordAccounting = () => {
+      if (!pricing || !baseline || !finalUsage || !sessionId || !runId) return;
+      accounting = estimateGatewayDelta(pricing, baseline, finalUsage);
+      const requestKey = this.row(project, role.id)?.request_key;
+      if (!requestKey) throw new Error('GATEWAY_METERING_BASELINE_UNKNOWN');
+      const snapshot: GatewayMeteringSnapshot = { schemaVersion: 1, usageSource: 'gateway_estimate',
+        roleId: role.id, sessionKey, sessionId, requestKey, runId, pricing, usage: finalUsage };
+      this.db.emitEvent(project.id, 'gateway_metering_final', { ...snapshot, budget: accounting },
+        `gateway-metering-final:${sessionId}:${requestKey}`);
+    };
     try {
       const hostPolicyHash = await verifyGatewayHostPolicy(this.gateway, agentId, runSignal);
+      pricing = await readGatewayPricingPolicy(this.gateway, agentId, hostPolicyHash.hash, runSignal);
       const creationParams = {
         key: sessionKey, agentId, idempotencyKey: hash(`session:${sessionKey}`), permissionMode: 'guarded',
         communication: { send: 'never', receive: 'never' },
@@ -186,12 +217,22 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
       if (!prior) this.saveSession(project, role.id, agentId, sessionKey, sessionId);
       if (prior && !['idle', 'completed', 'running'].includes(prior.state))
         throw new Error('GATEWAY_OUTCOME_UNKNOWN');
-      const observedUsage = await this.usage(sessionKey, sessionId, agentId, true, runSignal);
+      const observedUsage = await this.usage(sessionKey, sessionId, agentId, true, runSignal, pricing);
       if (!prior && (observedUsage.costUsd !== 0 || observedUsage.inputTokens !== 0
-        || observedUsage.outputTokens !== 0 || observedUsage.cacheReadTokens !== 0)) throw new Error('GATEWAY_OUTCOME_UNKNOWN');
-      if (prior && prior.state !== 'running' && (observedUsage.costUsd !== prior.baseline_cost_usd
-        || observedUsage.inputTokens !== prior.baseline_input_tokens || observedUsage.outputTokens !== prior.baseline_output_tokens
-        || observedUsage.cacheReadTokens !== prior.baseline_cache_read_tokens)) throw new Error('GATEWAY_OUTCOME_UNKNOWN');
+        || observedUsage.outputTokens !== 0 || observedUsage.cacheReadTokens !== 0 || observedUsage.cacheWriteTokens !== 0))
+        throw new Error('GATEWAY_OUTCOME_UNKNOWN');
+      let persisted: GatewayMeteringSnapshot | undefined;
+      if (prior) {
+        const value = this.meteringSnapshot(project.id, sessionId,
+          prior.state === 'running' ? prior.request_key ?? '' : undefined);
+        if (value !== undefined || prior.state === 'running' || observedUsage.costUsd !== 0
+          || gatewayTokenKeys.some((key) => observedUsage[key] !== 0)) {
+          persisted = restoreGatewaySnapshot(value, { roleId: role.id, sessionKey, sessionId,
+            ...(prior.state === 'running' ? { requestKey: prior.request_key ?? '' } : {}) }, pricing);
+          if (prior.state !== 'running' && gatewayTokenKeys.some((key) => observedUsage[key] !== persisted!.usage[key]))
+            throw new Error('GATEWAY_OUTCOME_UNKNOWN');
+        }
+      }
       await verifyGatewaySessionIdle(this.gateway, agentId, sessionKey, sessionId, runSignal,
         prior?.state === 'running' ? prior.active_run_id ?? undefined : undefined);
       const fresh = await this.gateway.request<SessionCreation>('sessions.create',
@@ -201,16 +242,20 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
       await verifyGatewayHostPolicy(this.gateway, agentId, runSignal, hostPolicyHash);
       if (prior?.state === 'running' && prior.active_run_id) {
         runId = prior.active_run_id;
-        baseline = { costUsd: prior.baseline_cost_usd, inputTokens: prior.baseline_input_tokens,
-          outputTokens: prior.baseline_output_tokens, cacheReadTokens: prior.baseline_cache_read_tokens };
-        if (observedUsage.costUsd < baseline.costUsd || observedUsage.inputTokens < baseline.inputTokens
-          || observedUsage.outputTokens < baseline.outputTokens || observedUsage.cacheReadTokens < baseline.cacheReadTokens)
+        baseline = persisted!.usage;
+        if (gatewayTokenKeys.some((key) => observedUsage[key] < baseline![key]))
           throw new Error('GATEWAY_COST_ROLLBACK');
       } else {
         if (prior?.state === 'running') throw new Error('GATEWAY_OUTCOME_UNKNOWN');
         baseline = observedUsage;
         const requestKey = randomUUID();
-        this.mark(project, role.id, 'dispatching', requestKey, null, baseline);
+        const snapshot: GatewayMeteringSnapshot = { schemaVersion: 1, usageSource: 'gateway_estimate',
+          roleId: role.id, sessionKey, sessionId, requestKey, pricing, usage: baseline };
+        this.db.transaction(() => {
+          this.mark(project, role.id, 'dispatching', requestKey, null, baseline!);
+          if (!this.db.emitEvent(project.id, 'gateway_metering_baseline', snapshot,
+            `gateway-metering-baseline:${sessionId}:${requestKey}`)) throw new Error('GATEWAY_METERING_BASELINE_UNKNOWN');
+        });
         const accepted = await this.gateway.request<AgentAck>('agent', {
           agentId, sessionKey, expectedExistingSessionId: sessionId,
           createSessionIfMissing: false, idempotencyKey: requestKey,
@@ -221,11 +266,9 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
         this.mark(project, role.id, 'running', requestKey, runId, baseline);
       }
       await this.waitForRun(runId, runSignal);
-      finalUsage = await this.usage(sessionKey, sessionId, agentId, false, runSignal);
-      if (finalUsage.costUsd < baseline.costUsd || finalUsage.inputTokens < baseline.inputTokens
-        || finalUsage.outputTokens < baseline.outputTokens || finalUsage.cacheReadTokens < baseline.cacheReadTokens)
-        throw new Error('GATEWAY_COST_ROLLBACK');
-      const costUsd = finalUsage.costUsd - baseline.costUsd;
+      finalUsage = await this.usage(sessionKey, sessionId, agentId, false, runSignal, pricing);
+      recordAccounting();
+      const costUsd = accounting!.costUsd;
       if (costUsd > cap || project.spent_usd + costUsd >= project.budget_limit_usd) throw fail('BUDGET_CIRCUIT_OPEN');
       if (eventGap) throw new Error('GATEWAY_EVENT_GAP');
       await verifyGatewaySessionIdle(this.gateway, agentId, sessionKey, sessionId, runSignal);
@@ -254,7 +297,9 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
       this.db.emitEvent(project.id, 'agent_execution', { nodeId: node.id, roleId: role.id, runtime: 'openclaw',
         remoteRunId: runId, model: finalUsage.model, inputTokens: finalUsage.inputTokens - baseline.inputTokens,
         outputTokens: finalUsage.outputTokens - baseline.outputTokens,
-        cacheReadTokens: finalUsage.cacheReadTokens - baseline.cacheReadTokens, costUsd });
+        cacheReadTokens: finalUsage.cacheReadTokens - baseline.cacheReadTokens,
+        cacheWriteTokens: finalUsage.cacheWriteTokens - baseline.cacheWriteTokens,
+        usageSource: 'gateway_estimate', pricing, actualCostVerified: false, costUsd });
       return { artifacts, costUsd, modelUsed: finalUsage.model ?? 'openclaw',
         inputTokens: finalUsage.inputTokens - baseline.inputTokens,
         outputTokens: finalUsage.outputTokens - baseline.outputTokens,
@@ -266,8 +311,11 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
         { timeoutMs: 10_000 }).catch(() => undefined);
       }
       if (sessionId && baseline && !finalUsage) {
-        finalUsage = await this.usage(sessionKey, sessionId, agentId, false, AbortSignal.timeout(10_000))
+        finalUsage = await this.usage(sessionKey, sessionId, agentId, false, AbortSignal.timeout(10_000), pricing)
           .catch(() => undefined);
+      }
+      if (!accounting && finalUsage && baseline) {
+        try { recordAccounting(); } catch { finalUsage = undefined; }
       }
       if (!finalUsage) this.db.emitEvent(project.id, 'model_cost_unpriced',
         { nodeId: node.id, runtime: 'openclaw', remoteRunId: runId, reconciliationRequired: true });

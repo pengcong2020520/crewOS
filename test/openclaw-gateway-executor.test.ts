@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { OpenClawGatewayExecutor } from '../apps/server/src/agents/openclaw-gateway-executor.js';
 import { OpenClawGatewayTransport, type GatewayEvent, type GatewayRpc } from '../apps/server/src/agents/openclaw-gateway-transport.js';
+import { openCodeGoPricingMetadata, priceOpenCodeGoUsage } from '../apps/server/src/agents/model-pricing.js';
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
@@ -37,11 +38,12 @@ class FakeGateway implements GatewayRpc {
       const hash = this.scenario === 'policy_changed' && ++this.policyCalls > 1 ? 'changed' : 'applied-policy';
       return { valid: true, appliedConfigHash: hash,
         configRevisionHash: this.scenario === 'policy_unapplied' ? 'new-unapplied-policy' : hash, runtimeConfig: {
-        agents: { defaults: { ...(this.scenario === 'native_model_policy' ? { models: { 'provider/model': { agentRuntime: { id: 'codex' } } } } : {}), workspace: '/synthetic/agent-workspace',
+        agents: { defaults: { model: { primary: 'go/gpt-6-luna' }, ...(this.scenario === 'native_model_policy' ? { models: { 'provider/model': { agentRuntime: { id: 'codex' } } } } : {}), workspace: '/synthetic/agent-workspace',
           sandbox: { mode: this.scenario === 'sandbox_off' ? 'off' : 'all', scope: 'session',
           workspaceAccess: 'none', docker: { network: this.scenario === 'host_network' ? 'bridge' : 'none',
             binds: this.scenario === 'host_bind' ? ['/host:/host'] : [] } } },
           entries: { 'coordinator-gateway': this.scenario === 'agent_tools_override' ? { tools: { allow: ['exec'] } } : {} } },
+        models: { mode: 'replace', providers: { go: { models: [{ id: 'gpt-6-luna' }], api: 'openai-responses', baseUrl: this.scenario === 'unknown_route' ? 'https://other.example/v1' : 'https://opencode.ai/inference/go/openai/v1' } } },
         tools: { allow: this.scenario === 'host_tools_wide' ? ['read', 'write', 'exec'] : ['read', 'write', 'edit', 'apply_patch'],
           sessions: { visibility: 'self' }, agentToAgent: { enabled: false } },
       } } as T;
@@ -85,10 +87,13 @@ class FakeGateway implements GatewayRpc {
       if (this.scenario === 'refresh_forever' || (this.scenario === 'refresh_then_fresh' && this.usageRefreshes++ < 2))
         return { sessions: [], cacheStatus: { status: 'refreshing' } } as T;
       const after = ++this.usageCalls > 1;
-      if (!after && this.scenario !== 'resume_baseline')
+      if (!after && this.scenario !== 'resume_baseline' && this.scenario !== 'cost_only_history')
         return { sessions: [], cacheStatus: { status: 'fresh' } } as T;
-      return { sessions: [{ key: args.key, sessionId: 'session-1', model: 'fake-gateway-model', usage: {
-        input: !after ? 50 : 100, output: !after ? 10 : 30, cacheRead: !after ? 5 : 10,
+      return { sessions: [{ key: args.key, sessionId: 'session-1', model: 'gpt-6-luna', modelProvider: 'go', usage: {
+        input: this.scenario === 'cost_only_history' ? 0 : !after ? 50 : this.scenario === 'budget' ? 5_000_000 : 100, output: this.scenario === 'cost_only_history' ? 0 : !after ? 10 : 30, cacheRead: this.scenario === 'cost_only_history' ? 0 : !after ? 5 : 10,
+        cacheWrite: this.scenario === 'cost_only_history' ? 0 : this.scenario === 'missing_cache_write' ? undefined : !after ? 20 : 40,
+        totalTokens: this.scenario === 'cost_only_history' ? 0 : !after ? 85 : this.scenario === 'budget' ? 5_000_080 : 180,
+        modelUsage: [{ provider: 'go', model: 'gpt-6-luna' }],
         totalCost: !after ? .001 : this.scenario === 'resume_baseline' ? .003 : this.scenario === 'budget' ? 1 : .002,
         missingCostEntries: this.scenario === 'missing_cost' ? 1 : 0,
       } }], cacheStatus: { status: 'fresh' } } as T;
@@ -156,7 +161,7 @@ test('Gateway runs one remote turn, waits through timeout, bills exact session d
     assert.equal(state.gateway.calls.filter((method) => method === 'agent').length, 1);
     assert.equal(state.gateway.calls.filter((method) => method === 'agent.wait').length, 2);
     assert.equal(state.gateway.calls.filter((method) => method === 'sessions.files.get').length, 2);
-    assert.equal(state.db.getProject(state.project.id)?.spent_usd, .002);
+    assert.equal(state.db.getProject(state.project.id)?.spent_usd, priceOpenCodeGoUsage('https://opencode.ai/inference/go/openai/v1', 'gpt-6-luna', { input_tokens: 100, output_tokens: 30, cache_read_input_tokens: 10, cache_creation_input_tokens: 40 })!.costUsd);
     assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.tool')='openclaw_agent_tool'")
       .get(state.project.id)!.n, 1);
     assert.equal(state.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?')
@@ -186,7 +191,7 @@ test('Gateway budget crossing retains known cost and creates no checkpoint', asy
   try {
     const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor);
     assert.equal((await runner.resume(state.project.id)).status, 'budget_paused');
-    assert.equal(state.db.getProject(state.project.id)?.spent_usd, 1);
+    assert.equal(state.db.getProject(state.project.id)?.spent_usd, priceOpenCodeGoUsage('https://opencode.ai/inference/go/openai/v1', 'gpt-6-luna', { input_tokens: 5_000_000, output_tokens: 30, cache_read_input_tokens: 10, cache_creation_input_tokens: 40 })!.costUsd);
     assert.equal(state.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints WHERE project_id=?')
       .get(state.project.id)!.n, 0);
     await assert.rejects(access(path.join(state.workspace.artifactsDir, 'brief/scope-brief.md')));
@@ -213,8 +218,12 @@ test('Gateway restart reconciles a persisted run ID without dispatching a second
       `agent:coordinator-gateway:crewos:${state.project.id}:coordinator`, 'session-1', 'coordinator-gateway', 'old-request', 'run-1', 'running',
       .001, 50, 10, 5,
       new Date().toISOString());
+    state.db.emitEvent(state.project.id, 'gateway_metering_baseline', { schemaVersion: 1, usageSource: 'gateway_estimate',
+      roleId: 'coordinator', sessionKey: `agent:coordinator-gateway:crewos:${state.project.id}:coordinator`, sessionId: 'session-1', requestKey: 'old-request',
+      pricing: { ...openCodeGoPricingMetadata('gpt-6-luna'), providerId: 'go', model: 'gpt-6-luna', route: 'https://opencode.ai/inference/go/openai/v1' },
+      usage: { costUsd: .001, inputTokens: 50, outputTokens: 10, cacheReadTokens: 5, cacheWriteTokens: 20, model: 'gpt-6-luna' } });
     const result = await state.execute();
-    assert.equal(result.costUsd, .002);
+    assert.equal(result.costUsd, priceOpenCodeGoUsage('https://opencode.ai/inference/go/openai/v1', 'gpt-6-luna', { input_tokens: 50, output_tokens: 20, cache_read_input_tokens: 5, cache_creation_input_tokens: 20 })!.costUsd);
     assert.equal(result.inputTokens, 50);
     assert.equal(result.outputTokens, 20);
     assert.equal(result.cacheReadTokens, 5);
@@ -265,7 +274,7 @@ test('Gateway waits for a fresh usage cache and keeps the canonical session in i
   const state = await setup('refresh_then_fresh');
   try {
     const result = await state.execute();
-    assert.equal(result.costUsd, .002);
+    assert.equal(result.costUsd, priceOpenCodeGoUsage('https://opencode.ai/inference/go/openai/v1', 'gpt-6-luna', { input_tokens: 100, output_tokens: 30, cache_read_input_tokens: 10, cache_creation_input_tokens: 40 })!.costUsd);
     assert.equal(state.gateway.usageRefreshes, 4);
     const row = state.db.raw.prepare('SELECT session_key FROM runtime_sessions WHERE project_id=?')
       .get(state.project.id) as { session_key: string };
@@ -331,7 +340,7 @@ test('Gateway completed local ledger must still match remote usage before anothe
       (project_id,role_id,runtime_kind,session_key,session_id,agent_id,state,updated_at)
       VALUES (?,?,?,?,?,?,?,?)`).run(state.project.id, 'coordinator', 'openclaw',
       `agent:coordinator-gateway:crewos:${state.project.id}:coordinator`, 'session-1', 'coordinator-gateway', 'completed', new Date().toISOString());
-    await assert.rejects(state.execute(), /GATEWAY_OUTCOME_UNKNOWN/);
+    await assert.rejects(state.execute(), /GATEWAY_METERING_BASELINE_UNKNOWN/);
     assert.equal(state.gateway.calls.includes('agent'), false);
   } finally { state.db.close(); }
 });
@@ -388,4 +397,77 @@ test('Gateway executor owner cancellation includes its first connection wait and
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(rpcCalls, 0);
   } finally { state.db.close(); }
+});
+
+
+test('Gateway snapshots four token classes and pricing without a second budget entry', async () => {
+  const state = await setup();
+  try {
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, state.executor);
+    await runner.resume(state.project.id);
+    const rows = state.db.raw.prepare("SELECT kind,payload_json FROM project_events WHERE project_id=? AND kind IN ('gateway_metering_baseline','gateway_metering_final','agent_execution') ORDER BY seq").all(state.project.id) as Array<{ kind: string; payload_json: string }>;
+    assert.deepEqual(rows.map((row) => row.kind), ['gateway_metering_baseline','gateway_metering_final','agent_execution']);
+    const final = JSON.parse(rows[1]!.payload_json);
+    assert.equal(final.schemaVersion, 1);
+    assert.equal(final.usage.cacheWriteTokens, 40);
+    assert.equal(final.budget.cacheWriteTokens, 40);
+    assert.equal(final.budget.usageSource, 'gateway_estimate');
+    assert.equal(final.budget.actualCostVerified, false);
+    assert.equal(state.db.getProject(state.project.id)!.spent_usd, final.budget.costUsd);
+    assert.equal(JSON.parse(rows[2]!.payload_json).cacheWriteTokens, 40);
+  } finally { state.db.close(); }
+});
+
+test('Gateway baseline and dispatch marker commit atomically before remote dispatch', async () => {
+  const state = await setup();
+  try {
+    state.db.raw.exec("CREATE TRIGGER deny_gateway_baseline BEFORE INSERT ON project_events WHEN new.kind='gateway_metering_baseline' BEGIN SELECT RAISE(ABORT,'injected baseline write failure'); END");
+    await assert.rejects(state.execute(), /GATEWAY_RUNTIME_FAILED/);
+    assert.equal(state.gateway.calls.includes('agent'), false);
+    const row = state.db.raw.prepare('SELECT state,request_key FROM runtime_sessions WHERE project_id=?').get(state.project.id);
+    assert.equal(row!.state, 'idle');
+    assert.equal(row!.request_key, null);
+  } finally { state.db.close(); }
+});
+
+test('Gateway refuses unknown route and missing cache-write count without publishing', async () => {
+  for (const scenario of ['unknown_route','missing_cache_write']) {
+    const state = await setup(scenario);
+    try {
+      await assert.rejects(state.execute(), scenario === 'unknown_route' ? /GATEWAY_PRICING_UNVERIFIED/ : /GATEWAY_COST_UNKNOWN/);
+      if (scenario === 'unknown_route') assert.equal(state.gateway.calls.includes('agent'), false);
+      await assert.rejects(access(path.join(state.workspace.artifactsDir, 'brief/scope-brief.md')));
+    } finally { state.db.close(); }
+  }
+});
+
+test('Gateway restarted running session with missing or changed pricing baseline cannot redispatch', async () => {
+  for (const scenario of ['missing','changed']) {
+    const state = await setup('resume_baseline');
+    const sessionKey = `agent:coordinator-gateway:crewos:${state.project.id}:coordinator`;
+    state.db.raw.prepare(`INSERT INTO runtime_sessions
+      (project_id,role_id,runtime_kind,session_key,session_id,agent_id,request_key,active_run_id,state,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(state.project.id,'coordinator','openclaw',sessionKey,'session-1','coordinator-gateway','old-request','run-1','running',new Date().toISOString());
+    if(scenario==='changed')state.db.emitEvent(state.project.id,'gateway_metering_baseline',{schemaVersion:1,usageSource:'gateway_estimate',roleId:'coordinator',sessionKey,sessionId:'session-1',requestKey:'old-request',pricing:{...openCodeGoPricingMetadata('gpt-6-luna'),rateHash:'old-price',providerId:'go',model:'gpt-6-luna',route:'https://opencode.ai/inference/go/openai/v1'},usage:{costUsd:.001,inputTokens:50,outputTokens:10,cacheReadTokens:5,cacheWriteTokens:20}});
+    state.db.close();
+    const db = new CrewDb(path.join(state.root,'data/crewos.sqlite'));
+    const gateway = new FakeGateway('resume_baseline');
+    const executor = new OpenClawGatewayExecutor(db,gateway,{[`${state.pack.manifest.id}:${state.node.role}`]:'coordinator-gateway'});
+    try {
+      await assert.rejects(executor.execute({project:state.project,node:state.node,workspace:state.workspace,pack:state.pack,idempotencyKey:'resume',signal:state.controller.signal}),/GATEWAY_METERING_BASELINE_UNKNOWN/);
+      assert.equal(gateway.calls.includes('agent'), false);
+    } finally { db.close(); }
+  }
+});
+
+
+test('Gateway cannot adopt a zero-token legacy session with nonzero reported historical cost', async () => {
+  for (const status of ['idle','completed']) {
+    const state = await setup('cost_only_history');
+    try {
+      state.db.raw.prepare(`INSERT INTO runtime_sessions (project_id,role_id,runtime_kind,session_key,session_id,agent_id,state,updated_at) VALUES (?,?,?,?,?,?,?,?)`).run(state.project.id,'coordinator','openclaw',`agent:coordinator-gateway:crewos:${state.project.id}:coordinator`,'session-1','coordinator-gateway',status,new Date().toISOString());
+      await assert.rejects(state.execute(), /GATEWAY_METERING_BASELINE_UNKNOWN/);
+      assert.equal(state.gateway.calls.includes('agent'), false);
+    } finally { state.db.close(); }
+  }
 });
