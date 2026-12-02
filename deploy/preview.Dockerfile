@@ -9,6 +9,7 @@ COPY apps ./apps
 COPY packages ./packages
 COPY scripts ./scripts
 COPY crews ./crews
+COPY docs/reference/project-document-standard.md ./docs/reference/project-document-standard.md
 RUN npm run build
 
 FROM node@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
