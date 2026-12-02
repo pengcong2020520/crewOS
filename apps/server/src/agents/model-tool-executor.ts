@@ -214,6 +214,9 @@ export class ModelToolExecutor implements RoleExecutor {
     const selectedModel = this.options.roleModels?.[node.role] ?? this.options.model;
     let modelUsed = selectedModel;
     const sessionId = `crewos-${randomUUID()}`;
+    const sendsProviderSession = /^https:\/\/opencode\.ai\/(?:inference|zen)\/go(?:\/|$)/.test(this.options.baseUrl);
+    const providerCorrelation = { providerSessionId: sessionId,
+      providerSessionSource: sendsProviderSession ? 'x-opencode-session' : 'local_correlation' };
     let attemptId: string | undefined;
     let requestCount = 0;
     let sentRequests = 0;
@@ -239,10 +242,12 @@ export class ModelToolExecutor implements RoleExecutor {
             attemptId: nextAttemptId, nodeId: node.id, roleId: node.role, runtime: 'messages-tool-use',
             idempotencyKey: input.idempotencyKey, packId: project.pack_id,
             packVersion: project.pack_version, packHash: project.pack_hash,
+            ...providerCorrelation,
           }, `agent-attempt-started:${nextAttemptId}`);
           this.db.emitEvent(project.id, 'agent_model_request_started', {
             attemptId: nextAttemptId, requestId, ordinal, nodeId: node.id, roleId: node.role,
             runtime: 'messages-tool-use', idempotencyKey: input.idempotencyKey, packHash: project.pack_hash,
+            ...providerCorrelation,
           }, `agent-model-request:${requestId}`);
         });
       } catch { throw failure('MODEL_REQUEST_INTENT_FAILED'); }
@@ -258,7 +263,7 @@ export class ModelToolExecutor implements RoleExecutor {
           headers: {
             'content-type': 'application/json', 'anthropic-version': '2023-06-01',
             authorization: `Bearer ${this.options.apiKey}`, 'x-api-key': this.options.apiKey,
-            ...(/^https:\/\/opencode\.ai\/(?:inference|zen)\/go(?:\/|$)/.test(this.options.baseUrl)
+            ...(sendsProviderSession
               ? { 'user-agent': 'crewos/0.1', 'x-opencode-session': sessionId } : {}),
           },
           body: requestBody,
@@ -294,6 +299,7 @@ export class ModelToolExecutor implements RoleExecutor {
           model: modelUsed, costUsd: price, inputTokens: token(body.usage?.input_tokens),
           outputTokens: token(body.usage?.output_tokens), cacheReadTokens: token(body.usage?.cache_read_input_tokens),
           usageSource: reported !== undefined ? 'provider_reported' : 'verified_fallback',
+          ...providerCorrelation,
         }, `agent-model-receipt:${requestId}`);
       } catch { throw failure('MODEL_RECEIPT_PERSIST_FAILED'); }
       awaitingUsage = false;

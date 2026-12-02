@@ -17,7 +17,7 @@ const known = (cost = .001) => new Response(JSON.stringify({ model: 'test-model'
   usage: { input_tokens: 10, output_tokens: 4, cost } }));
 type Boundary = (init: RequestInit | undefined, db: CrewDb, project: ProjectRow) => Promise<Response>;
 
-async function setup(boundary: Boundary) {
+async function setup(boundary: Boundary, baseUrl = 'https://model.test') {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-messages-ledger-'));
   const packDir = path.join(root, 'crews/mvp-brief-spec-crew');
   await cp(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'), packDir, { recursive: true });
@@ -29,7 +29,7 @@ async function setup(boundary: Boundary) {
     ownerId: 'owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
     packHash: await hashPack(pack.dir), entryNodeId: node.id, budgetLimitUsd: 2, stepLimitUsd: .5 });
   let calls = 0;
-  const executor = new ModelToolExecutor(db, { baseUrl: 'https://model.test', apiKey: 'fixture-only', model: 'test-model',
+  const executor = new ModelToolExecutor(db, { baseUrl, apiKey: 'fixture-only', model: 'test-model',
     fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
       calls++;
       assert.equal(count(db, project.id, 'agent_attempt_started'), 1, 'attempt must commit before fetch');
@@ -51,6 +51,37 @@ function noPublication(db: CrewDb, id: string): void {
   for (const table of ['step_checkpoints', 'artifact_revisions']) assert.equal(
     (db.raw.prepare(`SELECT count(*) AS n FROM ${table} WHERE project_id=?`).get(id) as { n: number }).n, 0);
 }
+
+test('Messages persist the sent Go session header or explicit local correlation before fetch and reuse it in receipts', async (t) => {
+  for (const baseUrl of ['https://opencode.ai/inference/go', 'https://model.test']) await t.test(baseUrl, async () => {
+    const source = baseUrl.includes('opencode.ai') ? 'x-opencode-session' : 'local_correlation';
+    let correlation: string | undefined;
+    const state = await setup(async (init, db, project) => {
+      const headers = new Headers(init?.headers);
+      const attempt = marker(db, project.id);
+      const row = db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_model_request_started'")
+        .get(project.id) as { payload_json: string };
+      const request = JSON.parse(row.payload_json) as Record<string, unknown>;
+      correlation = attempt.providerSessionId;
+      assert.match(correlation!, /^crewos-[0-9a-f-]{36}$/);
+      assert.equal(attempt.providerSessionSource, source);
+      assert.equal(request.providerSessionId, correlation);
+      assert.equal(request.providerSessionSource, source);
+      assert.equal(headers.get('x-opencode-session'), source === 'x-opencode-session' ? correlation : null);
+      return known(.8);
+    }, baseUrl);
+    try {
+      assert.equal((await state.runner.resume(state.project.id)).status, 'budget_paused');
+      const row = state.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_model_usage_receipt'")
+        .get(state.project.id) as { payload_json: string };
+      const receipt = JSON.parse(row.payload_json) as Record<string, unknown>;
+      assert.equal(receipt.providerSessionId, correlation);
+      assert.equal(receipt.providerSessionSource, source);
+      assert.equal(state.db.getProject(state.project.id)?.spent_usd, .8);
+      assert.equal(state.calls(), 1);
+    } finally { state.db.close(); await rm(state.root, { recursive: true, force: true }); }
+  });
+});
 
 test('Messages fetch disconnect and absent usage retain known fees and block replay across DB restart', async (t) => {
   for (const variant of ['disconnect', 'missing-usage']) await t.test(variant, async () => {

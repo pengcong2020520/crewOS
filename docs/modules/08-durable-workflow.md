@@ -12,6 +12,8 @@ Messages 工具循环在首次可能计费的请求前持久化 attempt，绑定
 
 停止项目的幂等核账允许匹配锁定 Messages 角色的真实未闭合尝试，沿用负责人、包哈希、当前节点及无执行租约围栏；同一回执只补账一次，金额或引用冲突拒绝。发送前拒绝和已确认全部用量的失败可安全闭合。ACP 尚未接入此项目账本，Gateway 自有 unknown/dispatching 会话仍缺独立恢复入口，不能宣称共同恢复已经完成。Harness 用真实 fetch 边界夹具覆盖一轮已知费用后第二轮取消/断连、缺少用量、重开数据库后的防重、停止核账与零外发拒绝。
 
+Messages 的 attempt、逐轮请求 intent 与费用 receipt 同时持久化 `providerSessionId` 和 `providerSessionSource`。OpenCode Go 沿用既有 `x-opencode-session` 请求头的值，须在首次外发前写入并贯穿同次执行；未发送该请求头的供应商标为 `local_correlation`，仅用于本地关联。此 ID 由客户端生成，不冒充供应商回传的 request ID，不增设请求头或改变费用行为。离线 fetch 边界夹具核对 intent 已提交、实际请求头及后续 receipt 的关联值一致。
+
 ## Plan / Tasks
 
 1. 固定输入输出类型、失败语义和持久化字段，并补对应测试夹具。
@@ -88,7 +90,9 @@ PR08 真实节点发现架构师交付了 TS interface 和 Mermaid，但 `contai
 
 ## Harness 验收
 
-Messages 账本有 [36 项离线断言](../../test/messages-attempt-ledger.test.ts)，覆盖 fetch 前 intent 提交、回执只留证不重复计费、取消/断连/缺用量、intent 和 receipt 写库失败、重开数据库后防重、停止核账及包/角色/请求绑定拒绝。初版完整 `npm test` 407/407、`npm run check` 与差异格式检查通过；随后结算与成功返回的回执完整性补强，连同停止核账和预算重启定向回归 56/56 及构建通过，完整回归待统一收尾执行。这不新增供应商或飞书验收。
+Messages 账本有 [39 项离线断言](../../test/messages-attempt-ledger.test.ts)，覆盖 fetch 前 intent 与会话关联提交、回执只留证不重复计费、取消/断连/缺用量、intent 和 receipt 写库失败、重开数据库后防重、停止核账及包/角色/请求绑定拒绝。定向 39/39 与构建通过，当前批次完整回归见[当前交接](../implementation/current-handoff.md#git-基线与本机工作树)。
+
+[2026-12-02 真实飞书回归](../archive/acceptance/2026-12-02-messages-attempt-ledger-live.md)完成两角色文档链：10 请求/10 费用回执、2 attempt 闭合、2 checkpoint、3 份产物，累计 `$0.00463994` 与 receipt 合计相等，真实 `/budget` 展示 `$0.0046`。首次卡片点击与一次话题预算无响应仍未定位；该现场不包含应用构建、Docker 或 Docx。
 
 杀进程后复跑只执行未完成节点；打回清除受影响书签；双实例不并发执行同一节点；外部副作用不重复。
 
