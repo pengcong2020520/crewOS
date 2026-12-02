@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { cp, mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -134,6 +136,32 @@ async function setup(t: TestContext) {
   return { db, runtimes, configuration, actions, experience, makeExperience, remote, makeProject, message,
     issueConfig, summary, changeCount, aborts, briefId, fullId };
 }
+
+test('unchanged summary queries remain repeatable under the pinned SDK action deduplication', async t => {
+  const fixture = await setup(t);
+  const { db, experience, remote, makeProject, summary } = fixture;
+  // Use the exact installed SDK key function, including its 128-character
+  // truncation; a fake transport alone cannot detect this delivery boundary.
+  const sdk = await readFile(createRequire(import.meta.url).resolve('@larksuiteoapi/node-sdk'), 'utf8');
+  const implementation = sdk.match(/^function cardActionId\(action\) \{[\s\S]*?^\}/m)?.[0];
+  assert.ok(implementation, 'Pinned SDK must expose the audited key implementation');
+  const keyFor = runInNewContext(`(${implementation})`) as (action: CardActionEvent['action']) => string;
+  const project = await makeProject();
+  await experience.sync(project.id, remote.channel);
+  const initial = summary(project.id), keys = new Set<string>();
+  for (const operation of ['budget', 'budget', 'status', 'status']) {
+    const event = action(initial.message_id!, callbackValue(remote.cards.get(initial.message_id!), 'crewos_project_control', operation));
+    const key = `${event.messageId}:${event.operator.openId}:${keyFor(event.action)}`;
+    assert.ok(!keys.has(key), 'A subsequent click must reach the handler through the actual SDK key');
+    keys.add(key);
+    const result = await experience.callback(event, 'project-owner', remote.channel);
+    assert.equal(result?.ok, true);
+    assert.notEqual(summary(project.id).token, (event.action.value as Node).token);
+  }
+  assert.equal(remote.replyAttempts.length, 1, 'Queries update the original card without creating another');
+  assert.equal(db.getProject(project.id)?.status, 'queued');
+  assert.equal(db.getProject(project.id)?.spent_usd, 0);
+});
 
 test('/bind requires a configuration administrator and callback authority binds actor, chat, message, token, version and age', async t => {
   const f = await setup(t);
