@@ -181,6 +181,12 @@ export class BusinessExperience {
     const result = await this.actions.execute({ actorUnionId, chatId: event.chatId }, {
       action: value.operation as 'status' | 'budget' | 'stop' | 'retry', projectId: project.id,
       requestId: `card:${summary.token}:${String(value.operation)}:${actorUnionId}` });
+    // SDK 1.77.0 deduplicates the same message/operator/action for hours.
+    // Re-arm read buttons on the same card after each successful query.
+    if (result.ok && (value.operation === 'status' || value.operation === 'budget')) {
+      this.db.raw.prepare('UPDATE business_project_summaries SET render_hash=NULL WHERE project_id=? AND token=? AND message_id=?')
+        .run(project.id, summary.token, event.messageId);
+    }
     onResult?.(project.id, result, String(value.operation));
     try { await this.sync(project.id, channel); }
     catch { result.message += ' 摘要显示稍后同步。'; }
