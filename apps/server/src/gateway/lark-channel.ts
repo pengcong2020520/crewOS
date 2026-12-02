@@ -20,6 +20,7 @@ import { publicFailureSummary } from './public-error.js';
 import { IntakeParser } from './intake/intake-parser.js';
 import { downloadFeishuMessageResource } from './intake/feishu-resource.js';
 import { IntakeError, type IntakeResult } from './intake/types.js';
+import { larkTransportSettings } from './lark-transport-settings.js';
 
 const MAX_MESSAGE_ATTACHMENTS = 8;
 
@@ -123,7 +124,8 @@ export interface BusinessChannelOptions {
   deliveryRetryDelaysMs?: { initial: number; max: number };
 }
 export interface IngressTrace {
-  stage: 'sdk' | 'filtered' | 'admitted' | 'pack_resolved' | 'ingested' | 'error';
+  stage: 'sdk' | 'sdk_rejected' | 'sdk_error' | 'transport' | 'card_sdk' | 'card_filtered' | 'card_decision'
+    | 'filtered' | 'admitted' | 'pack_resolved' | 'ingested' | 'error';
   reason?: string;
   chatType?: string;
   allowlisted?: boolean;
@@ -133,6 +135,7 @@ export interface IngressTrace {
   hasNewToken?: boolean;
   leadingInvisible?: boolean;
   kind?: string;
+  state?: 'connecting' | 'connected' | 'reconnecting' | 'reconnected' | 'disconnected';
 }
 export interface BusinessChannelConnection {
   stopAccepting(): void;
@@ -349,6 +352,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     appSecret: options.appSecret,
     domain: options.domain === 'feishu' ? Domain.Feishu : Domain.Lark,
     includeRawEvent: true,
+    ...larkTransportSettings(),
     policy: {
       requireMention: false, // Root demands still require @Bot in our durable ingress.
       dmMode: 'disabled',
@@ -356,6 +360,17 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       respondToMentionAll: false,
     },
   });
+  channel.on('reject', (event) => {
+    const reasons = ['group_not_allowed', 'sender_not_allowed', 'no_mention', 'dm_disabled', 'mention_all_blocked'];
+    trace({ stage: 'sdk_rejected', reason: reasons.includes(event.reason) ? event.reason : 'unknown' });
+  });
+  channel.on('error', (error) => {
+    const codes = ['format_error', 'target_revoked', 'rate_limited', 'permission_denied', 'upload_failed',
+      'ssrf_blocked', 'send_timeout', 'not_connected', 'unknown'];
+    trace({ stage: 'sdk_error', reason: codes.includes(error.code) ? error.code : 'unknown' });
+  });
+  channel.on('reconnecting', () => trace({ stage: 'transport', state: 'reconnecting' }));
+  channel.on('reconnected', () => trace({ stage: 'transport', state: 'reconnected' }));
   const abortIntakes = (projectId: string) => {
     for (const controller of intakeControllers.get(projectId) ?? []) controller.abort();
   };
@@ -831,14 +846,23 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     }
   };
   if (gateCards) channel.on('cardAction', (event: CardActionEvent) => {
-    if (stopping || !options.ingress.allowedGroupChats.has(event.chatId)) return;
+    const allowlisted = options.ingress.allowedGroupChats.has(event.chatId);
+    trace({ stage: 'card_sdk', allowlisted });
+    if (stopping || !allowlisted) {
+      trace({ stage: 'card_filtered', reason: stopping ? 'STOPPING' : 'GROUP_NOT_ALLOWED' });
+      return;
+    }
     const value = event.action.value as { projectId?: unknown } | undefined;
     const projectId = typeof value?.projectId === 'string' ? value.projectId : undefined;
     const project = projectId ? options.db.getProject(projectId) : undefined;
-    if (!project || project.feishu_chat_id !== event.chatId) return;
+    if (!project || project.feishu_chat_id !== event.chatId) {
+      trace({ stage: 'card_filtered', reason: 'PROJECT_NOT_IN_CHAT' });
+      return;
+    }
     const task = (async () => {
       const runner = options.runtimes ? (await options.runtimes.forProject(project.id)).runner : options.runner;
       const outcome = gateCards.handle(event, runner);
+      trace({ stage: 'card_decision', kind: outcome.accepted ? 'accepted' : 'rejected' });
       if (!outcome.accepted) {
         const token = event.action.value && typeof event.action.value === 'object' && 'token' in event.action.value
           ? (event.action.value as { token?: unknown }).token : undefined;
@@ -877,7 +901,10 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       } finally {
         schedule(project.id, project.feishu_chat_id);
       }
-    })().catch((error: unknown) => { console.error('CrewOS card action failed:', error instanceof Error ? error.message : String(error)); });
+    })().catch((error: unknown) => {
+      trace({ stage: 'card_filtered', reason: 'CARD_HANDLER_FAILED' });
+      console.error('CrewOS card action failed:', error instanceof Error ? error.message : String(error));
+    });
     options.lifecycle?.track(task);
   });
   channel.on('message', async (message) => {
@@ -909,7 +936,9 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       } catch (sendError) { console.error('CrewOS inbound failure reply failed:', sendError); }
     }
   });
+  trace({ stage: 'transport', state: 'connecting' });
   await channel.connect();
+  trace({ stage: 'transport', state: 'connected' });
   const closureRecovery = gateCards?.reconcileClosures(channel, options.ingress.allowedGroupChats)
     .catch((error: unknown) => { console.error('CrewOS card close recovery failed:', error instanceof Error ? error.message : String(error)); });
   if (closureRecovery) options.lifecycle?.track(closureRecovery);
@@ -1001,7 +1030,10 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     }
     if (closureRecovery) await closureRecovery;
   };
-  const closeTransport = () => { closing ??= channel.disconnect(); return closing; };
+  const closeTransport = () => {
+    closing ??= channel.disconnect().then(() => { trace({ stage: 'transport', state: 'disconnected' }); });
+    return closing;
+  };
   return { stopAccepting, drain, closeTransport, disconnect: async () => {
     stopAccepting();
     await drain();

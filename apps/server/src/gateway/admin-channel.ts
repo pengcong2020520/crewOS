@@ -5,6 +5,7 @@ import type { CrewDb } from '../store/db.js';
 import { authorizeAdminCard, authorizeAdminMessage, type AdminPolicy } from './admin-policy.js';
 import { CrewForge, forgeLabel, type ForgeActor, type ForgeGoalProposal, type ForgeReviewEvidence, type ForgeSession } from '../ops/crew-forge.js';
 import { HotfixApproval, type HotfixProposal, type HotfixReview } from '../ops/hotfix-approval.js';
+import { larkTransportSettings } from './lark-transport-settings.js';
 
 const proposalTemplate: ForgeGoalProposal = {
   roles: [
@@ -307,6 +308,7 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
     appId: options.appId, appSecret: options.appSecret,
     domain: options.domain === 'feishu' ? Domain.Feishu : Domain.Lark,
     includeRawEvent: true,
+    ...larkTransportSettings(),
     policy: { groupAllowlist: [...options.policy.opsChatIds], dmMode: 'open', requireMention: false, respondToMentionAll: false },
   });
   const pump = new AdminIncidentPump(options.db, channel, options.notifyChatId, async (chatId, card, uuid) => {
