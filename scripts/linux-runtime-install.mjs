@@ -1,13 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { parseRuntimeManifest } from './linux-runtime.mjs';
+import { readLinuxRuntimeManifest } from './linux-runtime.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 if (process.platform !== 'darwin' || process.argv[2] !== 'install') throw new Error('Usage on macOS: node scripts/linux-runtime-install.mjs install');
-const manifest = parseRuntimeManifest(readFileSync(path.join(root, '.crewos-linux-runtime.json'), 'utf8'), root);
+const manifest = readLinuxRuntimeManifest(root);
+if (!manifest) throw new Error('LINUX_RUNTIME_NOT_CONFIGURED');
 const domain = `gui/${process.getuid()}`;
 for (const label of ['cn.crewos.feishu-business', 'cn.crewos.feishu-admin']) {
   let loaded = false;

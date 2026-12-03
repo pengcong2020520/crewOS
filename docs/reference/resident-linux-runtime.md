@@ -40,10 +40,10 @@
 ## 3. 回滚与恢复方式
 
 若切换核验失败或需退回 macOS，按以下顺序执行：
-1. 先停止 guest 内的业务 bot、admin bot 与 preview 服务。
+1. 先停用 Mac 的 `cn.crewos.linux-runtime` 自启，再在 guest 对业务、admin 与 preview 的 user units 执行 `disable --now`。随后 bootout 该 Mac VM LaunchAgent 并停止 VM，保证重启也不会恢复旧消费者。
 2. **增量保全**：若 guest 运行期间已产生新飞书消息或业务变更，**必须先导出保全**，严禁直接覆盖数据。
 3. 确认增量已完整保全后，使用同一时点的 DB 与 `workspace` 恢复 Mac 侧数据；已有新业务时优先完整迁回最新一致状态。
-4. 删除 `.crewos-linux-runtime.json` 委派 manifest 后，再重新启动原 Mac LaunchAgent 服务。
+4. 删除 `.crewos-linux-runtime.json` 后，先对两个原生标签执行 `launchctl enable gui/$(id -u)/cn.crewos.feishu-business` 与 `launchctl enable gui/$(id -u)/cn.crewos.feishu-admin`，再运行原 Mac 的 `npm run service:start` 与 `npm run admin:service:start`。只删除 manifest 不会解除安装器持久设置的 disabled override。
 
 ## 4. 待真实验收清单（未通过前不可宣称上线）
 
