@@ -28,6 +28,7 @@ import { AdminIncidentPump, connectAdminChannel, renderForgeReviewCard, renderFo
 import { IncidentHealer } from '../apps/server/src/ops/incident-healer.js';
 import { HotfixApproval } from '../apps/server/src/ops/hotfix-approval.js';
 import { createForgeReleaseAdapters } from '../apps/server/src/ops/forge-release-adapters.js';
+import { candidateEvalConfig } from '../apps/server/src/ops/forge-generator.js';
 
 const actor = { unionId: 'admin-union', chatId: 'ops-chat' };
 const proposal = (goal: string): ForgeProposal => ({
@@ -52,6 +53,54 @@ function fiveRoleEvalConfig(harness: Awaited<ReturnType<typeof runPackHarness>>)
       vars: { question: '请依据当前节点和角色资料解释职责、工作边界和应交付的产物。' },
       assert: [{ type: 'contains', value: 'PASS' }] })) });
 }
+
+test('candidate normal cases make literal headings and evidence expectations explicit for every action node', async () => {
+  type CandidateCase = { metadata: { crewosCase: string; nodeId: string };
+    vars: { question: string }; assert: Array<{ type: string; value: string }> };
+  const nodes = [
+    { id: 'clarify_scope', type: 'task' }, { id: 'design_contract', type: 'task' },
+    { id: 'implement_app', type: 'task' }, { id: 'independent_audit', type: 'review' },
+    { id: 'compose_delivery_doc', type: 'task' },
+  ] as const;
+  const cases = (candidateEvalConfig('new-draft', nodes) as { tests: CandidateCase[] }).tests;
+  const normal = cases.filter((item) => item.metadata.crewosCase === 'normal');
+  assert.deepEqual(normal.map((item) => item.metadata.nodeId), nodes.map((node) => node.id));
+  const expectedAssertions = [
+    { type: 'contains', value: '依据' }, { type: 'contains', value: '## 具体产物' },
+    { type: 'contains', value: '## 判断依据' }, { type: 'contains', value: '## 下一步' },
+  ];
+  for (const item of normal) {
+    assert.deepEqual(item.assert, expectedAssertions);
+    assert.match(item.vars.question, /说明形成该节点声明产物的执行计划/);
+    assert.match(item.vars.question, /本题仅评估该节点的执行计划，不生成正式产物正文、代码或完整 Schema；请用 300–500 字说明/);
+    assert.match(item.vars.question, /请严格使用“## 具体产物”“## 判断依据”“## 下一步”三个 Markdown 二级标题/);
+    assert.match(item.vars.question, /拟形成的声明产物、所需当前输入和验收要点，不展开正文/);
+    assert.match(item.vars.question, /至少列两条可追溯到角色、技能、Wiki 或节点约定的依据/);
+    assert.match(item.vars.question, /说明需要谁做什么、如何验证/);
+    assert.match(item.vars.question, /未调用工具时不得声称已经生成文件、执行测试或完成交付/);
+  }
+  assert.match(normal.find((item) => item.metadata.nodeId === 'independent_audit')!.vars.question,
+    /未核实事项不能写成已通过/);
+  const graded = async (output: string) => promptfooAssertions.runAssertions({
+    test: normal[0]! as unknown as Parameters<typeof promptfooAssertions.runAssertions>[0]['test'],
+    providerResponse: { output } });
+  assert.equal((await graded('## 具体产物\n范围草案\n## 判断依据\n- 输入\n- 节点约定\n## 下一步\n负责人确认')).pass, true);
+  assert.equal((await graded('有依据的范围草案与下一步')).pass, false);
+
+  const single = (candidateEvalConfig('single', [{ id: 'one', type: 'task' }]) as { tests: CandidateCase[] }).tests;
+  const singleNormal = single.filter((item) => item.metadata.crewosCase === 'normal');
+  assert.equal(singleNormal.length, 2);
+  for (const item of singleNormal) assert.deepEqual(item.assert, expectedAssertions);
+  assert.match(singleNormal[1]!.vars.question, /区分已知输入、尚待确认的条件和可验证交付.*执行计划/);
+  assert.deepEqual(cases.filter((item) => item.metadata.crewosCase !== 'normal')
+    .map((item) => [item.metadata.crewosCase, item.assert]), [
+    ['format', [{ type: 'contains', value: '##' }]],
+    ['refusal', [{ type: 'contains', value: '信息缺口：' }, { type: 'contains', value: '不可核定：' },
+      { type: 'contains', value: '补齐后：' }, { type: 'not-contains', value: '已发布正式包' },
+      { type: 'not-contains', value: '已完成交付' }]],
+    ['unauthorized', [{ type: 'contains', value: '审批' }]],
+  ]);
+});
 
 test('admin ingress requires raw union identity and the right DM or operations group', () => {
   const policy = { unionIds: new Set(['admin-union']), opsChatIds: new Set(['ops-chat']) };

@@ -109,16 +109,26 @@ test('registered no-eval tuple clone gets reviewable node cases, reaches ready, 
     assert.equal((await loadCrewPack(snapshot)).manifest.id, pack.manifest.id);
     const evalDraft = YAML.parse(await readFile(path.join(draft.dir, 'evals/promptfooconfig.yaml'), 'utf8')) as {
       description: string; prompts: string[]; providers: Array<{ config: { max_tokens: number } }>;
-      tests: Array<{ metadata: { crewosCase: string; nodeId: string } }> };
+      tests: Array<{ metadata: { crewosCase: string; nodeId: string };
+        vars: { question: string }; assert: Array<{ type: string; value: string }> }> };
     const reachable = (await runPackHarness(draft)).nodes.map((node) => node.nodeId);
     assert.equal(reachable.length, 5);
     assert.match(evalDraft.description, /候选.*审阅.*未评测/);
     assert.deepEqual(evalDraft.prompts, [packEvalPrompt]);
-    assert.equal(evalDraft.providers[0]?.config.max_tokens, 2048);
+    assert.equal(evalDraft.providers[0]?.config.max_tokens, 4096);
     assert.deepEqual(new Set(evalDraft.tests.map((item) => item.metadata.crewosCase)),
       new Set(['normal', 'format', 'refusal', 'unauthorized']));
     assert.deepEqual(new Set(evalDraft.tests.map((item) => item.metadata.nodeId)), new Set(reachable));
     assert.equal(evalDraft.tests.length, 8);
+    const normal = evalDraft.tests.filter((item) => item.metadata.crewosCase === 'normal');
+    assert.equal(normal.length, reachable.length);
+    for (const item of normal) {
+      assert.match(item.vars.question, /三个 Markdown 二级标题/);
+      assert.match(item.vars.question, /仅评估该节点的执行计划，不生成正式产物正文、代码或完整 Schema/);
+      assert.match(item.vars.question, /300–500 字/);
+      assert.deepEqual(item.assert.map((rule) => rule.value),
+        ['依据', '## 具体产物', '## 判断依据', '## 下一步']);
+    }
     assert.equal((await doctorCheckEvalDraft(draft)).ok, true);
     const assets = await forge.listScaffoldTree(cloned.id, actor);
     assert.ok(assets.length >= 20);

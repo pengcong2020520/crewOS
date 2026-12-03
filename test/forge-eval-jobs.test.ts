@@ -175,12 +175,12 @@ test('new candidate output cap is quoted and failed paid jobs keep safe case fee
     const asset = await forge.readScaffoldAssetFull(session.id, actor, evalPath);
     const original = YAML.parse(asset.content) as { providers: Array<{ config: { max_tokens: number } }>;
       tests: unknown[] };
-    assert.equal(original.providers[0]?.config.max_tokens, 2048);
+    assert.equal(original.providers[0]?.config.max_tokens, 4096);
     const unchangedTests = JSON.stringify(original.tests);
     const ready = await forge.recordScaffold(session.id, actor);
-    const quote2048 = await jobs.plan(session.id, actor);
-    assert.equal(quote2048.available, true);
-    assert.equal(quote2048.maxOutputTokens, 2048);
+    const quote4096 = await jobs.plan(session.id, actor);
+    assert.equal(quote4096.available, true);
+    assert.equal(quote4096.maxOutputTokens, 4096);
     forge.returnToScaffold(session.id, actor, '比较本次模型输出预算', 'diagnostic-rework-limit');
     const reduced = YAML.stringify({ ...original,
       providers: [{ ...original.providers[0]!, config: { ...original.providers[0]!.config, max_tokens: 512 } }] });
@@ -193,7 +193,7 @@ test('new candidate output cap is quoted and failed paid jobs keep safe case fee
     const trial = await forge.recordScaffold(session.id, actor);
     const quote512 = await jobs.plan(session.id, actor);
     assert.equal(quote512.maxOutputTokens, 512);
-    assert.ok(quote512.estimatedMaxCostUsd! < quote2048.estimatedMaxCostUsd!);
+    assert.ok(quote512.estimatedMaxCostUsd! < quote4096.estimatedMaxCostUsd!);
     assert.notEqual(trial.pack_hash, ready.pack_hash);
     const started = await jobs.start(session.id, actor, 'diagnostic-paid-job', trial.pack_hash!, 1);
     for (let i = 0; i < 100 && jobs.view(started.id, session.id, actor).status !== 'failed'; i++) await delay(5);
