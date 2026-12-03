@@ -233,11 +233,17 @@ async function refreshDraft(refreshSession = true) {
   renderMeta(); syncCurrentSession(); renderTree(); renderButtons();
   const plan = await readJson(`${base}/evaluations/plan`); if (!current(ticket, true) || seq !== state.refreshRequest) return;
   state.plan = plan;
+  const stageGuidance = {
+    scaffold: '先保存文件并通过 doctor，再点击“进入评测准备”；当前草稿阶段不会调用模型。',
+    review: '评测已通过；请核对报告后确认发布。需要修订时可返回草稿并重新评测。',
+    publishing: '已进入发布流程，请核对发布回执；此阶段不再启动新的评测。',
+    published: '此团队已发布；可查看已通过的报告，后续修改请创建新的隔离草稿。',
+  };
+  const guidance = plan.reason === 'FORGE_STAGE_CONFLICT'
+    ? stageGuidance[state.draft.stage] || (state.capabilities.publish ? stageGuidance.review : null) : null;
   $('eval-help').textContent = plan.available
     ? `模型 ${plan.providerId} · ${plan.caseCount} 个用例 · 最大输出 ${plan.maxOutputTokens} Token · 估算最高 USD ${plan.estimatedMaxCostUsd}。提交前再次确认预算。`
-    : state.draft.stage === 'scaffold' && plan.reason === 'FORGE_STAGE_CONFLICT'
-      ? '先保存文件并通过 doctor，再点击“进入评测准备”；当前草稿阶段不会调用模型。'
-      : `评测尚不可运行：${plan.reason || '当前草稿或模型配置未满足条件'}。`;
+    : guidance || `评测尚不可运行：${plan.reason || '当前草稿或模型配置未满足条件'}。`;
   renderButtons();
   if (state.capabilities.activate) await loadChannels(ticket);
 }
@@ -512,12 +518,20 @@ function showReceipt(data) {
   const box = $('release-receipt'); box.replaceChildren(element('strong', '服务端发布回执'), element('pre', JSON.stringify(data, null, 2), 'studio-text'));
   message('已取得发布回执。新项目采用需另行配置与准入，已有项目保持原版本。');
 }
+function channelLabel(channel) {
+  const known = state.channels.find(item => item.chatId === channel.chatId);
+  for (const candidate of [channel.label, channel.name, known?.label, known?.name]) {
+    const name = typeof candidate === 'string' ? candidate.trim() : '';
+    if (name && name !== channel.chatId && !/^oc_[a-z0-9_-]+$/i.test(name)) return name;
+  }
+  return `业务群 ${Math.max(0, state.channels.findIndex(item => item.chatId === channel.chatId)) + 1}`;
+}
 async function loadChannels(ticket = stamp()) {
   const data = await readJson('/api/forge/channels'); if (!current(ticket, true)) return;
   const selected = $('activation-channel').value;
   if (JSON.stringify(state.channels) === JSON.stringify(data.channels || [])) { renderButtons(); return; }
   state.channels = data.channels || [];
-  $('activation-channel').replaceChildren(); state.channels.forEach(channel => { const option = element('option', channel.name || channel.chatId); option.value = channel.chatId; $('activation-channel').append(option); });
+  $('activation-channel').replaceChildren(); state.channels.forEach(channel => { const option = element('option', channelLabel(channel)); option.value = channel.chatId; $('activation-channel').append(option); });
   $('activation-channel').value = state.channels.some(channel => channel.chatId === selected) ? selected : state.channels[0]?.chatId || '';
   fillChannelBudgets(); renderButtons();
   if (!state.channels.length) $('activation-result').textContent = '没有明确准入的业务群，尚不能启用。';
@@ -530,7 +544,7 @@ function fillChannelBudgets() {
 function showActivation(data) {
   const snapshot = data.snapshot;
   if (!snapshot) { message('已收到启用回执，请重新读取群配置核对。'); return; }
-  $('activation-result').textContent = `${snapshot.name || snapshot.chatId} 的新项目默认团队：${snapshot.defaultPackId}。已有项目保持原锁定版本。`;
+  $('activation-result').textContent = `${channelLabel(snapshot)} 的新项目默认团队：${snapshot.defaultPackId}。已有项目保持原锁定版本。`;
   message('已取得群配置启用回执。');
 }
 function prepareActivation(event) {
@@ -540,7 +554,7 @@ function prepareActivation(event) {
   if (!Number.isSafeInteger(defaultBudgetCents) || !Number.isSafeInteger(stepBudgetCents) || stepBudgetCents < 1 || stepBudgetCents > 200 || defaultBudgetCents < stepBudgetCents || defaultBudgetCents > 1000) { message('预算需满足：单步 USD 0.01–2，总额不低于单步且不高于 USD 10。'); return; }
   const path = `${draftPath()}/activate`; const payload = { requestId: uuid(), chatId: channel.chatId, expectedConfigHash: channel.configHash, defaultBudgetCents, stepBudgetCents };
   prepareConfirmation({ title: '确认启用到这个业务群', impact: '只影响本群以后明确创建的新项目，已有项目的团队和预算保持原样。',
-    values: [['业务群', channel.name || channel.chatId], ['原默认团队', channel.defaultPackId], ['新默认团队', state.draft.pack_id], ['正式内容', state.draft.pack_hash], ['新项目预算', `总额 USD ${(defaultBudgetCents / 100).toFixed(2)} · 单步 USD ${(stepBudgetCents / 100).toFixed(2)}`]], trigger: $('activation-button'),
+    values: [['业务群', channelLabel(channel)], ['原默认团队', channel.defaultPackId], ['新默认团队', state.draft.pack_id], ['正式内容', state.draft.pack_hash], ['新项目预算', `总额 USD ${(defaultBudgetCents / 100).toFixed(2)} · 单步 USD ${(stepBudgetCents / 100).toFixed(2)}`]], trigger: $('activation-button'),
     action: async () => { const ticket = stamp(); const data = await mutate('activate', path, payload); if (data && current(ticket, true)) { showActivation(data); await loadChannels(ticket); } } });
 }
 async function recover() {

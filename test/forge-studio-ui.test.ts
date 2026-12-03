@@ -405,6 +405,36 @@ test('activation is a separate exact-target CAS confirmation and does not claim 
   assert.match(f.get('activation-result').textContent, /已有项目保持原锁定版本/);
 });
 
+test('activation uses friendly labels consistently while preserving raw chat ids, CSRF and CAS fields', async () => {
+  const channels = [
+    { chatId: `oc_${'a'.repeat(32)}`, label: '投影显示名', name: '原群名' },
+    { chatId: `oc_${'b'.repeat(32)}`, name: 'AI 团队测试' },
+    { chatId: `oc_${'c'.repeat(32)}`, name: `oc_${'c'.repeat(32)}` },
+    { chatId: `oc_${'d'.repeat(32)}`, name: '' },
+  ].map((channel, index) => ({ ...channel, defaultPackId: 'old-team', configHash: String(index + 1).repeat(64), defaultBudgetCents: 200, stepBudgetCents: 40 }));
+  const labels = ['投影显示名', 'AI 团队测试', '业务群 3', '业务群 4'];
+  const writes: Array<{ body: any; csrf: string | null }> = [];
+  const f = await browser((async (url: string, init?: RequestInit) => {
+    if (init?.method) {
+      const body = JSON.parse(String(init.body)); writes.push({ body, csrf: new Headers(init.headers).get('x-csrf-token') });
+      return json({ snapshot: { chatId: body.chatId, name: '', defaultPackId: 'isolated-team' } });
+    }
+    if (url === '/api/forge/channels') return json({ channels });
+    return defaultRead(url);
+  }) as typeof fetch);
+  f.api.state.capabilities.activate = true; f.api.state.draft.stage = 'published'; await f.api.loadChannels();
+  assert.deepEqual(f.get('activation-channel').children.map(option => option.textContent), labels);
+  assert.deepEqual(f.get('activation-channel').children.map(option => option.value), channels.map(channel => channel.chatId));
+  for (let index = 0; index < channels.length; index++) {
+    f.get('activation-channel').value = channels[index]!.chatId; await f.get('activation-channel').fire('change');
+    f.api.prepareActivation({ preventDefault() {} }); assert.ok(f.get('confirmation-values').textContent.includes(labels[index]!));
+    assert.doesNotMatch(f.get('confirmation-values').textContent, /oc_[a-f0-9]{32}/);
+    await f.api.acceptConfirmation(); assert.ok(f.get('activation-result').textContent.startsWith(labels[index]!));
+    assert.equal(writes[index]!.body.chatId, channels[index]!.chatId); assert.equal(writes[index]!.body.expectedConfigHash, channels[index]!.configHash);
+    assert.equal(writes[index]!.csrf, 'PRIVATE_CSRF');
+  }
+});
+
 test('studio same-session refreshes preserve editor focus and discard older metadata responses', async () => {
   const old = deferred<Response>(); let sessionReads = 0;
   const f = await browser((async (url: string) => {
@@ -507,6 +537,29 @@ test('only a live published draft exposes its same-origin authenticated archive 
   assert.equal((f.get('archive-download') as any).href, `/api/forge/sessions/${sessionId}/archive`);
   assert.equal((f.get('archive-download') as any).download, 'isolated-team.crew.zip');
   f.api.expire(); assert.equal(f.get('archive-download').hidden, true); assert.equal((f.get('archive-download') as any).href, '');
+});
+
+test('successful release stages keep their report and disable evaluation without presenting expected stage gates as errors', async () => {
+  let stage = 'review', reason = 'FORGE_STAGE_CONFLICT', writes = 0;
+  const f = await browser((async (url: string, init?: RequestInit) => {
+    if (init?.method) { writes++; throw new Error('No automatic mutations'); }
+    if (url === `/api/forge/sessions/${sessionId}`) return json({ session: { ...draft(), stage },
+      capabilities: { edit: false, doctor: false, ready: false, evaluate: false, publish: stage === 'review', activate: false },
+      latestEvaluation: { id: jobId, status: 'succeeded', packHash: hash, matchesCurrentPackHash: true,
+        maxCostUsd: .2, report: { ...report(), total: 8, passed: 8 } } });
+    if (url.endsWith('/evaluations/plan')) return json({ available: false, reason, packHash: hash });
+    return defaultRead(url);
+  }) as typeof fetch);
+  for (stage of ['review', 'publishing', 'published']) {
+    await f.api.selectDraft(sessionId);
+    assert.match(f.get('evaluation-result').textContent, /通过 8\/8/); assert.equal(f.get('eval-button').disabled, true);
+    assert.doesNotMatch(f.get('eval-help').textContent, /FORGE_STAGE_CONFLICT|评测尚不可运行/);
+    assert.equal(f.get('review-button').disabled, stage !== 'review');
+    assert.equal(f.get('archive-download').hidden, stage !== 'published');
+  }
+  reason = 'FORGE_HOST_ENVIRONMENT_MISMATCH'; await f.api.refreshDraft();
+  assert.match(f.get('eval-help').textContent, /FORGE_HOST_ENVIRONMENT_MISMATCH/);
+  assert.equal(f.get('eval-button').disabled, true); assert.equal(writes, 0);
 });
 
 test('studio ships only local scripts and separate assets without using browser text storage', async () => {

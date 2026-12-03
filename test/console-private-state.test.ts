@@ -91,7 +91,7 @@ async function browser(fetchImpl: typeof fetch, storage = new MemoryStorage(), n
     createRefreshCoordinator, diffLines, ...revision, crypto: { randomUUID }, console,
     setTimeout: () => 0, clearTimeout: () => {} });
   const api = runInContext(`${source}\n({state,applySession,loadSession,loadStudio,runControl,renderAccess,renderControls,
-    renderChannelConfig,renderChannels,renderBoard,renderDetail,applySnapshot,loadDetail,clearDetail})`, context);
+    renderChannelConfig,renderChannels,renderBoard,renderDetail,applySnapshot,loadDetail,clearDetail,renderPreview,renderStudio})`, context);
   return { api, get, storage };
 }
 
@@ -564,4 +564,19 @@ test('the console serves the same-origin private state module without inline scr
     assert.match(response.headers.get('content-security-policy') ?? '', /script-src 'self'/);
     assert.match(await response.text(), /createConsolePrivateState/);
   } finally { await server.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('the console explains automatic preview attempts and shows only verified formal report counts', async () => {
+  const f = await browser((async () => { throw new Error('No network calls expected'); }) as typeof fetch);
+  f.api.renderPreview({ id: 'project', title: '合成项目' }, null);
+  assert.match(f.get('preview').textContent, /终审批准后自动尝试启动.*项目话题回帖/);
+  assert.doesNotMatch(f.get('preview').textContent, /独立预览服务启动/);
+  f.api.applySession(auth());
+  const value = studio();
+  value.packs[0]!.release.report = { total: 8, passed: 8, evaluatedAt: '2020-01-01', evaluationScope: 'signed scope', signed: true };
+  f.api.state.studio = value; f.api.renderStudio();
+  assert.match(f.get('studio-evals').textContent, /报告：8\/8.*签名已核验/);
+  value.packs[0]!.release.report = { status: 'unavailable' }; f.api.renderStudio();
+  assert.match(f.get('studio-evals').textContent, /暂无可核验的已登记评测摘要/);
+  assert.doesNotMatch(f.get('studio-evals').textContent, /报告：8\/8/);
 });

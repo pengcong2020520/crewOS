@@ -306,7 +306,7 @@ function renderPreview(project, lease) {
   preview.className = '';
   preview.replaceChildren();
   if (!lease) {
-    preview.append(element('div', 'empty-state', '该项目暂无有效预览租约。批准发布后可从独立预览服务启动。'));
+    preview.append(element('div', 'empty-state', '该项目暂无有效预览租约。终审批准后自动尝试启动；就绪会在项目话题回帖，可在此查看。'));
     return;
   }
   const frame = element('iframe', 'preview-frame');
@@ -744,7 +744,7 @@ function renderStudio() {
     section.append(element('summary', '', item.description || '评测场景'), element('pre', 'studio-text', item.question)); $('studio-evals').append(section); }
   const report = pack.release.report;
   $('studio-evals').append(element('p', 'muted', Number.isFinite(report?.total)
-    ? `报告：${report.passed}/${report.total} · ${report.evaluatedAt || '时间未登记'} · ${report.scope || '范围未登记'}` : '暂无已登记评测报告；未自动调用模型。'));
+    ? `报告：${report.passed}/${report.total} · ${report.evaluatedAt || '时间未登记'} · ${report.evaluationScope || report.scope || '范围未登记'}${report.signed === true ? ' · 签名已核验' : ''}` : '暂无可核验的已登记评测摘要；未自动调用模型。'));
   $('studio-release').append(element('p', '', `登记状态：${pack.release.status === 'active' ? '已发布' : pack.release.status === 'canary' ? '候选' : '归档'}`),
     element('p', '', `反空壳检查：${pack.release.antiHollowPassed ? '通过' : '未通过'}；评测门禁：${pack.release.evalPassed ? '通过' : '未通过'}`),
     element('p', 'muted', studio.editing.reason));

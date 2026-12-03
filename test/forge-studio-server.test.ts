@@ -32,10 +32,13 @@ test('admin studio pairs the admin union in its ops chat, owns sessions and serv
   const root = await mkdtemp(path.join(os.tmpdir(), 'crewos-studio-http-'));
   const db = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
   const forge = new CrewForge(db, root, {}, new Set(['admin-union']));
+  db.raw.prepare(`INSERT INTO channels(chat_id,name,default_pack_id,channel_context,created_at)
+    VALUES('allowed-business','AI 团队测试','mvp-brief-spec-crew','PRIVATE_ALLOWED_CONTEXT','now'),
+    ('outside-business','PRIVATE_OUTSIDE_NAME','mvp-brief-spec-crew','PRIVATE_OUTSIDE_CONTEXT','now')`).run();
   const sessions = new ConsoleSessions(new Set(['ops-chat']));
   const jobs = new ForgeEvalJobs(db, forge, root);
   const studio = await startForgeStudioServer({ db, forge, jobs, sessions, repoRoot: root,
-    adminUnionIds: new Set(['admin-union']), opsChatIds: new Set(['ops-chat']), businessChatIds: new Set(), port: 0 });
+    adminUnionIds: new Set(['admin-union']), opsChatIds: new Set(['ops-chat']), businessChatIds: new Set(['allowed-business']), port: 0 });
   const origin = studio.address.slice(0, -1);
   const post = (route: string, body: object, cookie = '', csrf = '', requestOrigin = origin) => fetch(`${origin}${route}`, {
     method: 'POST', headers: { origin: requestOrigin, 'content-type': 'application/json',
@@ -43,6 +46,7 @@ test('admin studio pairs the admin union in its ops chat, owns sessions and serv
   });
   try {
     assert.equal((await fetch(`${origin}/api/forge/sessions`)).status, 401);
+    assert.equal((await fetch(`${origin}/api/forge/channels`)).status, 401);
     assert.equal((await post('/api/pairing', {}, '', '', 'http://example.invalid')).status, 403);
     const wrong = await (await post('/api/pairing', {})).json() as { code: string; pollToken: string };
     assert.equal(sessions.authorize(wrong.code, { actorUnionId: 'not-admin', chatId: 'ops-chat' }), true);
@@ -56,7 +60,11 @@ test('admin studio pairs the admin union in its ops chat, owns sessions and serv
     const auth = await exchange.json() as { csrf: string; identityDigest: string };
     assert.match(auth.identityDigest, /^[a-f0-9]{64}$/);
     assert.equal((await post('/api/forge/sessions', { requestId: 'request-one', packId: 'web-test', goal: '团队目标' }, cookie)).status, 403);
-    assert.equal((await fetch(`${origin}/api/forge/channels`, { headers: { cookie } })).status, 200);
+    const projected = await fetch(`${origin}/api/forge/channels?chatId=outside-business`, { headers: { cookie } });
+    assert.equal(projected.status, 200);
+    const channelText = await projected.text(); const channelList = JSON.parse(channelText) as { channels: Array<{ chatId: string; name: string }> };
+    assert.deepEqual(channelList.channels.map(channel => ({ chatId: channel.chatId, name: channel.name })), [{ chatId: 'allowed-business', name: 'AI 团队测试' }]);
+    assert.doesNotMatch(channelText, /outside-business|PRIVATE_/);
     const created = await post('/api/forge/sessions', { requestId: 'request-one', packId: 'web-test', goal: '团队目标' }, cookie, auth.csrf);
     assert.equal(created.status, 200);
     const result = await created.json() as { session: { id: string; display_no: number; stage: string; pack_id: string } };
