@@ -20,6 +20,9 @@ import { ChannelConfiguration } from './gateway/channel-configuration.js';
 import { BusinessActions } from './gateway/business-actions.js';
 import { BusinessExperience } from './gateway/business-experience.js';
 import { ConsoleSessions } from './web/console-sessions.js';
+import { fatalStartup } from './ops/fatal-startup.js';
+
+let startupDb: CrewDb | undefined;
 
 async function main(): Promise<void> {
   // Validate the opt-in listener before opening storage or connecting either transport.
@@ -49,6 +52,7 @@ async function main(): Promise<void> {
   }
   const defaultPackId = process.env.CREWOS_DEFAULT_PACK_ID ?? path.basename(process.env.CREWOS_PACK_DIR ?? 'crews/mvp-fullstack-crew');
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
+  startupDb = db;
   const lanes = new Lanes();
   const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
   const roleModels = process.env.MODEL_BUILDER_NAME ? { 'fullstack-builder': process.env.MODEL_BUILDER_NAME } : undefined;
@@ -139,6 +143,7 @@ async function main(): Promise<void> {
     console.log(`CrewOS shutdown: drained=${drained}, pending=${pending}`);
     if (!drained) process.exitCode = 1;
   });
+  startupDb = undefined;
 }
 
-main().catch((error) => { console.error(error); process.exitCode = 1; });
+main().catch((error) => fatalStartup(error, () => startupDb?.close()));

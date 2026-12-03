@@ -12,6 +12,8 @@
 
 业务服务解析全部准入群当前团队后，在任何模型请求和飞书连接之前，按实际团队的沙箱需要验证 `repoRoot/workspace` 对当前 Docker daemon 可见；纯文档团队不因默认团队需要 Docker 而被阻断；每次测试再验证实际源码目录，不能沿用另一个目录或上次 daemon 的成功结果。探针在该目录独占创建随机临时文件，以相同固定镜像、无网、非 root、只读源和资源限额执行固定 Node 内置模块脚本，比对随机内容的 SHA256；不执行用户源码或测试来证明挂载有效。探针限时、响应取消，退出后删除临时文件并清理异常容器。
 
+若启动预检抛出 `SANDBOX_PREFLIGHT_TIMEOUT` 等硬失败，入口须依[优雅启停契约](02-graceful-lifecycle.md)结束失败进程，让常驻管理器随后重新尝试；不能留下已启动却未监听飞书与 Web 端口的空转进程。重启不改变本节的 Docker 必须可见及预检限时要求。
+
 源码只使用 `--mount type=bind,...,readonly`，不允许缺源时自动造目录。[Docker 官方说明](https://docs.docker.com/engine/storage/bind-mounts/)明确 bind source 位于 daemon 主机，`--volume` 可能将缺失路径建为空目录，而默认 `--mount` 会拒绝缺失来源。宿主目录不可读、探针内容不符、daemon 不可达或探针超时均是基础设施硬失败，不作为业务测试失败交给模型反复重写；已经产生的模型用量仍须结算。正常源码测试仍按固定 `node --test`、20 秒上限及既有只读／无网／取消／诊断规则执行。
 
 ## Plan / Tasks

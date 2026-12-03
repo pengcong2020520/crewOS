@@ -9,6 +9,9 @@ import { ConsoleSessions } from './web/console-sessions.js';
 import { ForgeEvalJobs } from './ops/forge-eval-jobs.js';
 import { resolveForgeStudioPort, startForgeStudioServer, type ForgeStudioHandle } from './web/forge-studio-server.js';
 import type { HostEnvironment } from '../../../packages/cli/src/doctor.js';
+import { fatalStartup } from './ops/fatal-startup.js';
+
+let startupDb: CrewDb | undefined;
 
 async function main(): Promise<void> {
   const studioPort = resolveForgeStudioPort(process.env.CREWOS_ADMIN_STUDIO_ENABLED,
@@ -37,6 +40,7 @@ async function main(): Promise<void> {
     host = candidate;
   }
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
+  startupDb = db;
   const forge = new CrewForge(db, repoRoot, createForgeReleaseAdapters(repoRoot), unionIds);
   const hotfix = new HotfixApproval(db, repoRoot, unionIds);
   const studioSessions = new ConsoleSessions(opsChatIds);
@@ -71,6 +75,7 @@ async function main(): Promise<void> {
   };
   process.once('SIGINT', () => { void close().catch((error) => { console.error(error); process.exitCode = 1; }); });
   process.once('SIGTERM', () => { void close().catch((error) => { console.error(error); process.exitCode = 1; }); });
+  startupDb = undefined;
 }
 
-main().catch((error) => { console.error(error); process.exitCode = 1; });
+main().catch((error) => fatalStartup(error, () => startupDb?.close()));
