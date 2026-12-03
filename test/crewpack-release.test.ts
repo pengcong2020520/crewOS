@@ -298,3 +298,26 @@ test('source change and expired or modified report cannot unlock a formal packag
     await assert.rejects(verifyEvalReport(expired), /EVAL_REPORT_EXPIRED/);
   } finally { if (prior === undefined) delete process.env.CREWOS_EVAL_STATE_DIR; else process.env.CREWOS_EVAL_STATE_DIR = prior; }
 });
+
+test('paid eval rechecks approved pack, route and request limits before invoking the model tool', async () => {
+  const { dir, packDir } = await sourcePack();
+  const reportPath = path.join(dir, 'must-not-be-signed.json');
+  const saved = Object.fromEntries(Object.keys(safeEnv).map(key => [key, process.env[key]]));
+  Object.assign(process.env, safeEnv);
+  try {
+    const expected = { packHash: packContentHash(await collectPackFiles(packDir)), providerId: 'anthropic:messages:gpt-6-luna',
+      caseCount: 5, maxOutputTokens: 256, baseUrl: safeEnv.MODEL_BASE_URL };
+    for (const change of [
+      { packHash: '0'.repeat(64) }, { providerId: 'anthropic:messages:kimi-k3.1-pro' }, { caseCount: 50 },
+      { maxOutputTokens: 4096 }, { baseUrl: 'https://different.invalid/v1' },
+    ]) {
+      await assert.rejects(evalCrewPack(packDir, host, reportPath, undefined, { expected: { ...expected, ...change } }),
+        /EVAL_APPROVED_PLAN_CHANGED/);
+    }
+    await writeFile(path.join(packDir, 'roles/coordinator/wiki/index.md'), '\nchanged after approval\n', { flag: 'a' });
+    await assert.rejects(evalCrewPack(packDir, host, reportPath, undefined, { expected }), /EVAL_APPROVED_PLAN_CHANGED/);
+    await assert.rejects(readFile(reportPath), { code: 'ENOENT' });
+  } finally {
+    for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+});
