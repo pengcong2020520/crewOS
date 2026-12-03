@@ -185,12 +185,17 @@ async function showRevision(group, baseVersion, targetVersion) {
     const current = await currentResponse.json();
     const prior = priorResponse ? await priorResponse.json() : null;
     if (current.artifactId !== pair.artifactId || current.version !== pair.targetVersion ||
-      (prior && (prior.artifactId !== pair.artifactId || prior.version !== pair.baseVersion))) {
+      typeof current.content !== 'string' ||
+      (prior && (prior.artifactId !== pair.artifactId || prior.version !== pair.baseVersion || typeof prior.content !== 'string'))) {
       throw new Error('REVISION_ID_MISMATCH');
     }
     if (state.projectId !== projectId || state.detail?.project.id !== projectId || !revisionView.isCurrent(request)) return;
-    const comparison = diffLines(prior?.content ?? '', current.content);
     panel.replaceChildren(element('strong', '', `${pair.artifactId} · ${prior ? `v${pair.baseVersion} → v${pair.targetVersion}` : `v${pair.targetVersion} 内容`}`));
+    if (pair.baseVersion === pair.targetVersion) {
+      panel.append(element('pre', 'diff-lines artifact-content', current.content));
+      return;
+    }
+    const comparison = diffLines(prior.content, current.content);
     if (comparison.kind === 'too_large') {
       panel.append(element('p', 'muted', '版本较长，逐行差异超出展示上限；快照已保留在项目私有工作区。'));
       return;
@@ -420,9 +425,13 @@ function renderDetail() {
         ? revisionView.selection : null;
       const from = makeSelect('基线版本', saved?.baseVersion ?? previous.version);
       const to = makeSelect('对照版本', saved?.targetVersion ?? latest.version);
-      const compare = element('button', 'revision-compare', group.revisions.length > 1 ? '查看差异' : '查看内容');
+      const compare = element('button', 'revision-compare');
       compare.type = 'button';
-      compare.addEventListener('click', () => { void showRevision(group, Number(from.value), Number(to.value)); });
+      const comparisonLabel = () => { compare.textContent = Number(from.value) === Number(to.value) ? '查看内容' : '查看差异'; };
+      from.addEventListener('change', comparisonLabel);
+      to.addEventListener('change', comparisonLabel);
+      comparisonLabel();
+      compare.addEventListener('click', () => showRevision(group, Number(from.value), Number(to.value)));
       controls.append(compare);
       row.append(controls);
       artifacts.append(row);
