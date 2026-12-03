@@ -34,6 +34,10 @@ export interface EvalReport {
 }
 export interface EvalResult { reportPath: string; packHash: string; providerId: string; passed: number; harnessHash: string; evaluatedNodes: number;
   evaluationScope: typeof evaluationScope; modelRequests: ModelRequestUsage }
+export interface EvalAttemptLedger { dispatched: number; usage: Array<{ sequence: number; inputTokens: number;
+  outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }>; unknownAttempts: number }
+export interface EvalRunOptions { signal?: AbortSignal; usagePath?: string;
+  expected?: { packHash: string; providerId: string; caseCount: number; maxOutputTokens: number; baseUrl: string } }
 
 function object(value: unknown, error: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(error);
@@ -345,7 +349,7 @@ export async function verifyEvalReport(report: EvalReport, requireFresh = true):
 }
 
 async function runPromptfoo(parsed: EvalConfig, cwd: string,
-  diagnosticsPath?: string): Promise<{ total: number; passed: number; outputHash: string; modelRequests: ModelRequestUsage }> {
+  diagnosticsPath?: string, options: EvalRunOptions = {}): Promise<{ total: number; passed: number; outputHash: string; modelRequests: ModelRequestUsage }> {
   const packagePath = path.resolve(path.dirname(createRequire(import.meta.url).resolve('promptfoo')), '../../package.json');
   const packageInfo = JSON.parse(await readFile(packagePath, 'utf8')) as { version: string; bin: { promptfoo: string } };
   if (packageInfo.version !== promptfooVersion) throw new Error('EVAL_TOOL_VERSION_MISMATCH');
@@ -358,10 +362,10 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string,
     : parsed.childEnv.OPENAI_API_BASE_URL ?? 'https://api.openai.com/v1';
   const guard = fileURLToPath(new URL('./eval-request-guard.js', import.meta.url));
   const temp = await mkdtemp(path.join(tmpdir(), 'crewos-promptfoo-'));
+  const usageDir = path.join(temp, 'request-audit');
   try {
     const resolvedPath = path.join(temp, 'config.yaml');
     const outputPath = path.join(temp, 'results.json');
-    const usageDir = path.join(temp, 'request-audit');
     await mkdir(usageDir, { mode: 0o700 });
     await writeFile(resolvedPath, YAML.stringify(parsed.resolved), { mode: 0o600 });
     let exitCode = 0;
@@ -371,16 +375,18 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string,
       { cwd, env: { ...parsed.childEnv, PROMPTFOO_CONFIG_DIR: path.join(temp, 'state'),
         CREWOS_EVAL_GUARD_BASE_URL: baseUrl, CREWOS_EVAL_GUARD_MAX_REQUESTS: String(parsed.cases.length),
         CREWOS_EVAL_GUARD_MAX_OUTPUT_TOKENS: String(maxOutputTokens),
-        CREWOS_EVAL_GUARD_USAGE_DIR: usageDir }, timeout: 300_000, maxBuffer: 1_000_000 });
+        CREWOS_EVAL_GUARD_USAGE_DIR: usageDir }, timeout: 300_000, maxBuffer: 1_000_000,
+        signal: options.signal });
     } catch (error) {
       exitCode = typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : -1;
     }
-    const auditFiles = (await readdir(usageDir)).sort();
+    const auditFiles = (await readdir(usageDir)).filter((name) => /^request-\d{3}\.json$/.test(name)).sort();
     const expectedFiles = Array.from({ length: parsed.cases.length }, (_, index) =>
       `request-${String(index + 1).padStart(3, '0')}.json`);
     let output: Buffer | undefined;
     try { output = await readFile(outputPath); } catch { /* the child may exit before writing results */ }
     try {
+      if (options.signal?.aborted) throw new Error('EVAL_CANCELLED');
       if (!output) throw new Error(`PROMPTFOO_EVAL_EXIT_${exitCode}`);
       if (output.length > 5_000_000) throw new Error('EVAL_OUTPUT_SIZE_LIMIT');
       const result = validatePromptfooOutput(JSON.parse(output.toString('utf8')) as unknown, parsed);
@@ -389,7 +395,7 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string,
       return { total: result.total, passed: result.passed, outputHash: sha256(output),
         modelRequests: { dispatched: auditFiles.length, limit: parsed.cases.length } };
     } catch (error) {
-      if (diagnosticsPath) {
+      if (diagnosticsPath && !options.signal?.aborted) {
         let raw: unknown;
         try { raw = output ? JSON.parse(output.toString('utf8')) : undefined; } catch { raw = undefined; }
         const summary = summarizeEvalFailure(raw, parsed, error, auditFiles);
@@ -398,7 +404,30 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string,
       }
       throw error;
     }
-  } finally { await rm(temp, { recursive: true, force: true }); }
+  } finally {
+    try {
+      if (options.usagePath) {
+        const names = await readdir(usageDir).catch(() => [] as string[]);
+        const dispatched = names.filter((name) => /^request-\d{3}\.json$/.test(name)).length;
+        const usage: EvalAttemptLedger['usage'] = [];
+        for (const name of names.filter((item) => /^response-\d{3}\.json$/.test(item))) {
+          try {
+            const item = JSON.parse(await readFile(path.join(usageDir, name), 'utf8')) as {
+              sequence: number; usage?: EvalAttemptLedger['usage'][number] | null };
+            if (item.usage && Number.isSafeInteger(item.sequence) && item.sequence > 0) {
+              usage.push({ sequence: item.sequence, inputTokens: item.usage.inputTokens,
+                outputTokens: item.usage.outputTokens, cacheReadTokens: item.usage.cacheReadTokens,
+                cacheWriteTokens: item.usage.cacheWriteTokens });
+            }
+          } catch { /* Missing usage remains explicitly unknown. */ }
+        }
+        const ledger: EvalAttemptLedger = { dispatched, usage,
+          unknownAttempts: Math.max(0, dispatched - usage.length) };
+        await mkdir(path.dirname(options.usagePath), { recursive: true, mode: 0o700 });
+        await writeFile(options.usagePath, JSON.stringify(ledger), { flag: 'wx', mode: 0o600 });
+      }
+    } finally { await rm(temp, { recursive: true, force: true }); }
+  }
 }
 
 export async function runConnectivityPreflight(raw: unknown, env: NodeJS.ProcessEnv = process.env): Promise<{ kind: 'connectivity-preflight'; providerId: string; passed: number }> {
@@ -408,7 +437,8 @@ export async function runConnectivityPreflight(raw: unknown, env: NodeJS.Process
 }
 
 export async function evalCrewPack(packDir: string, host: HostEnvironment, reportPath: string,
-  diagnosticsPath?: string): Promise<EvalResult> {
+  diagnosticsPath?: string, options: EvalRunOptions = {}): Promise<EvalResult> {
+  if (options.signal?.aborted) throw new Error('EVAL_CANCELLED');
   const pack = await loadCrewPack(packDir);
   const destination = path.resolve(reportPath);
   if (destination === pack.dir || destination.startsWith(`${pack.dir}${path.sep}`)) throw new Error('EVAL_REPORT_INSIDE_PACK');
@@ -432,7 +462,19 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
   const configHash = configFile.sha256;
   const packHash = packContentHash(files);
   const parsed = bindPackCases(validateEvalConfig(YAML.parse(Buffer.from(configFile.bytes).toString('utf8'))), harness);
-  const result = await runPromptfoo(parsed, pack.dir, diagnosticDestination);
+  if (options.expected) {
+    const expected = options.expected;
+    const provider = (parsed.resolved.providers as Array<{ config: Record<string, unknown> }>)[0]!;
+    const baseUrl = parsed.providerType === 'anthropic-messages'
+      ? parsed.childEnv.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com/v1'
+      : parsed.childEnv.OPENAI_API_BASE_URL ?? 'https://api.openai.com/v1';
+    if (packHash !== expected.packHash || parsed.providerId !== expected.providerId
+      || parsed.cases.length !== expected.caseCount
+      || Number(provider.config.max_tokens ?? provider.config.max_completion_tokens) !== expected.maxOutputTokens
+      || new URL(baseUrl).href !== new URL(expected.baseUrl).href) throw new Error('EVAL_APPROVED_PLAN_CHANGED');
+  }
+  const result = await runPromptfoo(parsed, pack.dir, diagnosticDestination, options);
+  if (options.signal?.aborted) throw new Error('EVAL_CANCELLED');
   // The pack is mutable while provider requests run. Never sign results for changed bytes.
   if (packContentHash(await collectPackFiles(pack.dir)) !== packHash) throw new Error('EVAL_PACK_CHANGED_DURING_RUN');
   const report = await sign({ schemaVersion: 2, source: 'crewpack-eval', evaluationKind: 'pack-aware', evaluationScope,
@@ -443,8 +485,13 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
     total: result.total, passed: result.passed, failures: 0, errors: 0, cached: 0,
     evaluatedAt: new Date().toISOString(), outputHash: result.outputHash,
     modelRequests: result.modelRequests });
+  if (options.signal?.aborted) throw new Error('EVAL_CANCELLED');
   await mkdir(path.dirname(destination), { recursive: true });
   await writeFile(destination, JSON.stringify(report, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  if (options.signal?.aborted) {
+    await rm(destination, { force: true });
+    throw new Error('EVAL_CANCELLED');
+  }
   return { reportPath: destination, packHash, providerId: parsed.providerId, passed: result.passed,
     harnessHash: harness.harnessHash, evaluatedNodes: harness.nodes.length, evaluationScope,
     modelRequests: result.modelRequests };

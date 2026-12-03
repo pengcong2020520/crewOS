@@ -73,3 +73,50 @@ test('the pinned Anthropic SDK retry cannot dispatch beyond the eval request cap
     (error as Error & { cause?: Error }).cause?.message === 'EVAL_MODEL_REQUEST_LIMIT');
   assert.equal(dispatched, 1);
 });
+
+test('evaluation metering observes Messages and Chat usage without consuming the SDK response', async () => {
+  const records: unknown[] = [];
+  const payloads = [
+    { input_tokens: 20, output_tokens: 8, cache_read_input_tokens: 100, cache_creation_input_tokens: 4 },
+    { prompt_tokens: 120, completion_tokens: 8, prompt_tokens_details: { cached_tokens: 100 } },
+    { prompt_tokens: 1, completion_tokens: 8, prompt_tokens_details: { cached_tokens: 2 } },
+    { input_tokens: -1, output_tokens: 8 },
+    {},
+  ];
+  let sequence = 0;
+  const fetcher = boundedEvalFetch(async () => new Response(JSON.stringify({ usage: payloads[sequence++] })), {
+    baseUrl: 'https://opencode.ai/inference/go/v1', maxRequests: payloads.length, maxOutputTokens: 32,
+    onResponse: (attempt, usage) => records.push({ attempt, usage }),
+  });
+  for (const usage of payloads) {
+    const response = await fetcher('https://opencode.ai/inference/go/v1/messages', {
+      method: 'POST', body: JSON.stringify({ max_tokens: 32, messages: [] }),
+    });
+    assert.deepEqual(await response.json(), { usage });
+  }
+  assert.deepEqual(records, [
+    { attempt: 1, usage: { inputTokens: 20, outputTokens: 8, cacheReadTokens: 100, cacheWriteTokens: 4 } },
+    { attempt: 2, usage: { inputTokens: 20, outputTokens: 8, cacheReadTokens: 100, cacheWriteTokens: 0 } },
+    ...[3, 4, 5].map(attempt => ({ attempt, usage: null })),
+  ]);
+});
+
+test('oversized usage observation cannot deadlock the original response consumer', { timeout: 2000 }, async () => {
+  const payload = 'x'.repeat(1_000_001);
+  let observed: unknown = 'not observed';
+  const fetcher = boundedEvalFetch(async () => new Response(payload), {
+    baseUrl: 'https://opencode.ai/inference/go/v1', maxRequests: 1, maxOutputTokens: 32,
+    onResponse: (_attempt, usage) => { observed = usage; },
+  });
+  const response = await fetcher('https://opencode.ai/inference/go/v1/messages', {
+    method: 'POST', body: JSON.stringify({ max_tokens: 32, messages: [] }),
+  });
+  assert.equal(observed, null);
+  assert.equal(await response.text(), payload);
+});
+
+test('a pre-canceled paid evaluation never inspects its pack or creates a report', async () => {
+  const { evalCrewPack } = await import('../packages/cli/src/eval.js');
+  await assert.rejects(evalCrewPack('/nonexistent/pack', {} as never, '/nonexistent/report.json', undefined,
+    { signal: AbortSignal.abort() }), /EVAL_CANCELLED/);
+});
