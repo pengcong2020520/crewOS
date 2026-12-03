@@ -1,6 +1,6 @@
 # 飞书业务群与本机指挥台
 
-本页说明新的业务交互。自动化、本机合成浏览器和飞书卡片 API 已有验证；真实飞书桌面点击与连续交互仍待验收，常驻 Bot 尚未升级。部署与验收状态见[当前交接](../implementation/current-handoff.md)。
+本页说明群内讨论、项目话题与本机指挥台。常驻 Bot 已升级，群设置、自然讨论、立项、审批、预算、停止、飞书配对及 Web 确认控件已在登录的飞书网页版连续操作；覆盖范围见[本轮验收](../archive/acceptance/2026-12-03-resident-live-upgrade.md)，当前部署与剩余工作见[交接](../implementation/current-handoff.md)。
 
 ## 在群里讨论，明确开工时再立项
 
