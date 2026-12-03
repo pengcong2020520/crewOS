@@ -22,7 +22,17 @@ function element(tag, text, className) {
   if (className) node.className = className; return node;
 }
 function message(value) { $('result').textContent = value; }
-function failure(error) { return error?.message || '请求暂不可用，请稍后核对。'; }
+function failure(error, kind) {
+  if (kind === 'save' && ['FORGE_PACK_CHANGED', 'FORGE_ASSET_CONFLICT'].includes(error?.message)) return `草稿已在其他页面更新，本地内容已保留。请在冲突区比较服务器版本后再保存。（${error.message}）`;
+  return error?.message || '请求暂不可用，请稍后核对。';
+}
+const mutationName = kind => ({ clone: '创建隔离草稿', save: '保存文件', doctor: 'doctor 检查', ready: '进入评测准备',
+  evaluation: '启动评测', cancel: '停止评测', rework: '返回草稿修订', intent: '准备发布核对单', publish: '发布团队包', activate: '启用团队' }[kind] || '操作');
+function mutationResult(kind, data) {
+  if (kind === 'evaluation' && data.job) message(`评测任务已登记：${jobLabel(data.job.status)}。请查看任务状态与费用信息。`);
+  else if (kind === 'doctor') message(data.ok ? 'doctor 检查通过；尚未运行模型评测，可以进入评测准备。' : 'doctor 发现问题，请按检查结果修订后重试。');
+  else message(`${mutationName(kind)}已收到服务端回执。`);
+}
 function dropStored() { try { globalThis.sessionStorage?.removeItem(pendingKey); } catch { /* No credentials or text are stored. */ } }
 function remember(meta) {
   try {
@@ -168,6 +178,14 @@ function renderSessions() {
   state.sessions.forEach(session => { const option = element('option', `${session.pack_id} · ${stageLabel(session.stage)} · ${short(session.pack_hash)}`); option.value = session.id; $('draft-picker').append(option); });
   $('draft-picker').value = state.draft?.id || '';
 }
+function syncCurrentSession() {
+  if (!state.draft) return;
+  const index = state.sessions.findIndex(session => session.id === state.draft.id);
+  if (index >= 0) state.sessions[index] = state.draft; else state.sessions.push(state.draft);
+  const option = Array.from($('draft-picker').children).find(item => item.value === state.draft.id);
+  if (option) option.textContent = `${state.draft.pack_id} · ${stageLabel(state.draft.stage)} · ${short(state.draft.pack_hash)}`;
+  else renderSessions();
+}
 function navigate(action) {
   clearConfirmation();
   if (state.busy || state.pending) { message('请先核对当前操作结果，再切换草稿或文件。'); return; }
@@ -191,19 +209,19 @@ async function selectDraft(id) {
   try {
     const data = await readJson(`/api/forge/sessions/${encodeURIComponent(id)}`);
     if (!current(ticket) || seq !== state.draftRequest) return;
-    state.draft = data.session; state.capabilities = data.capabilities || {};
+    state.draft = { ...data.session, pack_hash: data.packHash || data.session.pack_hash }; state.capabilities = data.capabilities || {};
     state.job = data.activeEvaluation || null; scheduleJob(); renderSessions(); renderMeta();
     await refreshDraft(false);
   } catch (error) { if (current(ticket) && seq === state.draftRequest) message(failure(error)); }
 }
 function renderMeta() {
-  $('draft-meta').textContent = state.draft ? `${state.draft.pack_id} · ${stageLabel(state.draft.stage)} · 内容 ${state.draft.pack_hash || '尚未生成'} · 不影响原登记版本` : '';
+  $('draft-meta').textContent = state.draft ? `${state.draft.pack_id} · ${stageLabel(state.draft.stage)} · 内容 ${state.draft.pack_hash || '尚未冻结'} · 不影响原登记版本` : '';
 }
 async function refreshDraft(refreshSession = true) {
   if (!state.draft) return; const ticket = stamp(); const seq = ++state.refreshRequest; const base = draftPath();
   const data = refreshSession ? await readJson(base) : { session: state.draft, capabilities: state.capabilities };
   if (!current(ticket, true) || seq !== state.refreshRequest) return;
-  state.draft = data.session; state.capabilities = data.capabilities || {}; renderMeta();
+  state.draft = { ...data.session, pack_hash: data.packHash || data.session.pack_hash }; state.capabilities = data.capabilities || {}; renderMeta();
   if (data.activeEvaluation) { state.job = data.activeEvaluation; scheduleJob(); }
   renderJob();
   if (state.draft.release) $('release-receipt').replaceChildren(element('strong', '已登记发布记录'), element('pre', JSON.stringify(state.draft.release, null, 2), 'studio-text'));
@@ -211,12 +229,14 @@ async function refreshDraft(refreshSession = true) {
     const files = await readJson(`${base}/assets`); if (!current(ticket, true) || seq !== state.refreshRequest) return;
     state.assets = files.assets || []; state.draft.pack_hash = files.packHash || state.draft.pack_hash;
   } else state.assets = [];
-  renderTree(); renderButtons();
+  renderMeta(); syncCurrentSession(); renderTree(); renderButtons();
   const plan = await readJson(`${base}/evaluations/plan`); if (!current(ticket, true) || seq !== state.refreshRequest) return;
   state.plan = plan;
   $('eval-help').textContent = plan.available
     ? `模型 ${plan.providerId} · ${plan.caseCount} 个用例 · 最大输出 ${plan.maxOutputTokens} Token · 估算最高 USD ${plan.estimatedMaxCostUsd}。提交前再次确认预算。`
-    : `评测尚不可运行：${plan.reason || '当前草稿或模型配置未满足条件'}。`;
+    : state.draft.stage === 'scaffold' && plan.reason === 'FORGE_STAGE_CONFLICT'
+      ? '先保存文件并通过 doctor，再点击“进入评测准备”；当前草稿阶段不会调用模型。'
+      : `评测尚不可运行：${plan.reason || '当前草稿或模型配置未满足条件'}。`;
   renderButtons();
   if (state.capabilities.activate) await loadChannels(ticket);
 }
@@ -265,16 +285,16 @@ async function mutate(kind, path, payload, method = 'POST', context = {}) {
     ...(kind === 'cancel' ? { jobId: context.jobId } : {}) };
   const body = { ...payload, requestId: meta.requestId };
   if (!remember(meta)) return null;
-  state.pending = meta; state.busy = true; renderButtons();
+  state.pending = meta; state.busy = true; message(`正在提交${mutationName(kind)}…`); renderButtons();
   try {
     const data = await readJson(path, { method, headers: { 'content-type': 'application/json', 'x-csrf-token': state.auth.csrf }, body: JSON.stringify(body) });
     if (!current(ticket)) return null;
     if (data.uncertain === true || data.state === 'pending') { const error = new Error('结果尚未确认'); error.uncertain = true; throw error; }
-    state.pending = null; dropStored(); return data;
+    state.pending = null; dropStored(); mutationResult(kind, data); return data;
   } catch (error) {
     if (current(ticket)) {
       if (error.status && !error.uncertain) { state.pending = null; dropStored(); }
-      message(state.pending ? '结果尚未确认，原操作编号已保留。请核对原操作，不要重复执行。' : failure(error));
+      message(state.pending ? '结果尚未确认，原操作编号已保留。请核对原操作，不要重复执行。' : failure(error, kind));
       if (kind === 'save' && error.status === 409) await loadConflict(ticket);
     }
     return null;
@@ -317,6 +337,10 @@ async function doctor() {
   state.doctor = data; const box = $('doctor-result'); box.replaceChildren(element('strong', data.ok ? 'doctor 通过' : 'doctor 发现问题', data.ok ? 'report-pass' : 'report-error'));
   const list = element('ul'); (data.issues || []).forEach(issue => list.append(element('li', typeof issue === 'string' ? issue : issue.message || JSON.stringify(issue)))); box.append(list);
   box.append(element('p', `检查内容 ${short(data.packHash)}。静态通过不等于模型评测通过。`)); await refreshDraft();
+  if (current(ticket, true)) {
+    if (data.ok && data.packHash !== state.draft.pack_hash) message('doctor 已检查原内容，当前草稿已变化，请重新检查。');
+    else mutationResult('doctor', data);
+  }
 }
 async function ready() {
   const ticket = stamp(); const data = await mutate('ready', `${draftPath()}/ready`, { expectedPackHash: state.draft.pack_hash });
