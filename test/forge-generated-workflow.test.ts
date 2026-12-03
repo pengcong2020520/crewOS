@@ -407,6 +407,8 @@ test('scope and final cards expose verified document links; slash rejection revi
     assert.equal((ctx.db.raw.prepare("SELECT feishu_doc_id,last_synced_ver FROM feishu_doc_bindings WHERE project_id=? AND artifact_id='result_scope'")
       .get(ctx.project.id) as { feishu_doc_id: string; last_synced_ver: number }).feishu_doc_id,
     'synthetic-result_scope');
+    ctx.setScope('# 统一术语的范围说明\n范围和方案统一使用文档设计、独立审阅与负责人验收术语；活动仍未演练。');
+    ctx.setBuild('# 统一术语的执行方案\n依据本轮范围统一交付术语，仍只交付文档设计，不声称实际执行。');
     reject('请把方案中的交付术语统一。');
     assert.equal((await ctx.runner.resume(ctx.project.id)).current_node_id, 'gate');
     assert.match(ctx.rolePrompts.scope![6]!, /请把方案中的交付术语统一/);
@@ -520,6 +522,7 @@ test('final review rejection starts a fresh audit retry window', async () => {
       releaseGateIds: finalReleaseGateIds(ctx.pack) });
     assert.match(reject('/reject').text!, /需要写明修改意见/);
     assert.equal(ctx.db.getProject(ctx.project.id)?.current_node_id, 'release_gate');
+    ctx.setScope('# 修订范围说明\n补充可复核执行证据的索引要求；目前仍缺真实执行记录，不能据此判定活动已完成。');
     const result = reject('/reject 请补充可以复核的执行证据。');
     assert.equal(result.resumeProjectId, ctx.project.id);
     assert.match(result.text!, /交付文档已打回/);
