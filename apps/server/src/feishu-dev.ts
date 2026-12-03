@@ -13,7 +13,7 @@ import { GracefulLifecycle } from './ops/graceful-lifecycle.js';
 import { IncidentHealer } from './ops/incident-healer.js';
 import { DailyMaintenanceScheduler, ServiceWorkGate } from './ops/service-work-gate.js';
 import { RoleDiscussion } from './agents/role-discussion.js';
-import { consoleEnabled, startConsoleServer, type ConsoleHandle } from './web/console-server.js';
+import { resolveConsolePort, startConsoleServer, type ConsoleHandle } from './web/console-server.js';
 import { IntakeParser } from './gateway/intake/intake-parser.js';
 import { ChannelDiscussion } from './agents/channel-discussion.js';
 import { ChannelConfiguration } from './gateway/channel-configuration.js';
@@ -22,6 +22,8 @@ import { BusinessExperience } from './gateway/business-experience.js';
 import { ConsoleSessions } from './web/console-sessions.js';
 
 async function main(): Promise<void> {
+  // Validate the opt-in listener before opening storage or connecting either transport.
+  const consolePort = resolveConsolePort(process.env.CREWOS_CONSOLE_ENABLED, process.env.CREWOS_CONSOLE_PORT);
   const appId = process.env.FEISHU_APP_ID;
   const appSecret = process.env.FEISHU_APP_SECRET;
   const chatIds = [...new Set((process.env.FEISHU_TEST_CHAT_IDS?.trim() || process.env.FEISHU_TEST_CHAT_ID || '').split(',').map((id) => id.trim()).filter(Boolean))];
@@ -71,7 +73,7 @@ async function main(): Promise<void> {
   const initial = await runtimes.forChat(chatIds[0]!);
   for (const chatId of chatIds.slice(1)) await runtimes.forChat(chatId);
   await initial.runner.recoverPendingPublications();
-  const sessions = consoleEnabled(process.env.CREWOS_CONSOLE_ENABLED) ? new ConsoleSessions(new Set(chatIds)) : undefined;
+  const sessions = consolePort !== undefined ? new ConsoleSessions(new Set(chatIds)) : undefined;
   const configuration = new ChannelConfiguration(db, runtimes, { allowedChatIds: new Set(chatIds),
     adminUnionIds: new Set((process.env.FEISHU_ADMIN_UNION_IDS ?? '').split(',').map(value => value.trim()).filter(Boolean)) });
   const actions = new BusinessActions(db, configuration, runtimes, lanes);
@@ -118,9 +120,9 @@ async function main(): Promise<void> {
         nodeId: project.current_node_id, errorCode: code, errorDetail: detail });
     },
   });
-  if (consoleEnabled(process.env.CREWOS_CONSOLE_ENABLED)) {
+  if (consolePort !== undefined) {
     try {
-      consoleHandle = await startConsoleServer({ db, repoRoot, lanes, allowedChatIds: new Set(chatIds), sessions,
+      consoleHandle = await startConsoleServer({ db, repoRoot, lanes, allowedChatIds: new Set(chatIds), sessions, port: consolePort,
         executeControl: (actor, command) => channel.executeControl(actor, command) });
       console.log(`CrewOS console listening at ${consoleHandle.address}`);
     } catch (error) {

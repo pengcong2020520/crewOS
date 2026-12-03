@@ -39,6 +39,16 @@ interface ProjectView {
 // Until a real user identity is bound to requests, loopback alone is not authorization.
 export function consoleEnabled(value: string | undefined): boolean { return value === '1'; }
 
+export function resolveConsolePort(enabled: string | undefined, value: string | undefined): number | undefined {
+  if (!consoleEnabled(enabled)) return undefined;
+  if (value === undefined) return 4870;
+  const port = Number(value);
+  if (!Number.isInteger(port) || String(port) !== value || port < 1024 || port > 65535) {
+    throw new Error('CREWOS_CONSOLE_PORT_INVALID');
+  }
+  return port;
+}
+
 export interface ConsoleOptions {
   db: CrewDb;
   repoRoot: string;

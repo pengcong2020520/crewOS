@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { cp, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { request } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -71,6 +72,32 @@ test('console control requires private pairing, same Origin, CSRF and project ow
       stepCents: -1, totalCents: 250 }, auth)).status, 400);
     assert.equal((await state.post('/api/logout', {}, auth)).status, 200);
     assert.equal((await state.post('/api/control', command, auth)).status, 401);
+  } finally { await state.close(); }
+});
+
+test('non-default console port preserves exact Host, Origin and CSRF requirements', async () => {
+  const state = await setup();
+  try {
+    const port = Number(new URL(state.server.address).port);
+    assert.notEqual(port, 4870);
+    assert.equal((state.server.server.address() as { address: string }).address, '127.0.0.1');
+    const auth = await state.pair();
+    const command = { action: 'budget', projectId: state.own.id, requestId: 'custom-port-0001' };
+    assert.equal((await state.post('/api/control', command, { ...auth, Origin: 'http://127.0.0.1:4870' })).status, 403);
+    // Native HTTP preserves an explicit Host header; fetch rewrites it from the URL.
+    const wrongHostStatus = await new Promise<number>((resolve, reject) => {
+      const req = request(new URL('/api/control', state.server.address), { method: 'POST', headers: {
+        ...auth, Origin: state.server.address, Host: '127.0.0.1:4870', 'content-type': 'application/json',
+      } }, response => { response.resume(); response.once('end', () => resolve(response.statusCode ?? 0)); });
+      req.once('error', reject);
+      req.end(JSON.stringify(command));
+    });
+    assert.equal(wrongHostStatus, 403);
+    assert.equal((await state.post('/api/control', command, { ...auth, 'x-csrf-token': 'wrong-token' })).status, 403);
+    assert.equal(state.calls.length, 0);
+    assert.equal((await state.post('/api/control', command, auth)).status, 200);
+    assert.equal(state.calls.length, 1);
+    assert.deepEqual(state.calls[0]?.actor, { actorUnionId: 'owner', chatId: 'chat-a' });
   } finally { await state.close(); }
 });
 

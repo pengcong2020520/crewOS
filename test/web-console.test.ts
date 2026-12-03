@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { test } from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CrewDb } from '../apps/server/src/store/db.js';
-import { consoleEnabled, startConsoleServer } from '../apps/server/src/web/console-server.js';
+import { consoleEnabled, resolveConsolePort, startConsoleServer } from '../apps/server/src/web/console-server.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
 import { PreviewLeaseStore } from '../apps/server/src/preview/lease-store.js';
 
@@ -14,6 +16,34 @@ test('unauthenticated local console requires explicit opt-in', () => {
   assert.equal(consoleEnabled('0'), false);
   assert.equal(consoleEnabled('true'), false);
   assert.equal(consoleEnabled('1'), true);
+});
+
+test('resident console port is opt-in and rejects non-decimal or out-of-range configuration', () => {
+  for (const enabled of [undefined, '0', 'true']) {
+    assert.equal(resolveConsolePort(enabled, 'not-a-port'), undefined);
+  }
+  assert.equal(resolveConsolePort('1', undefined), 4870);
+  for (const port of ['1024', '4880', '65535']) assert.equal(resolveConsolePort('1', port), Number(port));
+  for (const port of ['', '0', '1023', '65536', '4880.0', '4.88e3', '0x1310', '+4880', '04880', ' 4880', '4880 ', '4880\n', '4880\r', 'NaN']) {
+    assert.throws(() => resolveConsolePort('1', port), /CREWOS_CONSOLE_PORT_INVALID/);
+  }
+});
+
+test('invalid enabled console port fails the resident entry before opening storage or validating Feishu credentials', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'crewos-console-invalid-port-'));
+  const dbPath = path.join(root, 'data/state.sqlite');
+  try {
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('../apps/server/src/feishu-dev.js', import.meta.url))], {
+      cwd: root, encoding: 'utf8', timeout: 10_000, maxBuffer: 100_000,
+      env: { ...process.env, CREWOS_CONSOLE_ENABLED: '1', CREWOS_CONSOLE_PORT: '65536', CREWOS_DB_PATH: dbPath,
+        FEISHU_APP_ID: '', FEISHU_APP_SECRET: '', FEISHU_TEST_CHAT_ID: '', FEISHU_TEST_CHAT_IDS: '' },
+    });
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /CREWOS_CONSOLE_PORT_INVALID/);
+    assert.doesNotMatch(result.stderr, /are required/);
+    assert.equal(existsSync(dbPath), false);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test('console isolates allowlisted chats and serves a read-only real database snapshot', async () => {
