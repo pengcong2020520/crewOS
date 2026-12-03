@@ -20,5 +20,5 @@ RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY --from=build /opt/crewos/dist ./dist
 COPY --from=build /opt/crewos/crews ./crews
 ENV NODE_ENV=production
-ENTRYPOINT ["node", "dist/apps/server/src/preview/cli.js"]
+ENTRYPOINT ["node", "/opt/crewos/dist/apps/server/src/preview/cli.js"]
 CMD ["serve"]

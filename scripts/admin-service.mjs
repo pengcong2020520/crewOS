@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
+import { delegateLinuxService } from './linux-runtime.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const adminServiceLabel = 'cn.crewos.feishu-admin';
@@ -136,7 +137,8 @@ function uninstall() {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const command = process.argv[2];
-    if (command === 'install') install();
+    if (command !== 'check' && delegateLinuxService(root, 'admin', command)) { /* Keep the native consumer stopped. */ }
+    else if (command === 'install') install();
     else if (command === 'start') start();
     else if (command === 'stop') stop();
     else if (command === 'status') status();

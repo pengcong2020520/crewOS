@@ -1,18 +1,35 @@
-import { access } from 'node:fs/promises';
 import path from 'node:path';
 import type { CrewPack } from '../../../../packages/protocol/src/crew.js';
 import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
+import { hashPack } from '../../../../packages/protocol/src/hash.js';
+import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import type { CrewDb, ProjectRow } from '../store/db.js';
 import type { DockerPreviewManager } from './docker-manager.js';
 
 /** Loads the pack a project is pinned to: its recorded snapshot first, then the repository copy. */
-export async function loadProjectPack(repoRoot: string, project: Pick<ProjectRow, 'pack_id' | 'pack_hash'>): Promise<CrewPack> {
+export async function loadProjectPack(repoRoot: string, project: Pick<ProjectRow, 'pack_id' | 'pack_hash' | 'pack_version'>,
+  db?: CrewDb): Promise<CrewPack> {
   if (!/^[a-z][a-z0-9-]*$/.test(project.pack_id) || !/^[a-f0-9]{64}$/.test(project.pack_hash)) {
     throw new Error('PREVIEW_PROJECT_PACK_INVALID');
   }
-  const snapshot = path.join(repoRoot, 'data', 'pack-snapshots', project.pack_id, project.pack_hash);
-  const packDir = await access(snapshot).then(() => snapshot, () => path.join(repoRoot, 'crews', project.pack_id));
-  return loadCrewPack(packDir);
+  const registered = db?.raw.prepare('SELECT storage_dir FROM crew_packs WHERE pack_id=? AND version=? AND pack_hash=?')
+    .get(project.pack_id, project.pack_version, project.pack_hash) as { storage_dir: string } | undefined;
+  const snapshotRoot = path.resolve(repoRoot, 'data', 'pack-snapshots');
+  if (registered && !path.resolve(repoRoot, registered.storage_dir).startsWith(snapshotRoot + path.sep)) {
+    throw new Error('PREVIEW_PACK_STORAGE_PATH_INVALID');
+  }
+  const candidates = registered ? [path.resolve(repoRoot, registered.storage_dir)] : [
+    path.join(snapshotRoot, project.pack_id, project.pack_hash), path.join(repoRoot, 'crews', project.pack_id),
+  ];
+  for (const dir of candidates) {
+    try {
+      await assertSafePath(repoRoot, path.relative(repoRoot, dir));
+      const pack = await loadCrewPack(dir);
+      if (pack.manifest.id === project.pack_id && pack.manifest.version === project.pack_version
+        && await hashPack(dir) === project.pack_hash) return pack;
+    } catch { /* An unregistered legacy pack may still exist at the next checked location. */ }
+  }
+  throw new Error('PREVIEW_PINNED_PACK_UNAVAILABLE');
 }
 
 interface PendingApproval { projectId: string; seq: number; nodeId: string; approvedAt: number }
@@ -35,7 +52,7 @@ export class PreviewAutoLauncher {
   constructor(readonly db: CrewDb, readonly manager: DockerPreviewManager, options: PreviewAutoLauncherOptions = {}) {
     this.windowMs = options.windowMs ?? 30 * 60_000;
     this.now = options.now ?? Date.now;
-    this.loadPack = options.loadPack ?? ((project) => loadProjectPack(manager.repoRoot, project));
+    this.loadPack = options.loadPack ?? ((project) => loadProjectPack(manager.repoRoot, project, db));
     const since = new Date(this.now() - this.windowMs).toISOString();
     const row = db.raw.prepare(`SELECT COALESCE(MIN(seq), (SELECT COALESCE(MAX(seq), 0) + 1 FROM project_events)) - 1 AS cursor
       FROM project_events WHERE created_at >= ?`).get(since) as { cursor: number };

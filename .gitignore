@@ -8,3 +8,4 @@ workspace/
 *.crew.zip
 .DS_Store
 coverage/
+.crewos-linux-runtime.json

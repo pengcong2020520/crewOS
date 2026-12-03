@@ -1,0 +1,23 @@
+minimumLimaVersion: 2.0.0
+vmType: vz
+arch: aarch64
+cpus: 4
+memory: 6GiB
+disk: 40GiB
+images:
+- location: https://cloud-images.ubuntu.com/releases/resolute/release-20260627/ubuntu-26.04-server-cloudimg-arm64.img
+  arch: aarch64
+  digest: sha256:3d8db37fa9a8a0c8676dfc0ee3eb41fd0049d66cb055a792bddc8f4123443ae1
+mounts: []
+containerd:
+  system: false
+  user: false
+portForwards:
+- guestPort: 4871
+  hostPort: 4871
+- guestPort: 4872
+  hostPort: 4872
+- guestPort: 4873
+  hostPort: 4873
+- guestPortRange: [1, 65535]
+  ignore: true
