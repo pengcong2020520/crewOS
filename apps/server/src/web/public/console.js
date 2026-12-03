@@ -6,7 +6,7 @@ import { createConsolePrivateState } from './private-state.js';
 const state = { snapshot: null, chatId: null, projectId: null, detail: null, source: null,
   latestLanes: null, detailRequest: 0, previewKey: null, auth: null, studio: null, studioKey: null,
   pairing: null, pairingTimer: null, pendingCommand: null, controlling: false, controlsKey: null, configKey: null,
-  authRevision: 0, sessionTimer: null };
+  authRevision: 0, sessionTimer: null, confirmation: null };
 let tabStorage;
 try { tabStorage = globalThis.sessionStorage; } catch { /* Unavailable storage keeps mutations disabled. */ }
 const privateState = createConsolePrivateState({ storage: tabStorage });
@@ -34,6 +34,126 @@ function statusClass(status) {
     : status === 'waiting_gate' || status === 'budget_paused' ? 'waiting' : 'running';
 }
 function shortId(project) { return project.code; }
+function channelLabel(channel) {
+  const name = channel?.name?.trim();
+  return name && !/^oc_[a-f0-9]{32}$/i.test(name) ? name
+    : `业务群 ${(state.snapshot?.channels.findIndex(item => item.chatId === channel?.chatId) ?? -1) + 1}`;
+}
+
+// Confirmation holds a frozen command, never live form nodes or a mutable SSE snapshot.
+function confirmationTarget(action) {
+  const channel = state.snapshot?.channels.find(item => item.chatId === state.chatId);
+  if (!channel) return null;
+  if (action === 'channel_config') return JSON.stringify([channel.chatId, channel.packId,
+    channel.configHash, channel.defaultBudgetUsd, channel.stepBudgetUsd, channel.context]);
+  const project = state.snapshot.projects.find(item => item.id === state.projectId && item.chatId === state.chatId);
+  const detail = state.detail;
+  if (!project || detail?.project.id !== project.id || detail.project.chatId !== state.chatId) return null;
+  const fields = item => [item.id, item.chatId, item.title, item.code, item.status, item.nodeId, item.packId,
+    item.packVersion, item.budgetUsd, item.spentUsd, item.updatedAt];
+  return JSON.stringify([fields(project), fields(detail.project), detail.stepBudgetUsd, detail.controls]);
+}
+function confirmationIsCurrent(pending) {
+  return Boolean(pending && !state.controlling && privateState.isCurrent(pending.ticket)
+    && pending.authRevision === state.authRevision && state.auth?.paired && state.auth.controlsAvailable
+    && state.auth.chatId === pending.chatId && state.chatId === pending.chatId && state.projectId === pending.projectId
+    && confirmationTarget(pending.command.action) === pending.target);
+}
+function clearConfirmation(reason = '', restoreFocus = false) {
+  const pending = state.confirmation;
+  if (!pending) return;
+  state.confirmation = null;
+  $('control-confirmation').hidden = true;
+  $('confirmation-title').textContent = '';
+  $('confirmation-impact').textContent = '';
+  $('confirmation-values').replaceChildren();
+  if (pending.trigger?.isConnected) {
+    pending.trigger.disabled = state.controlling;
+  }
+  if (reason) $('control-result').textContent = reason;
+  renderControls();
+  if (restoreFocus) {
+    const origin = pending.trigger?.isConnected ? pending.trigger : pending.triggerId ? $(pending.triggerId) : null;
+    origin?.focus();
+  }
+}
+function reconcileConfirmation() {
+  if (state.confirmation && !confirmationIsCurrent(state.confirmation)) {
+    clearConfirmation('身份、选择或目标状态已变化；操作尚未发送，请核对后重新提交。');
+  }
+}
+function contextSummary(value) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim();
+  return text ? `${text.length > 140 ? `${text.slice(0, 140)}…` : text}（${String(value).length} 字）` : '未填写';
+}
+function prepareControl(command, trigger) {
+  if (state.controlling || state.confirmation) return;
+  if (state.pendingCommand) {
+    $('control-result').textContent = '上一条操作尚待确认，请先核对原操作。'; return;
+  }
+  const ticket = Object.freeze(privateState.capture());
+  const target = confirmationTarget(command.action);
+  if (!target || !state.auth?.paired || !state.auth.controlsAvailable || state.auth.chatId !== state.chatId
+    || !privateState.isCurrent(ticket)) {
+    $('control-result').textContent = '身份或目标状态暂不可用，请刷新后重新连接并核对。'; return;
+  }
+  const channel = state.snapshot.channels.find(item => item.chatId === state.chatId);
+  const project = state.detail?.project;
+  if (command.action === 'channel_config' ? command.expectedConfigHash !== channel.configHash
+    : !state.detail.controls?.owner || command.projectId !== state.projectId || command.projectId !== project.id) {
+    $('control-result').textContent = '操作对象或权限已变化，请重新选择。'; return;
+  }
+  const frozen = Object.freeze({ ...command, requestId: crypto.randomUUID() });
+  const rows = [['业务群', channelLabel(channel)]];
+  let title, impact, accept;
+  if (command.action === 'channel_config') {
+    title = '确认更新本群配置'; accept = '确认更新群配置';
+    impact = '只影响之后明确创建的新项目；已有项目保留原团队、预算与背景。';
+    rows.push(['默认团队', `${channel.packId} → ${frozen.defaultPackId}`],
+      ['新项目总额', `${money(channel.defaultBudgetUsd)} → ${money(frozen.defaultBudgetCents / 100)}`],
+      ['单步额度', `${money(channel.stepBudgetUsd)} → ${money(frozen.stepBudgetCents / 100)}`],
+      ['原群背景', contextSummary(channel.context)], ['新群背景', contextSummary(frozen.context)]);
+  } else {
+    rows.push(['项目', `${project.code} · ${project.title}`], ['当前步骤', project.nodeId]);
+    if (command.action === 'stop') {
+      title = '确认停止项目'; accept = '确认停止';
+      impact = '停止当前执行与后续调度；已发生的费用和已有交付保留。';
+    } else if (command.action === 'retry') {
+      title = '确认从失败步骤重试'; accept = '确认重试';
+      impact = '从当前失败步骤发起新的尝试，可能产生新的模型费用；原费用保留。';
+    } else {
+      title = '确认提高预算并重新执行'; accept = '确认提高并重试';
+      impact = '按下列新额度重新执行预算暂停的步骤，可能再次计费；原费用保留。';
+      rows.push(['项目总额', `${money(project.budgetUsd)} → ${money(frozen.totalCents / 100)}`],
+        ['单步额度', `${money(state.detail.stepBudgetUsd)} → ${money(frozen.stepCents / 100)}`]);
+    }
+    rows.push(['已登记费用', money(project.spentUsd)]);
+  }
+  state.confirmation = Object.freeze({ command: frozen, ticket, target, trigger, triggerId: trigger?.id,
+    authRevision: state.authRevision, chatId: state.chatId, projectId: state.projectId });
+  $('confirmation-title').textContent = title;
+  $('confirmation-impact').textContent = impact;
+  $('confirmation-values').replaceChildren(...rows.map(([label, value]) => {
+    const row = element('div', 'confirmation-row');
+    row.append(element('dt', '', label), element('dd', '', value)); return row;
+  }));
+  $('confirmation-accept').textContent = accept;
+  $('control-confirmation').hidden = false;
+  if (trigger) trigger.disabled = true;
+  renderControls();
+  $('control-confirmation').focus();
+}
+$('confirmation-cancel').addEventListener('click', () => clearConfirmation('已取消，操作尚未发送。', true));
+$('control-confirmation').addEventListener('keydown', event => {
+  if (event.key === 'Escape') { event.preventDefault(); clearConfirmation('已取消，操作尚未发送。', true); }
+});
+$('confirmation-accept').addEventListener('click', () => {
+  const pending = state.confirmation;
+  if (!pending) return;
+  if (!confirmationIsCurrent(pending)) { reconcileConfirmation(); return; }
+  clearConfirmation();
+  return runControl(pending.command);
+});
 
 async function showRevision(group, baseVersion, targetVersion) {
   const projectId = state.projectId;
@@ -80,7 +200,7 @@ function renderChannels() {
   select.replaceChildren();
   const channels = state.snapshot.channels;
   for (const channel of channels) {
-    const option = element('option', '', channel.name || channel.chatId);
+    const option = element('option', '', channelLabel(channel));
     option.value = channel.chatId;
     option.selected = channel.chatId === state.chatId;
     select.append(option);
@@ -151,6 +271,7 @@ function renderBoard() {
 }
 
 function clearDetail() {
+  clearConfirmation('项目选择或详情已变化；操作尚未发送，请重新确认。');
   state.detail = null;
   state.detailRequest++;
   revisionView.reset();
@@ -310,6 +431,7 @@ async function loadDetail() {
     const detail = await response.json();
     if (detail.project.id !== projectId || state.projectId !== projectId || state.detailRequest !== request) return;
     state.detail = detail;
+    reconcileConfirmation();
     renderDetail();
   } catch {
     if (state.projectId === projectId && state.detailRequest === request) {
@@ -333,6 +455,7 @@ async function applySnapshot(snapshot) {
   state.chatId = selection.chatId;
   state.projectId = selection.projectId;
   if (changed) clearDetail();
+  reconcileConfirmation();
   renderChannels();
   renderBoard();
   renderChannelConfig();
@@ -367,8 +490,9 @@ $('channel-select').addEventListener('change', (event) => {
   renderBoard();
   renderChannelConfig();
 });
-function button(label, callback, disabled = false) {
+function button(label, callback, disabled = false, id) {
   const node = element('button', 'action-button', label);
+  if (id) node.id = id;
   node.type = 'button'; node.disabled = disabled;
   node.addEventListener('click', callback); return node;
 }
@@ -396,6 +520,7 @@ function renderAccess() {
   renderControls(); renderChannelConfig();
 }
 function applySession(auth, { preserveIntent = false } = {}) {
+  clearConfirmation('身份状态已变化；操作尚未发送，请重新确认。');
   const same = auth?.paired && state.auth?.paired && auth.identityDigest === state.auth.identityDigest;
   state.auth = auth;
   if (preserveIntent) privateState.suspend(); else privateState.bind(auth);
@@ -415,6 +540,7 @@ function applySession(auth, { preserveIntent = false } = {}) {
 }
 async function loadSession() {
   const revision = ++state.authRevision;
+  reconcileConfirmation();
   let auth;
   try {
     const response = await fetch('/api/session');
@@ -468,6 +594,7 @@ $('logout-button').addEventListener('click', async () => {
 });
 async function runControl(command) {
   if (state.controlling || !state.auth?.paired) return;
+  clearConfirmation('已开始其他操作，待确认内容已取消。');
   const mutating = !['status', 'budget'].includes(command.action);
   if (mutating && state.pendingCommand && command.requestId !== state.pendingCommand.requestId) {
     $('control-result').textContent = '上一条操作尚待确认，请先重试原操作或在飞书核对。'; return;
@@ -497,7 +624,8 @@ async function runControl(command) {
 function renderControls() {
   const detail = state.detail;
   const key = JSON.stringify([detail?.project.id, detail?.project.status, detail?.project.budgetUsd, detail?.stepBudgetUsd,
-    detail?.controls, state.auth?.paired, state.auth?.chatId, state.auth?.identityDigest, state.auth?.controlsAvailable, state.controlling, state.pendingCommand?.requestId]);
+    detail?.controls, state.auth?.paired, state.auth?.chatId, state.auth?.identityDigest, state.auth?.controlsAvailable, state.controlling,
+    state.pendingCommand?.requestId, state.confirmation?.command.requestId]);
   if (key === state.controlsKey) return;
   state.controlsKey = key;
   const box = $('project-controls'); box.replaceChildren();
@@ -510,27 +638,28 @@ function renderControls() {
   if (!state.auth.controlsAvailable) { box.append(element('p', 'muted', '本服务尚未连接项目操作入口。')); return; }
   const project = detail.project;
   if (project.chatId !== state.auth.chatId) { box.append(element('p', 'muted', '本次身份未连接这个业务群，项目仅可浏览。')); return; }
-  const busy = state.controlling;
+  const busy = state.controlling || Boolean(state.confirmation);
   box.append(button('查看状态', () => void runControl({ action: 'status', projectId: project.id }), busy),
     button('核对预算', () => void runControl({ action: 'budget', projectId: project.id }), busy));
   if (!detail.controls?.owner) box.append(element('span', 'muted', '仅项目负责人可停止、重试或提高预算。'));
   else {
-    if (!['done', 'stopped'].includes(project.status)) box.append(button('停止项目', () => {
-      if (confirm(`停止 ${project.code}？已发生的费用会保留。`)) void runControl({ action: 'stop', projectId: project.id });
-    }, busy));
-    if (project.status === 'failed') box.append(button('从失败步骤重试', () => {
-      if (confirm(`重新执行 ${project.code} 的失败步骤？可能产生新的模型费用。`)) void runControl({ action: 'retry', projectId: project.id });
-    }, busy));
+    if (!['done', 'stopped'].includes(project.status)) box.append(button('停止项目', event => {
+      prepareControl({ action: 'stop', projectId: project.id }, event.currentTarget);
+    }, busy, 'stop-control'));
+    if (project.status === 'failed') box.append(button('从失败步骤重试', event => {
+      prepareControl({ action: 'retry', projectId: project.id }, event.currentTarget);
+    }, busy, 'retry-control'));
     if (project.status === 'budget_paused') {
       const form = element('form', 'inline-form');
       const step = input('单步额度（USD）', Math.min(2, (detail.stepBudgetUsd || .4) + .1).toFixed(2), 'number');
       step.control.max = '2';
       const total = input('项目总额（USD）', Math.min(10, project.budgetUsd + 1).toFixed(2), 'number');
       const submit = element('button', 'action-button', '提高预算并重新执行'); submit.type = 'submit'; submit.disabled = busy;
+      submit.id = 'budget-raise-control';
       form.append(step.box, total.box, submit, element('span', 'muted', '保留原费用；新尝试可能计费。'));
       form.addEventListener('submit', (event) => { event.preventDefault();
-        if (confirm('确认按填写的新额度重新执行？')) void runControl({ action: 'budget_raise', projectId: project.id,
-          stepCents: Math.round(Number(step.control.value) * 100), totalCents: Math.round(Number(total.control.value) * 100) });
+        prepareControl({ action: 'budget_raise', projectId: project.id,
+          stepCents: Math.round(Number(step.control.value) * 100), totalCents: Math.round(Number(total.control.value) * 100) }, submit);
       }); box.append(form);
     }
   }
@@ -602,11 +731,12 @@ function renderChannelConfig() {
   const context = element('label', 'field', '群背景（最多1000字）');
   const area = element('textarea'); area.value = channel.context || ''; area.maxLength = 1000; context.append(area);
   const submit = element('button', 'action-button', '更新群配置（需管理员）'); submit.type = 'submit';
+  submit.id = 'channel-config-control';
   form.append(pack.box, budget.box, step.box, context, submit);
   form.addEventListener('submit', (event) => { event.preventDefault();
-    if (confirm('更新本群未来新项目的配置？已有项目保持原设置。')) void runControl({ action: 'channel_config',
+    prepareControl({ action: 'channel_config',
       defaultPackId: pack.control.value.trim(), defaultBudgetCents: Math.round(Number(budget.control.value) * 100),
-      stepBudgetCents: Math.round(Number(step.control.value) * 100), expectedConfigHash: channel.configHash, context: area.value });
+      stepBudgetCents: Math.round(Number(step.control.value) * 100), expectedConfigHash: channel.configHash, context: area.value }, submit);
   }); box.append(form);
 }
 $('studio-refresh').addEventListener('click', () => void loadStudio());

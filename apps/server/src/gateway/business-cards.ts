@@ -45,6 +45,10 @@ function display(value: string, limit: number, fallback: string): string {
   return clip(value.replace(uuid, '〔内部标识〕').replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ' ')
     .replace(/\s+/g, ' ').trim(), limit) || fallback;
 }
+function chatDisplay(value: string | undefined): string {
+  return typeof value === 'string' && !/^oc_[a-f0-9]{32}$/i.test(value.trim())
+    ? display(value, 60, '当前业务群') : '当前业务群';
+}
 // User content must never become an @ mention, Markdown link, or card formatting.
 const markdown = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   .replace(/[\\`*_\[\]()#|~]/g, '\\$&');
@@ -106,7 +110,7 @@ export function renderChannelConfigCard(input: ChannelConfigCardInput): Business
       behaviors: [{ type: 'callback', value: { action: 'crewos_channel_config', token: input.token, version: input.version } }] },
   ] };
   return card('CrewOS · 群设置', [
-    paragraph(`${markdown(display(input.chatName, 60, '当前群'))}\n${currentAvailable ? '' : '当前团队不可用，请选择可执行团队。\n'}保存后仅影响新项目，已有项目继续使用原设置。`), form,
+    paragraph(`${markdown(chatDisplay(input.chatName))}\n${currentAvailable ? '' : '当前团队不可用，请选择可执行团队。\n'}保存后仅影响新项目，已有项目继续使用原设置。`), form,
   ]);
 }
 
@@ -161,7 +165,7 @@ export function renderProjectSummaryCard(input: ProjectSummaryCardInput): Busine
 
 export function renderBusinessHelpCard(input: BusinessHelpCardInput): BusinessCard {
   return card('CrewOS · 使用帮助', [
-    paragraph(`${markdown(display(input.chatName ?? '', 60, '当前群'))}${input.configured ? '已配置团队。' : '尚未配置团队，请由配置管理员使用 /bind 设置。'}`),
+    paragraph(`${markdown(chatDisplay(input.chatName))}${input.configured ? '已配置团队。' : '尚未配置团队，请由配置管理员使用 /bind 设置。'}`),
     paragraph('直接 @我提问或聊想法即可，不会自动立项。\n确定开始时，发送 `/new 需求` 创建项目话题。'),
     paragraph('`/bind` 设置团队、默认预算与业务背景。\n`/status` 查看项目总览；进入项目话题后可继续补充。'),
   ]);

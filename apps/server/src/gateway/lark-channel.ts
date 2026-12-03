@@ -664,7 +664,14 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
           catch (reportError) { console.error('CrewOS incident report failed:', reportError); }
         }
       }
-      finally { clearInterval(timer); await sendProgress(); }
+      finally {
+        clearInterval(timer);
+        // A cancelled executor can commit already-incurred usage while exiting.
+        // Refresh the same terminal card after that settlement, without sending
+        // the legacy progress/failure replies suppressed for stopped projects.
+        if (options.businessExperience && options.db.getProject(projectId)?.status === 'stopped') void syncSummary(projectId);
+        await sendProgress();
+      }
       if (stopping || options.db.getProject(projectId)?.status === 'stopped') return;
       const current = options.db.getProject(projectId);
       if (options.businessExperience) void syncSummary(projectId);
@@ -904,16 +911,27 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     if (result.kind === 'slash') {
       let cardClosing: Promise<boolean | undefined> | undefined;
       let closeProject: ProjectRow | undefined;
+      let summaryProjectId: string | undefined;
       if (/^\/(?:stop|approve|reject)(?:\s|$)/i.test(text)) {
         const explicit = text.match(/^\/stop\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
         const gateId = text.match(/^\/(?:approve|reject)\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1];
         const target = explicit || gateId ? options.db.resolveProjectRef((explicit ?? gateId)!)
           : root !== inbound.messageId ? options.db.getProjectByThread(inbound.chatId, root) : undefined;
-        if (target?.status === 'stopped') { options.roleDiscussion?.abort(target.id); abortIntakes(target.id); }
-        if (target && target.feishu_chat_id === inbound.chatId && gateCards) {
-          closeProject = target;
-          cardClosing = gateCards.closeAfterSlash(target.id,
-            /^\/approve(?:\s|$)/i.test(text) ? 'approve' : /^\/reject(?:\s|$)/i.test(text) ? 'reject' : 'stop', channel);
+        const threadProject = root !== inbound.messageId ? options.db.getProjectByThread(inbound.chatId, root) : undefined;
+        if (target && target.feishu_chat_id === inbound.chatId && target.owner_union_id === inbound.senderUnionId
+          && (root === inbound.messageId || threadProject?.id === target.id)) {
+          if (target.status === 'stopped') { options.roleDiscussion?.abort(target.id); abortIntakes(target.id); }
+          if (target.status === 'stopped' || result.resumeProjectId === target.id) {
+            summaryProjectId = target.id;
+            // Cancellation has already committed and aborted the runner in the
+            // synchronous slash handler. Presentation must not wait for its ACK.
+            if (options.businessExperience) void syncSummary(target.id);
+          }
+          if (gateCards) {
+            closeProject = target;
+            cardClosing = gateCards.closeAfterSlash(target.id,
+              /^\/approve(?:\s|$)/i.test(text) ? 'approve' : /^\/reject(?:\s|$)/i.test(text) ? 'reject' : 'stop', channel);
+          }
         }
       }
       try {
@@ -923,6 +941,12 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
             { text: `${options.db.projectLabel(closeProject)}：关口决定已保存；卡片显示暂未同步，服务重启后会重试。` },
             projectReplyOptions(options.db, closeProject.feishu_chat_id, closeProject.id));
         }
+      } catch (error) {
+        if (!summaryProjectId || !options.businessExperience) throw error;
+        // The control result remains authoritative. Summary/gate presentation
+        // keeps its existing durable retry path; an ACK failure is not a new
+        // workflow failure and must not cause a second control or model call.
+        console.error('CrewOS slash control acknowledgement unavailable: CONTROL_ACK_UNAVAILABLE');
       } finally {
         if (result.resumeProjectId) schedule(result.resumeProjectId, message.chatId);
       }
