@@ -74,6 +74,19 @@ export class CrewDb {
     if (!forgeColumns.some((column) => column.name === 'origin_root_id')) {
       this.raw.exec('ALTER TABLE crewforge_sessions ADD COLUMN origin_root_id TEXT');
     }
+    if (!forgeColumns.some((column) => column.name === 'approval_channel')) {
+      this.raw.exec('ALTER TABLE crewforge_sessions ADD COLUMN approval_channel TEXT');
+    }
+    if (!forgeColumns.some((column) => column.name === 'approval_expires_at')) {
+      this.raw.exec('ALTER TABLE crewforge_sessions ADD COLUMN approval_expires_at TEXT');
+    }
+    const evalColumns = this.raw.prepare('PRAGMA table_info(forge_eval_jobs)').all() as Array<{ name: string }>;
+    if (!evalColumns.some((column) => column.name === 'pricing_base_url')) {
+      this.raw.exec("ALTER TABLE forge_eval_jobs ADD COLUMN pricing_base_url TEXT NOT NULL DEFAULT ''");
+    }
+    if (!evalColumns.some((column) => column.name === 'max_output_tokens')) {
+      this.raw.exec('ALTER TABLE forge_eval_jobs ADD COLUMN max_output_tokens INTEGER NOT NULL DEFAULT 0');
+    }
     this.raw.exec(`INSERT INTO project_refs(project_id)
       SELECT p.id FROM projects p
       WHERE NOT EXISTS (SELECT 1 FROM project_refs r WHERE r.project_id=p.id)

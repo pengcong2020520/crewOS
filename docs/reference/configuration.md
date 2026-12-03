@@ -43,6 +43,10 @@
 | `FEISHU_ADMIN_UNION_IDS` | 无 | 启动管理员入口或使用业务群配置时是 | 逗号分隔的管理员 `union_id` 白名单；业务 `/bind` 和 Web 群配置也使用此名单。缺失 `union_id` 的事件不处理。 |
 | `FEISHU_ADMIN_OPS_CHAT_IDS` | 无 | 启动管理员入口时是 | 逗号分隔的运维群 ID；只有这些群的 @管家或显式命令会进入入口。 |
 | `FEISHU_ADMIN_NOTIFY_CHAT_ID` | 无 | 启动管理员入口时是 | 接收聚合告警卡的运维群 ID；必须包含于 `FEISHU_ADMIN_OPS_CHAT_IDS`。管理员私聊仍可使用 `/forge`。 |
+| `CREWOS_ADMIN_STUDIO_ENABLED` | 关闭 | 否 | 设为 `1` 后开启独立管理员工坊，须通过管理员 Bot 配对。 |
+| `CREWOS_ADMIN_STUDIO_PORT` | `4873` | 否 | 严格十进制整数 `1024`～`65535`，只监听 `127.0.0.1`；错误值在打开数据库或飞书连接前拒绝。 |
+
+工坊完整操作与评测范围见[管理员工坊](admin-studio.md)。真实评测与正式包启用需要 `CREWOS_HOST_ENVIRONMENT_FILE` 声明已核实的宿主能力；未知模型单价、内容哈希变化或预算不足均不启动模型请求。
 
 管理员入口与业务入口使用同一个 `CREWOS_DB_PATH`，但各自只有一个对应应用的长连接消费者。告警卡投递后落库消息 ID，进程重启可继续更新；远端发送成功而本地事务尚未提交的极短故障窗口仍需外部消息核对，因此不宣称跨进程“恰好一次”。
 

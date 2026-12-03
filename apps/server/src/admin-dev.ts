@@ -1,11 +1,18 @@
 import path from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { CrewDb } from './store/db.js';
 import { CrewForge } from './ops/crew-forge.js';
 import { createForgeReleaseAdapters } from './ops/forge-release-adapters.js';
 import { connectAdminChannel } from './gateway/admin-channel.js';
 import { HotfixApproval } from './ops/hotfix-approval.js';
+import { ConsoleSessions } from './web/console-sessions.js';
+import { ForgeEvalJobs } from './ops/forge-eval-jobs.js';
+import { resolveForgeStudioPort, startForgeStudioServer, type ForgeStudioHandle } from './web/forge-studio-server.js';
+import type { HostEnvironment } from '../../../packages/cli/src/doctor.js';
 
 async function main(): Promise<void> {
+  const studioPort = resolveForgeStudioPort(process.env.CREWOS_ADMIN_STUDIO_ENABLED,
+    process.env.CREWOS_ADMIN_STUDIO_PORT);
   const appId = process.env.FEISHU_ADMIN_APP_ID;
   const appSecret = process.env.FEISHU_ADMIN_APP_SECRET;
   const notifyChatId = process.env.FEISHU_ADMIN_NOTIFY_CHAT_ID;
@@ -15,23 +22,51 @@ async function main(): Promise<void> {
     throw new Error('ADMIN_CHANNEL_CONFIG_INVALID');
   }
   if (appId === process.env.FEISHU_APP_ID) throw new Error('ADMIN_APP_MUST_BE_INDEPENDENT');
+  const repoRoot = process.cwd();
+  const hostFile = process.env.CREWOS_HOST_ENVIRONMENT_FILE?.trim();
+  let host: HostEnvironment | undefined;
+  if (hostFile) {
+    const candidate = JSON.parse(await readFile(path.resolve(repoRoot, hostFile), 'utf8')) as HostEnvironment;
+    if (!candidate || typeof candidate !== 'object' || typeof candidate.crewosVersion !== 'string' || !candidate.modelCapabilities ||
+      typeof candidate.modelCapabilities !== 'object' || Array.isArray(candidate.modelCapabilities) ||
+      Object.values(candidate.modelCapabilities).some((value) => !Array.isArray(value) || value.some((item) => typeof item !== 'string')) ||
+      !Array.isArray(candidate.mcpTools) || candidate.mcpTools.some((item) => typeof item !== 'string') ||
+      !Array.isArray(candidate.sandboxProfiles) || candidate.sandboxProfiles.some((item) => typeof item !== 'string')) {
+      throw new Error('CREWOS_HOST_ENVIRONMENT_INVALID');
+    }
+    host = candidate;
+  }
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
-  const forge = new CrewForge(db, process.cwd(), createForgeReleaseAdapters(process.cwd()), unionIds);
-  const hotfix = new HotfixApproval(db, process.cwd(), unionIds);
+  const forge = new CrewForge(db, repoRoot, createForgeReleaseAdapters(repoRoot), unionIds);
+  const hotfix = new HotfixApproval(db, repoRoot, unionIds);
+  const studioSessions = new ConsoleSessions(opsChatIds);
+  const jobs = new ForgeEvalJobs(db, forge, repoRoot, host);
+  const interrupted = jobs.recoverInterrupted();
+  if (interrupted) console.error(`CrewOS admin evaluation recovery interrupted ${interrupted} paid job(s); no automatic retry.`);
   const mutations = await forge.recoverMutationIntents();
   if (mutations.failed) console.error(`CrewOS admin draft recovery pending: ${mutations.failed} mutation(s).`);
   const recovery = await forge.recoverPublishing();
   if (recovery.failed) console.error(`CrewOS admin release recovery pending: ${recovery.failed} session(s).`);
   const channel = await connectAdminChannel({ appId, appSecret,
     domain: process.env.FEISHU_DOMAIN === 'lark' ? 'lark' : 'feishu', db, forge,
-    policy: { unionIds, opsChatIds }, notifyChatId, hotfix });
+    policy: { unionIds, opsChatIds }, notifyChatId, hotfix, studioSessions });
   console.log('CrewOS admin channel connected.');
+  let studio: ForgeStudioHandle | undefined;
+  if (studioPort !== undefined) {
+    const businessChatIds = new Set((process.env.FEISHU_TEST_CHAT_IDS?.trim() || process.env.FEISHU_TEST_CHAT_ID || '')
+      .split(',').map((value) => value.trim()).filter(Boolean));
+    try {
+      studio = await startForgeStudioServer({ db, forge, jobs, sessions: studioSessions, repoRoot,
+        adminUnionIds: unionIds, opsChatIds, businessChatIds, hostEnvironment: host, port: studioPort });
+      console.log(`CrewOS admin studio listening at ${studio.address}`);
+    } catch (error) { console.error('CrewOS admin studio unavailable:', error instanceof Error ? error.message : String(error)); }
+  }
   let closing = false;
   const close = async () => {
     if (closing) return;
     closing = true;
     channel.stopAccepting();
-    try { await channel.closeTransport(); }
+    try { await channel.closeTransport(); await studio?.close(); await jobs.shutdown(); }
     finally { db.raw.exec('PRAGMA wal_checkpoint(PASSIVE);'); db.close(); }
   };
   process.once('SIGINT', () => { void close().catch((error) => { console.error(error); process.exitCode = 1; }); });

@@ -38,7 +38,7 @@ npm run demo
 
 群聊、项目摘要卡、群设置与 Web 身份配对的用法及验收范围，见[飞书业务群与本机指挥台](docs/reference/feishu-business.md)。
 
-创建自己的团队包并完成本机发布，按[CrewPack CLI 指南](docs/reference/crewpack-cli.md)执行。
+在浏览器中编辑、评测、发布并启用团队，见[管理员工坊](docs/reference/admin-studio.md)；命令行方式见[CrewPack CLI 指南](docs/reference/crewpack-cli.md)。
 
 ## 项目结构
 

@@ -6,6 +6,7 @@
 | 在业务群讨论、立项、配对指挥台 | [飞书业务群与本机指挥台](reference/feishu-business.md) |
 | 编写与评审项目交付文档 | [输出文档规范](reference/project-document-standard.md) → [完整示例](examples/service-escalation-plan.md) |
 | 创建、评测、打包并安装团队 | [CrewPack CLI 指南](reference/crewpack-cli.md) |
+| 在浏览器编辑、评测、发布并启用团队 | [管理员工坊](reference/admin-studio.md) |
 | 查环境变量、文档同步配置 | [运行配置](reference/configuration.md)、[飞书文档配置](reference/feishu-doc-sync-config.md) |
 | 理解实施顺序与模块能力 | [施工总计划](implementation/roadmap.md)、[20 个模块规格与验收](modules/README.md) |
 | 查工程差异与原始需求 | [项目分析](implementation/source-analysis.md)、[用户原始规范](source/00-总览导航与阅读索引.md) |
