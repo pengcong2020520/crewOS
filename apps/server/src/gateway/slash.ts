@@ -115,7 +115,7 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
         resumeProjectId: updated.id };
     } catch (error) {
       const code = error instanceof Error ? error.message : String(error);
-      return { handled: true, text: code === 'GATE_FORBIDDEN' ? '只有项目负责人可以确认关口。' : code === 'GATE_NOT_WAITING' ? '项目当前不在待确认关口。' : code === 'GATE_FEEDBACK_REQUIRED' ? '最终交付打回需要写明修改意见，例如 /reject P-0001 请补充风险与验收标准。' : code.startsWith('GATE_ANSWERS_REQUIRED:') ? `请明确选择每道澄清题，例如 /approve ${code.split(':')[1]}。` : code === 'GATE_ANSWER_FORMAT' ? '答案格式应为 /approve 问题ID=选项键。' : `关口操作失败：${publicFailureSummary(code)}。请联系管理员排查。` };
+      return { handled: true, text: code === 'GATE_FORBIDDEN' ? '只有项目负责人可以确认关口。' : code === 'GATE_NOT_WAITING' ? '项目当前不在待确认关口。' : code === 'GATE_FEEDBACK_REQUIRED' ? '最终交付打回需要写明修改意见（1–500 字符）；本次尚未提交。较长细节可先在话题补充，再用 /reject P-0001 简要修改意见 提交。' : code.startsWith('GATE_ANSWERS_REQUIRED:') ? `请明确选择每道澄清题，例如 /approve ${code.split(':')[1]}。` : code === 'GATE_ANSWER_FORMAT' ? '答案格式应为 /approve 问题ID=选项键。' : `关口操作失败：${publicFailureSummary(code)}。请联系管理员排查。` };
     }
   }
   if (cmd === 'retry') {
