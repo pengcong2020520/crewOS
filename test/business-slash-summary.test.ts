@@ -12,6 +12,7 @@ import { BusinessActions } from '../apps/server/src/gateway/business-actions.js'
 import { BusinessExperience } from '../apps/server/src/gateway/business-experience.js';
 import { ChannelConfiguration } from '../apps/server/src/gateway/channel-configuration.js';
 import { connectBusinessChannel } from '../apps/server/src/gateway/lark-channel.js';
+import { RoleDiscussion, type RoleDiscussionOptions } from '../apps/server/src/agents/role-discussion.js';
 
 function deferred() {
   let resolve!: () => void;
@@ -31,14 +32,19 @@ function message(id: string, text: string, rootId?: string, actor = 'owner', cha
     createTime: Date.now(), raw: { sender: { sender_id: { union_id: actor, open_id: `open-${actor}` } } } };
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, roleExecute?: RoleDiscussionOptions['execute']) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-slash-summary-'));
   await cp(path.resolve('crews/mvp-brief-spec-crew'), path.join(root, 'crews/mvp-brief-spec-crew'), { recursive: true });
   const db = new CrewDb(path.join(root, 'data/state.sqlite'));
   const lanes = new Lanes();
   const started = deferred(), cancelled = deferred(), billingReleased = deferred();
   const stopAckStarted = deferred(), stopAckReleased = deferred();
-  let calls = 0, signal: AbortSignal | undefined, holdAck = false, failAck = false, failPatches = false;
+  let calls = 0, roleCalls = 0, signal: AbortSignal | undefined, holdAck = false, failAck = false, failPatches = false;
+  let failNextPatch = false;
+  const roleDiscussion = roleExecute ? new RoleDiscussion(db, {
+    baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'fixture-only', model: 'gpt-6-luna', repoRoot: root,
+    execute: (...args) => { roleCalls++; return roleExecute(...args); },
+  }) : undefined;
   const runtimes = new PackRuntimeRegistry(db, root, pack => new WorkflowRunner(db, root, pack, {
     execute: async input => {
       calls++; signal = input.signal; started.resolve();
@@ -79,7 +85,8 @@ async function fixture(t: TestContext) {
       return { messageId: `reply-${++sequence}` };
     },
     updateCard: async (messageId: string, card: unknown) => {
-      const accepted = !failPatches || !JSON.stringify(card).includes('已停止');
+      const accepted = !failNextPatch && (!failPatches || !JSON.stringify(card).includes('已停止'));
+      failNextPatch = false;
       patches.push({ messageId, card: structuredClone(card), accepted });
       if (!accepted) throw new Error('FAKE_STOP_SUMMARY_UNAVAILABLE');
       assert.ok(cards.has(messageId), 'A summary patch must target the existing card');
@@ -95,7 +102,7 @@ async function fixture(t: TestContext) {
     } } } },
   } as unknown as LarkChannel;
   const connect = () => connectBusinessChannel({ appId: 'fixture-app', appSecret: 'fixture-only', domain: 'feishu',
-    db, lanes, runtimes, runner: runtime.runner, businessExperience: experience,
+    db, lanes, runtimes, runner: runtime.runner, businessExperience: experience, roleDiscussion,
     deliveryRetryDelaysMs: { initial: 5, max: 10 },
     ingress: { allowedGroupChats: new Set(['chat', 'other-chat']), pack: runtime.pack, packHash: runtime.packHash },
     channelFactory: () => remote });
@@ -117,6 +124,7 @@ async function fixture(t: TestContext) {
   };
   return { db, cards, patches, sent, uuids, runtime, start, receive, summary, cancelled, billingReleased,
     stopAckStarted, stopAckReleased, calls: () => calls, signal: () => signal,
+    roleDiscussion, roleCalls: () => roleCalls, failNextPatch: () => { failNextPatch = true; },
     holdAck: () => { holdAck = true; }, failPresentation: () => { failAck = true; failPatches = true; },
     pending: () => experience.pendingSummaryIds(), drain: () => connection.drain(),
     sync: (projectId: string) => experience.sync(projectId, remote),
@@ -126,6 +134,53 @@ async function fixture(t: TestContext) {
       connection = await connect(); await connection.drain();
     },
   };
+}
+
+for (const outcome of ['answered', 'over-budget', 'cancelled'] as const) {
+  test(`settled ${outcome} role discussion refreshes the original completed-project summary without workflow execution`, async t => {
+    const roleStarted = deferred(), releaseRole = deferred();
+    const cost = outcome === 'over-budget' ? .5 : .07;
+    const f = await fixture(t, async () => {
+      roleStarted.resolve(); await releaseRole.promise;
+      return { text: '合成角色答复', inputTokens: 10, outputTokens: 5, cacheReadTokens: 0,
+        model: 'gpt-6-luna', estimatedCostUsd: cost };
+    });
+    t.after(() => releaseRole.resolve());
+    const project = f.db.createProject({ title: '已完成项目角色讨论', demand: '验证角色费用展示', chatId: 'chat', rootId: 'role-root',
+      ownerId: 'owner', packId: f.runtime.pack.manifest.id, packVersion: f.runtime.pack.manifest.version,
+      packHash: f.runtime.packHash, entryNodeId: f.runtime.pack.workflow.entry, budgetLimitUsd: 2, stepLimitUsd: .4 });
+    f.db.setProjectState(project.id, project.current_node_id, 'done');
+    f.db.addCost(project.id, .03);
+    await f.sync(project.id);
+    const messageId = f.summary(project.id).message_id;
+    assert.match(JSON.stringify(f.cards.get(messageId)), /\$0\.0300/);
+    // A presentation failure must retry this same card and preserve done + billing.
+    if (outcome === 'answered') f.failNextPatch();
+    await f.receive(message('role-question', '#架构师 请解释当前项目', 'role-root'));
+    await roleStarted.promise;
+    if (outcome === 'cancelled') f.roleDiscussion!.abort(project.id);
+    releaseRole.resolve();
+    const expected = `$${(.03 + cost).toFixed(4)}`;
+    await eventually(() => JSON.stringify(f.cards.get(messageId)).includes(expected), 'Role usage left the original summary budget stale');
+    assert.equal(f.db.getProject(project.id)?.spent_usd, .03 + cost);
+    assert.equal(f.db.getProject(project.id)?.status, 'done');
+    assert.equal(f.summary(project.id).project_status, 'done');
+    assert.equal(f.summary(project.id).message_id, messageId);
+    assert.equal(f.db.raw.prepare('SELECT COUNT(*) AS n FROM projects').get()!.n, 1);
+    assert.equal(f.uuids.size, 1, 'Role discussion cannot create a second summary');
+    assert.equal(f.calls(), 0, 'Discussion presentation cannot schedule workflow execution');
+    assert.equal(f.roleCalls(), 1);
+    const events = f.db.raw.prepare('SELECT kind FROM project_events WHERE project_id=?').all(project.id) as Array<{ kind: string }>;
+    assert.equal(events.filter(event => event.kind === 'role_chat_usage').length, 1);
+    assert.equal(events.filter(event => event.kind === 'role_chat_reply').length, outcome === 'answered' ? 1 : 0);
+    if (outcome === 'answered') {
+      assert.ok(f.sent.some(text => text.includes('合成角色答复')));
+      assert.ok(f.patches.some(patch => patch.messageId === messageId && !patch.accepted));
+    } else {
+      assert.ok(f.sent.some(text => text.includes(outcome === 'over-budget' ? '讨论预算不足' : '角色讨论未完成')));
+      assert.ok(f.sent.every(text => !text.includes('合成角色答复')));
+    }
+  });
 }
 
 test('text stop updates the same summary before a slow ACK and refreshes cancelled usage after settlement', async t => {
