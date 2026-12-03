@@ -37,6 +37,7 @@ services:
       CREWOS_PREVIEW_DOCKER_HOST: tcp://socket-proxy:2375
       CREWOS_PREVIEW_DOCKER_BIN: /usr/local/bin/docker
       CREWOS_PREVIEW_BIND: 0.0.0.0
+      CREWOS_CONSOLE_PORT: ${CREWOS_CONSOLE_PORT-4870}
       CREWOS_DB_PATH: ${CREWOS_RUNTIME_ROOT:?runtime root required}/data/crewos.sqlite
     volumes:
       - type: bind

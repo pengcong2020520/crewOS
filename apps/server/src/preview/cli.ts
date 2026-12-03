@@ -4,6 +4,7 @@ import { loadProjectPack, PreviewAutoLauncher } from './auto-launch.js';
 import { DockerCliCommand, DockerPreviewManager } from './docker-manager.js';
 import { createPreviewGateway } from './gateway.js';
 import { PreviewStopWorker } from './stop-requests.js';
+import { resolveConsolePort } from '../web/console-server.js';
 
 async function main(): Promise<void> {
   const command = process.argv[2];
@@ -11,6 +12,7 @@ async function main(): Promise<void> {
   const dockerHost = process.env.CREWOS_PREVIEW_DOCKER_HOST;
   const dockerBin = process.env.CREWOS_PREVIEW_DOCKER_BIN;
   if (!dockerHost || !dockerBin) throw new Error('PREVIEW_DOCKER_CONFIGURATION_REQUIRED');
+  const consolePort = command === 'serve' ? resolveConsolePort('1', process.env.CREWOS_CONSOLE_PORT) : undefined;
   const repoRoot = process.cwd();
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
   const manager = new DockerPreviewManager(db, repoRoot, new DockerCliCommand(dockerBin, dockerHost));
@@ -33,7 +35,7 @@ async function main(): Promise<void> {
       console.log(JSON.stringify({ reaped: await manager.sweep() }));
     } else {
       await manager.sweep();
-      const server = createPreviewGateway(manager.leases);
+      const server = createPreviewGateway(manager.leases, { consolePort });
       const autoLauncher = new PreviewAutoLauncher(db, manager);
       const stopWorker = new PreviewStopWorker(db, manager);
       // Sweep and automatic launches share Docker resources, so they run one at a time.

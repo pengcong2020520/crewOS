@@ -1,12 +1,14 @@
 # 独立预览部署
 
-当前预览服务是独立的 `:4871` 网关，用于查看已完成且经过最终人工批准的 `mvp-fullstack-crew` 项目产物。负责人在飞书点击终审关口批准后，网关在 30 分钟窗口内对每次批准自动尝试一次 `launch`，业务服务把预览地址或失败错误码回帖到原项目话题；运维仍可手动 `launch`。指挥台没有启动按钮。此功能仍处于 Draft 验收阶段。
+预览服务使用独立的 `:4871` 网关，查看已完成且经过最终人工批准的项目产物。按现行契约，负责人在飞书点击终审关口批准后，网关在 30 分钟窗口内对每次批准自动尝试一次 `launch`，业务服务把预览地址或失败错误码回帖到原项目话题；运维仍可手动 `launch`。指挥台没有启动按钮。本机 Linux 常驻网关的健康检查已通过；当前正式团队项目尚未完成终审到自动租约、话题回帖、W-07 与负责人停止的整条现场验收。
 
 ## 准备专用 daemon
 
 在 Linux 主机为预览准备**独立 OS 账户和独立 rootless Docker daemon**。该账户只获准访问预览所需的运行目录，不应能读取飞书或模型密钥；daemon 只承载预览网关、socket proxy 和预览容器。业务服务及其沙箱继续使用原运行方式。按 [Docker 官方 rootless 指南](https://docs.docker.com/engine/security/rootless/)安装后，在该 daemon 的配置中设置标签 `crewos.preview.dedicated=true`，取得它自己的 Unix socket 路径。不能填 `/var/run/docker.sock` 或当前业务 Docker 的 socket。部署入口会调用该 socket 的 `docker info` 并同时要求 `SecurityOptions` 含 `name=rootless`、`Labels` 含该专用标签，否则拒绝启动。标签只是部署声明，不能代替实际账户、文件权限和 daemon 隔离。`docker-socket-proxy` 开启了容器、网络、卷及写操作，**它并不提供逐容器授权**；专用 daemon 是必要边界。
 
 预览网关必须读取与常驻 CrewOS 服务同一套 `data/` 与 `workspace/`。`CREWOS_RUNTIME_ROOT` 指向包含这两个目录的绝对路径；其 `data/crewos.sqlite` 是已有项目库。网关容器内的库路径固定为该文件，业务服务因此不能用 `CREWOS_DB_PATH` 改成其他文件名，否则网关会新建一个空库，既看不到飞书批准也不会回帖，且不报错；部署后可用 `npm run preview:compose -- sweep` 并核对网关读到的事件数。运行部署命令的 UID/GID 需要对 `data/` 有读写权限、对 `workspace/` 有读取权限。不要复制正在运行的 SQLite 文件作为部署方法。
+
+预览部署环境的 `CREWOS_CONSOLE_PORT` 必须与业务指挥台的实际端口相同；未设置时两边默认 4870。例如业务指挥台使用 4872 时，也须在预览部署环境显式设置 4872，再重建网关，才能在 W-07 嵌入预览。端口只接受十进制整数 1024～65535，无效值在部署入口或网关启动时拒绝；CSP 的 `frame-ancestors` 只包含这个端口的两个回环主机名，不从浏览器请求推断。
 
 ## 启动与查看
 
@@ -60,7 +62,7 @@ limactl shell crewos-preview env \
 '
 ```
 
-这仅验证专用 rootless daemon 的 Compose 启动和无业务数据的健康检查。Mac 宿主上仍由同一用户拥有 VM 的转发 socket；共享目录上的 SQLite WAL 锁语义也未作为生产拓扑验证。生产验收仍需独立 Linux OS 账户、原生文件系统、真实租约与浏览器隔离测试。
+以上早期烟测仅验证专用 rootless daemon 的 Compose 启动和无业务数据的健康检查；当时共享目录上的 SQLite WAL 锁语义未作为生产拓扑验证。此后本机常驻已迁到 Linux 原生 ext4 与独立 UID/daemon，见[运行说明](resident-linux-runtime.md)；该迁移仍不代替当前项目真实租约和浏览器验收。
 
 ## 创建与回收预览
 
@@ -74,8 +76,8 @@ npm run preview:compose -- launch <project-uuid>
 
 旧版无版本号的源码审计哈希不能用于预览。已有项目若因此收到 `PREVIEW_APPROVED_AUDIT_MISSING`，须用当前版本重新独立审计源码，并由负责人重新批准最终关口；不可直接改写历史回执。
 
-网关只接受约束后的 GET/HEAD/POST，并给所有响应设置 CSP sandbox、不转发请求 Cookie 和上游 `Set-Cookie`、不开放 CORS、限制文件类型与体积。模型产物运行于固定 Node 镜像、非 root、只读根文件系统、去权限和限资源容器中。加载器在无网络容器中把已校验产物放入租约专用具名卷，预览容器只读挂载。
+网关只接受约束后的 GET/HEAD/POST：真正零字节且没有 `Content-Type` 的 POST 可用于无正文动作；只要有正文就必须声明受支持的类型，声明不支持的类型即使正文为空也会拒绝。实际接收字节而非 `Content-Length`/`Transfer-Encoding` 决定是否为空，1 MiB 上限与来源检查仍生效。网关给所有响应设置 CSP sandbox、不转发请求 Cookie 和上游 `Set-Cookie`、不开放 CORS、限制文件类型与体积。模型产物运行于固定 Node 镜像、非 root、只读根文件系统、去权限和限资源容器中。加载器在无网络容器中把已校验产物放入租约专用具名卷，预览容器只读挂载。
 
 ## 当前验收边界
 
-本地 Colima 是共享 daemon，部署脚本会拒绝它。隔离 Lima 客机的 rootless Compose 启动、健康检查及代理部分禁用端点已实测。可在安装 Chrome 的 macOS 开发机运行 `npm run build && node scripts/preview-browser-acceptance.mjs`，用合成数据库检查实际指挥台的 iframe、CSP 和租约浏览器存储隔离；脚本不连接飞书或 Docker。隔离 Lima 客机中，独立 `crewpreview` 账户的专用 rootless daemon 已完成真实验收：飞书终审批准后自动启动预览并回帖、真实容器的浏览器使用与 W-07、租约隔离、到期与停止回收、网关和 daemon 重启、备份恢复及代理负向请求，见 [PR16 飞书真实验收](../implementation/preview-feishu-live-acceptance-2026-12-01.md)。独立物理 Linux 主机部署与跨主机备份恢复仍未覆盖；数据库换主机或换运行根后，锁定旧团队包的项目会因快照绝对路径失效而无法加载。早期证据见 [PR13 验收记录](../implementation/preview-compose-acceptance.md)。
+本地 Colima 是共享 daemon，部署脚本会拒绝它。隔离 Lima 客机的 rootless Compose 启动、健康检查及代理部分禁用端点已实测。可在安装 Chrome 的 macOS 开发机运行 `npm run build && node scripts/preview-browser-acceptance.mjs`，用合成数据库检查实际指挥台的 iframe、CSP 和租约浏览器存储隔离；脚本不连接飞书或 Docker。早期隔离 Lima 项目曾在专用 rootless daemon 上完成终审自动预览、原话题回帖、真实容器的浏览器使用与 W-07、租约回收、重启及备份恢复，见 [PR16 飞书真实验收](../implementation/preview-feishu-live-acceptance-2026-12-01.md)。当前常驻已换为 Linux 原生文件系统与双 UID/daemon，`:4871/healthz` 可用；但正式团队项目尚未走完上述自动预览链，不能借用早期隔离结论。独立物理 Linux 主机部署与跨主机备份恢复仍未覆盖；数据库换主机或换运行根后的旧快照绝对路径也未验收。早期编排证据见 [PR13 验收记录](../implementation/preview-compose-acceptance.md)。
