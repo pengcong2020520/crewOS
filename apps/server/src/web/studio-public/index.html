@@ -54,7 +54,7 @@
       <p id="eval-help" class="muted">先保存并通过 doctor，再确认预算。此操作会调用配置的模型，不会自动重复。</p>
       <form id="eval-form" class="inline-form"><label class="field">本次总费用上限（USD）<input id="eval-budget" type="number" min="0.01" step="0.01" required value="0.20"></label><button id="eval-button" class="action-button" disabled>核对并开始评测</button></form>
       <div class="button-row"><button id="job-refresh" class="action-button secondary" hidden>核对评测状态</button><button id="job-cancel" class="action-button secondary" hidden>停止本次评测</button></div>
-      <div id="evaluation-result" class="report-block" role="status"></div>
+      <div id="evaluation-result" class="report-block" role="status" aria-label="当前或最近一次评测的状态、费用与逐题摘要"></div>
       <form id="rework-form" class="inline-form" hidden><label class="field">需要修订的内容<input id="rework-reason" required maxlength="1000" placeholder="说明要修改的用例、Skill 或工作流"></label><button id="rework-button" class="action-button secondary" type="submit">返回草稿修订</button></form>
     </section>
     <section class="panel release-panel">

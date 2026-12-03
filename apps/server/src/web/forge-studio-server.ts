@@ -161,7 +161,10 @@ async function detail(options: ForgeStudioOptions, id: string, actor: ForgeActor
   const session = options.forge.get(id, actor);
   const staticCheck = session.stage === 'scaffold' ? await doctor(options, id, actor) : undefined;
   const evalPlan = session.stage === 'trial' ? await options.jobs.plan(id, actor) : undefined;
-  const activeEvaluation = options.jobs.activeView(id, actor);
+  const latestEvaluation = await options.jobs.latestEvaluation(id, actor);
+  const active = options.jobs.activeView(id, actor);
+  const activeEvaluation = active && (latestEvaluation?.id === active.id
+    ? latestEvaluation : await options.jobs.webView(active.id, id, actor));
   return { session: sessionView(session), packHash: staticCheck?.packHash ?? session.pack_hash,
     capabilities: { edit: session.stage === 'scaffold', doctor: session.stage === 'scaffold',
       ready: Boolean(staticCheck?.ok), evaluate: Boolean(evalPlan?.available) && !activeEvaluation,
@@ -169,6 +172,7 @@ async function detail(options: ForgeStudioOptions, id: string, actor: ForgeActor
       publish: session.stage === 'review', activate: session.stage === 'published' &&
         options.businessChatIds.size > 0 && Boolean(options.hostEnvironment) },
     ...(staticCheck ? { doctor: staticCheck } : {}), ...(evalPlan ? { evalPlan } : {}),
+    ...(latestEvaluation ? { latestEvaluation } : {}),
     ...(activeEvaluation ? { activeEvaluation } : {}) };
 }
 
@@ -335,7 +339,7 @@ export async function startForgeStudioServer(options: ForgeStudioOptions): Promi
       }
       const jobMatch = /^evaluations\/([a-f0-9-]{36})(?:\/(cancel))?$/.exec(tail);
       if (jobMatch && req.method === 'GET' && !jobMatch[2]) {
-        respond(res, 200, { job: options.jobs.view(jobMatch[1]!, id, actor) }); return;
+        respond(res, 200, { job: await options.jobs.webView(jobMatch[1]!, id, actor) }); return;
       }
       if (req.method === 'GET' && tail === 'review') {
         const review = await options.forge.reviewEvidence(id, actor);
@@ -364,14 +368,19 @@ export async function startForgeStudioServer(options: ForgeStudioOptions): Promi
       }
       if (req.method === 'POST' && tail === 'evaluations') {
         const body = await jsonBody(req);
-        const result = await withReceipt(actor, id, 'evaluate', body, () => exclusive(async () => ({ job: await options.jobs.start(id, actor,
-          requestId(body), requiredString(body.expectedPackHash, shaPattern), Number(body.maxCostUsd)) })));
+        const result = await withReceipt(actor, id, 'evaluate', body, () => exclusive(async () => {
+          const started = await options.jobs.start(id, actor, requestId(body),
+            requiredString(body.expectedPackHash, shaPattern), Number(body.maxCostUsd));
+          return { job: await options.jobs.webView(started.id, id, actor) };
+        }));
         respond(res, result.status, result.result); return;
       }
       if (req.method === 'POST' && jobMatch?.[2] === 'cancel') {
         const body = await jsonBody(req);
-        const result = await withReceipt(actor, id, 'cancel-evaluation', body, () => exclusive(async () => ({
-          job: options.jobs.cancel(jobMatch[1]!, id, actor) })));
+        const result = await withReceipt(actor, id, 'cancel-evaluation', body, () => exclusive(async () => {
+          options.jobs.cancel(jobMatch[1]!, id, actor);
+          return { job: await options.jobs.webView(jobMatch[1]!, id, actor) };
+        }));
         respond(res, result.status, result.result); return;
       }
       if (req.method !== 'POST' && req.method !== 'PUT') { respond(res, 405, { error: 'METHOD_NOT_ALLOWED' }); return; }

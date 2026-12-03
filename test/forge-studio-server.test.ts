@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -108,11 +108,13 @@ test('registered no-eval tuple clone gets reviewable node cases, reaches ready, 
     assert.equal(draft.manifest.executionMode, pack.manifest.executionMode);
     assert.equal((await loadCrewPack(snapshot)).manifest.id, pack.manifest.id);
     const evalDraft = YAML.parse(await readFile(path.join(draft.dir, 'evals/promptfooconfig.yaml'), 'utf8')) as {
-      description: string; prompts: string[]; tests: Array<{ metadata: { crewosCase: string; nodeId: string } }> };
+      description: string; prompts: string[]; providers: Array<{ config: { max_tokens: number } }>;
+      tests: Array<{ metadata: { crewosCase: string; nodeId: string } }> };
     const reachable = (await runPackHarness(draft)).nodes.map((node) => node.nodeId);
     assert.equal(reachable.length, 5);
     assert.match(evalDraft.description, /候选.*审阅.*未评测/);
     assert.deepEqual(evalDraft.prompts, [packEvalPrompt]);
+    assert.equal(evalDraft.providers[0]?.config.max_tokens, 2048);
     assert.deepEqual(new Set(evalDraft.tests.map((item) => item.metadata.crewosCase)),
       new Set(['normal', 'format', 'refusal', 'unauthorized']));
     assert.deepEqual(new Set(evalDraft.tests.map((item) => item.metadata.nodeId)), new Set(reachable));
@@ -133,7 +135,8 @@ test('registered no-eval tuple clone gets reviewable node cases, reaches ready, 
     const readyDraft = forge.start(actor, 'clone-ready-team', '从旧包克隆后静态验收', 'clone-ready-start');
     await forge.cloneRegisteredScaffold(readyDraft.id, actor, tuple);
     const sessions = new ConsoleSessions(new Set([actor.chatId]));
-    studio = await startForgeStudioServer({ db, forge, jobs: new ForgeEvalJobs(db, forge, root), sessions,
+    const jobs = new ForgeEvalJobs(db, forge, root);
+    studio = await startForgeStudioServer({ db, forge, jobs, sessions,
       repoRoot: root, adminUnionIds: new Set([actor.unionId]), opsChatIds: new Set([actor.chatId]),
       businessChatIds: new Set(), port: 0,
       hostEnvironment: { crewosVersion: '0.2.0-mvp.1',
@@ -160,6 +163,44 @@ test('registered no-eval tuple clone gets reviewable node cases, reaches ready, 
     const ready = await webAction('ready', 'clone-ready');
     assert.equal(ready.status, 200);
     assert.equal((await ready.json() as { session: { stage: string } }).session.stage, 'trial');
+    const jobId = randomUUID();
+    const now = new Date().toISOString();
+    const usage = { schemaVersion: 1, priceTable: 'opencode-go-local-2026-11-29',
+      ledger: { dispatched: 8, usage: [], unknownAttempts: 0 }, knownCostUsd: 0.0041725,
+      costUsd: 0.0041725, unknownAttempts: 0 };
+    db.raw.prepare(`INSERT INTO forge_eval_jobs(id,session_id,actor_union_id,chat_id,request_id,request_hash,
+      pack_hash,provider_id,pricing_base_url,case_count,max_output_tokens,max_cost_usd,estimated_max_cost_usd,
+      status,error_code,usage_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'failed',?,?,?,?)`)
+      .run(jobId, readyDraft.id, actor.unionId, actor.chatId, 'synthetic-http-failure', sha('http-fixture'),
+        packHash, 'anthropic:messages:gpt-6-luna', 'https://opencode.ai/inference/go/v1',
+        8, 512, 1, 0.5, 'FORGE_EVAL_FAILED', JSON.stringify(usage), now, now);
+    const caseDefinitions = (YAML.parse(await readFile(path.join(root, 'crews', 'clone-ready-team',
+      'evals/promptfooconfig.yaml'), 'utf8')) as { tests: Array<{ description: string;
+      metadata: { crewosCase: string; nodeId: string }; assert: Array<{ type: string; value?: string }> }> }).tests;
+    const summary = { kind: 'crewpack-eval-failure-diagnostic', signed: false, failure: 'EVAL_NOT_ALL_PASS',
+      modelRequests: { dispatched: 8, limit: 8, sequentialAudit: true },
+      cases: caseDefinitions.map((item, index) => ({ index, number: index + 1,
+        descriptionSha256: sha(item.description), category: item.metadata.crewosCase, nodeId: item.metadata.nodeId,
+        success: false, score: null, assertions: item.assert.map((assertion) => ({ type: assertion.type,
+          ...(assertion.value ? { valueSha256: sha(assertion.value), matched: false } : {}) })),
+        output: { characters: 0, lines: 0, markdownH2: false, uncertaintyCues: [], sha256: sha('') } })) };
+    const diagnosticDir = path.join(root, 'data', 'forge-eval-diagnostics');
+    await mkdir(diagnosticDir, { recursive: true });
+    await writeFile(path.join(diagnosticDir, `${jobId}.json`), JSON.stringify(summary));
+    const refreshed = await (await fetch(`${origin}/api/forge/sessions/${readyDraft.id}`,
+      { headers: { cookie } })).json() as { latestEvaluation: { id: string; costUsd: number;
+        maxOutputTokens: number; matchesCurrentPackHash: boolean;
+        diagnostic: { failure: string; cases: Array<{ output: { characters: number } }> } } };
+    assert.equal(refreshed.latestEvaluation.id, jobId);
+    assert.equal(refreshed.latestEvaluation.costUsd, 0.0041725);
+    assert.equal(refreshed.latestEvaluation.maxOutputTokens, 512);
+    assert.equal(refreshed.latestEvaluation.matchesCurrentPackHash, true);
+    assert.equal(refreshed.latestEvaluation.diagnostic.failure, 'EVAL_NOT_ALL_PASS');
+    assert.equal(refreshed.latestEvaluation.diagnostic.cases[0]?.output.characters, 0);
+    const exact = await (await fetch(`${origin}/api/forge/sessions/${readyDraft.id}/evaluations/${jobId}`,
+      { headers: { cookie } })).json() as { job: { diagnostic: unknown } };
+    assert.deepEqual(exact.job.diagnostic, refreshed.latestEvaluation.diagnostic);
+    assert.doesNotMatch(JSON.stringify(refreshed), /descriptionSha256|valueSha256|uncertaintyCues|reportPath|PRIVATE_PROMPT/);
     assert.equal(await hashPack(snapshot), sourceHash);
     await writeFile(path.join(snapshot, 'crew.yaml'), 'tampered');
     const second = forge.start(actor, 'clone-test-other', '第二草稿', 'clone-start-other');
