@@ -11,6 +11,6 @@
 | 理解实施顺序与模块能力 | [施工总计划](implementation/roadmap.md)、[20 个模块规格与验收](modules/README.md) |
 | 查工程差异与原始需求 | [项目分析](implementation/source-analysis.md)、[用户原始规范](source/00-总览导航与阅读索引.md) |
 | 核对历史实测范围 | [验收记录归档](archive/acceptance/) |
-| 接手当前施工与常驻服务 | [当前交接](implementation/current-handoff.md) |
+| 接手当前施工与常驻服务 | [当前交接](implementation/current-handoff.md)、[本机 Linux 常驻运维](reference/resident-linux-runtime.md) |
 
 开发协作规则集中在仓库根目录的 [AGENTS.md](../AGENTS.md)。历史实测说明当时的版本与环境，当前可用范围以[模块状态](modules/README.md)为准。

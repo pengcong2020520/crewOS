@@ -1,6 +1,6 @@
 # 13-docker-manager · 受限计算与预览容器
 
-状态：部分。本机 Linux 客机原生文件系统、业务与预览双 UID、独立 rootless daemon 和预览网关健康检查已实测；研发及独立审计的无网、只读、非 root Docker 测试也已在真实项目运行。早期隔离项目曾完成飞书终审后自动预览、原话题回帖、W-07 与租约回收，见 [PR16 飞书真实验收](../implementation/preview-feishu-live-acceptance-2026-12-01.md)；那次验收不代表当前常驻项目已走完终审、自动租约、回帖和负责人停止链。独立物理主机与跨主机恢复仍未验，早期编排证据见 [PR13 验收记录](../implementation/preview-compose-acceptance.md)。
+状态：部分。本机 Linux 原生文件系统、双 UID/独立 rootless daemon、真实项目无网 Docker 研发与审计测试已验。当前项目终审后自动产生健康预览租约并回帖原话题；仅重建网关后，同一应用容器、网络、数据卷和到期时间保持，W-07 与外部页面读写同一数据。负责人 Web 停止后直接 HTTP 为 `404`，应用容器、加载器、卷和网络均已清理，项目 `done` 与费用保留。该网关重建不等于 daemon 故障恢复；自然到期、独立物理主机和跨主机恢复仍未验。早期隔离证据见 [PR16 飞书真实验收](../implementation/preview-feishu-live-acceptance-2026-12-01.md) 与 [PR13 编排验收](../implementation/preview-compose-acceptance.md)，本次现场证据见[预览与工坊记录](../archive/acceptance/2026-12-03-preview-studio-live.md)。
 
 ## Spec
 
@@ -54,15 +54,15 @@ harness 覆盖：批准后恰好启动一次、重启新实例不重复、批准
 
 网关立即拒绝已有停止意图的租约访问，独立 worker 在原有串行 Docker 队列中核对负责人、群和控制回执后释放已验证标签的容器、加载器、卷及网络。资源释放失败保留任务并有界退避重试；进程中断的领取在租约到期后可恢复。只有实际释放成功才记完成并由业务 Bot 回帖原项目话题；失败通知说明回收尚未完成，不能把请求接受当作资源已经清空。
 
-离线 harness 覆盖跨群与非负责人拒绝、nonce 重放和更改载荷、租约精确绑定、工作进程重启、部分资源失败重试、完成状态及费用不变、回帖去重和 Web 确认区取消/状态变化失效。替身通过不等于真实容器释放验收；真实链路由专用 rootless 环境另验。
+离线 harness 覆盖跨群与非负责人拒绝、nonce 重放和更改载荷、租约精确绑定、工作进程重启、部分资源失败重试、完成状态及费用不变、回帖去重和 Web 确认区取消/状态变化失效。真实项目中负责人已在配对 Web 确认停止，HTTP 拒访、租约 `released`、容器/卷/网络实际清理、项目与费用不变另有现场回执；这不替代自然到期与 daemon 故障恢复验收。
 
 ### 本机常驻 Linux 部署契约
 
 本机现行运行环境为无宿主共享挂载的 Lima 客机 `crewos-resident`；业务与预览使用独立 UID、独立 rootless daemon，并在 Linux 原生 ext4 文件系统访问同一份 DB/WAL。预览网关只挂载必要的 `data/` 与只读 `workspace/`，不挂业务环境文件或任一用户 HOME。Mac 原消费者已停用，飞书应用由客机唯一消费者连接。
 
-网关与业务使用一致的绝对 runtime 根目录，按 `crew_packs` 中项目锁定的精确 `(pack_id, version, pack_hash)` 读取正式快照并验证内容 hash。保持 rootless、专用 daemon 标签和 socket proxy 门禁；不能为适配 Mac 转发 socket 放宽校验。本机部署及正式快照的只读授权已实测，细节见[本机 Linux 常驻说明](../reference/resident-linux-runtime.md)；不能据此推断多机部署或当前项目的自动预览已通过。
+网关与业务使用一致的绝对 runtime 根目录，按 `crew_packs` 中项目锁定的精确 `(pack_id, version, pack_hash)` 读取正式快照并验证内容 hash。保持 rootless、专用 daemon 标签和 socket proxy 门禁；不能为适配 Mac 转发 socket 放宽校验。本机部署、正式快照只读授权及当前项目自动预览已实测，细节见[本机 Linux 常驻说明](../reference/resident-linux-runtime.md)与[现场记录](../archive/acceptance/2026-12-03-preview-studio-live.md)；不能据此推断多机部署、daemon 故障或自然到期已通过。
 
-五角色 MVP 阶段先实现无网计算子集：固定本机镜像 digest，研发正式源码在只读 bind mount、非 root、无网络、限 CPU/内存/PID、无新增能力的容器中运行 `node --test`；沙箱非零退出阻断发布，审计复跑相同用例。后来独立 Linux 客机的预览容器与 Socket Proxy 已验，但当前常驻项目的自动预览链仍须另行现场验收，不能只凭计算子集标为本模块完成。
+五角色 MVP 阶段先实现无网计算子集：固定本机镜像 digest，研发正式源码在只读 bind mount、非 root、无网络、限 CPU/内存/PID、无新增能力的容器中运行 `node --test`；沙箱非零退出阻断发布，审计复跑相同用例。之后独立 Linux 客机的预览容器、Socket Proxy 与当前常驻项目的预览/停止链已分别实测；本模块仍不包含 daemon 故障、自然到期或跨主机完整验收。
 
 常驻进程的 macOS LaunchAgent 不继承交互式 shell 的 PATH；安装时须解析并传入 Docker CLI 绝对路径，真实联调需要从服务进程触发容器测试，不能只用终端 smoke 代替。
 
@@ -84,7 +84,7 @@ MVP 的 Node 测试应在 20 秒内退出；超时要清理容器并留下完整
 
 备份恢复故障注入须用 SQLite 快照重开进程：若备份里仍是 `healthy` 的租约而专用 daemon 上已无对应容器，启动扫描要把租约释放、网关拒绝访问，并把该项计入清理数，供运维判断恢复动作确实发生。模拟 Docker 缺失只能证明状态机和计数；实际 daemon、网络和卷回收须另验。
 
-W-07 浏览器验收使用全新合成数据库、有效租约和本地 HTTP 上游，在独立无用户资料的真实浏览器进程中打开实际指挥台：确认 iframe 的独立 `*.localhost:4871` 源已执行脚本，父子页面不能互读 DOM，CSP 拦截外部连接，网关剥离上游 Cookie；两个租约在同一浏览器资料中不能共享 `localStorage`。此检查只证明浏览器渲染及源隔离；真实 Docker 容器、专用生产账户、故障恢复和备份恢复须另验。
+W-07 早期浏览器 harness 使用全新合成数据库、有效租约和本地 HTTP 上游，在独立无用户资料的真实浏览器进程中打开实际指挥台：确认 iframe 的独立 `*.localhost:4871` 源已执行脚本，父子页面不能互读 DOM，CSP 拦截外部连接，网关剥离上游 Cookie；两个租约在同一浏览器资料中不能共享 `localStorage`。当前真实容器项目又在 W-07 与外部页面完成同租约交互和共享数据核对；该结果不替代 daemon 故障或自然到期验收。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
 

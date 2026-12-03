@@ -1,6 +1,6 @@
 # 独立预览部署
 
-预览服务使用独立的 `:4871` 网关，查看已完成且经过最终人工批准的项目产物。按现行契约，负责人在飞书点击终审关口批准后，网关在 30 分钟窗口内对每次批准自动尝试一次 `launch`，业务服务把预览地址或失败错误码回帖到原项目话题；运维仍可手动 `launch`。指挥台没有启动按钮。本机 Linux 常驻网关的健康检查已通过；当前正式团队项目尚未完成终审到自动租约、话题回帖、W-07 与负责人停止的整条现场验收。
+预览服务使用独立的 `:4871` 网关，查看已完成且经过最终人工批准的项目产物。按现行契约，负责人在飞书点击终审关口批准后，网关在 30 分钟窗口内对每次批准自动尝试一次 `launch`，业务服务把预览地址或失败错误码回帖到原项目话题；运维仍可手动 `launch`。指挥台没有启动按钮。当前本机 Linux 常驻项目已实测终审自动租约、原话题 URL、W-07 同租约交互和负责人停止后的 HTTP `404` 与资源释放；本轮网关重建后接回原容器，不等于 daemon 故障或自然到期验收，见[现场记录](../archive/acceptance/2026-12-03-preview-studio-live.md)。
 
 ## 准备专用 daemon
 
@@ -80,4 +80,4 @@ npm run preview:compose -- launch <project-uuid>
 
 ## 当前验收边界
 
-本地 Colima 是共享 daemon，部署脚本会拒绝它。隔离 Lima 客机的 rootless Compose 启动、健康检查及代理部分禁用端点已实测。可在安装 Chrome 的 macOS 开发机运行 `npm run build && node scripts/preview-browser-acceptance.mjs`，用合成数据库检查实际指挥台的 iframe、CSP 和租约浏览器存储隔离；脚本不连接飞书或 Docker。早期隔离 Lima 项目曾在专用 rootless daemon 上完成终审自动预览、原话题回帖、真实容器的浏览器使用与 W-07、租约回收、重启及备份恢复，见 [PR16 飞书真实验收](../implementation/preview-feishu-live-acceptance-2026-12-01.md)。当前常驻已换为 Linux 原生文件系统与双 UID/daemon，`:4871/healthz` 可用；但正式团队项目尚未走完上述自动预览链，不能借用早期隔离结论。独立物理 Linux 主机部署与跨主机备份恢复仍未覆盖；数据库换主机或换运行根后的旧快照绝对路径也未验收。早期编排证据见 [PR13 验收记录](../implementation/preview-compose-acceptance.md)。
+本地 Colima 是共享 daemon，部署脚本会拒绝它。隔离 Lima 客机的 rootless Compose 启动、健康检查及代理部分禁用端点已实测。可在安装 Chrome 的 macOS 开发机运行 `npm run build && node scripts/preview-browser-acceptance.mjs`，用合成数据库检查实际指挥台的 iframe、CSP 和租约浏览器存储隔离；脚本不连接飞书或 Docker。早期隔离 Lima 项目曾在专用 rootless daemon 上完成终审自动预览、原话题回帖、真实容器的浏览器使用与 W-07、租约回收、重启及备份恢复，见 [PR16 飞书真实验收](../implementation/preview-feishu-live-acceptance-2026-12-01.md)。当前常驻改为 Linux 原生文件系统与双 UID/daemon；正式团队项目的终审、自动健康租约、原话题 URL、同租约 W-07 与外部页面交互、负责人停止后 HTTP `404` 及容器/卷/网络清理均已实测。此处重建的是网关，原租约到期、应用容器、网络和卷不变；不推断 daemon 故障、30 分钟自然到期或整机重启也已通过。独立物理 Linux 主机与跨主机备份恢复未覆盖；数据库换主机或换运行根后的旧快照绝对路径也未验收，现场见[本轮记录](../archive/acceptance/2026-12-03-preview-studio-live.md)。
