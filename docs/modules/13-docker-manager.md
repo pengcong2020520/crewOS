@@ -1,6 +1,6 @@
 # 13-docker-manager · 受限计算与预览容器
 
-状态：单机生产形态已真实验收：研发和独立审计在真实无网、只读、非 root Docker 容器中运行测试；隔离 Lima 客机里，独立 `crewpreview` 账户的专用 rootless daemon 承载预览网关，真实飞书终审批准后自动启动预览容器并回帖原话题，W-07 显示同一租约；同一客机已实测租约隔离、到期与停止回收、网关与 daemon 重启、备份恢复和代理负向请求。未覆盖：独立物理 Linux 主机部署、跨主机备份恢复，以及迁移后快照绝对路径失效的修复。见 [PR16 飞书真实验收](../implementation/preview-feishu-live-acceptance-2026-12-01.md) 与 [PR13 验收记录](../implementation/preview-compose-acceptance.md)。
+状态：部分。本机 Linux 客机原生文件系统、业务与预览双 UID、独立 rootless daemon 和预览网关健康检查已实测；研发及独立审计的无网、只读、非 root Docker 测试也已在真实项目运行。早期隔离项目曾完成飞书终审后自动预览、原话题回帖、W-07 与租约回收，见 [PR16 飞书真实验收](../implementation/preview-feishu-live-acceptance-2026-12-01.md)；那次验收不代表当前常驻项目已走完终审、自动租约、回帖和负责人停止链。独立物理主机与跨主机恢复仍未验，早期编排证据见 [PR13 验收记录](../implementation/preview-compose-acceptance.md)。
 
 ## Spec
 
@@ -25,6 +25,8 @@
 ### 预览与生产编排增量（PR13）
 
 预览内容是模型生成的不可信代码。业务服务不得挂载宿主 Docker socket；每个预览租约使用独立的内部网络，只有预览容器与受信 `:4871` 网关接入。预览容器以固定镜像、非 root、只读根文件系统、去权限、CPU/内存/PID 限额运行。经固定、无网络的加载器把经过大小、路径和 SHA256 检查的产物写入专用具名卷；预览容器只读挂载。
+
+网关按实际接收字节判断 POST 是否为空：仅无 `Content-Type` 且确实为零字节的动作请求可转发；非空请求仍须有受支持的类型，任意不受支持或空值类型均拒绝。不得仅凭 `Content-Length` 或 `Transfer-Encoding` 宣称请求为空；1 MiB 请求上限、来源校验与上游响应隔离保持。预览响应的 `frame-ancestors` 只允许配置的业务指挥台回环端口，默认 4870；该端口必须与业务 `CREWOS_CONSOLE_PORT` 一致，配置无效时拒绝启动，不能从请求的 Host/Origin 推导或放开任意本机端口。
 
 启动前须从项目最终批准关口找到其之前同一项目、同一审计节点通过的沙箱回执，把当前全部发布源码字节与该回执的 `sourceHash` 重新比对；`app_server` 和 `app_html` 必须属于这组批准的源码。批准后任何文件更改都须拒绝预览，不能仅凭项目 `done` 和历史 `approve` 事件启动。
 
@@ -56,11 +58,11 @@ harness 覆盖：批准后恰好启动一次、重启新实例不重复、批准
 
 ### 本机常驻 Linux 部署契约
 
-本机目标运行环境为无宿主共享挂载的 Lima 客机 `crewos-resident`；业务与预览使用独立 UID、独立 rootless daemon，并在 Linux 原生文件系统访问同一份 DB/WAL。预览网关只挂载必要的 `data/` 与只读 `workspace/`，不挂业务环境文件或任一用户 HOME。只有 Mac 原消费者停止后才能启用客机唯一飞书消费者。
+本机现行运行环境为无宿主共享挂载的 Lima 客机 `crewos-resident`；业务与预览使用独立 UID、独立 rootless daemon，并在 Linux 原生 ext4 文件系统访问同一份 DB/WAL。预览网关只挂载必要的 `data/` 与只读 `workspace/`，不挂业务环境文件或任一用户 HOME。Mac 原消费者已停用，飞书应用由客机唯一消费者连接。
 
-网关与业务使用一致的绝对 runtime 根目录，按 `crew_packs` 中项目锁定的精确 `(pack_id, version, pack_hash)` 读取正式快照并验证内容 hash。保持 rootless、专用 daemon 标签和 socket proxy 门禁；不能为适配 Mac 转发 socket 放宽校验。运行时部署、正式快照加载器及生产编排由独立施工项实现，本节不是已部署声明。
+网关与业务使用一致的绝对 runtime 根目录，按 `crew_packs` 中项目锁定的精确 `(pack_id, version, pack_hash)` 读取正式快照并验证内容 hash。保持 rootless、专用 daemon 标签和 socket proxy 门禁；不能为适配 Mac 转发 socket 放宽校验。本机部署及正式快照的只读授权已实测，细节见[本机 Linux 常驻说明](../reference/resident-linux-runtime.md)；不能据此推断多机部署或当前项目的自动预览已通过。
 
-五角色 MVP 先实现无网计算子集：固定本机镜像 digest，研发正式源码在只读 bind mount、非 root、无网络、限 CPU/内存/PID、无新增能力的容器中运行 `node --test`；沙箱非零退出阻断发布，审计复跑相同用例。预览容器、Socket Proxy 和跨平台生产隔离须另验，不能将本子集标为本模块完成。
+五角色 MVP 阶段先实现无网计算子集：固定本机镜像 digest，研发正式源码在只读 bind mount、非 root、无网络、限 CPU/内存/PID、无新增能力的容器中运行 `node --test`；沙箱非零退出阻断发布，审计复跑相同用例。后来独立 Linux 客机的预览容器与 Socket Proxy 已验，但当前常驻项目的自动预览链仍须另行现场验收，不能只凭计算子集标为本模块完成。
 
 常驻进程的 macOS LaunchAgent 不继承交互式 shell 的 PATH；安装时须解析并传入 Docker CLI 绝对路径，真实联调需要从服务进程触发容器测试，不能只用终端 smoke 代替。
 

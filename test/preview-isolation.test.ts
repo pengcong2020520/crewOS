@@ -43,6 +43,19 @@ function rawGet(port: number, route: string, host?: string): Promise<{ status: n
     req.end();
   });
 }
+function rawPost(port: number, route: string, host: string, headers: Record<string, string>, input = ''):
+  Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ hostname: '127.0.0.1', port, path: route, method: 'POST',
+      headers: { Host: host, ...headers } }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }));
+    });
+    req.on('error', reject);
+    req.end(input);
+  });
+}
 
 test('preview Compose rejects macOS forwarding and uses one guest socket for CLI and bind', async () => {
   const dir = await mkdtemp(path.join(process.platform === 'darwin' ? '/private/tmp' : tmpdir(), 'crpv-'));
@@ -56,16 +69,18 @@ import { appendFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 appendFileSync(process.env.CREWOS_FAKE_DOCKER_LOG, JSON.stringify({ args,
   socket: process.env.CREWOS_PREVIEW_ROOTLESS_SOCKET,
+  consolePort: process.env.CREWOS_CONSOLE_PORT,
   user: process.env.CREWOS_PREVIEW_UID + ':' + process.env.CREWOS_PREVIEW_GID }) + '\\n');
 if (args.includes('{{json .SecurityOptions}}')) process.stdout.write('["name=rootless"]');
 else if (args.includes('{{json .Labels}}')) process.stdout.write('["crewos.preview.dedicated=true"]');
 `, { mode: 0o700 });
   const entry = pathToFileURL(path.resolve('scripts/preview-compose.mjs')).href;
   const env = { ...process.env, CREWOS_PREVIEW_ROOTLESS_SOCKET: socket,
-    CREWOS_RUNTIME_ROOT: dir, CREWOS_PREVIEW_DOCKER_BIN: fakeDocker, CREWOS_FAKE_DOCKER_LOG: log };
-  const run = (platform: string) => spawnSync(process.execPath, ['--input-type=module', '--eval',
+    CREWOS_RUNTIME_ROOT: dir, CREWOS_PREVIEW_DOCKER_BIN: fakeDocker, CREWOS_FAKE_DOCKER_LOG: log,
+    CREWOS_CONSOLE_PORT: '4872' };
+  const run = (platform: string, consolePort = '4872') => spawnSync(process.execPath, ['--input-type=module', '--eval',
     `Object.defineProperty(process,'platform',{value:${JSON.stringify(platform)}}); process.argv[2]='config'; await import(${JSON.stringify(entry)});`],
-  { cwd: process.cwd(), env, encoding: 'utf8' });
+  { cwd: process.cwd(), env: { ...env, CREWOS_CONSOLE_PORT: consolePort }, encoding: 'utf8' });
   try {
     const mac = run('darwin');
     assert.equal(mac.status, 1);
@@ -74,15 +89,23 @@ else if (args.includes('{{json .Labels}}')) process.stdout.write('["crewos.previ
     const linux = run('linux');
     assert.equal(linux.status, 0, linux.stderr);
     const calls = (await readFile(log, 'utf8')).trim().split('\n').map((line) =>
-      JSON.parse(line) as { args: string[]; socket: string; user: string });
+      JSON.parse(line) as { args: string[]; socket: string; user: string; consolePort: string });
     assert.equal(calls.length, 3);
     for (const call of calls) {
       assert.deepEqual(call.args.slice(0, 2), ['--host', `unix://${socket}`]);
       assert.equal(call.socket, socket);
+      assert.equal(call.consolePort, '4872');
     }
     assert.deepEqual(calls[2]!.args.slice(2, 5), ['compose', '-f', path.resolve('deploy/preview.compose.yaml')]);
     // Rootless container root is the deploying user; any other UID maps to a subordinate UID.
     assert.equal(calls[2]!.user, '0:0');
+    assert.match(await readFile('deploy/preview.compose.yaml', 'utf8'), /CREWOS_CONSOLE_PORT: \$\{CREWOS_CONSOLE_PORT-4870\}/);
+    for (const badPort of ['', '04870', '1e3', '65536']) {
+      const bad = run('linux', badPort);
+      assert.equal(bad.status, 1);
+      assert.match(bad.stderr, /CREWOS_CONSOLE_PORT_INVALID/);
+    }
+    assert.equal((await readFile(log, 'utf8')).trim().split('\n').length, 3, 'bad config fails before Docker calls');
   } finally { await new Promise<void>((resolve) => unix.close(() => resolve())); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -126,6 +149,78 @@ test('preview gateway requires a live lease, strips cookies and blocks traversal
     db.raw.prepare("UPDATE preview_leases SET expires_at='2000-01-01T00:00:00.000Z' WHERE lease_id=?").run(lease.lease_id);
     assert.equal((await rawGet(gatewayPort, '/', host)).status, 404);
   } finally { await close(gateway); await close(upstream); db.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('preview gateway proxies only byte-empty untyped POST and pins CSP to the configured console port', async () => {
+  const { dir, db, projectId } = await fixture();
+  const received: Array<{ body: string; type: string | undefined; cookie: string | undefined }> = [];
+  const upstream = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString();
+      received.push({ body: text, type: req.headers['content-type'], cookie: req.headers.cookie });
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(`received:${text.length}`);
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  const store = new PreviewLeaseStore(db);
+  db.setProjectState(projectId, 'done', 'done');
+  const lease = store.begin(projectId, 'b'.repeat(64));
+  store.healthy(lease.lease_id);
+  const gateway = createPreviewGateway(store, { consolePort: 4872,
+    upstreamForLease: () => ({ host: '127.0.0.1', port: upstreamPort }) });
+  const gatewayPort = await listen(gateway);
+  const host = `${lease.lease_id}.localhost:${gatewayPort}`;
+  const origin = `http://${host}`;
+  try {
+    const empty = await rawPost(gatewayPort, '/api/complete', host, { origin, cookie: 'private=1' });
+    assert.deepEqual(empty, { status: 200, body: 'received:0' });
+    assert.deepEqual(received, [{ body: '', type: undefined, cookie: undefined }]);
+
+    const typedEmpty = await rawPost(gatewayPort, '/api/complete', host,
+      { origin, 'content-type': 'application/json', 'content-length': '0' });
+    assert.equal(typedEmpty.status, 200);
+    const json = await rawPost(gatewayPort, '/api/complete', host,
+      { origin, 'content-type': 'application/json' }, '{}');
+    assert.deepEqual(json, { status: 200, body: 'received:2' });
+    assert.equal(received.length, 3);
+    assert.equal(received.at(-1)?.body, '{}');
+
+    const deniedCases: Array<{ headers: Record<string, string>; input: string }> = [
+      { headers: { origin, 'content-length': '1' }, input: 'x' },
+      { headers: { origin, 'transfer-encoding': 'chunked' }, input: 'x' },
+      { headers: { origin, 'content-type': 'text/plain' }, input: '' },
+      { headers: { origin, 'content-type': 'text/plain' }, input: 'x' },
+      { headers: { origin, 'content-type': '' }, input: '' },
+    ];
+    for (const { headers, input } of deniedCases) {
+      const denied = await rawPost(gatewayPort, '/api/complete', host, headers, input);
+      assert.deepEqual(denied, { status: 415, body: 'PREVIEW_BODY_TYPE_DENIED' });
+    }
+    assert.equal(received.length, 3, 'unsupported POST requests never reach the app');
+    const foreign = await rawPost(gatewayPort, '/api/complete', host, { origin: 'http://127.0.0.1:9999' });
+    assert.deepEqual(foreign, { status: 403, body: 'PREVIEW_ORIGIN_DENIED' });
+    assert.equal(received.length, 3);
+
+    const response = await fetch(origin, { headers: { origin: 'http://127.0.0.1:9999' } });
+    const csp = response.headers.get('content-security-policy') ?? '';
+    assert.match(csp, /frame-ancestors http:\/\/127\.0\.0\.1:4872 http:\/\/localhost:4872/);
+    assert.doesNotMatch(csp, /frame-ancestors[^;]*:4870|frame-ancestors[^;]*:9999/);
+    assert.match(csp, /sandbox allow-scripts allow-forms allow-same-origin/);
+    await response.body?.cancel();
+  } finally { await close(gateway); await close(upstream); db.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('preview gateway rejects invalid console CSP ports before listening', async () => {
+  const { dir, db } = await fixture();
+  const store = new PreviewLeaseStore(db);
+  try {
+    for (const port of [0, 1023, 65536, 4870.5, Number.NaN]) {
+      assert.throws(() => createPreviewGateway(store, { consolePort: port }), /CREWOS_CONSOLE_PORT_INVALID/);
+    }
+  } finally { db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test('restored SQLite lease with missing container is reaped and counted before serving', async () => {

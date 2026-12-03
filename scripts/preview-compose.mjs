@@ -20,6 +20,13 @@ if (!validSocket) {
 }
 const runtimeRoot = process.env.CREWOS_RUNTIME_ROOT;
 if (!runtimeRoot || !path.isAbsolute(runtimeRoot)) throw new Error('PREVIEW_RUNTIME_ROOT_REQUIRED');
+const configuredConsolePort = process.env.CREWOS_CONSOLE_PORT;
+if (configuredConsolePort !== undefined) {
+  const port = Number(configuredConsolePort);
+  if (!Number.isInteger(port) || String(port) !== configuredConsolePort || port < 1024 || port > 65535) {
+    throw new Error('CREWOS_CONSOLE_PORT_INVALID');
+  }
+}
 const dockerBin = process.env.CREWOS_PREVIEW_DOCKER_BIN ?? '/usr/local/bin/docker';
 if (!path.isAbsolute(dockerBin)) throw new Error('PREVIEW_DOCKER_BIN_INVALID');
 const dockerHost = `unix://${socket}`;

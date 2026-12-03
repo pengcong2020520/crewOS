@@ -4,16 +4,18 @@ import type { PreviewLease, PreviewLeaseStore } from './lease-store.js';
 const leaseHostPattern = /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.localhost:(\d{1,5})$/i;
 const maxRequestBytes = 1024 * 1024;
 const maxResponseBytes = 8 * 1024 * 1024;
-const csp = [
-  "default-src 'none'", "script-src 'self' 'unsafe-inline'", "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data:", "font-src 'self' data:", "connect-src 'self'", "form-action 'self'",
-  "base-uri 'none'", "object-src 'none'", "frame-src 'none'",
-  'frame-ancestors http://127.0.0.1:4870 http://localhost:4870',
-  'sandbox allow-scripts allow-forms allow-same-origin',
-].join('; ');
+function previewCsp(consolePort: number): string {
+  return [
+    "default-src 'none'", "script-src 'self' 'unsafe-inline'", "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:", "font-src 'self' data:", "connect-src 'self'", "form-action 'self'",
+    "base-uri 'none'", "object-src 'none'", "frame-src 'none'",
+    `frame-ancestors http://127.0.0.1:${consolePort} http://localhost:${consolePort}`,
+    'sandbox allow-scripts allow-forms allow-same-origin',
+  ].join('; ');
+}
 
-export function setPreviewHeaders(res: ServerResponse): void {
-  res.setHeader('Content-Security-Policy', csp);
+export function setPreviewHeaders(res: ServerResponse, consolePort: number): void {
+  res.setHeader('Content-Security-Policy', previewCsp(consolePort));
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cache-Control', 'no-store');
@@ -61,6 +63,7 @@ async function body(req: IncomingMessage): Promise<Buffer> {
 
 export interface PreviewGatewayOptions {
   timeoutMs?: number;
+  consolePort?: number;
   /** Tests can point the fixed-name container at a local HTTP fixture. Production leaves this unset. */
   upstreamForLease?: (lease: PreviewLease) => { host: string; port: number };
 }
@@ -68,8 +71,12 @@ export interface PreviewGatewayOptions {
 export function createPreviewGateway(store: PreviewLeaseStore, options: PreviewGatewayOptions = {}): Server {
   const timeoutMs = options.timeoutMs ?? 5000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 30_000) throw new Error('PREVIEW_TIMEOUT_INVALID');
+  const consolePort = options.consolePort ?? 4870;
+  if (!Number.isSafeInteger(consolePort) || consolePort < 1024 || consolePort > 65535) {
+    throw new Error('CREWOS_CONSOLE_PORT_INVALID');
+  }
   const server = createServer((req, res) => {
-    setPreviewHeaders(res);
+    setPreviewHeaders(res, consolePort);
     void (async () => {
       if (!req.url) return fail(res, 400, 'PREVIEW_BAD_ROUTE');
       if (req.url === '/healthz' && req.method === 'GET') {
@@ -91,14 +98,17 @@ export function createPreviewGateway(store: PreviewLeaseStore, options: PreviewG
         if (origin && origin !== `http://${req.headers.host}`) {
           return fail(res, 403, 'PREVIEW_ORIGIN_DENIED');
         }
-        const type = req.headers['content-type'] ?? '';
-        if (typeof type !== 'string' || !/^(?:application\/(?:json|x-www-form-urlencoded)|multipart\/form-data)(?:;|$)/i.test(type)) {
-          return fail(res, 415, 'PREVIEW_BODY_TYPE_DENIED');
-        }
       }
       let input: Buffer;
       try { input = req.method === 'POST' ? await body(req) : Buffer.alloc(0); }
       catch { return fail(res, 413, 'PREVIEW_REQUEST_TOO_LARGE'); }
+      if (req.method === 'POST') {
+        const type = req.headers['content-type'];
+        if (type === undefined ? input.length !== 0
+          : typeof type !== 'string' || !/^(?:application\/(?:json|x-www-form-urlencoded)|multipart\/form-data)(?:;|$)/i.test(type)) {
+          return fail(res, 415, 'PREVIEW_BODY_TYPE_DENIED');
+        }
+      }
       const headers: Record<string, string> = { host: req.headers.host! };
       if (typeof req.headers.accept === 'string') headers.accept = req.headers.accept.slice(0, 256);
       if (req.method === 'POST' && typeof req.headers['content-type'] === 'string') headers['content-type'] = req.headers['content-type'];
