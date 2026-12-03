@@ -1,6 +1,6 @@
 # 02-graceful-lifecycle · 优雅启停
 
-状态：部分：停收、在途任务排空、25 秒超时、租约释放与刷盘顺序已测；macOS LaunchAgent 常驻、异常重启及重启后飞书命令已真实验收，跨平台服务管理未做。
+状态：部分。停收、在途任务排空、25 秒超时、租约释放与刷盘顺序已测；历史 macOS LaunchAgent 验收后，当前本机 Linux 常驻两个 Bot 的初始化失败退出、systemd 故障重启及受控 VM 冷启自启已实测。整机重启和活动预览租约中的故障恢复未验。
 
 ## Spec
 
@@ -14,7 +14,7 @@
 2. 定义 shutdown 状态机与统一资源注册表；测试超时路径。
 3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
 
-常驻服务增量：macOS LaunchAgent 使用当前 Node 24 的绝对路径、仓库工作目录、忽略的本地凭据及 SQLite 文件；提供安装、启动、停止、状态命令，退出时停止入站、排空在途步骤后关闭数据库。与旧服务共用测试应用时先可逆禁用旧 LaunchAgent，保证只有一个长连接。
+历史 macOS 常驻增量：LaunchAgent 使用 Node 24 的绝对路径、仓库工作目录、忽略的本地凭据及 SQLite 文件；提供安装、启动、停止、状态命令，退出时停止入站、排空在途步骤后关闭数据库。当前单份数据库运行在 Linux 客机原生文件系统；业务和管理员进程由 systemd 管理，Mac 旧消费者已停用，避免同一飞书应用出现两个长连接。运行与回滚见[本机 Linux 常驻说明](../reference/resident-linux-runtime.md)。
 
 PR04 接线约定：服务入口仅注册一次 SIGINT/SIGTERM；先拒绝新入站，随后等待已登记的项目任务在 25 秒内完成，最后停止定时维护并关闭 SQLite。若超时仍有任务，不能把数据库当作已安全排空；留下可恢复书签与明确日志，进程退出由 LaunchAgent 重启。每个清理动作幂等，第二次信号不并发关闭同一数据库。
 
@@ -26,6 +26,6 @@ PR04 接线约定：服务入口仅注册一次 SIGINT/SIGTERM；先拒绝新入
 
 PR04 另验：真实服务入口用 `GracefulLifecycle` 管理连接与任务，而不是另写独立信号函数；维护计时器在退出时取消；退出流程只在活跃任务排空后关闭数据库。
 
-当前 harness：`test/graceful-lifecycle.test.ts` 覆盖停收、超时与排空中产生的后续任务；`test/dynamic-feishu-pack-routing.test.ts` 以假 SDK 通道验证停收后拒绝新根消息、旧工作流完成后才关闭传输；`test/service-work-gate.test.ts` 验证维护与活跃任务互斥。`npm test` 共 77 项通过。[真实飞书记录](../implementation/service-guard-pack-routing-acceptance.md)证明候选进程重启后旧项目预算命令仍有回执；此项不等于在途节点续跑或正式 LaunchAgent 的本次版本部署验收。
+当前 harness：`test/graceful-lifecycle.test.ts` 覆盖停收、超时与排空中产生的后续任务；`test/dynamic-feishu-pack-routing.test.ts` 以假 SDK 通道验证停收后拒绝新根消息、旧工作流完成后才关闭传输；`test/service-work-gate.test.ts` 验证维护与活跃任务互斥。早期 77 项回归和[真实飞书记录](../implementation/service-guard-pack-routing-acceptance.md)证明过当时的候选重启与预算命令回执；当前 Linux 常驻的故障退出、自动重启和受控 VM 冷启另见[运行说明](../reference/resident-linux-runtime.md)。这些证据不等于整机重启或在途节点续跑验收。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
