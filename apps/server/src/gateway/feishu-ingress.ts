@@ -1,4 +1,4 @@
-import type { CrewPack } from '../../../../packages/protocol/src/crew.js';
+import { isReviewedGate, type CrewPack } from '../../../../packages/protocol/src/crew.js';
 import type { CrewDb, ProjectRow } from '../store/db.js';
 import type { Lanes } from '../engine/lanes.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
@@ -35,10 +35,8 @@ export interface IngressConfig {
 }
 
 export function finalReleaseGateIds(pack: CrewPack): ReadonlySet<string> {
-  return new Set(pack.workflow.nodes.filter((node) => node.type === 'human_gate' &&
-    pack.workflow.nodes.find((next) => next.id === node.next)?.type === 'done' &&
-    (Boolean(node.releaseEvidence) ||
-      pack.workflow.nodes.some((review) => review.type === 'review' && review.onPass === node.id)))
+  return new Set(pack.workflow.nodes.filter((node) => isReviewedGate(pack, node) &&
+    pack.workflow.nodes.find((next) => next.id === node.next)?.type === 'done')
     .map((node) => node.id));
 }
 

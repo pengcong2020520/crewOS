@@ -6,6 +6,7 @@ import type { CrewDb } from '../store/db.js';
 import { SandboxInfrastructureError, type NodeSandbox } from '../sandbox/docker-node.js';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
+import { isReviewedGate } from '../../../../packages/protocol/src/crew.js';
 import { contentValidationFailure, docDeliveryClaimFailure, type DraftContentValidator } from '../../../../packages/protocol/src/content-validator.js';
 import { loadRoleProfile, roleTaskPrompt } from './role-profile.js';
 import { priceOpenCodeGoUsage, type TokenUsage } from './model-pricing.js';
@@ -142,8 +143,7 @@ export class ModelToolExecutor implements RoleExecutor {
     const previousAudit = auditArtifact ? await readFile(await assertSafePath(workspace.artifactsDir, auditArtifact.path), 'utf8').catch(() => '') : '';
     const priorAudit = previousAudit.startsWith('VERDICT: BLOCK') ? previousAudit : '';
     const returnGates = pack.workflow.nodes.filter((item) => {
-      if (item.type !== 'human_gate' || !item.rejectTarget ||
-        !pack.workflow.nodes.some((candidate) => candidate.type === 'review' && candidate.onPass === item.id)) return false;
+      if (!isReviewedGate(pack, item) || !item.rejectTarget) return false;
       let cursor: string | undefined = item.rejectTarget;
       const visited = new Set<string>();
       while (cursor && cursor !== item.id && !visited.has(cursor)) {
