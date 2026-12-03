@@ -12,6 +12,7 @@ const stageLabel = value => ({ deconstruct: '需求拆解', scaffold: '草稿编
 const jobLabel = value => ({ pending: '等待执行', queued: '等待执行', running: '评测中', canceling: '正在取消', succeeded: '评测完成', completed: '评测完成', failed: '评测失败', canceled: '已取消', cancelled: '已取消', interrupted: '服务中断，未自动重跑' }[value] || value);
 const expiry = value => typeof value === 'number' ? value : Date.parse(value || '');
 const activeJob = () => state.job && ['pending', 'queued', 'running', 'canceling'].includes(state.job.status);
+const releaseEvidenceCurrent = () => !state.job || !state.job.historical && state.job.matchesCurrentPackHash !== false && state.job.packHash === state.draft?.pack_hash;
 const draftPath = () => `/api/forge/sessions/${encodeURIComponent(state.draft.id)}`;
 const stamp = () => ({ generation: state.generation, draftId: state.draft?.id });
 const live = () => state.auth?.paired === true && state.auth.expiresAt > Date.now();
@@ -149,8 +150,8 @@ function renderButtons() {
   $('job-cancel').textContent = stopping ? '等待停止结果' : '停止本次评测';
   $('job-refresh').disabled = !live() || state.busy;
   $('rework-form').hidden = !caps.rework; $('rework-button').disabled = blocked || !caps.rework || state.dirty;
-  $('review-button').disabled = blocked || !caps.publish || state.dirty;
-  $('publish-button').hidden = !state.intent; $('publish-button').disabled = blocked || state.dirty || !state.intent || !(expiry(state.intent.expiresAt) > Date.now());
+  $('review-button').disabled = blocked || !caps.publish || state.dirty || !releaseEvidenceCurrent();
+  $('publish-button').hidden = !state.intent; $('publish-button').disabled = blocked || state.dirty || !releaseEvidenceCurrent() || !state.intent || !(expiry(state.intent.expiresAt) > Date.now());
   $('activation').hidden = !caps.activate;
   $('activation-button').disabled = blocked || !caps.activate || !state.channels.length;
   $('archive-download').hidden = !live() || state.draft?.stage !== 'published';
@@ -210,7 +211,7 @@ async function selectDraft(id) {
     const data = await readJson(`/api/forge/sessions/${encodeURIComponent(id)}`);
     if (!current(ticket) || seq !== state.draftRequest) return;
     state.draft = { ...data.session, pack_hash: data.packHash || data.session.pack_hash }; state.capabilities = data.capabilities || {};
-    state.job = data.activeEvaluation || null; scheduleJob(); renderSessions(); renderMeta();
+    state.job = data.activeEvaluation || data.latestEvaluation || null; scheduleJob(); renderSessions(); renderMeta();
     await refreshDraft(false);
   } catch (error) { if (current(ticket) && seq === state.draftRequest) message(failure(error)); }
 }
@@ -222,7 +223,7 @@ async function refreshDraft(refreshSession = true) {
   const data = refreshSession ? await readJson(base) : { session: state.draft, capabilities: state.capabilities };
   if (!current(ticket, true) || seq !== state.refreshRequest) return;
   state.draft = { ...data.session, pack_hash: data.packHash || data.session.pack_hash }; state.capabilities = data.capabilities || {}; renderMeta();
-  if (data.activeEvaluation) { state.job = data.activeEvaluation; scheduleJob(); }
+  if (data.activeEvaluation || data.latestEvaluation) { state.job = data.activeEvaluation || data.latestEvaluation; scheduleJob(); }
   renderJob();
   if (state.draft.release) $('release-receipt').replaceChildren(element('strong', '已登记发布记录'), element('pre', JSON.stringify(state.draft.release, null, 2), 'studio-text'));
   if (state.draft.stage === 'scaffold') {
@@ -265,7 +266,7 @@ async function openFile(path) {
   } catch (error) { if (current(ticket, true) && seq === state.fileRequest) message(failure(error)); }
 }
 function targetKey() { return JSON.stringify([state.draft?.id, state.draft?.pack_hash, state.draft?.stage, state.capabilities,
-  state.dirty, state.job?.id, state.review?.evaluation?.reportSha256,
+  state.dirty, state.job?.id, state.job?.matchesCurrentPackHash, state.job?.historical, state.review?.evaluation?.reportSha256,
   state.channels.find(channel => channel.chatId === $('activation-channel').value)?.configHash]); }
 function prepareConfirmation({ title, impact, values, action, trigger, allowDirty = false }) {
   if (!live() || state.busy || state.pending || state.dirty && !allowDirty) return;
@@ -367,18 +368,49 @@ function renderJob() {
     return;
   }
   box.append(element('strong', `评测 ${job.id} · ${jobLabel(job.status)}`), element('p', `内容 ${short(job.packHash)} · 费用上限 USD ${job.maxCostUsd}`));
-  if (job.packHash !== state.draft?.pack_hash) box.append(element('p', '此报告针对旧内容，不能用于当前草稿发布。', 'report-error'));
+  if (Number.isSafeInteger(job.maxOutputTokens) && job.maxOutputTokens > 0) box.append(element('p', `当次模型输出上限：${job.maxOutputTokens} Token。`));
+  if (job.matchesCurrentPackHash === false) box.append(element('p', '此任务与当前冻结包或磁盘内容不一致，或当前尚未冻结；仅供参考，不能用于当前发布。', 'report-error'));
+  else if (job.packHash !== state.draft?.pack_hash) box.append(element('p', '此报告针对旧内容，不能用于当前草稿发布。', 'report-error'));
   if (job.historical) box.append(element('p', '已返回草稿修订；此报告仅供参考，不能用于下一次发布。', 'report-error'));
   if (job.error) box.append(element('p', typeof job.error === 'string' ? job.error : job.error.code || '评测失败', 'report-error'));
   if (typeof job.knownCostUsd === 'number') box.append(element('p', `已观测部分：Token 估算 USD ${job.knownCostUsd}；${job.unknownAttempts ? `${job.unknownAttempts} 次请求费用未确认` : '已收到的用量已归集'}。`));
   if (job.costUsd === null) box.append(element('p', '缺少完整用量，总 Token 估算费用未知；失败、取消或中断不会抹去已发生的费用。'));
   if (typeof job.knownCostUsd === 'number' || job.report) box.append(element('p', '按观测 Token 与本地单价估算，以供应商账单为准；Luna 缓存写时长未知时按 12 小时档估算。'));
+  if (job.status === 'failed') renderFailureDiagnostic(box, job);
   if (job.report) {
     const r = job.report; box.append(element('p', `通过 ${r.passed}/${r.total} · 失败 ${r.failures} · 错误 ${r.errors}`));
     if (r.modelRequests) box.append(element('p', `已发送模型请求 ${r.modelRequests.dispatched}/${r.modelRequests.limit}。`));
     box.append(element('p', r.costUsd === null || r.costUsd === undefined ? '缺少完整用量，Token 估算费用未知。' : `Token 估算费用 USD ${r.costUsd}`));
     box.append(element('p', `报告 ${r.reportSha256 || '尚无可验证报告'}；发布时由服务端重新验证。`));
   }
+}
+function renderFailureDiagnostic(box, job) {
+  const diagnostic = job.diagnostic;
+  const count = value => Number.isSafeInteger(value) && value >= 0 ? value : '未知';
+  const failureCode = typeof diagnostic?.failure === 'string' && /^[A-Z][A-Z0-9_]+$/.test(diagnostic.failure) ? diagnostic.failure : job.error;
+  box.append(element('strong', failureCode === 'EVAL_NOT_ALL_PASS' ? '用例未全部通过，未签发可发布报告' : '本次评测失败，未形成可发布报告'));
+  if (typeof failureCode === 'string') box.append(element('p', `失败码：${failureCode}`));
+  const cases = Array.isArray(diagnostic?.cases) ? diagnostic.cases : [];
+  if (!cases.length) { box.append(element('p', '尚无可验证的逐题摘要，请保留任务编号核对。不会自动重试付费评测。')); return; }
+  if (diagnostic.modelRequests) box.append(element('p', `已发送模型请求 ${count(diagnostic.modelRequests.dispatched)}/${count(diagnostic.modelRequests.limit)} · 顺序请求审计${diagnostic.modelRequests.sequentialAudit === true ? '已核对' : '尚未确认'}。`));
+  const wrap = element('div', undefined, 'eval-case-list'); const table = element('table', undefined, 'eval-cases');
+  table.append(element('caption', '逐题评测摘要'));
+  const head = element('thead'), headings = element('tr');
+  ['用例', '类别 / 节点', '结果', '断言匹配', '可见输出'].forEach(label => headings.append(element('th', label)));
+  head.append(headings); table.append(head); const body = element('tbody');
+  cases.forEach(item => {
+    const row = element('tr'); row.append(element('td', `#${count(item.number)}`));
+    const target = element('td'); target.append(element('div', item.category), element('small', item.nodeId)); row.append(target);
+    row.append(element('td', item.success === true ? '通过' : item.success === false ? '未通过' : '未判定', item.success === true ? 'report-pass' : 'report-error'));
+    const assertions = element('td');
+    if (Array.isArray(item.assertions) && item.assertions.length) item.assertions.forEach(assertion => assertions.append(element('div', `${assertion.type}：${assertion.matched === true ? '匹配' : assertion.matched === false ? '未匹配' : '未知'}`)));
+    else assertions.append(element('span', '暂无断言摘要'));
+    const heading = item.output?.markdownH2 === true ? '有二级标题' : item.output?.markdownH2 === false ? '无二级标题' : '标题情况未知';
+    row.append(assertions, element('td', `${count(item.output?.characters)} 字符 · ${count(item.output?.lines)} 行 · ${heading}`)); body.append(row);
+  });
+  table.append(body); wrap.append(table); box.append(wrap);
+  if (cases.some(item => item.output?.characters === 0)) box.append(element('p', '存在可见输出为 0 字的用例；请核对输出上限与模型返回，原因仍需人工确认。'));
+  box.append(element('p', '请先返回草稿修订并审阅，再显式确认新的评测预算；当前不会自动重试。'));
 }
 function scheduleJob() {
   clearTimeout(state.jobTimer);
@@ -389,11 +421,11 @@ async function refreshJob() {
   try {
     const data = await readJson(`${draftPath()}/evaluations/${encodeURIComponent(id)}`);
     if (!current(ticket, true) || state.job?.id !== id || seq !== state.jobRequest || data.job?.id !== id) return;
-    state.job = data.job;
+    const previousStatus = state.job.status; state.job = data.job;
     if (state.cancelRequestedFor === id && !['pending', 'queued', 'running'].includes(data.job.status)) {
       if (state.pending?.kind === 'cancel' && state.pending.sessionId === state.draft.id && state.pending.jobId === id) { state.pending = null; dropStored(); }
       cancellationMessage(data.job);
-    }
+    } else if (previousStatus !== data.job.status && ['failed', 'interrupted', 'canceled', 'succeeded'].includes(data.job.status)) message(`评测任务状态：${jobLabel(data.job.status)}。请核对摘要与保留费用；没有自动重试。`);
     renderJob(); renderButtons(); scheduleJob(); await refreshDraft();
   } catch (error) { if (current(ticket, true)) message(`评测状态暂不可确认：${failure(error)}。可以手动核对原任务。`); }
 }
@@ -451,9 +483,9 @@ function prepareRework(event) {
         await refreshDraft(); message('已返回隔离草稿；请编辑后重新检查和评测。'); } } });
 }
 async function loadReview() {
-  if (!state.draft || !state.capabilities.publish || state.dirty) return; clearConfirmation(); const ticket = stamp();
+  if (!state.draft || !state.capabilities.publish || state.dirty || !releaseEvidenceCurrent()) return; clearConfirmation(); const ticket = stamp();
   try {
-    const data = await readJson(`${draftPath()}/review`); if (!current(ticket, true) || state.dirty || data.review.packHash !== state.draft.pack_hash) return;
+    const data = await readJson(`${draftPath()}/review`); if (!current(ticket, true) || state.dirty || !releaseEvidenceCurrent() || data.review.packHash !== state.draft.pack_hash) return;
     state.review = data.review;
     const review = data.review; const box = $('release-review'); box.replaceChildren(element('strong', `发布核对单 · ${review.label}`));
     box.append(element('p', `团队 ${review.packId} · 内容 ${review.packHash}`), element('p', `评测 ${review.evaluation.passed}/${review.evaluation.total} · 报告 ${review.evaluation.reportSha256}`));
@@ -466,7 +498,7 @@ async function loadReview() {
 }
 function preparePublish() {
   const intent = state.intent; const review = intent?.review;
-  if (!review || state.dirty || !(expiry(intent.expiresAt) > Date.now()) || review.packHash !== state.draft?.pack_hash) { message('发布核对单已过期或内容变化，请重新读取。'); return; }
+  if (!review || state.dirty || !releaseEvidenceCurrent() || !(expiry(intent.expiresAt) > Date.now()) || review.packHash !== state.draft?.pack_hash) { message('发布核对单已过期或内容变化，请重新读取。'); return; }
   const path = `${draftPath()}/publish`; const requestId = uuid();
   const payload = { requestId, token: intent.token, approvalId: intent.approvalId, expectedPackHash: review.packHash, reportSha256: review.evaluation.reportSha256 };
   prepareConfirmation({ title: '确认发布这份团队包', impact: '将生成不可变正式发布回执；不会修改旧项目，也不会自动更改业务群默认团队。',

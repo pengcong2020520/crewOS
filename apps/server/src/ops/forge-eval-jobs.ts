@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import YAML from 'yaml';
 import type { CrewDb } from '../store/db.js';
@@ -9,6 +10,7 @@ import { evalCrewPack, validateEvalConfig, type EvalAttemptLedger } from '../../
 import { doctorCheckEnv, type HostEnvironment } from '../../../../packages/cli/src/doctor.js';
 import { collectPackFiles, packContentHash } from '../../../../packages/cli/src/pack.js';
 import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
+import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 
 type JobStatus = 'queued' | 'running' | 'canceling' | 'succeeded' | 'failed' | 'canceled' | 'interrupted';
 interface JobRow {
@@ -24,16 +26,96 @@ interface StoredUsage { schemaVersion: 1; priceTable: 'opencode-go-local-2026-11
 export interface EvalPlan { available: boolean; reason?: string; providerId?: string; caseCount?: number;
   maxOutputTokens?: number; estimatedMaxCostUsd?: number; packHash?: string; pricingBaseUrl?: string }
 export interface EvalJobView { id: string; status: JobStatus; packHash: string; providerId: string; caseCount: number;
+  maxOutputTokens: number;
   maxCostUsd: number; estimatedMaxCostUsd: number; knownCostUsd: number | null; costUsd: number | null;
   unknownAttempts: number | null; report?: Pick<VerifiedEval, 'reportSha256' | 'providerId' | 'total' |
-    'passed' | 'failures' | 'errors' | 'modelRequests' | 'costUsd'>; error?: string }
+    'passed' | 'failures' | 'errors' | 'modelRequests' | 'costUsd'>; error?: string;
+  matchesCurrentPackHash?: boolean; diagnostic?: EvalFailureDiagnostic }
+export interface EvalFailureDiagnostic {
+  failure: string; modelRequests: { dispatched: number; limit: number; sequentialAudit: boolean };
+  cases: Array<{ number: number; category: string; nodeId: string; success: boolean; score: number | null;
+    assertions: Array<{ type: string; matched: boolean | null }>;
+    output: { characters: number; lines: number; markdownH2: boolean } }>;
+}
 
 const hash = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const requestPattern = /^[A-Za-z0-9:_-]{8,120}$/;
+const jobIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const diagnosticMaxBytes = 256_000;
+const diagnosticFailures = new Set(['EVAL_NOT_ALL_PASS', 'EVAL_OUTPUT_SIZE_LIMIT',
+  'EVAL_REQUEST_AUDIT_MISMATCH', 'PROMPTFOO_EVAL_EXIT', 'EVAL_EXECUTION_FAILED', 'EVAL_OUTPUT_INVALID_JSON']);
+const diagnosticCategories = new Set(['normal', 'format', 'refusal', 'unauthorized']);
+const diagnosticAssertionTypes = new Set(['contains', 'not-contains', 'equals', 'regex', 'is-json']);
 const safeError = (error: unknown): string => {
   const message = error instanceof Error ? error.message : '';
+  if (/^EVAL_NOT_ALL_PASS(?:$|:)/.test(message)) return 'EVAL_NOT_ALL_PASS';
   return /^[A-Z][A-Z0-9_]+$/.test(message) ? message : 'FORGE_EVAL_FAILED';
 };
+function diagnosticObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('FORGE_EVAL_DIAGNOSTIC_INVALID');
+  return value as Record<string, unknown>;
+}
+function diagnosticKeys(value: Record<string, unknown>, keys: string[]): void {
+  if (Object.keys(value).some((key) => !keys.includes(key))) throw new Error('FORGE_EVAL_DIAGNOSTIC_INVALID');
+}
+function boundedCount(value: unknown, max = 1_000_000): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 0 || (value as number) > max) {
+    throw new Error('FORGE_EVAL_DIAGNOSTIC_INVALID');
+  }
+  return value as number;
+}
+function projectDiagnostic(raw: unknown, caseCount: number): EvalFailureDiagnostic {
+  const record = diagnosticObject(raw);
+  diagnosticKeys(record, ['kind', 'signed', 'failure', 'modelRequests', 'cases']);
+  if (record.kind !== 'crewpack-eval-failure-diagnostic' || record.signed !== false ||
+    typeof record.failure !== 'string' || !diagnosticFailures.has(record.failure)) {
+    throw new Error('FORGE_EVAL_DIAGNOSTIC_INVALID');
+  }
+  const requests = diagnosticObject(record.modelRequests);
+  diagnosticKeys(requests, ['dispatched', 'limit', 'sequentialAudit']);
+  const dispatched = boundedCount(requests.dispatched, caseCount);
+  if (requests.limit !== caseCount || typeof requests.sequentialAudit !== 'boolean' ||
+    !Array.isArray(record.cases) || record.cases.length !== caseCount || caseCount < 1 || caseCount > 50) {
+    throw new Error('FORGE_EVAL_DIAGNOSTIC_INVALID');
+  }
+  const cases = record.cases.map((value, index) => {
+    const item = diagnosticObject(value);
+    diagnosticKeys(item, ['index', 'number', 'descriptionSha256', 'category', 'nodeId', 'success', 'score', 'assertions', 'output']);
+    if (item.index !== index || item.number !== index + 1 || typeof item.category !== 'string' ||
+      !diagnosticCategories.has(item.category) || typeof item.nodeId !== 'string' ||
+      !/^[a-z][a-z0-9_-]*$/.test(item.nodeId) || typeof item.success !== 'boolean' ||
+      !(item.score === null || typeof item.score === 'number' && Number.isFinite(item.score)) ||
+      typeof item.descriptionSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(item.descriptionSha256) ||
+      !Array.isArray(item.assertions) || item.assertions.length < 1 || item.assertions.length > 32) {
+      throw new Error('FORGE_EVAL_DIAGNOSTIC_INVALID');
+    }
+    const assertions = item.assertions.map((value) => {
+      const assertion = diagnosticObject(value);
+      diagnosticKeys(assertion, ['type', 'valueSha256', 'matched']);
+      if (typeof assertion.type !== 'string' || !diagnosticAssertionTypes.has(assertion.type) ||
+        (assertion.valueSha256 !== undefined &&
+          (typeof assertion.valueSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(assertion.valueSha256))) ||
+        !(assertion.matched === undefined || assertion.matched === null || typeof assertion.matched === 'boolean')) {
+        throw new Error('FORGE_EVAL_DIAGNOSTIC_INVALID');
+      }
+      return { type: assertion.type as string, matched: assertion.matched ?? null } as { type: string; matched: boolean | null };
+    });
+    const output = diagnosticObject(item.output);
+    diagnosticKeys(output, ['characters', 'lines', 'markdownH2', 'uncertaintyCues', 'sha256']);
+    if (typeof output.markdownH2 !== 'boolean' || typeof output.sha256 !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(output.sha256) || !Array.isArray(output.uncertaintyCues) ||
+      output.uncertaintyCues.length > 6 || output.uncertaintyCues.some((cue) =>
+        typeof cue !== 'string' || !['缺', '不足', '未提供', '无法确认', '不能确认', '无法核定'].includes(cue))) {
+      throw new Error('FORGE_EVAL_DIAGNOSTIC_INVALID');
+    }
+    return { number: index + 1, category: item.category as string, nodeId: item.nodeId as string,
+      success: item.success as boolean, score: item.score as number | null, assertions,
+      output: { characters: boundedCount(output.characters), lines: boundedCount(output.lines),
+        markdownH2: output.markdownH2 } };
+  });
+  return { failure: record.failure, modelRequests: { dispatched, limit: caseCount,
+    sequentialAudit: requests.sequentialAudit as boolean }, cases };
+}
 
 /** Paid evaluations run once in the resident admin process; interrupted jobs never auto-resume. */
 export class ForgeEvalJobs {
@@ -61,6 +143,14 @@ export class ForgeEvalJobs {
       AND status IN ('queued','running','canceling') ORDER BY created_at DESC LIMIT 1`)
       .get(canonical) as { id: string } | undefined;
     return row ? this.view(row.id, canonical, actor) : undefined;
+  }
+
+  async latestEvaluation(sessionId: string, actor: ForgeActor): Promise<EvalJobView | undefined> {
+    const session = this.forge.get(sessionId, actor);
+    const row = this.db.raw.prepare(`SELECT id FROM forge_eval_jobs WHERE session_id=? AND actor_union_id=?
+      AND chat_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`)
+      .get(session.id, actor.unionId, actor.chatId) as { id: string } | undefined;
+    return row ? this.webView(row.id, session.id, actor) : undefined;
   }
 
   latestSucceeded(sessionId: string, actor: ForgeActor): EvalJobView | undefined {
@@ -135,8 +225,45 @@ export class ForgeEvalJobs {
         total: evalRecord.total, passed: evalRecord.passed, failures: evalRecord.failures, errors: evalRecord.errors,
         modelRequests: evalRecord.modelRequests, costUsd: metering.costUsd } : undefined;
     return { id: row.id, status: row.status, packHash: row.pack_hash, providerId: row.provider_id,
-      caseCount: row.case_count, maxCostUsd: row.max_cost_usd, estimatedMaxCostUsd: row.estimated_max_cost_usd,
+      caseCount: row.case_count, maxOutputTokens: row.max_output_tokens,
+      maxCostUsd: row.max_cost_usd, estimatedMaxCostUsd: row.estimated_max_cost_usd,
       ...metering, ...(report ? { report } : {}), ...(row.error_code ? { error: row.error_code } : {}) };
+  }
+
+  private async failureDiagnostic(row: JobRow): Promise<EvalFailureDiagnostic | undefined> {
+    if (row.status !== 'failed' || !jobIdPattern.test(row.id)) return undefined;
+    const root = path.resolve(this.repoRoot);
+    const relative = path.join('data', 'forge-eval-diagnostics', `${row.id}.json`);
+    try {
+      const file = await assertSafePath(root, relative);
+      const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || info.size < 1 || info.size > diagnosticMaxBytes) return undefined;
+        const bytes = Buffer.alloc(info.size);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+          if (!bytesRead) return undefined;
+          offset += bytesRead;
+        }
+        if ((await handle.read(Buffer.alloc(1), 0, 1, offset)).bytesRead !== 0) return undefined;
+        return projectDiagnostic(JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(bytes)), row.case_count);
+      } finally { await handle.close(); }
+    } catch { return undefined; }
+  }
+
+  async webView(id: string, sessionId: string, actor: ForgeActor): Promise<EvalJobView> {
+    const row = this.row(id, sessionId, actor);
+    const session = this.forge.get(sessionId, actor);
+    let matchesCurrentPackHash = false;
+    if (session.pack_hash === row.pack_hash) {
+      try { matchesCurrentPackHash = packContentHash(await collectPackFiles(path.join(this.repoRoot, 'crews', session.pack_id)))
+        === row.pack_hash; } catch { /* A missing or changed draft is never current. */ }
+    }
+    const diagnostic = await this.failureDiagnostic(row);
+    return { ...this.view(id, session.id, actor), matchesCurrentPackHash,
+      ...(diagnostic ? { diagnostic } : {}) };
   }
 
   async plan(sessionId: string, actor: ForgeActor): Promise<EvalPlan> {

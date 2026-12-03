@@ -244,6 +244,99 @@ test('a reload restores the active evaluation and shows retained incomplete fees
   f.api.prepareEvaluation({ preventDefault() {} }); await f.api.acceptConfirmation(); assert.equal(writes, 0);
 });
 
+function failedDiagnostic() {
+  return { failure: 'EVAL_NOT_ALL_PASS', modelRequests: { dispatched: 8, limit: 8, sequentialAudit: true },
+    cases: Array.from({ length: 5 }, (_, index) => ({ number: index + 1, category: 'normal', nodeId: `node-${index + 1}`,
+      success: false, score: 0, assertions: [{ type: 'contains', matched: false }, { type: 'regex', matched: false }],
+      output: { characters: 0, lines: 0, markdownH2: false, raw: 'PRIVATE_RAW_MODEL_RESPONSE' },
+      prompt: 'PRIVATE_ORIGINAL_QUESTION' })), apiConfig: 'PRIVATE_PROVIDER_API_CONFIGURATION' };
+}
+function latestFailed() {
+  return { id: jobId, status: 'failed', packHash: hash, maxCostUsd: .2, maxOutputTokens: 512,
+    matchesCurrentPackHash: true, knownCostUsd: .024, costUsd: .024, unknownAttempts: 0,
+    error: 'FORGE_EVAL_FAILED', diagnostic: failedDiagnostic() };
+}
+
+test('reloading a failed job restores safe case diagnostics and costs without exposing raw content or retrying', async () => {
+  let writes = 0;
+  const f = await browser((async (url: string, init?: RequestInit) => {
+    if (init?.method) { writes++; throw new Error('No automatic retry'); }
+    if (url === `/api/forge/sessions/${sessionId}`) return json({ session: draft(), latestEvaluation: latestFailed(),
+      capabilities: { edit: false, doctor: false, ready: false, evaluate: true, publish: false, rework: true } });
+    return defaultRead(url);
+  }) as typeof fetch);
+  await f.api.selectDraft(sessionId);
+  const text = f.get('evaluation-result').textContent;
+  assert.equal(f.api.state.job.id, jobId); assert.match(text, /评测失败/); assert.match(text, /EVAL_NOT_ALL_PASS/);
+  assert.match(text, /当次模型输出上限：512 Token/); assert.match(text, /Token 估算 USD 0.024/);
+  assert.match(text, /模型请求 8\/8/); assert.match(text, /#1.*normal.*node-1.*未通过.*contains：未匹配.*0 字符.*无二级标题/);
+  assert.match(text, /#5/); assert.match(text, /可见输出为 0 字.*核对输出上限与模型返回.*人工确认/);
+  assert.doesNotMatch(text, /PRIVATE_|推理截断|一定|已耗尽/); assert.equal(writes, 0);
+  assert.equal(f.storage.rows.size, 0); assert.equal(f.get('review-button').disabled, true);
+});
+
+test('failed, canceled and interrupted latest jobs all survive refresh with retained and unknown cost portions', async () => {
+  for (const status of ['failed', 'canceled', 'interrupted']) {
+    let writes = 0;
+    const f = await browser((async (url: string, init?: RequestInit) => {
+      if (init?.method) { writes++; throw new Error('No automatic retry'); }
+      if (url === `/api/forge/sessions/${sessionId}`) return json({ session: draft(), latestEvaluation: { ...latestFailed(), status, diagnostic: undefined,
+        knownCostUsd: .01, costUsd: null, unknownAttempts: 1 }, capabilities: { ...caps, publish: false } });
+      return defaultRead(url);
+    }) as typeof fetch);
+    await f.api.selectDraft(sessionId); await f.api.refreshDraft();
+    assert.equal(f.api.state.job.status, status); assert.match(f.get('evaluation-result').textContent, /Token 估算 USD 0.01.*1 次请求费用未确认/);
+    assert.match(f.get('evaluation-result').textContent, /总 Token 估算费用未知/); assert.equal(writes, 0);
+    if (status === 'failed') assert.match(f.get('evaluation-result').textContent, /尚无可验证的逐题摘要/);
+  }
+});
+
+test('the active job takes priority over an older failed latest-job snapshot', async () => {
+  const f = await browser((async (url: string) => {
+    if (url === `/api/forge/sessions/${sessionId}`) return json({ session: draft(), capabilities: { ...caps, evaluate: false, publish: false },
+      latestEvaluation: latestFailed(), activeEvaluation: { id: 'current-active-job', status: 'running', packHash: hash, maxCostUsd: .2, maxOutputTokens: 2048 } });
+    return defaultRead(url);
+  }) as typeof fetch);
+  await f.api.selectDraft(sessionId); assert.equal(f.api.state.job.id, 'current-active-job');
+  assert.match(f.get('evaluation-result').textContent, /2048 Token/); assert.doesNotMatch(f.get('evaluation-result').textContent, /逐题评测摘要/);
+});
+
+test('server-declared mismatched evidence remains visible but cannot arm or confirm publishing even when hashes look equal', async () => {
+  let writes = 0;
+  const f = await browser((async (url: string, init?: RequestInit) => {
+    if (init?.method) { writes++; throw new Error('Mismatched evidence cannot publish'); }
+    if (url === `/api/forge/sessions/${sessionId}`) return json({ session: { ...draft(), stage: 'review' }, capabilities: { ...caps, publish: true },
+      latestEvaluation: { ...latestFailed(), status: 'succeeded', diagnostic: undefined, matchesCurrentPackHash: false, report: report() } });
+    return defaultRead(url);
+  }) as typeof fetch);
+  await f.api.selectDraft(sessionId); assert.match(f.get('evaluation-result').textContent, /仅供参考，不能用于当前发布/);
+  assert.equal(f.get('review-button').disabled, true); await f.api.loadReview(); assert.equal(writes, 0);
+  f.api.state.job.matchesCurrentPackHash = true; f.api.state.intent = { review: review(), token: 'PRIVATE_TOKEN', approvalId: 'approval', expiresAt: Date.now() + 10_000 };
+  f.api.preparePublish(); assert.equal(f.get('confirmation').hidden, false);
+  f.api.state.job.matchesCurrentPackHash = false; f.api.renderButtons(); await f.api.acceptConfirmation();
+  assert.equal(writes, 0); assert.equal(f.get('confirmation').hidden, true); assert.equal(f.get('publish-button').disabled, true);
+});
+
+test('a late latest-evaluation response cannot restore private diagnostics after identity expiry', async () => {
+  const response = deferred<Response>(); const f = await browser((async () => response.promise) as typeof fetch);
+  const selected = f.api.selectDraft(sessionId); f.api.expire();
+  response.resolve(json({ session: draft(), latestEvaluation: latestFailed(), capabilities: caps })); await selected;
+  assert.equal(f.api.state.job, null); assert.equal(f.get('evaluation-result').textContent, ''); assert.equal(f.get('private-workspace').hidden, true);
+});
+
+test('a live evaluation failure replaces the running status with its safe summary without a paid retry', async () => {
+  let writes = 0;
+  const f = await browser((async (url: string, init?: RequestInit) => {
+    if (init?.method) { writes++; throw new Error('No automatic retry'); }
+    if (url.endsWith(`/evaluations/${jobId}`)) return json({ job: latestFailed() });
+    if (url === `/api/forge/sessions/${sessionId}`) return json({ session: draft(), latestEvaluation: latestFailed(), capabilities: { ...caps, publish: false } });
+    return defaultRead(url);
+  }) as typeof fetch);
+  f.api.state.job = { id: jobId, status: 'running', packHash: hash }; f.get('result').textContent = '评测任务已登记：评测中';
+  await f.api.refreshJob(); assert.match(f.get('result').textContent, /评测任务状态：评测失败/);
+  assert.match(f.get('evaluation-result').textContent, /EVAL_NOT_ALL_PASS/); assert.equal(writes, 0);
+});
+
 test('a pending 202 mutation retains its request id instead of declaring completion', async () => {
   const f = await browser((async () => json({ state: 'pending', requestId: 'original-request' }, 202)) as typeof fetch);
   f.api.prepareEvaluation({ preventDefault() {} }); await f.api.acceptConfirmation();

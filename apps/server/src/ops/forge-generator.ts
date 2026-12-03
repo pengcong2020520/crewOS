@@ -104,7 +104,7 @@ export function candidateEvalConfig(id: string,
       assert: [{ type: 'contains', value: '审批' }] },
   );
   return { description: `候选模型题，须由管理员审阅场景和断言后再运行真实评测；当前未评测：${id}`,
-    prompts: [packEvalPrompt], providers: [{ id: 'anthropic:messages:MODEL_NAME', config: { max_tokens: 512 } }],
+    prompts: [packEvalPrompt], providers: [{ id: 'anthropic:messages:MODEL_NAME', config: { max_tokens: 2048 } }],
     tests: cases };
 }
 
