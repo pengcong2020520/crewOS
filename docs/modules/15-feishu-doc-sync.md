@@ -1,6 +1,8 @@
 # 15-feishu-doc-sync · 唯一文档乐观锁同步
 
-状态：[初次同步](../archive/acceptance/2026-11-29-feishu-doc-initial-sync.md)、[新文档章节局部修订](../archive/acceptance/2026-11-29-feishu-doc-section-preflight.md)、[Mermaid PNG 图片显示及冲突](../archive/acceptance/2026-11-30-feishu-doc-mermaid-image.md)、[PR22 候选版真实 Docx 图片预检](../archive/acceptance/2026-11-30-resident-mermaid-candidate-feishu.md)、[常驻服务 PNG 完整工作流](../archive/acceptance/2026-11-30-resident-mermaid-live-workflow.md)，以及[旧文档原位清理和新文档无标记外观](../archive/acceptance/2026-11-30-feishu-doc-markerless-live.md)已在飞书测试租户分别验收。清理丢响应恢复、无标记新文档的完整工作流、原生画板、批注锚点和生产隔离渲染环境仍待真实验收。
+状态：[初次同步](../archive/acceptance/2026-11-29-feishu-doc-initial-sync.md)、[新文档章节局部修订](../archive/acceptance/2026-11-29-feishu-doc-section-preflight.md)、[Mermaid PNG 图片显示及冲突](../archive/acceptance/2026-11-30-feishu-doc-mermaid-image.md)、[PR22 候选版真实 Docx 图片预检](../archive/acceptance/2026-11-30-resident-mermaid-candidate-feishu.md)、[常驻服务 PNG 完整工作流](../archive/acceptance/2026-11-30-resident-mermaid-live-workflow.md)，以及[旧文档原位清理和新文档无标记外观](../archive/acceptance/2026-11-30-feishu-doc-markerless-live.md)已在飞书测试租户分别验收。清理丢响应恢复、原生画板、批注锚点和生产隔离渲染环境仍待真实验收。
+
+[2026-12-03 文档类型与常驻联调](../archive/acceptance/2026-12-03-resident-live-upgrade.md)另已完成无标记新手册的五角色完整工作流及同 ID 三版修订；实际查看类型规范、修订售后示例的目录、表格、PNG 及窄浏览器窗口；旧示例 revision 冲突保持未覆盖，独立修订示例不能冒充该旧文档原位更新。
 
 ## Spec
 
