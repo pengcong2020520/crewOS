@@ -4,7 +4,8 @@ import { access, cp, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:f
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ModelToolExecutor, ToolExecutionError } from '../apps/server/src/agents/model-tool-executor.js';
-import type { NodeSandbox, SandboxResult } from '../apps/server/src/sandbox/docker-node.js';
+import { SandboxInfrastructureError, type NodeSandbox, type SandboxResult } from '../apps/server/src/sandbox/docker-node.js';
+import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
@@ -59,6 +60,44 @@ async function fixture(fetchImpl: typeof fetch, options: { withTest?: boolean; s
   const execute = () => executor.execute({ project, node, workspace, pack, idempotencyKey: 'test', signal: controller.signal });
   return { root, db, pack, node, project, workspace, controller, execute };
 }
+
+test('sandbox visibility failure before a tool node prevents its first model request', async () => {
+  let requests = 0, probes = 0;
+  const state = await fixture((async () => { requests++; throw new Error('MODEL_MUST_NOT_RUN'); }) as typeof fetch, {
+    withTest: true, sandbox: { preflight: async sourceDir => {
+      probes++; assert.ok(sourceDir.endsWith('/.agent-tools/clarify_scope'));
+      throw new SandboxInfrastructureError('SANDBOX_SOURCE_NOT_VISIBLE');
+    }, runTests: async () => { throw new Error('TEST_MUST_NOT_RUN'); } },
+  });
+  try {
+    await assert.rejects(state.execute(), /SANDBOX_SOURCE_NOT_VISIBLE/);
+    assert.equal(probes, 1); assert.equal(requests, 0);
+  } finally { state.db.close(); }
+});
+
+test('sandbox infrastructure failure during test ends the model loop once and preserves incurred cost', async () => {
+  let requests = 0, tests = 0;
+  const state = await fixture((async () => {
+    requests++;
+    return reply([use('a', 'load_skill', { skill: 'scope-clarify-and-dispatch' }),
+      use('b', 'write_file', { scope: 'output', artifact_id: 'scope_brief', content: '只测基础设施故障分流' }),
+      use('c', 'submit_questions', { questions: [] }), use('d', 'test', {})]);
+  }) as typeof fetch, { withTest: true, sandbox: {
+    preflight: async () => {}, runTests: async () => {
+      tests++; throw new SandboxInfrastructureError('SANDBOX_SOURCE_MISMATCH');
+    },
+  } });
+  try {
+    const runner = new WorkflowRunner(state.db, state.root, state.pack, { execute: () => state.execute() });
+    await assert.rejects(runner.resume(state.project.id), /SANDBOX_SOURCE_MISMATCH/);
+    assert.equal(requests, 1); assert.equal(tests, 1);
+    assert.equal(state.db.getProject(state.project.id)?.spent_usd, .001);
+    const rejected = state.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_tool_rejected'")
+      .get(state.project.id) as { payload_json: string };
+    assert.equal(JSON.parse(rejected.payload_json).status, 'failed', 'Infrastructure is not an authorization attack');
+    assert.equal(JSON.parse(rejected.payload_json).reason, 'SANDBOX_SOURCE_MISMATCH');
+  } finally { state.db.close(); }
+});
 
 test('synced Markdown draft repairs a delivery-status claim without rejecting business scope', async () => {
   const falseClaim = '本次未访问或修改任何外部文档系统。';

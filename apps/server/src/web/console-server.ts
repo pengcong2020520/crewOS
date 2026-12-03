@@ -11,6 +11,7 @@ import { readArtifactRevision } from '../engine/artifact-revisions.js';
 import { ConsoleSessions, type ConsoleActor, type ConsoleCommand, type ConsoleControlResult } from './console-sessions.js';
 import { channelConfigSnapshot } from '../gateway/channel-configuration.js';
 import { studioSnapshot } from './studio-snapshot.js';
+import { readProjectBillingSnapshot } from './project-billing.js';
 
 interface ChannelView {
   chatId: string;
@@ -137,8 +138,9 @@ async function pinnedPack(options: ConsoleOptions, project: ProjectRow): Promise
 }
 
 async function projectDetail(options: ConsoleOptions, projectId: string, actor?: ConsoleActor): Promise<unknown | undefined> {
-  const project = options.db.getProject(projectId);
-  if (!project || !options.allowedChatIds.has(project.feishu_chat_id)) return undefined;
+  const snapshot = readProjectBillingSnapshot(options.db, projectId);
+  if (!snapshot || !options.allowedChatIds.has(snapshot.project.feishu_chat_id)) return undefined;
+  const { project, billing } = snapshot;
   const steps = options.db.raw.prepare(`SELECT node_id,status,agent_id,runtime_kind,model_used,input_tokens,cache_read_tokens,
     output_tokens,cost_usd,duration_ms,updated_at FROM step_checkpoints WHERE project_id=? ORDER BY updated_at`)
     .all(projectId);
@@ -161,7 +163,7 @@ async function projectDetail(options: ConsoleOptions, projectId: string, actor?:
     expiresAt: previewLease.expires_at,
   } : null;
   return { project: projectView(options.db, project as unknown as Record<string, unknown>),
-    workflow, roles, steps, artifacts, documents, preview, stepBudgetUsd: project.step_limit_usd,
+    workflow, roles, steps, artifacts, documents, preview, billing, stepBudgetUsd: project.step_limit_usd,
     controls: { available: Boolean(options.executeControl), owner: Boolean(actor && actor.chatId === project.feishu_chat_id
       && actor.actorUnionId === project.owner_union_id) } };
 }

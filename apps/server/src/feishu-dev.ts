@@ -4,7 +4,7 @@ import { CrewDb } from './store/db.js';
 import { Lanes } from './engine/lanes.js';
 import { WorkflowRunner } from './engine/workflow.js';
 import { ModelToolExecutor } from './agents/model-tool-executor.js';
-import { DockerNodeSandbox } from './sandbox/docker-node.js';
+import { DockerNodeSandbox, preflightNodeWorkspace } from './sandbox/docker-node.js';
 import { FeishuDocSink } from './gateway/feishu-doc-sink.js';
 import { connectBusinessChannel, type BusinessChannelConnection } from './gateway/lark-channel.js';
 import { PackRuntimeRegistry } from './engine/pack-runtime-registry.js';
@@ -71,7 +71,11 @@ async function main(): Promise<void> {
     if (runtimes.getChannel(chatId).feishu_domain !== domain) throw new Error(`CHANNEL_DOMAIN_MISMATCH: ${chatId}`);
   }
   const initial = await runtimes.forChat(chatIds[0]!);
-  for (const chatId of chatIds.slice(1)) await runtimes.forChat(chatId);
+  const admitted = [initial];
+  for (const chatId of chatIds.slice(1)) admitted.push(await runtimes.forChat(chatId));
+  // Resolve existing channel choices first: a document-only crew must not need
+  // Docker merely because the configured default is a fullstack crew.
+  await preflightNodeWorkspace(repoRoot, admitted.map(runtime => runtime.pack), sandbox);
   await initial.runner.recoverPendingPublications();
   const sessions = consolePort !== undefined ? new ConsoleSessions(new Set(chatIds)) : undefined;
   const configuration = new ChannelConfiguration(db, runtimes, { allowedChatIds: new Set(chatIds),

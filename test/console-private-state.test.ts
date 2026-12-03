@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { startConsoleServer } from '../apps/server/src/web/console-server.js';
+import type { BillingEntry, ProjectBilling } from '../apps/server/src/web/project-billing.js';
 
 const publicRoot = new URL('../apps/server/src/web/public/', import.meta.url);
 const { createConsolePrivateState } = await import(new URL('private-state.js', publicRoot).href);
@@ -90,7 +91,7 @@ async function browser(fetchImpl: typeof fetch, storage = new MemoryStorage(), n
     createRefreshCoordinator, diffLines, ...revision, crypto: { randomUUID }, console,
     setTimeout: () => 0, clearTimeout: () => {} });
   const api = runInContext(`${source}\n({state,applySession,loadSession,loadStudio,runControl,renderAccess,renderControls,
-    renderChannelConfig,renderChannels,renderBoard,applySnapshot,loadDetail,clearDetail})`, context);
+    renderChannelConfig,renderChannels,renderBoard,renderDetail,applySnapshot,loadDetail,clearDetail})`, context);
   return { api, get, storage };
 }
 
@@ -273,6 +274,42 @@ test('human channel labels preserve option identity and a confirmed uncertain co
   await replay.fire('click');
   assert.equal(f.requests.length, 2);
   assert.deepEqual(f.requests[1]!.body, f.requests[0]!.body);
+});
+
+test('the budget panel renders charged paused and failed attempts, full retained totals and honest recent-entry limits', async () => {
+  const f = await confirmationFixture();
+  const entry = (seq: number, kind: BillingEntry['kind'], model: string, costUsd: number): BillingEntry => ({
+    seq, kind, nodeId: 'build', roleId: 'builder', model, costUsd, inputTokens: null, outputTokens: null,
+    cacheReadTokens: null, durationMs: null, createdAt: '2026-12-03T01:00:00Z',
+  });
+  const billing: ProjectBilling = { source: 'retained_project_events', totalUsd: .51394582, explainedUsd: .51394582,
+    differenceUsd: 0, totalEntries: 4, shownEntries: 2, unpricedEntries: 0, hasMore: true,
+    entries: [entry(592, 'agent_execution_failed', 'gpt-6-luna', .02208162),
+      entry(563, 'agent_execution_budget_paused', 'kimi-k3.1-pro', .483698)] };
+  f.api.state.detail.project.spentUsd = billing.totalUsd;
+  f.api.state.detail.steps = [{ node_id: 'clarify_scope', cost_usd: .0017968 }, { node_id: 'design_contract', cost_usd: .0063694 }];
+  f.api.state.detail.billing = billing;
+  f.api.renderDetail();
+  assert.match(f.get('budget').textContent, /保留的计费明细合计 \$0\.5139 · 项目累计 \$0\.5139/);
+  assert.match(f.get('traces').textContent, /最近 2 笔／共 4 笔；合计包含未展开的记录/);
+  assert.match(f.get('traces').textContent, /失败尝试.*gpt-6-luna.*\$0\.0221/);
+  assert.match(f.get('traces').textContent, /预算暂停尝试.*kimi-k3.1-pro.*\$0\.4837/);
+  assert.doesNotMatch(f.get('traces').textContent, /undefinedms|clarify_scope|design_contract/);
+  assert.equal(f.requests.length, 0);
+});
+
+test('the budget panel exposes positive or negative unresolved differences and does not invent a pause charge', async () => {
+  const f = await confirmationFixture();
+  for (const difference of [.1, -.1]) {
+    f.api.state.detail.billing = { source: 'retained_project_events', totalUsd: .3, explainedUsd: .3 - difference,
+      differenceUsd: difference, totalEntries: 0, shownEntries: 0, unpricedEntries: 1, hasMore: false, entries: [] };
+    f.api.renderDetail();
+    assert.match(f.get('budget').textContent, difference > 0 ? /未归因金额 \$0\.1000/ : /未归因差异 −\$0\.1000/);
+    assert.match(f.get('budget').textContent, /需进一步核账/);
+    assert.match(f.get('budget').textContent, /1 条记录缺少有效费用，未按零计入/);
+    assert.doesNotMatch(f.get('traces').textContent, /预算暂停尝试|失败尝试/);
+    assert.match(f.get('traces').textContent, /尚无可展示的已登记计费事件/);
+  }
 });
 
 test('an uncertain command survives reload only in the same live session and never stores credentials', () => {
