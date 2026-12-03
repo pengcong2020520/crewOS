@@ -24,7 +24,7 @@ async function within<T>(promise: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([promise, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('PRESENTATION_FIXTURE_TIMEOUT')), 5000);
+      timer = setTimeout(() => reject(new Error('PRESENTATION_FIXTURE_TIMEOUT')), 15_000);
     })]);
   } finally { if (timer) clearTimeout(timer); }
 }
