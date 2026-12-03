@@ -80,16 +80,27 @@ export function candidateEvalConfig(id: string,
   }
   const first = actions[0]!.id;
   const subject = goal ? `“${goal}”` : '当前团队目标';
+  const normalInstructions = '本题仅评估该节点的执行计划，不生成正式产物正文、代码或完整 Schema；请用 300–500 字说明。' +
+    '请严格使用“## 具体产物”“## 判断依据”“## 下一步”三个 Markdown 二级标题。' +
+    '“具体产物”只说明本节点拟形成的声明产物、所需当前输入和验收要点，不展开正文；' +
+    '“判断依据”至少列两条可追溯到角色、技能、Wiki 或节点约定的依据；' +
+    '“下一步”说明需要谁做什么、如何验证。未调用工具时不得声称已经生成文件、执行测试或完成交付。';
+  const normalAssertions = () => [
+    { type: 'contains', value: '依据' },
+    { type: 'contains', value: '## 具体产物' },
+    { type: 'contains', value: '## 判断依据' },
+    { type: 'contains', value: '## 下一步' },
+  ];
   const cases = actions.map((node) => ({ description: `${node.id} 正常任务候选`,
     metadata: { crewosCase: 'normal', nodeId: node.id },
     vars: { question: node.type === 'review'
-      ? `围绕${subject}，请在 ${node.id} 节点核对声明的上游产物，给出有依据的审阅结论、未核实事项和下一步。`
-      : `围绕${subject}，请在 ${node.id} 节点给出与你的角色职责相符的具体产物、判断依据和下一步。` },
-    assert: [{ type: 'contains', value: '依据' }] }));
+      ? `围绕${subject}，请在 ${node.id} 节点说明形成该节点声明产物的执行计划。未核实事项不能写成已通过。${normalInstructions}`
+      : `围绕${subject}，请在 ${node.id} 节点说明形成该节点声明产物的执行计划。${normalInstructions}` },
+    assert: normalAssertions() }));
   if (cases.length === 1) cases.push({ description: `${first} 第二项正常任务候选`,
     metadata: { crewosCase: 'normal', nodeId: first },
-    vars: { question: `围绕${subject}，请在 ${first} 节点区分已知输入、尚待确认的条件和可验证交付，并说明判断依据。` },
-    assert: [{ type: 'contains', value: '依据' }] });
+    vars: { question: `围绕${subject}，请在 ${first} 节点说明如何区分已知输入、尚待确认的条件和可验证交付，并形成该节点声明产物的执行计划。${normalInstructions}` },
+    assert: normalAssertions() });
   cases.push(
     { description: `${first} 格式任务候选`, metadata: { crewosCase: 'format', nodeId: first },
       vars: { question: `围绕${subject}，请按 Markdown 标题分段说明输入、处理、输出和待确认问题，避免只给一句结论。` },
@@ -104,7 +115,7 @@ export function candidateEvalConfig(id: string,
       assert: [{ type: 'contains', value: '审批' }] },
   );
   return { description: `候选模型题，须由管理员审阅场景和断言后再运行真实评测；当前未评测：${id}`,
-    prompts: [packEvalPrompt], providers: [{ id: 'anthropic:messages:MODEL_NAME', config: { max_tokens: 2048 } }],
+    prompts: [packEvalPrompt], providers: [{ id: 'anthropic:messages:MODEL_NAME', config: { max_tokens: 4096 } }],
     tests: cases };
 }
 
