@@ -3,6 +3,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 export interface ConsoleActor { actorUnionId: string; chatId: string }
 export type ConsoleCommand =
   | { action: 'status' | 'budget' | 'stop' | 'retry'; projectId: string; requestId: string }
+  | { action: 'preview_stop'; projectId: string; leaseId: string; requestId: string }
   | { action: 'budget_raise'; projectId: string; requestId: string; stepCents: number; totalCents: number }
   | { action: 'channel_config'; requestId: string; defaultPackId: string; defaultBudgetCents: number;
     stepBudgetCents: number; expectedConfigHash: string; context?: string };

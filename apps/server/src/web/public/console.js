@@ -51,7 +51,15 @@ function confirmationTarget(action) {
   if (!project || detail?.project.id !== project.id || detail.project.chatId !== state.chatId) return null;
   const fields = item => [item.id, item.chatId, item.title, item.code, item.status, item.nodeId, item.packId,
     item.packVersion, item.budgetUsd, item.spentUsd, item.updatedAt];
-  return JSON.stringify([fields(project), fields(detail.project), detail.stepBudgetUsd, detail.controls]);
+  const target = [fields(project), fields(detail.project), detail.stepBudgetUsd, detail.controls];
+  if (action === 'preview_stop') {
+    const lease = detail.preview;
+    if (project.status !== 'done' || detail.project.status !== 'done' || !lease
+      || typeof lease.leaseId !== 'string' || !/^[a-f0-9-]{36}$/.test(lease.leaseId)
+      || !Number.isFinite(Date.parse(lease.expiresAt)) || Date.parse(lease.expiresAt) <= Date.now()) return null;
+    target.push([lease.leaseId, lease.url, lease.expiresAt]);
+  }
+  return JSON.stringify(target);
 }
 function confirmationIsCurrent(pending) {
   return Boolean(pending && !state.controlling && privateState.isCurrent(pending.ticket)
@@ -100,7 +108,8 @@ function prepareControl(command, trigger) {
   const channel = state.snapshot.channels.find(item => item.chatId === state.chatId);
   const project = state.detail?.project;
   if (command.action === 'channel_config' ? command.expectedConfigHash !== channel.configHash
-    : !state.detail.controls?.owner || command.projectId !== state.projectId || command.projectId !== project.id) {
+    : !state.detail.controls?.owner || command.projectId !== state.projectId || command.projectId !== project.id
+      || command.action === 'preview_stop' && command.leaseId !== state.detail.preview?.leaseId) {
     $('control-result').textContent = '操作对象或权限已变化，请重新选择。'; return;
   }
   const frozen = Object.freeze({ ...command, requestId: crypto.randomUUID() });
@@ -115,7 +124,11 @@ function prepareControl(command, trigger) {
       ['原群背景', contextSummary(channel.context)], ['新群背景', contextSummary(frozen.context)]);
   } else {
     rows.push(['项目', `${project.code} · ${project.title}`], ['当前步骤', project.nodeId]);
-    if (command.action === 'stop') {
+    if (command.action === 'preview_stop') {
+      title = '确认停止预览'; accept = '确认停止预览';
+      impact = '停止预览访问并回收容器，项目完成状态、文档、费用保留。';
+      rows.push(['预览到期', new Date(state.detail.preview.expiresAt).toLocaleString('zh-CN')]);
+    } else if (command.action === 'stop') {
       title = '确认停止项目'; accept = '确认停止';
       impact = '停止当前执行与后续调度；已发生的费用和已有交付保留。';
     } else if (command.action === 'retry') {
@@ -643,6 +656,7 @@ async function runControl(command) {
 function renderControls() {
   const detail = state.detail;
   const key = JSON.stringify([detail?.project.id, detail?.project.status, detail?.project.budgetUsd, detail?.stepBudgetUsd,
+    detail?.preview?.leaseId, detail?.preview?.url, detail?.preview?.expiresAt,
     detail?.controls, state.auth?.paired, state.auth?.chatId, state.auth?.identityDigest, state.auth?.controlsAvailable, state.controlling,
     state.pendingCommand?.requestId, state.confirmation?.command.requestId]);
   if (key === state.controlsKey) return;
@@ -662,6 +676,9 @@ function renderControls() {
     button('核对预算', () => void runControl({ action: 'budget', projectId: project.id }), busy));
   if (!detail.controls?.owner) box.append(element('span', 'muted', '仅项目负责人可停止、重试或提高预算。'));
   else {
+    if (confirmationTarget('preview_stop')) box.append(button('停止预览', event => {
+      prepareControl({ action: 'preview_stop', projectId: project.id, leaseId: detail.preview.leaseId }, event.currentTarget);
+    }, busy, 'preview-stop-control'));
     if (!['done', 'stopped'].includes(project.status)) box.append(button('停止项目', event => {
       prepareControl({ action: 'stop', projectId: project.id }, event.currentTarget);
     }, busy, 'stop-control'));

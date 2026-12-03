@@ -6,9 +6,11 @@ import type { Lanes } from '../engine/lanes.js';
 import type { ConsoleActor, ConsoleCommand, ConsoleControlResult } from '../web/console-sessions.js';
 import { ChannelConfiguration } from './channel-configuration.js';
 import { handleSlash } from './slash.js';
+import { PreviewStopRequests } from '../preview/stop-requests.js';
 
 export interface BusinessControlResult extends ConsoleControlResult { resumeProjectId?: string }
 export class BusinessActions {
+  readonly previewStops: PreviewStopRequests;
   constructor(private readonly db: CrewDb, readonly configuration: ChannelConfiguration<WorkflowRunner>,
     private readonly runtimes: PackRuntimeRegistry<WorkflowRunner>, private readonly lanes: Lanes) {
     db.raw.exec(`CREATE TABLE IF NOT EXISTS business_action_receipts (
@@ -17,6 +19,7 @@ export class BusinessActions {
     const columns = db.raw.prepare('PRAGMA table_info(business_action_receipts)').all() as Array<{ name: string }>;
     if (!columns.some(column => column.name === 'state')) db.raw.exec("ALTER TABLE business_action_receipts ADD COLUMN state TEXT NOT NULL DEFAULT 'complete'");
     if (!columns.some(column => column.name === 'command_json')) db.raw.exec('ALTER TABLE business_action_receipts ADD COLUMN command_json TEXT');
+    this.previewStops = new PreviewStopRequests(db);
   }
   async recoverPendingConfigurations(): Promise<void> {
     // A fixed high-water mark bounds this pass even if new requests arrive.
@@ -80,6 +83,28 @@ export class BusinessActions {
     if (!project || project.feishu_chat_id !== actor.chatId) return { ok: false, message: '本群没有这个项目。' };
     const readonly = command.action === 'status' || command.action === 'budget';
     if (!readonly && project.owner_union_id !== actor.actorUnionId) return { ok: false, message: '只有项目负责人可以执行此操作。' };
+    if (command.action === 'preview_stop') {
+      if (!/^[a-f0-9-]{36}$/i.test(command.leaseId)) return { ok: false, message: '预览租约无效，请刷新后重新确认。' };
+      return this.db.transaction(() => {
+        const replay = this.db.raw.prepare('SELECT payload_sha256,result_json FROM business_action_receipts WHERE request_id=?')
+          .get(command.requestId) as { payload_sha256: string; result_json: string } | undefined;
+        if (replay) return replay.payload_sha256 === digest ? JSON.parse(replay.result_json) as BusinessControlResult
+          : { ok: false, message: '操作标识已被使用，请刷新后再试。' };
+        try {
+          const request = this.previewStops.record(actor, command, digest);
+          const result: BusinessControlResult = { ok: true, message: request.state === 'released'
+            ? '该预览已停止；项目完成状态、费用与交付文档保留。'
+            : '停止预览请求已记录，访问已关闭；网关回收资源后会在原话题回帖。项目完成状态、费用与文档保留。' };
+          this.db.raw.prepare(`INSERT INTO business_action_receipts
+            (request_id,actor_union_id,chat_id,payload_sha256,result_json,created_at,command_json) VALUES(?,?,?,?,?,?,?)`)
+            .run(command.requestId, actor.actorUnionId, actor.chatId, digest, JSON.stringify(result), new Date().toISOString(), JSON.stringify(command));
+          return result;
+        } catch (error) {
+          if (!(error instanceof Error) || !['PREVIEW_STOP_FORBIDDEN', 'PREVIEW_STOP_LEASE_MISMATCH', 'PREVIEW_STOP_NOT_ACTIVE'].includes(error.message)) throw error;
+          return { ok: false, message: '本项目没有可停止的这个预览，或停止权限已变化；请刷新后重新确认。' };
+        }
+      });
+    }
     if (command.action === 'budget_raise' && (!Number.isSafeInteger(command.stepCents) || !Number.isSafeInteger(command.totalCents)
       || command.stepCents < 1 || command.stepCents > 200 || command.totalCents < 1 || command.totalCents > 1000
       || command.stepCents > command.totalCents)) return { ok: false, message: '请填写有效的单步额度与项目总额。' };

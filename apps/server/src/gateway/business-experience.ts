@@ -111,6 +111,26 @@ export class BusinessExperience {
         : '配对码已失效或指挥台未开启，请在本机指挥台重新获取。' });
       return true;
     }
+    if (/^\/preview(?:\s|$)/i.test(text)) {
+      const command = /^\/preview\s+stop(?:\s+(P-\d{1,12}|[a-f0-9-]{36}))?\s*$/i.exec(text);
+      const root = message.rootId || message.replyToMessageId;
+      const threadProject = root ? this.db.getProjectByThread(message.chatId, root) : undefined;
+      const project = command?.[1] ? this.db.resolveProjectRef(command[1]) : threadProject;
+      if (!command || !project || project.feishu_chat_id !== message.chatId || (threadProject && threadProject.id !== project.id)) {
+        await channel.send(message.chatId, { text: '在项目话题发送 /preview stop，或在群主屏发送 /preview stop P-0001。只会停止指定预览，项目完成状态保留。' });
+        return true;
+      }
+      const requestId = `preview-stop:${message.messageId}`;
+      const previous = this.actions.previewStops.get(requestId);
+      const lease = this.db.raw.prepare("SELECT lease_id FROM preview_leases WHERE project_id=? AND state IN ('booting','healthy') ORDER BY issued_at DESC LIMIT 1")
+        .get(project.id) as { lease_id: string } | undefined;
+      const leaseId = previous?.lease_id ?? lease?.lease_id;
+      const result = leaseId ? await this.actions.execute({ actorUnionId: message.senderUnionId, chatId: message.chatId }, {
+        action: 'preview_stop', projectId: project.id, leaseId, requestId,
+      }) : { ok: false, message: '该项目当前没有可停止的预览。' };
+      await channel.send(message.chatId, { text: result.message }, { replyTo: message.messageId, replyInThread: Boolean(threadProject) });
+      return true;
+    }
     if (!/^\/bind\s*$/i.test(text)) return false;
     const config = this.actions.configuration;
     if (!config.canConfigure(message.chatId, message.senderUnionId)) {

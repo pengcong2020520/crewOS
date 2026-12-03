@@ -4,9 +4,10 @@ function validCommand(command) {
   if (!command || typeof command !== 'object' || Array.isArray(command)
     || typeof command.requestId !== 'string' || !/^[A-Za-z0-9:_-]{8,120}$/.test(command.requestId)) return false;
   const common = ['action', 'requestId'];
-  if (['stop', 'retry', 'budget_raise'].includes(command.action)) {
-    const keys = [...common, 'projectId', ...(command.action === 'budget_raise' ? ['stepCents', 'totalCents'] : [])];
+  if (['stop', 'retry', 'budget_raise', 'preview_stop'].includes(command.action)) {
+    const keys = [...common, 'projectId', ...(command.action === 'budget_raise' ? ['stepCents', 'totalCents'] : []), ...(command.action === 'preview_stop' ? ['leaseId'] : [])];
     if (Object.keys(command).some(key => !keys.includes(key)) || !projectId.test(command.projectId)) return false;
+    if (command.action === 'preview_stop') return typeof command.leaseId === 'string' && projectId.test(command.leaseId);
     return command.action !== 'budget_raise' || (Number.isSafeInteger(command.stepCents) && command.stepCents > 0 && command.stepCents <= 200
       && Number.isSafeInteger(command.totalCents) && command.totalCents >= command.stepCents && command.totalCents <= 1000);
   }

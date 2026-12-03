@@ -159,6 +159,7 @@ async function projectDetail(options: ConsoleOptions, projectId: string, actor?:
   const previewLease = previewStore.activeForProject(projectId).find((lease) =>
     previewStore.resolve(projectId, lease.lease_id));
   const preview = previewLease ? {
+    leaseId: previewLease.lease_id,
     url: `http://${previewLease.lease_id}.localhost:4871/`,
     expiresAt: previewLease.expires_at,
   } : null;
@@ -194,10 +195,11 @@ function commandFrom(value: Record<string, unknown>): ConsoleCommand | undefined
   const action = value.action;
   if (typeof value.requestId !== 'string' || !/^[A-Za-z0-9:_-]{8,120}$/.test(value.requestId)) return;
   const common = ['action', 'requestId'];
-  if (['status', 'budget', 'stop', 'retry', 'budget_raise'].includes(String(action))) {
+  if (['status', 'budget', 'stop', 'retry', 'budget_raise', 'preview_stop'].includes(String(action))) {
     if (typeof value.projectId !== 'string' || !/^[a-f0-9-]{36}$/.test(value.projectId)) return;
-    const keys = [...common, 'projectId', ...(action === 'budget_raise' ? ['stepCents', 'totalCents'] : [])];
+    const keys = [...common, 'projectId', ...(action === 'budget_raise' ? ['stepCents', 'totalCents'] : []), ...(action === 'preview_stop' ? ['leaseId'] : [])];
     if (Object.keys(value).some((key) => !keys.includes(key))) return;
+    if (action === 'preview_stop' && (typeof value.leaseId !== 'string' || !/^[a-f0-9-]{36}$/.test(value.leaseId))) return;
     if (action === 'budget_raise' && (![value.stepCents, value.totalCents].every((item) =>
       typeof item === 'number' && Number.isSafeInteger(item) && item > 0 && item <= 1000)
       || Number(value.stepCents) > 200 || Number(value.stepCents) > Number(value.totalCents))) return;
