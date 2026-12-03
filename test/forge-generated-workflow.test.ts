@@ -539,7 +539,8 @@ test('latest gate rejection removes an older approval from model context', async
     ctx.db.emitEvent(ctx.project.id, 'gate_decision', { nodeId: 'gate', decision: 'approve', answers: { scope: 'A' } });
     ctx.db.emitEvent(ctx.project.id, 'gate_decision', { nodeId: 'gate', decision: 'reject', answers: {} });
     assert.equal((await ctx.runner.resume(ctx.project.id)).status, 'waiting_gate');
-    assert.doesNotMatch(ctx.roleSystems.scope![0]!, /已在人工关口 gate 批准继续执行|scope.*A/);
+    assert.doesNotMatch(ctx.roleSystems.scope![0]!, /已在人工关口 gate 批准继续执行/);
+    assert.doesNotMatch(ctx.roleSystems.scope![0]!, /"scope"\s*:\s*"A"/);
   } finally { ctx.db.close(); await rm(ctx.root, { recursive: true, force: true }); }
 });
 
