@@ -143,7 +143,7 @@ export class ModelToolExecutor implements RoleExecutor {
     const priorAudit = previousAudit.startsWith('VERDICT: BLOCK') ? previousAudit : '';
     const returnGates = pack.workflow.nodes.filter((item) => {
       if (item.type !== 'human_gate' || !item.rejectTarget ||
-        !pack.workflow.nodes.some((candidate) => candidate.type === 'review' && candidate.onPass === item.id)) return false;
+        (!item.releaseEvidence && !pack.workflow.nodes.some((candidate) => candidate.type === 'review' && candidate.onPass === item.id))) return false;
       let cursor: string | undefined = item.rejectTarget;
       const visited = new Set<string>();
       while (cursor && cursor !== item.id && !visited.has(cursor)) {
