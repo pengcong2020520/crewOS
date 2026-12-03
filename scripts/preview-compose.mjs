@@ -52,7 +52,7 @@ if (command === 'up') {
   const identifier = process.argv[3];
   if (command !== 'sweep' && !identifier) throw new Error('PREVIEW_IDENTIFIER_REQUIRED');
   const output = docker([...compose, 'exec', '-T', 'preview-gateway', 'node',
-    'dist/apps/server/src/preview/cli.js', command, ...(identifier ? [identifier] : [])]);
+    '/opt/crewos/dist/apps/server/src/preview/cli.js', command, ...(identifier ? [identifier] : [])]);
   process.stdout.write(`${output}\n`);
 } else {
   const output = docker([...compose, command, ...process.argv.slice(3)]);

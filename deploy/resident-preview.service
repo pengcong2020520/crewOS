@@ -1,0 +1,18 @@
+[Unit]
+Description=CrewOS dedicated rootless preview composition
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=%h/crewos-preview
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.config/crewos/preview.env
+ExecStart=/usr/local/bin/node scripts/preview-compose.mjs up
+ExecStop=/usr/local/bin/node scripts/preview-compose.mjs down
+TimeoutStartSec=600
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

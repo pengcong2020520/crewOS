@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkResidentMermaidConfig, readResidentMermaidConfig } from './mermaid-runtime.mjs';
+import { delegateLinuxService } from './linux-runtime.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const label = 'cn.crewos.feishu-business';
@@ -82,7 +83,8 @@ function uninstall() {
   console.log('CrewOS LaunchAgent removed; local data and credentials retained.');
 }
 const command = process.argv[2];
-if (command === 'install') install();
+if (delegateLinuxService(root, 'business', command)) { /* The native service stays stopped after migration. */ }
+else if (command === 'install') install();
 else if (command === 'start') start();
 else if (command === 'stop') stop();
 else if (command === 'status') status();

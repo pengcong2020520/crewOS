@@ -10,6 +10,7 @@ import { evaluationScope, type EvalReport } from '../../../../packages/cli/src/e
 import { collectPackFiles, packContentHash, sha256 } from '../../../../packages/cli/src/pack.js';
 import { installCrewPackBytes } from '../../../../packages/cli/src/release.js';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
+import { sharePreviewSnapshot } from './share-preview-snapshot.js';
 
 export interface ChannelSettings {
   chat_id: string;
@@ -169,6 +170,7 @@ export class PackRuntimeRegistry<T> {
       || await hashPack(snapshotDir) !== packHash) throw new Error('PACK_SNAPSHOT_MISMATCH');
     this.requireRunnable(pack);
     await this.requireAssets(pack);
+    await sharePreviewSnapshot(this.repoRoot, snapshotDir);
     this.db.raw.prepare(`INSERT OR IGNORE INTO crew_packs
       (pack_id,version,pack_hash,storage_dir,manifest_json,env_contract_json,anti_hollow_passed,eval_passed,status)
       VALUES (?,?,?,?,?,?,1,0,'canary')`).run(
@@ -239,6 +241,7 @@ export class PackRuntimeRegistry<T> {
     await this.requireAssets(pack);
     const runtimeHash = await hashPack(snapshotDir);
     if (!hashPattern.test(runtimeHash)) throw new Error('PACK_HASH_INVALID');
+    await sharePreviewSnapshot(this.repoRoot, snapshotDir);
     this.db.raw.prepare(`INSERT OR IGNORE INTO crew_packs
       (pack_id,version,pack_hash,storage_dir,manifest_json,env_contract_json,anti_hollow_passed,eval_passed,eval_report_json,status,published_at)
       VALUES (?,?,?,?,?,?,1,1,?,'active',?)`).run(packId, pack.manifest.version, runtimeHash, snapshotDir,

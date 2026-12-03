@@ -30,20 +30,21 @@ services:
       dockerfile: deploy/preview.Dockerfile
     image: crewos-preview-gateway:local
     container_name: crewos-preview-gateway
+    working_dir: ${CREWOS_RUNTIME_ROOT:?runtime root required}
     labels:
       crewos.kind: preview_gateway
     environment:
       CREWOS_PREVIEW_DOCKER_HOST: tcp://socket-proxy:2375
       CREWOS_PREVIEW_DOCKER_BIN: /usr/local/bin/docker
       CREWOS_PREVIEW_BIND: 0.0.0.0
-      CREWOS_DB_PATH: /opt/crewos/data/crewos.sqlite
+      CREWOS_DB_PATH: ${CREWOS_RUNTIME_ROOT:?runtime root required}/data/crewos.sqlite
     volumes:
       - type: bind
         source: ${CREWOS_RUNTIME_ROOT:?runtime root required}/data
-        target: /opt/crewos/data
+        target: ${CREWOS_RUNTIME_ROOT:?runtime root required}/data
       - type: bind
         source: ${CREWOS_RUNTIME_ROOT:?runtime root required}/workspace
-        target: /opt/crewos/workspace
+        target: ${CREWOS_RUNTIME_ROOT:?runtime root required}/workspace
         read_only: true
     user: ${CREWOS_PREVIEW_UID:?uid required}:${CREWOS_PREVIEW_GID:?gid required}
     read_only: true

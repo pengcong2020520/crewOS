@@ -1,0 +1,16 @@
+[Unit]
+Description=CrewOS Feishu business service
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/crewos
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/node --env-file=%h/crewos/.env.local %h/crewos/dist/apps/server/src/feishu-dev.js
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target
