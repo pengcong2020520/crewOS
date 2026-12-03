@@ -69,7 +69,7 @@ export function renderGateCard(input: { project: ProjectRow; summary: string; vi
     ? { tag: 'form', name: 'gate_answers', elements: [...questionElements, button('确认并继续', 'approve', true)] }
     : button(input.finalReview ? '确认交付' : '确认并继续', 'approve');
   const rejection = input.finalReview
-    ? { tag: 'markdown', content: '需要修改时，请在本话题发送 `/reject 具体修改意见`；系统会按本项目的返工路径修订。' }
+    ? { tag: 'markdown', content: '需要修改时，请在本话题发送 `/reject 具体修改意见`（1–500 字符）；较长细节可先在话题补充，再用命令概括。系统会按本项目的返工路径修订。' }
     : button('打回修改', 'reject');
   const clip = (text: string, size: number) => Array.from(text.replace(/[\u0000-\u001f\u007f]/g, ' ')).slice(0, size).join('');
   const title = `${clip(input.projectLabel, 42)} · ${clip(input.stageLabel ?? (input.finalReview ? '交付验收' : '待你确认'), 18)}｜${clip(rolePrefix(visual), 30)}`;
