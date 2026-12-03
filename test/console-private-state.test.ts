@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -122,6 +122,7 @@ async function confirmationFixture(status = 'failed', session = auth(), now = Da
     detail: { project, stepBudgetUsd: .4, controls: { owner: true, available: true },
       workflow: { nodes: [] }, roles: [], steps: [], artifacts: [], documents: [],
       preview: null as null | { leaseId: string; url: string; expiresAt: string } },
+    revisionReplies: new Map<number, Response | Promise<Response>>(), revisionRequests: [] as number[],
     uncertain: false,
   };
   const requests: Array<{ body: Record<string, unknown>; csrf: string | null }> = [];
@@ -134,6 +135,11 @@ async function confirmationFixture(status = 'failed', session = auth(), now = Da
     if (url === `/api/projects/${project.id}`) return json(model.detail);
     if (url === `/api/projects/${other.id}`) return json({ ...model.detail, project: other });
     if (url === '/api/logout') return json({ paired: false });
+    const revisionPrefix = `/api/projects/${project.id}/artifacts/app_html/revisions/`;
+    if (typeof url === 'string' && url.startsWith(revisionPrefix)) {
+      const version = Number(url.slice(revisionPrefix.length)); model.revisionRequests.push(version);
+      return (await model.revisionReplies.get(version))?.clone() ?? json({ error: 'REVISION_NOT_FOUND' }, 404);
+    }
     throw new Error(`Unexpected fixture request ${String(url)}`);
   }) as typeof fetch, new MemoryStorage(), now);
   fixture.api.applySession(session);
@@ -152,6 +158,74 @@ async function previewFixture(session = auth()) {
   f.api.renderDetail();
   return f;
 }
+
+async function revisionFixture(contents: Array<[number, string]>) {
+  const f = await confirmationFixture('done');
+  f.api.state.detail.artifacts = contents.map(([version, content]) => {
+    const contentSha256 = createHash('sha256').update(content, 'utf8').digest('hex');
+    f.model.revisionReplies.set(version, json({ artifactId: 'app_html', version, contentSha256, content }));
+    return { artifact_id: 'app_html', version, rel_path: 'app/public/index.html', content_sha256: contentSha256 };
+  });
+  f.api.renderDetail();
+  const selects = descendants(f.get('artifacts')).filter(node => node.tagName === 'SELECT');
+  assert.equal(selects.length, 2);
+  return { ...f, from: selects[0]!, to: selects[1]! };
+}
+
+test('same-version artifact content preserves exact source bytes, blank lines and real leading plus signs', async () => {
+  const source = '\uFEFF<!doctype html>\r\n\r\n+真实正文\r\n  <script>globalThis.notExecuted = true;</script>\r\n\r\n';
+  const f = await revisionFixture([[5, 'older'], [6, source]]);
+  const button = findButton(f.get('artifacts'), '查看差异');
+  f.from.value = '6'; await f.from.fire('change');
+  assert.equal(button.textContent, '查看内容');
+  await button.fire('click');
+  const pre = descendants(f.get('artifact-diff')).find(node => node.tagName === 'PRE')!;
+  assert.ok(pre); assert.equal(pre.children.length, 0, 'source text must not be rendered as HTML or diff spans');
+  assert.deepEqual(Buffer.from(pre.textContent, 'utf8'), Buffer.from(source, 'utf8'));
+  assert.equal(createHash('sha256').update(pre.textContent, 'utf8').digest('hex'),
+    createHash('sha256').update(source, 'utf8').digest('hex'));
+  assert.deepEqual(f.model.revisionRequests, [6], 'same-version content needs one authorized snapshot read');
+  f.to.value = '5'; await f.to.fire('change'); assert.equal(button.textContent, '查看差异');
+});
+
+test('a single verified revision displays its complete body beyond the line-diff limit', async () => {
+  const source = `<!doctype html>\n${'\n'.repeat(900)}+literal\n`;
+  const f = await revisionFixture([[1, source]]);
+  assert.equal(f.from.disabled, true); assert.equal(f.to.disabled, true);
+  await findButton(f.get('artifacts'), '查看内容').fire('click');
+  const pre = descendants(f.get('artifact-diff')).find(node => node.tagName === 'PRE')!;
+  assert.equal(pre.textContent, source);
+  assert.deepEqual(f.model.revisionRequests, [1]);
+});
+
+test('different artifact revisions retain their bounded line diff and original text prefixes', async () => {
+  const f = await revisionFixture([[1, '标题\n旧内容'], [2, '标题\n+真实新行']]);
+  await findButton(f.get('artifacts'), '查看差异').fire('click');
+  const pre = descendants(f.get('artifact-diff')).find(node => node.tagName === 'PRE')!;
+  assert.equal(pre.textContent, '  标题\n− 旧内容\n+ +真实新行\n');
+  assert.equal(pre.children.length, 3);
+  assert.deepEqual(f.model.revisionRequests, [2, 1]);
+});
+
+test('same-version source refuses failed or mismatched snapshots and clears late private content', async () => {
+  for (const reply of [json({ error: 'REVISION_SNAPSHOT_INVALID' }, 409),
+    json({ artifactId: 'app_html', version: 9, content: 'PRIVATE_WRONG_VERSION' }),
+    json({ artifactId: 'app_html', version: 1, content: null })]) {
+    const f = await revisionFixture([[1, 'verified source']]);
+    f.model.revisionReplies.set(1, reply);
+    await findButton(f.get('artifacts'), '查看内容').fire('click');
+    assert.equal(descendants(f.get('artifact-diff')).some(node => node.tagName === 'PRE'), false);
+    assert.match(f.get('artifact-diff').textContent, /不可读取或校验未通过/);
+  }
+  const f = await revisionFixture([[1, 'private source']]);
+  const pending = deferred<Response>(); f.model.revisionReplies.set(1, pending.promise);
+  const showing = findButton(f.get('artifacts'), '查看内容').fire('click');
+  f.api.clearDetail();
+  pending.resolve(json({ artifactId: 'app_html', version: 1, content: 'PRIVATE_LATE_SOURCE' }));
+  await showing;
+  assert.doesNotMatch(f.get('artifact-diff').textContent, /PRIVATE_LATE_SOURCE/);
+  assert.equal(descendants(f.get('artifact-diff')).some(node => node.tagName === 'PRE'), false);
+});
 
 test('stopping a preview is an owner control with its own frozen lease confirmation and preserves the completed project', async () => {
   const f = await previewFixture();
