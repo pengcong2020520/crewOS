@@ -11,7 +11,10 @@ export function previewSnapshotAclPlan(repoRoot: string, snapshot: string, uid: 
   const target = path.resolve(snapshot);
   if (!target.startsWith(root + path.sep)) throw new Error('PREVIEW_SNAPSHOT_SCOPE_INVALID');
   const plan: Array<[string, string]> = [];
-  for (let parent = path.dirname(target); parent !== root; parent = path.dirname(parent)) plan.push([parent, `u:${uid}:--x`]);
+  for (let parent = path.dirname(target); ; parent = path.dirname(parent)) {
+    plan.push([parent, `u:${uid}:--x`]);
+    if (parent === root) break;
+  }
   return [...plan.reverse(), [target, `u:${uid}:rX`]];
 }
 

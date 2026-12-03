@@ -32,7 +32,8 @@ test('preview sharing only grants a dedicated UID read access to snapshots and t
   const snapshot = root + '/data/pack-snapshots/formal/session/crews/team';
   const plan = previewSnapshotAclPlan(root, snapshot, '1000');
   assert.deepEqual(plan.at(-1), [snapshot, 'u:1000:rX']);
-  assert.ok(plan.slice(0, -1).every(([target, rule]) => target.startsWith(root + '/data/pack-snapshots/') && rule === 'u:1000:--x'));
+  assert.deepEqual(plan[0], [root + '/data/pack-snapshots', 'u:1000:--x']);
+  assert.ok(plan.slice(1, -1).every(([target, rule]) => target.startsWith(root + '/data/pack-snapshots/') && rule === 'u:1000:--x'));
   for (const uid of ['0', '501', '-1', '1000,rwx', '60001']) assert.throws(() => previewSnapshotAclPlan(root, snapshot, uid));
   for (const target of [root + '/.env.local', root + '/crews/team', root + '/data/pack-snapshots/../../env', root + '/data/pack-snapshots'])
     assert.throws(() => previewSnapshotAclPlan(root, target, '1000'), /SCOPE_INVALID/);

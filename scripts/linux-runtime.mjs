@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { accessSync, constants, lstatSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -21,15 +21,21 @@ export function linuxServiceArgs(service, command) {
     '--property=ActiveState,SubState,MainPID,ExecMainStatus'];
   throw new Error('LINUX_RUNTIME_MANAGED_SERVICE: use the Linux deployment guide to update or uninstall');
 }
-export function delegateLinuxService(repoRoot, service, command) {
+export function readLinuxRuntimeManifest(repoRoot) {
   const manifestPath = path.join(repoRoot, '.crewos-linux-runtime.json');
-  if (!existsSync(manifestPath)) return false;
-  const stat = lstatSync(manifestPath);
+  let stat;
+  try { stat = lstatSync(manifestPath); }
+  catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
   if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o077))
     throw new Error('LINUX_RUNTIME_MANIFEST_NOT_PRIVATE');
   const manifest = parseRuntimeManifest(readFileSync(manifestPath, 'utf8'), repoRoot);
-  const executable = lstatSync(manifest.limactl);
-  if (!executable.isFile() && !executable.isSymbolicLink()) throw new Error('LINUX_RUNTIME_CLI_INVALID');
+  if (!statSync(manifest.limactl).isFile()) throw new Error('LINUX_RUNTIME_CLI_INVALID');
+  accessSync(manifest.limactl, constants.X_OK);
+  return manifest;
+}
+export function delegateLinuxService(repoRoot, service, command) {
+  const manifest = readLinuxRuntimeManifest(repoRoot);
+  if (!manifest) return false;
   execFileSync(manifest.limactl, ['shell', manifest.instance, '--', ...linuxServiceArgs(service, command)],
     { stdio: 'inherit', timeout: 60_000 });
   return true;
