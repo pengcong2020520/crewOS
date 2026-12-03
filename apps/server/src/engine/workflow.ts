@@ -4,7 +4,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { CrewDb, type ProjectRow } from '../store/db.js';
 import { assertSafePath, prepareRoleWorkspace, roleAllowsArtifact, type RoleWorkspace } from '../../../../packages/core-guard/src/access.js';
-import { nodeById, type CrewPack, type WorkflowNode } from '../../../../packages/protocol/src/crew.js';
+import { isReviewedGate, nodeById, type CrewPack, type WorkflowNode } from '../../../../packages/protocol/src/crew.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
 import { contentValidationFailure, docDeliveryClaimFailure } from '../../../../packages/protocol/src/content-validator.js';
 import { hashPack, hashPackSync } from '../../../../packages/protocol/src/hash.js';
@@ -462,9 +462,10 @@ export class WorkflowRunner {
       if (node.type !== 'human_gate') throw new Error('NODE_NOT_GATE');
       const predecessor = this.pack.workflow.nodes.find((item) => item.next === node.id && item.type === 'task');
       const reviewPredecessor = this.pack.workflow.nodes.find((item) => item.onPass === node.id && item.type === 'review');
-      const feedback = decision === 'reject' && reviewPredecessor && typeof answers.feedback === 'string'
+      const reviewedGate = isReviewedGate(this.pack, node);
+      const feedback = decision === 'reject' && reviewedGate && typeof answers.feedback === 'string'
         ? answers.feedback.trim() : undefined;
-      if (decision === 'reject' && reviewPredecessor &&
+      if (decision === 'reject' && reviewedGate &&
         (!feedback || feedback.length > 500 || Object.keys(answers).some((key) => key !== 'feedback'))) {
         throw new Error('GATE_FEEDBACK_REQUIRED');
       }

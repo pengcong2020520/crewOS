@@ -193,3 +193,9 @@ export function nodeById(pack: CrewPack, id: string): WorkflowNode {
   if (!node) throw new Error(`UNKNOWN_NODE: ${id}`);
   return node;
 }
+
+/** Review may precede a delivery task rather than connect directly to its gate. */
+export function isReviewedGate(pack: CrewPack, node: WorkflowNode): boolean {
+  return node.type === 'human_gate' && (Boolean(node.releaseEvidence)
+    || pack.workflow.nodes.some(candidate => candidate.type === 'review' && candidate.onPass === node.id));
+}

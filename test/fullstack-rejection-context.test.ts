@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { ModelToolExecutor } from '../apps/server/src/agents/model-tool-executor.js';
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
+import { enqueueDocDeliveries } from '../apps/server/src/engine/doc-delivery-outbox.js';
+import { FeishuGateCards } from '../apps/server/src/gateway/feishu-gate-cards.js';
+import type { LarkChannel } from '@larksuiteoapi/node-sdk';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
@@ -57,8 +61,79 @@ async function fixture(t: TestContext) {
     assert.equal(requests.length, before + 1);
     return requests.at(-1)!;
   };
-  return { db, project, gate, runner, requests, execute, capture };
+  return { root, pack, db, project, gate, runner, requests, execute, capture };
 }
+
+test('a releaseEvidence gate rejects missing, blank, excessive or extra-field feedback before any mutation', async t => {
+  const f = await fixture(t);
+  const initial = f.db.getProject(f.project.id)!;
+  const count = () => (f.db.raw.prepare('SELECT count(*) AS n FROM project_events WHERE project_id=?')
+    .get(f.project.id) as { n: number }).n;
+  const before = count();
+  const invalid: Record<string, string>[] = [{}, { feedback: '' }, { feedback: ' \n\t ' }, { feedback: 'x'.repeat(501) },
+    { feedback: '有效修改意见', extra: '不应接受的字段' }];
+  for (const answers of invalid) {
+    assert.throws(() => f.runner.submitGate(f.project.id, 'owner', 'reject', answers), /GATE_FEEDBACK_REQUIRED/);
+    assert.deepEqual(f.db.getProject(f.project.id), initial);
+    assert.equal(count(), before);
+    assert.equal(f.requests.length, 0);
+  }
+  assert.equal(f.runner.submitGate(f.project.id, 'owner', 'reject', { feedback: '有效修改意见' }).current_node_id,
+    'compose_delivery_doc');
+});
+
+test('legacy direct-review gates retain the same feedback fence and valid rejection path', async t => {
+  const f = await fixture(t);
+  // Adapt only the local graph to the existing direct-review topology. The
+  // original unmodified fullstack shape is covered by the neighbouring tests.
+  const review = f.pack.workflow.nodes.find(node => node.type === 'review')!;
+  review.onPass = f.gate.id;
+  f.gate.rejectTarget = review.onFailRetry;
+  delete f.gate.releaseEvidence;
+  const invalid: Record<string, string>[] = [{}, { feedback: ' ' }, { feedback: 'x'.repeat(501) }, { feedback: '意见', extra: 'x' }];
+  for (const answers of invalid) {
+    assert.throws(() => f.runner.submitGate(f.project.id, 'owner', 'reject', answers), /GATE_FEEDBACK_REQUIRED/);
+    assert.equal(f.db.getProject(f.project.id)?.status, 'waiting_gate');
+  }
+  assert.equal(f.runner.submitGate(f.project.id, 'owner', 'reject', { feedback: '补充契约中缺失的测试' }).current_node_id,
+    review.onFailRetry);
+  assert.equal(f.requests.length, 0);
+});
+
+test('the fullstack document-intermediary final card confirms delivery and requires explicit rejection text', async t => {
+  const f = await fixture(t);
+  const node = f.pack.workflow.nodes.find(item => item.id === 'compose_delivery_doc')!;
+  f.db.saveCheckpoint(f.project.id, node.id, 'fixture-lineage', node.role!, 'messages-tool-use', 0, 1);
+  const artifact = f.pack.manifest.artifacts.find(item => item.id === 'delivery_handbook')!;
+  const markdown = await readFile(path.join(f.root, 'workspace', f.project.id, 'artifacts', artifact.path), 'utf8');
+  const hash = createHash('sha256').update(markdown).digest('hex');
+  f.db.raw.prepare('INSERT INTO feishu_doc_bindings(project_id,artifact_id,feishu_doc_id,last_synced_ver) VALUES (?,?,?,1)')
+    .run(f.project.id, artifact.id, 'fixture-doc');
+  enqueueDocDeliveries(f.db, f.project, node, f.pack, { [artifact.id]: markdown }, 'fixture-publication');
+  f.db.raw.prepare("UPDATE doc_delivery_outbox SET status='delivered' WHERE project_id=?").run(f.project.id);
+  f.db.emitEvent(f.project.id, 'feishu_doc_synced', { artifactId: artifact.id, docId: 'fixture-doc',
+    publicationId: 'fixture-publication', contentHash: hash });
+  const sent: object[] = [];
+  const channel = { send: async (_chatId: string, body: { card: object }) => {
+    sent.push(body.card); return { messageId: 'fixture-final-card' };
+  } } as unknown as Pick<LarkChannel, 'send'>;
+  const cards = new FeishuGateCards(f.db, 'fixture-app', f.root);
+  assert.equal(await cards.publish(f.project.id, f.pack, '合成交付待负责人验收', channel,
+    { replyTo: 'root', replyInThread: true }), 'sent');
+  const nested = (value: unknown): Array<Record<string, unknown>> => {
+    if (!value || typeof value !== 'object') return [];
+    if (Array.isArray(value)) return value.flatMap(nested);
+    return [value as Record<string, unknown>, ...Object.values(value).flatMap(nested)];
+  };
+  const parts = nested(sent[0]);
+  const approve = parts.find(part => part.name === 'gate_approve');
+  assert.deepEqual(approve?.text, { tag: 'plain_text', content: '确认交付' });
+  assert.equal(parts.some(part => part.name === 'gate_reject'), false);
+  assert.match(JSON.stringify(sent[0]), /\/reject 具体修改意见/);
+  assert.match(JSON.stringify(sent[0]), /待验收工作文档/);
+  assert.doesNotMatch(JSON.stringify(sent[0]), /重新整理范围、方案和审计/);
+  assert.equal(f.requests.length, 0);
+});
 
 test('fullstack releaseEvidence rejection reaches the intervening document node as low-trust feedback', async t => {
   const f = await fixture(t);
