@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { access, cp, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
+import { access, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ModelToolExecutor, ToolExecutionError } from '../apps/server/src/agents/model-tool-executor.js';
@@ -11,6 +12,7 @@ import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { loadCrewPack, validateCrewDefinition } from '../packages/protocol/src/crew.js';
 import { docDeliveryClaimFailure } from '../packages/protocol/src/content-validator.js';
+import { RoleToolWorkspace } from '../apps/server/src/agents/role-tool-workspace.js';
 
 type ToolCall = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> };
 const use = (id: string, name: string, input: Record<string, unknown>): ToolCall => ({ type: 'tool_use', id, name, input });
@@ -327,7 +329,7 @@ test('declared output read through input scope or before writing gets a correcta
     assert.equal(result.artifacts.system_spec, valid);
     const mismatch = (requests[1]!.messages.at(-1)!.content as Array<{ content: string; is_error?: boolean }>)[1]!;
     assert.equal(mismatch.is_error, true);
-    assert.match(mismatch.content, /TOOL_SCOPE_MISMATCH.*write_file scope=output/);
+    assert.match(mismatch.content, /TOOL_SCOPE_MISMATCH.*read_file scope=output/);
     const missing = (requests[2]!.messages.at(-1)!.content as Array<{ content: string; is_error?: boolean }>)[0]!;
     assert.equal(missing.is_error, true);
     assert.match(missing.content, /TOOL_OUTPUT_FILE_MISSING.*write_file scope=output/);
@@ -443,4 +445,123 @@ test('stop during an in-flight declared test aborts the tool and retains prior m
       && error.message === 'MODEL_ABORTED' && error.incurredCostUsd === .002);
     await assert.rejects(access(path.join(state.workspace.artifactsDir, 'brief/scope-brief.md')));
   } finally { state.db.close(); }
+});
+
+type AdoptionRequest = { system: string; messages: Array<{ role: string; content: unknown }>;
+  tools: Array<{ name: string; input_schema: { properties: { artifact_id?: { enum: string[] } } } }> };
+
+async function stagedFullstack(respond: (request: AdoptionRequest, index: number) => Response) {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-adopt-loop-'));
+  const pack = await loadCrewPack(path.resolve('crews/mvp-fullstack-crew'));
+  const node = pack.workflow.nodes.find((item) => item.id === 'implement_app')!;
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const project = db.createProject({ title: '草稿采纳夹具', demand: '只验证声明产物草稿复用', chatId: 'fixture',
+    rootId: 'fixture-root', ownerId: 'owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
+    packHash: await hashPack(pack.dir), entryNodeId: node.id, budgetLimitUsd: 2, stepLimitUsd: .5 });
+  db.emitEvent(project.id, 'gate_decision', { nodeId: 'gate_kickoff', decision: 'approve', actorId: 'owner', answers: {} });
+  const workspace = await prepareRoleWorkspace(root, pack.manifest.id, project.id, node.role!, pack.dir);
+  for (const id of node.dependsOnArtifacts ?? []) {
+    const declaration = pack.manifest.artifacts.find((item) => item.id === id)!;
+    const file = path.join(workspace.artifactsDir, declaration.path);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, id === 'clarify_questions' ? '[]' : '# 已确认的合成上游资料');
+  }
+  const prior: Record<string, string> = {
+    app_server: 'export const sum = (a, b) => a - b;\n',
+    app_html: '<!doctype html><html><body><main>已有页面</main></body></html>\n',
+    app_tests: 'import test from "node:test";\ntest("sum", () => {});\n',
+  };
+  const old = new RoleToolWorkspace(workspace, pack, node);
+  await old.prepare();
+  for (const id of node.outputs ?? []) await old.writeOutput(id, prior[id]!);
+  const requests: AdoptionRequest[] = [];
+  let testRuns = 0;
+  const sandbox: NodeSandbox = { preflight: async () => {}, runTests: async () => {
+    testRuns++;
+    return { exitCode: 0, output: 'fixture pass', durationMs: 1, image: 'fixture', timedOut: false };
+  } };
+  const executor = new ModelToolExecutor(db, { baseUrl: 'https://model.test', apiKey: 'test-only', model: 'test-model',
+    sandbox, fetchImpl: (async (_url, init) => {
+      const request = JSON.parse(String(init?.body)) as AdoptionRequest;
+      requests.push(request);
+      return respond(request, requests.length - 1);
+    }) as typeof fetch });
+  const execute = () => executor.execute({ project, node, workspace, pack,
+    idempotencyKey: 'staged-adoption', signal: new AbortController().signal });
+  return { root, pack, node, db, project, workspace, prior, requests, execute,
+    get testRuns() { return testRuns; },
+    async close() { db.close(); await rm(root, { recursive: true, force: true }); } };
+}
+
+test('a new model loop reads and adopts unchanged staged outputs while editing only one output', async () => {
+  const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+  const state = await stagedFullstack((request, index) => {
+    if (index === 0) return reply([
+      use('skill', 'load_skill', { skill: 'tdd-slice-implementation' }),
+      use('server', 'read_file', { scope: 'output', artifact_id: 'app_server' }),
+      use('html', 'read_file', { scope: 'output', artifact_id: 'app_html' }),
+      use('tests', 'read_file', { scope: 'output', artifact_id: 'app_tests' }),
+    ]);
+    if (index === 1) {
+      const results = request.messages.at(-1)!.content as Array<{ tool_use_id: string; content: string }>;
+      for (const [toolId, artifactId] of [['server', 'app_server'], ['html', 'app_html'], ['tests', 'app_tests']] as const) {
+        assert.match(results.find((item) => item.tool_use_id === toolId)!.content,
+          new RegExp(`^sha256=${hash(state.prior[artifactId]!)}; bytes=`));
+      }
+      return reply([
+        use('adopt-html', 'adopt_output', { artifact_id: 'app_html', expected_sha256: hash(state.prior.app_html!) }),
+        use('adopt-tests', 'adopt_output', { artifact_id: 'app_tests', expected_sha256: hash(state.prior.app_tests!) }),
+        use('edit-server', 'edit_file', { scope: 'output', artifact_id: 'app_server', before: 'a - b', after: 'a + b' }),
+      ]);
+    }
+    if (index === 2) return reply([use('fresh-test', 'test', {})]);
+    return reply([]);
+  });
+  try {
+    const result = await state.execute();
+    assert.equal(result.artifacts.app_server, state.prior.app_server!.replace('a - b', 'a + b'));
+    assert.equal(result.artifacts.app_html, state.prior.app_html);
+    assert.equal(result.artifacts.app_tests, state.prior.app_tests);
+    assert.equal(state.testRuns, 1);
+    assert.equal(state.requests.length, 4);
+    assert.match(state.requests[0]!.system, /read_file scope=output.*adopt_output/);
+    assert.deepEqual(state.requests[0]!.tools.find((item) => item.name === 'adopt_output')?.input_schema.properties.artifact_id?.enum,
+      state.node.outputs);
+    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.tool')='adopt_output'")
+      .get(state.project.id) as { n: number }).n, 2);
+    assert.equal((state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.tool')='write_file'")
+      .get(state.project.id) as { n: number }).n, 0);
+    for (const id of ['app_html', 'app_tests']) {
+      const declaration = state.pack.manifest.artifacts.find((item) => item.id === id)!;
+      assert.deepEqual(await readFile(path.join(state.workspace.scratchDir, '.agent-tools', state.node.id, declaration.path)),
+        Buffer.from(state.prior[id]!, 'utf8'));
+    }
+  } finally { await state.close(); }
+});
+
+test('reading an old output without adoption does not satisfy this attempt outputs', async () => {
+  const state = await stagedFullstack((_request, index) => index === 0
+    ? reply([use('skill', 'load_skill', { skill: 'tdd-slice-implementation' }),
+      use('read', 'read_file', { scope: 'output', artifact_id: 'app_server' })]) : reply([]));
+  try {
+    await assert.rejects(state.execute(), /MODEL_TOOL_REQUIRED: missing=app_server,app_html,app_tests/);
+    assert.equal(state.testRuns, 0);
+  } finally { await state.close(); }
+});
+
+test('adopting a test source after a pass requires another fresh declared test', async () => {
+  const state = await stagedFullstack((_request, index) => {
+    const hash = (id: string) => createHash('sha256').update(state.prior[id]!).digest('hex');
+    if (index === 0) return reply([use('skill', 'load_skill', { skill: 'tdd-slice-implementation' }),
+      ...['app_server', 'app_html', 'app_tests'].map((id) => use(`adopt-${id}`, 'adopt_output',
+        { artifact_id: id, expected_sha256: hash(id) }))]);
+    if (index === 1) return reply([use('test', 'test', {})]);
+    if (index === 2) return reply([use('late-adopt', 'adopt_output',
+      { artifact_id: 'app_html', expected_sha256: hash('app_html') })]);
+    return reply([]);
+  });
+  try {
+    await assert.rejects(state.execute(), /MODEL_TOOL_REQUIRED: missing=; skills=; test=true/);
+    assert.equal(state.testRuns, 1);
+  } finally { await state.close(); }
 });

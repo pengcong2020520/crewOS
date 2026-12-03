@@ -100,7 +100,10 @@ test('owner budget raise starts a new billable attempt with verified drafts and 
     if (duplicate.kind === 'slash') assert.equal(duplicate.resumeProjectId, undefined);
     assert.equal(rig.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='budget_attempt_restarted'").get()!.n, 1);
     assert.equal((await rig.runner.resume(rig.project.id)).status, 'waiting_gate');
-    assert.ok(rig.requests.some((prompt) => prompt.includes('先验收') && prompt.includes('前一次尝试')));
+    assert.ok(rig.requests.some((prompt) => prompt.includes('前一次尝试') &&
+      prompt.includes('scope_brief') && prompt.includes('read_file scope=output') && prompt.includes('adopt_output')));
+    assert.ok(rig.requests.every((prompt) => !prompt.includes('先验收')),
+      'an earlier large draft should be read from its stage, not duplicated into the new model request');
     assert.equal(rig.sandboxCalls(), 3); // Prior tool test, new tool test, final workflow verification.
     assert.ok(Math.abs(rig.db.getProject(rig.project.id)!.spent_usd - .485) < 1e-9);
   } finally { rig.db.close(); }
