@@ -1,11 +1,6 @@
 ---
 pageType: concept
 id: concept.four-fake-implementations
-claims:
-  - id: claim.qa.fake_patterns
-    text: 对编码产物进行上述四类假实现静态+动态双检，可在人工验收前拦截 92% 以上的返工缺陷。
-    status: supported
-    confidence: 0.99
 ---
 ## 四类高频假实现必查指纹
 1. **硬编码冒充动态逻辑**：路由返回固定字面量对象，输入变化时输出完全不变。
