@@ -5,6 +5,7 @@ import type { CrewDb } from '../store/db.js';
 import { authorizeAdminCard, authorizeAdminMessage, type AdminPolicy } from './admin-policy.js';
 import { CrewForge, forgeLabel, type ForgeActor, type ForgeGoalProposal, type ForgeReviewEvidence, type ForgeSession } from '../ops/crew-forge.js';
 import { HotfixApproval, type HotfixProposal, type HotfixReview } from '../ops/hotfix-approval.js';
+import type { ConsoleSessions } from '../web/console-sessions.js';
 
 const proposalTemplate: ForgeGoalProposal = {
   roles: [
@@ -35,7 +36,7 @@ interface AlertRow { fingerprint: string; severity: string; pack_id: string | nu
 export interface AdminChannelOptions {
   appId: string; appSecret: string; domain: 'feishu' | 'lark'; db: CrewDb; forge: CrewForge;
   policy: AdminPolicy; notifyChatId: string; hotfix?: HotfixApproval; channelFactory?: typeof createLarkChannel;
-  publicationRecoveryIntervalMs?: number;
+  publicationRecoveryIntervalMs?: number; studioSessions?: ConsoleSessions;
 }
 export interface AdminChannelConnection { stopAccepting(): void; closeTransport(): Promise<void> }
 
@@ -366,6 +367,16 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
         { replyTo: message.chatType === 'group' ? session.origin_root_id ?? identity.messageId : identity.messageId,
           replyInThread: message.chatType === 'group' });
     try {
+      const studio = text.match(/^\/studio\s+([A-F0-9]{12})$/i);
+      if (studio) {
+        const accepted = options.studioSessions?.authorize(studio[1]!,
+          { actorUnionId: actor.unionId, chatId: actor.chatId }) ?? false;
+        await channel.send(identity.chatId, { text: accepted
+          ? '管理员工坊已配对。请回到浏览器；配对只在本机短会话内有效。'
+          : '管理员工坊配对码无效或已过期。请在本机工坊重新获取。' },
+        { replyTo: identity.messageId, replyInThread: message.chatType === 'group' });
+        return;
+      }
       const match = text.match(/^\/forge\s+new\s+([a-z][a-z0-9-]*)\s+([\s\S]+)$/i);
       if (match) {
         const originRootId = message.chatType === 'group'

@@ -3,27 +3,31 @@ import { lstatSync } from 'node:fs';
 import { lstat, mkdir, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import YAML from 'yaml';
+import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import { assertOntologyOnlyMutation } from '../../../../packages/core-guard/src/ontology-fence.js';
 import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
+import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { doctorCheckExecution, validatePackAssets } from '../../../../packages/cli/src/doctor.js';
 import { doctorCheckEvalDraft, evaluationScope } from '../../../../packages/cli/src/eval.js';
 import { collectPackFiles, packContentHash, type PackFile } from '../../../../packages/cli/src/pack.js';
 import { initCrewPackLocal, starterPackFiles } from '../../../../packages/cli/src/release.js';
 import { runPackHarness } from '../../../../packages/cli/src/pack-harness.js';
-import { generatedPackFiles, proposalSamples, type ForgeSample } from './forge-generator.js';
+import { candidateEvalConfig, generatedPackFiles, proposalSamples, type ForgeSample } from './forge-generator.js';
 import type { CrewDb } from '../store/db.js';
 
 export type ForgeStage = 'deconstruct' | 'scaffold' | 'trial' | 'review' | 'publishing' | 'published';
 export interface ForgeActor { unionId: string; chatId: string }
 export interface ForgeRole { id: string; purpose: string; skills: string[]; wikiTopics: string[]; duty: 'coordinate' | 'produce' | 'audit' }
 export interface ForgeProposal {
-  source: { kind: 'goal' | 'github'; locator: string; revision: string; contentSha256: string };
+  source: { kind: 'goal' | 'github' | 'registered'; locator: string; revision: string; contentSha256: string };
   roles: ForgeRole[];
   workflow: { nodes: string[]; humanGates: string[] };
   environmentContract: Record<string, unknown>;
 }
 export type ForgeGoalProposal = Pick<ForgeProposal, 'roles' | 'workflow' | 'environmentContract'>;
 export interface ForgeDraftAsset { relativePath: string; sha256: string; size: number }
+export interface ForgeRegisteredSource { packId: string; version: string; packHash: string }
 export interface VerifiedEval {
   source: 'crewpack-eval'; packHash: string; reportPath: string; reportSha256: string;
   evaluationScope: typeof evaluationScope; total: number; passed: number; failures: number; errors: number;
@@ -33,6 +37,7 @@ export interface ForgeRelease { archivePath: string; archiveSha256: string; eval
   evaluationScope: typeof evaluationScope }
 export interface ForgeAssetChange {
   relativePath: string; beforeSha256: string | null; afterSha256: string | null; content: string | null;
+  expectedPackHash?: string;
 }
 export interface ForgeAssetReceipt {
   sessionId: string; relativePath: string; beforeSha256: string | null; afterSha256: string | null;
@@ -47,7 +52,7 @@ interface MutationIntentRow {
   kind: 'init' | 'asset'; payload_json: string; created_at: string;
 }
 interface InitIntentPayload { files: Record<string, string>; packHash: string; commitId: string;
-  variant?: 'starter' | 'generated' }
+  binaryFiles?: Record<string, string>; variant?: 'starter' | 'generated' | 'clone' }
 interface AssetIntentPayload {
   requestHash: string; change: ForgeAssetChange; beforeContent: string | null;
   previousPackHash: string; nextPackHash: string; commitId: string;
@@ -66,12 +71,13 @@ export interface ForgeSession {
   id: string; display_no: number; actor_union_id: string; chat_id: string; origin_root_id: string | null;
   pack_id: string; goal: string; stage: ForgeStage;
   proposal_json: string | null; pack_hash: string | null; eval_json: string | null; release_json: string | null;
-  approval_token_sha: string | null; approval_card_id: string | null; created_at: string; updated_at: string;
+  approval_token_sha: string | null; approval_card_id: string | null; approval_channel: string | null;
+  approval_expires_at: string | null; created_at: string; updated_at: string;
 }
 
 const packIdPattern = /^[a-z][a-z0-9-]*$/;
 const shaPattern = /^[0-9a-f]{64}$/;
-const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
+const hash = (value: string | Uint8Array): string => createHash('sha256').update(value).digest('hex');
 const maxAssetBytes = 128_000;
 function changeDiff(relativePath: string, before: string, after: string): string {
   const oldLines = before.split('\n');
@@ -126,7 +132,7 @@ function validateProposal(proposal: ForgeProposal): void {
   if (!proposal || typeof proposal !== 'object' || Array.isArray(proposal) ||
     Buffer.byteLength(JSON.stringify(proposal)) > 16_000) throw new Error('FORGE_PROPOSAL_INVALID');
   const { source, roles, workflow, environmentContract } = proposal;
-  if (!source || typeof source !== 'object' || !['goal', 'github'].includes(source.kind) ||
+  if (!source || typeof source !== 'object' || !['goal', 'github', 'registered'].includes(source.kind) ||
     typeof source.locator !== 'string' || !source.locator.trim() ||
     typeof source.revision !== 'string' || !source.revision.trim() ||
     !shaPattern.test(source.contentSha256)) throw new Error('FORGE_SOURCE_INVALID');
@@ -137,6 +143,8 @@ function validateProposal(proposal: ForgeProposal): void {
       url.search || url.hash || url.pathname.split('/').filter(Boolean).length !== 2 ||
       !/^[0-9a-f]{40}$/.test(source.revision)) throw new Error('FORGE_SOURCE_INVALID');
   }
+  if (source.kind === 'registered' && (!packIdPattern.test(source.locator) || !source.revision ||
+    source.revision.length > 100)) throw new Error('FORGE_SOURCE_INVALID');
   if (!Array.isArray(roles) || roles.length < 3 || roles.length > 5 ||
     roles.filter((role) => role?.duty === 'coordinate').length !== 1 ||
     roles.filter((role) => role?.duty === 'audit').length !== 1) throw new Error('FORGE_ROLE_TOPOLOGY_INVALID');
@@ -180,6 +188,78 @@ export class CrewForge {
     if (!row) throw new Error('FORGE_SESSION_NOT_FOUND');
     if (row.actor_union_id !== actor.unionId || row.chat_id !== actor.chatId) throw new Error('FORGE_FORBIDDEN');
     return row;
+  }
+
+  listOwned(actor: ForgeActor): ForgeSession[] {
+    if (!this.allowedAdminUnionIds.has(actor.unionId)) throw new Error('FORGE_FORBIDDEN');
+    return this.db.raw.prepare('SELECT * FROM crewforge_sessions WHERE actor_union_id=? AND chat_id=? ORDER BY updated_at DESC LIMIT 100')
+      .all(actor.unionId, actor.chatId) as unknown as ForgeSession[];
+  }
+
+  registeredVersions(actor: ForgeActor): Array<ForgeRegisteredSource & { name: string }> {
+    if (!this.allowedAdminUnionIds.has(actor.unionId)) throw new Error('FORGE_FORBIDDEN');
+    const rows = this.db.raw.prepare(`SELECT pack_id,version,pack_hash,manifest_json FROM crew_packs
+      WHERE status IN ('active','canary','archived') ORDER BY published_at DESC,rowid DESC LIMIT 100`)
+      .all() as Array<{ pack_id: string; version: string; pack_hash: string; manifest_json: string }>;
+    return rows.map((row) => ({ packId: row.pack_id, version: row.version, packHash: row.pack_hash,
+      name: (JSON.parse(row.manifest_json) as { name?: string }).name ?? row.pack_id }));
+  }
+
+  async cloneRegisteredScaffold(id: string, actor: ForgeActor, source: ForgeRegisteredSource): Promise<ForgeSession> {
+    const row = this.get(id, actor);
+    if (row.stage !== 'deconstruct' && row.stage !== 'scaffold') throw new Error('FORGE_STAGE_CONFLICT');
+    if (!packIdPattern.test(source.packId) || !source.version || source.version.length > 100 ||
+      !shaPattern.test(source.packHash) || source.packId === row.pack_id) throw new Error('FORGE_SOURCE_INVALID');
+    const registered = this.db.raw.prepare(`SELECT storage_dir FROM crew_packs
+      WHERE pack_id=? AND version=? AND pack_hash=? AND status IN ('active','canary','archived')`)
+      .get(source.packId, source.version, source.packHash) as { storage_dir: string } | undefined;
+    if (!registered) throw new Error('FORGE_SOURCE_NOT_REGISTERED');
+    const snapshots = path.resolve(this.repoRoot, 'data', 'pack-snapshots');
+    const sourceDir = path.resolve(registered.storage_dir);
+    if (!sourceDir.startsWith(`${snapshots}${path.sep}`)) throw new Error('FORGE_SOURCE_PATH_INVALID');
+    await assertSafePath(this.repoRoot, path.relative(this.repoRoot, sourceDir));
+    if ((await lstat(sourceDir)).isSymbolicLink() || await hashPack(sourceDir) !== source.packHash) {
+      throw new Error('FORGE_SOURCE_CHANGED');
+    }
+    const pack = await loadCrewPack(sourceDir);
+    if (pack.manifest.id !== source.packId || pack.manifest.version !== source.version) throw new Error('FORGE_SOURCE_CHANGED');
+    if (!doctorCheckExecution(pack).ok) throw new Error('FORGE_SOURCE_EXECUTION_UNSUPPORTED');
+    const files = await collectPackFiles(sourceDir);
+    if (await hashPack(sourceDir) !== source.packHash) throw new Error('FORGE_SOURCE_CHANGED');
+    const coordinator = pack.workflow.coordinator;
+    const auditRole = pack.workflow.nodes.find((node) => node.type === 'review')?.role;
+    if (!auditRole || auditRole === coordinator || pack.manifest.roles.length < 3 || pack.manifest.roles.length > 5 ||
+      pack.manifest.roles.some((role) => !role.skills?.length)) throw new Error('FORGE_SOURCE_TOPOLOGY_UNSUPPORTED');
+    const proposal: ForgeProposal = {
+      source: { kind: 'registered', locator: source.packId, revision: source.version, contentSha256: source.packHash },
+      roles: pack.manifest.roles.map((role) => ({ id: role.id, purpose: `${role.id} 源团队角色`, skills: role.skills!,
+        wikiTopics: ['源团队知识库'], duty: role.id === coordinator ? 'coordinate' : role.id === auditRole ? 'audit' : 'produce' })),
+      workflow: { nodes: pack.workflow.nodes.map((node) => node.id),
+        humanGates: pack.workflow.nodes.filter((node) => node.type === 'human_gate').map((node) => node.id) },
+      environmentContract: pack.manifest.environmentContract,
+    };
+    const current = row.stage === 'deconstruct'
+      ? this.recordDeconstruction(id, actor, proposal, `forge:clone-proposal:${id}`) : row;
+    const recorded = JSON.parse(current.proposal_json ?? 'null') as ForgeProposal | null;
+    if (!recorded || !isDeepStrictEqual(recorded.source, proposal.source)) throw new Error('FORGE_SOURCE_CHANGED');
+    const textFiles: Record<string, string> = {};
+    const binaryFiles: Record<string, string> = {};
+    for (const file of files) {
+      if (/\.(?:md|ya?ml)$/.test(file.path)) {
+        const content = Buffer.from(file.bytes).toString('utf8');
+        if (!Buffer.from(content).equals(Buffer.from(file.bytes))) throw new Error('FORGE_SOURCE_ENCODING_INVALID');
+        textFiles[file.path] = content;
+      } else binaryFiles[file.path] = Buffer.from(file.bytes).toString('base64');
+    }
+    if (!Object.hasOwn(textFiles, 'evals/promptfooconfig.yaml')) {
+      const harness = await runPackHarness(pack);
+      const reachable = harness.nodes.map((item) => pack.workflow.nodes.find((node) => node.id === item.nodeId)!);
+      textFiles['evals/promptfooconfig.yaml'] = YAML.stringify(candidateEvalConfig(row.pack_id, reachable));
+    }
+    if (await hashPack(sourceDir) !== source.packHash) throw new Error('FORGE_SOURCE_CHANGED');
+    textFiles['crew.yaml'] = YAML.stringify({ ...pack.manifest, id: row.pack_id,
+      name: `${pack.manifest.name} 草稿` });
+    return this.initScaffold(id, actor, 'clone', textFiles, binaryFiles);
   }
 
   start(actor: ForgeActor, packId: string, goal: string, idempotencyKey: string,
@@ -260,11 +340,16 @@ export class CrewForge {
   }
 
   async initScaffold(id: string, actor: ForgeActor,
-    variant: 'starter' | 'generated' = 'starter'): Promise<ForgeSession> {
+    variant: 'starter' | 'generated' | 'clone' = 'starter', cloneFiles?: Record<string, string>,
+    cloneBinaryFiles?: Record<string, string>): Promise<ForgeSession> {
     const row = this.get(id, actor);
     if (row.stage !== 'scaffold' || !row.proposal_json) throw new Error('FORGE_STAGE_CONFLICT');
-    if ((JSON.parse(row.proposal_json) as ForgeProposal).source.kind === 'github') {
+    const sourceKind = (JSON.parse(row.proposal_json) as ForgeProposal).source.kind;
+    if (sourceKind === 'github') {
       throw new Error('FORGE_GITHUB_SOURCE_UNVERIFIED');
+    }
+    if ((variant === 'clone') !== (sourceKind === 'registered') || (variant === 'clone' && !cloneFiles)) {
+      throw new Error('FORGE_DRAFT_VARIANT_CONFLICT');
     }
     const packDir = path.join(this.repoRoot, 'crews', row.pack_id);
     const pending = this.intentForSession(id);
@@ -290,13 +375,19 @@ export class CrewForge {
     }
     try { await lstat(packDir); throw new Error('CREWPACK_ALREADY_EXISTS'); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    const files = variant === 'generated'
+    const files = variant === 'clone' ? cloneFiles! : variant === 'generated'
       ? generatedPackFiles(row.pack_id, row.goal, JSON.parse(row.proposal_json) as ForgeProposal)
       : starterPackFiles(row.pack_id);
-    const contents = Object.entries(files).map(([name, body]) =>
-      ({ path: name, bytes: Buffer.from(body), sha256: hash(body) }));
+    const contents = [
+      ...Object.entries(files).map(([name, body]) => ({ path: name, bytes: Buffer.from(body), sha256: hash(body) })),
+      ...Object.entries(cloneBinaryFiles ?? {}).map(([name, body]) => {
+        const bytes = Buffer.from(body, 'base64');
+        return { path: name, bytes, sha256: hash(bytes) };
+      }),
+    ];
     contents.sort((a, b) => a.path.localeCompare(b.path, 'en'));
-    const payload: InitIntentPayload = { files, packHash: packContentHash(contents), commitId: randomUUID(), variant };
+    const payload: InitIntentPayload = { files, ...(variant === 'clone' ? { binaryFiles: cloneBinaryFiles ?? {} } : {}),
+      packHash: packContentHash(contents), commitId: randomUUID(), variant };
     const intent: MutationIntentRow = { idempotency_key: `forge:init:${id}`, session_id: id,
       actor_union_id: actor.unionId, chat_id: actor.chatId, kind: 'init',
       payload_json: JSON.stringify(payload), created_at: this.now().toISOString() };
@@ -336,6 +427,25 @@ export class CrewForge {
       .map((file) => ({ relativePath: file.path, sha256: file.sha256, size: file.bytes.length }));
   }
 
+  async scaffoldContentHash(id: string, actor: ForgeActor): Promise<string> {
+    return packContentHash(await this.scaffoldSnapshot(id, actor));
+  }
+
+  async listScaffoldTree(id: string, actor: ForgeActor): Promise<Array<ForgeDraftAsset & { editable: boolean }>> {
+    return (await this.scaffoldSnapshot(id, actor)).map((file) => ({ relativePath: file.path,
+      sha256: file.sha256, size: file.bytes.length, editable: /\.(?:md|ya?ml)$/.test(file.path) }));
+  }
+
+  async readScaffoldAssetFull(id: string, actor: ForgeActor, relativePath: string): Promise<ForgeDraftAsset & { content: string }> {
+    const files = await this.scaffoldSnapshot(id, actor);
+    const file = files.find((item) => item.path === relativePath && /\.(?:md|ya?ml)$/.test(item.path));
+    if (!file) throw new Error('FORGE_ASSET_NOT_FOUND');
+    if (file.bytes.length > maxAssetBytes) throw new Error('FORGE_ASSET_TOO_LARGE');
+    const content = Buffer.from(file.bytes).toString('utf8');
+    if (!Buffer.from(content).equals(Buffer.from(file.bytes))) throw new Error('FORGE_ASSET_ENCODING_INVALID');
+    return { relativePath, sha256: file.sha256, size: file.bytes.length, content };
+  }
+
   async readScaffoldAsset(id: string, actor: ForgeActor, relativePath: string): Promise<ForgeDraftAsset & { content: string }> {
     const files = await this.scaffoldSnapshot(id, actor);
     const file = files.find((item) => item.path === relativePath && /\.(?:md|ya?ml)$/.test(item.path));
@@ -356,6 +466,12 @@ export class CrewForge {
       this.db.transaction(() => {
         const actor = { unionId: intent.actor_union_id, chatId: intent.chat_id };
         if (this.get(intent.session_id, actor).stage !== 'scaffold') throw new Error('FORGE_STAGE_CONFLICT');
+        if (intent.kind === 'asset') {
+          const payload = JSON.parse(intent.payload_json) as AssetIntentPayload;
+          if (!equalHash(payload.previousPackHash, this.auditedPackHash(intent.session_id, actor))) {
+            throw new Error('FORGE_PACK_CHANGED');
+          }
+        }
         this.db.raw.prepare(`INSERT INTO forge_mutation_intents
           (idempotency_key,session_id,actor_union_id,chat_id,kind,payload_json,created_at)
           VALUES(?,?,?,?,?,?,?)`).run(intent.idempotency_key, intent.session_id, intent.actor_union_id,
@@ -379,8 +495,16 @@ export class CrewForge {
     if (intent.kind !== 'init' || row.stage !== 'scaffold' || intent.actor_union_id !== actor.unionId ||
       intent.chat_id !== actor.chatId) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
     const payload = JSON.parse(intent.payload_json) as InitIntentPayload;
-    const expected = Object.entries(payload.files).map(([name, body]) =>
-      ({ path: name, bytes: Buffer.from(body), sha256: hash(body) }));
+    const binaryFiles = payload.binaryFiles ?? {};
+    if (Object.keys(binaryFiles).some((name) => name in payload.files)) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
+    const expected = [
+      ...Object.entries(payload.files).map(([name, body]) =>
+        ({ path: name, bytes: Buffer.from(body), sha256: hash(body) })),
+      ...Object.entries(binaryFiles).map(([name, body]) => {
+        const bytes = Buffer.from(body, 'base64');
+        return { path: name, bytes, sha256: hash(bytes) };
+      }),
+    ];
     expected.sort((a, b) => a.path.localeCompare(b.path, 'en'));
     if (!equalHash(packContentHash(expected), payload.packHash)) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
     const packDir = path.join(this.repoRoot, 'crews', row.pack_id);
@@ -389,7 +513,7 @@ export class CrewForge {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       // The creation intent was committed before mkdir. Retrying after a crash
       // can therefore create the same files without adopting another pack.
-      if ((payload.variant ?? 'starter') === 'generated') {
+      if (['generated', 'clone'].includes(payload.variant ?? 'starter')) {
         const crewsDir = path.join(this.repoRoot, 'crews');
         await mkdir(crewsDir, { recursive: true, mode: 0o700 });
         const crewsInfo = await lstat(crewsDir);
@@ -401,19 +525,22 @@ export class CrewForge {
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
     await assertPackRoot(packDir);
     const existing = await existingPackFiles(packDir);
-    if (existing.some((name) => !(name in payload.files))) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
+    if (existing.some((name) => !(name in payload.files) && !(name in binaryFiles))) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
     for (const name of existing) {
       const file = await assertOntologyOnlyMutation(this.repoRoot, row.pack_id, name);
-      if (await readFile(file, 'utf8') !== payload.files[name]) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
+      const wanted = name in binaryFiles ? Buffer.from(binaryFiles[name]!, 'base64') : Buffer.from(payload.files[name]!);
+      if (!Buffer.from(await readFile(file)).equals(wanted)) throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
     }
-    for (const [name, body] of Object.entries(payload.files)) {
+    for (const [name, body] of [...Object.entries(payload.files), ...Object.entries(binaryFiles).map(([name, body]) =>
+      [name, Buffer.from(body, 'base64')] as [string, Buffer])]) {
       if (existing.includes(name)) continue;
       const file = await assertOntologyOnlyMutation(this.repoRoot, row.pack_id, name);
       await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
       await writeFile(file, body, { flag: 'wx', mode: 0o600 });
     }
     const files = await collectPackFiles(packDir);
-    if (!equalHash(packContentHash(files), payload.packHash) || files.length !== Object.keys(payload.files).length) {
+    if (!equalHash(packContentHash(files), payload.packHash) ||
+      files.length !== Object.keys(payload.files).length + Object.keys(binaryFiles).length) {
       throw new Error('FORGE_INIT_RECOVERY_CONFLICT');
     }
     if ((payload.variant ?? 'starter') === 'generated') {
@@ -454,6 +581,7 @@ export class CrewForge {
     if (!idempotencyKey || (change.content !== null && typeof change.content !== 'string') ||
       (change.content !== null && (Buffer.byteLength(change.content) > maxAssetBytes || change.content.includes('\0'))) ||
       (change.content === null && (change.beforeSha256 === null || change.afterSha256 !== null)) ||
+      (change.expectedPackHash !== undefined && !shaPattern.test(change.expectedPackHash)) ||
       (change.content !== null && (!change.afterSha256 || !shaPattern.test(change.afterSha256) ||
         hash(change.content) !== change.afterSha256)) ||
       (change.beforeSha256 !== null && !shaPattern.test(change.beforeSha256))) throw new Error('FORGE_CHANGE_INVALID');
@@ -494,6 +622,9 @@ export class CrewForge {
     await assertPackRoot(packDir);
     const packFiles = await collectPackFiles(packDir);
     const previousPackHash = packContentHash(packFiles);
+    if (change.expectedPackHash && !equalHash(previousPackHash, change.expectedPackHash)) {
+      throw new Error('FORGE_PACK_CHANGED');
+    }
     if (!equalHash(previousPackHash, this.auditedPackHash(row.id, actor))) {
       throw new Error('FORGE_AUDIT_CHAIN_MISMATCH');
     }
@@ -774,9 +905,11 @@ export class CrewForge {
         return this.get(row.id, actor);
       }
       if (row.stage !== 'trial' && row.stage !== 'review') throw new Error('FORGE_STAGE_CONFLICT');
+      if (this.db.raw.prepare(`SELECT 1 FROM forge_eval_jobs WHERE session_id=?
+        AND status IN ('queued','running','canceling') LIMIT 1`).get(row.id)) throw new Error('FORGE_EVAL_IN_PROGRESS');
       const priorEval = row.eval_json ? JSON.parse(row.eval_json) as VerifiedEval : null;
       const updated = this.db.raw.prepare(`UPDATE crewforge_sessions SET stage='scaffold',pack_hash=NULL,eval_json=NULL,
-        approval_token_sha=NULL,approval_card_id=NULL,updated_at=? WHERE id=? AND stage=?`)
+        approval_token_sha=NULL,approval_card_id=NULL,approval_channel=NULL,approval_expires_at=NULL,updated_at=? WHERE id=? AND stage=?`)
         .run(this.now().toISOString(), row.id, row.stage);
       if (!updated.changes) throw new Error('FORGE_STAGE_CONFLICT');
       this.db.raw.prepare(`INSERT INTO admin_action_receipts
@@ -794,10 +927,25 @@ export class CrewForge {
     if (row.stage !== 'review' || !row.eval_json || !row.pack_hash || !cardId) throw new Error('FORGE_STAGE_CONFLICT');
     if (!equalHash(await releaseContentHash(path.join(this.repoRoot, 'crews', row.pack_id)), row.pack_hash)) throw new Error('FORGE_PACK_CHANGED');
     const token = randomBytes(24).toString('base64url');
-    const updated = this.db.raw.prepare("UPDATE crewforge_sessions SET approval_token_sha=?,approval_card_id=?,updated_at=? WHERE id=? AND stage='review'")
+    const updated = this.db.raw.prepare("UPDATE crewforge_sessions SET approval_token_sha=?,approval_card_id=?,approval_channel='feishu-card',approval_expires_at=NULL,updated_at=? WHERE id=? AND stage='review'")
       .run(hash(token), cardId, this.now().toISOString(), id);
     if (!updated.changes) throw new Error('FORGE_STAGE_CONFLICT');
     return { token, session: this.get(id, actor) };
+  }
+
+  async armWebReview(id: string, actor: ForgeActor, approvalId: string): Promise<{ token: string; expiresAt: string }> {
+    if (!/^[a-f0-9-]{36}$/.test(approvalId)) throw new Error('FORGE_APPROVAL_INVALID');
+    id = this.get(id, actor).id;
+    const evidence = await this.reviewEvidence(id, actor);
+    this.requireWebEvaluation(id, actor, evidence.packHash, evidence.evaluation.reportPath);
+    const token = randomBytes(24).toString('base64url');
+    const expiresAt = new Date(this.now().getTime() + 5 * 60_000).toISOString();
+    const changed = this.db.raw.prepare(`UPDATE crewforge_sessions SET approval_token_sha=?,approval_card_id=?,
+      approval_channel='web',approval_expires_at=?,updated_at=?
+      WHERE id=? AND stage='review' AND pack_hash=?`)
+      .run(hash(token), `web:${approvalId}`, expiresAt, this.now().toISOString(), id, evidence.packHash);
+    if (!changed.changes) throw new Error('FORGE_STAGE_CONFLICT');
+    return { token, expiresAt };
   }
 
   async reviewEvidence(id: string, actor: ForgeActor): Promise<ForgeReviewEvidence> {
@@ -826,7 +974,42 @@ export class CrewForge {
   async publish(id: string, actor: ForgeActor, cardId: string, token: string): Promise<ForgeSession> {
     const row = this.get(id, actor);
     if (row.stage !== 'review' || !row.eval_json || !row.pack_hash || !row.approval_token_sha ||
+      (row.approval_channel !== null && row.approval_channel !== 'feishu-card') ||
       cardId !== row.approval_card_id || !equalHash(hash(token), row.approval_token_sha)) throw new Error('FORGE_APPROVAL_INVALID');
+    return this.publishApproved(row);
+  }
+
+  async publishWeb(id: string, actor: ForgeActor, approvalId: string, token: string,
+    expectedPackHash: string, reportSha256: string): Promise<ForgeSession> {
+    const row = this.get(id, actor);
+    const expiry = row.approval_expires_at ? Date.parse(row.approval_expires_at) : NaN;
+    if (row.stage !== 'review' || row.approval_channel !== 'web' ||
+      row.approval_card_id !== `web:${approvalId}` || !row.approval_token_sha ||
+      !equalHash(hash(token), row.approval_token_sha) || !Number.isFinite(expiry) ||
+      expiry <= this.now().getTime() || !row.pack_hash ||
+      !equalHash(row.pack_hash, expectedPackHash) || !row.eval_json ||
+      !equalHash((JSON.parse(row.eval_json) as VerifiedEval).reportSha256, reportSha256)) {
+      throw new Error('FORGE_APPROVAL_INVALID');
+    }
+    this.requireWebEvaluation(row.id, actor, row.pack_hash, (JSON.parse(row.eval_json) as VerifiedEval).reportPath);
+    return this.publishApproved(row);
+  }
+
+  private requireWebEvaluation(id: string, actor: ForgeActor, packHash: string, reportPath: string): void {
+    const row = this.db.raw.prepare(`SELECT report_name FROM forge_eval_jobs WHERE session_id=? AND actor_union_id=?
+      AND chat_id=? AND pack_hash=? AND report_name=? AND status='succeeded' AND created_at > coalesce((
+        SELECT max(created_at) FROM admin_action_receipts WHERE actor_union_id=? AND chat_id=?
+          AND action_kind='forge_rework' AND json_extract(result_json,'$.sessionId')=?), '')
+      ORDER BY updated_at DESC LIMIT 1`)
+      .get(id, actor.unionId, actor.chatId, packHash, path.basename(reportPath),
+        actor.unionId, actor.chatId, id) as { report_name: string | null } | undefined;
+    if (!row?.report_name || path.basename(reportPath) !== row.report_name) throw new Error('FORGE_WEB_EVAL_REQUIRED');
+  }
+
+  private async publishApproved(row: ForgeSession): Promise<ForgeSession> {
+    if (row.stage !== 'review' || !row.eval_json || !row.pack_hash || !row.approval_token_sha) {
+      throw new Error('FORGE_APPROVAL_INVALID');
+    }
     if (!this.adapters.verifyEval || !this.adapters.publish) throw new Error('FORGE_RELEASE_ADAPTER_UNAVAILABLE');
     const packDir = path.join(this.repoRoot, 'crews', row.pack_id);
     const prior = JSON.parse(row.eval_json) as VerifiedEval;
@@ -835,9 +1018,9 @@ export class CrewForge {
     if (!equalHash(fresh.reportSha256, prior.reportSha256) || !equalHash(fresh.packHash, row.pack_hash)
       || fresh.evaluationScope !== evaluationScope) throw new Error('FORGE_EVAL_CHANGED');
     const reserved = this.db.raw.prepare("UPDATE crewforge_sessions SET stage='publishing',approval_token_sha=NULL,updated_at=? WHERE id=? AND stage='review' AND approval_token_sha=?")
-      .run(this.now().toISOString(), id, row.approval_token_sha);
+      .run(this.now().toISOString(), row.id, row.approval_token_sha);
     if (!reserved.changes) throw new Error('FORGE_APPROVAL_REPLAYED');
-    return this.finalizePublication(this.get(id, actor));
+    return this.finalizePublication(this.db.raw.prepare('SELECT * FROM crewforge_sessions WHERE id=?').get(row.id) as unknown as ForgeSession);
   }
 
   private async finalizePublication(row: ForgeSession): Promise<ForgeSession> {

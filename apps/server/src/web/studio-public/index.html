@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CrewOS · 管理员工坊</title>
+  <link rel="stylesheet" href="/console.css">
+  <link rel="stylesheet" href="/studio.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">C</span>CrewOS<span class="brand-sub">管理员工坊</span></div>
+    <span class="connection">隔离草稿 · 有预算评测 · 确认发布</span>
+  </header>
+  <section class="access-strip">
+    <div><strong id="access-status">正在核对管理员身份…</strong><p id="access-help">请通过管理员 Bot 配对；业务指挥台的连接不会授权工坊。</p><code id="pairing-code" hidden></code></div>
+    <div class="button-row"><button id="pair-button" class="action-button">连接管理员身份</button><button id="logout-button" class="action-button secondary" hidden>退出</button></div>
+  </section>
+  <p id="result" class="studio-result" role="status" aria-live="polite"></p>
+  <section id="recovery" class="notice" hidden><strong>上一条操作尚未确认</strong><p id="recovery-text"></p><button id="recover-button" class="action-button secondary">核对原操作</button></section>
+  <section id="confirmation" class="control-confirmation" role="region" aria-labelledby="confirmation-title" tabindex="-1" hidden>
+    <h2 id="confirmation-title"></h2><p id="confirmation-impact"></p><dl id="confirmation-values" class="confirmation-values"></dl>
+    <div class="confirmation-actions"><button id="confirmation-cancel" class="action-button secondary">取消</button><button id="confirmation-accept" class="action-button">确认</button></div>
+  </section>
+  <section id="leave-choice" class="notice" hidden><strong>当前文件尚未保存</strong><p>保存后继续，或明确放弃这份本地改动。留在当前不会丢失输入。</p><div class="button-row"><button id="leave-save" class="action-button">保存后继续</button><button id="leave-discard" class="action-button secondary">放弃改动并继续</button><button id="leave-stay" class="action-button secondary">留在当前</button></div></section>
+  <main id="private-workspace" class="forge-main" hidden>
+    <section class="panel source-panel">
+      <div class="panel-title"><span class="section-label">01</span><h1>从已登记版本开始</h1></div>
+      <p class="muted">精确版本只读保留。克隆创建新的隔离草稿，不修改已有项目或原团队。</p>
+      <form id="clone-form" class="config-form">
+        <label class="field">已登记版本<select id="source-version"></select></label>
+        <label class="field">新团队 ID<input id="new-pack-id" required pattern="[a-z][a-z0-9-]*" maxlength="80" placeholder="例如 support-team-v2"></label>
+        <label class="field">这份草稿要解决什么问题<textarea id="clone-goal" required maxlength="2000"></textarea></label>
+        <button id="clone-button" class="action-button" type="submit">克隆为隔离草稿</button>
+      </form>
+      <p id="versions-note" class="muted"></p>
+    </section>
+    <section class="panel draft-panel">
+      <div class="section-heading"><div><span class="section-label">02</span><h2>编辑与验证</h2></div><button id="draft-refresh" class="action-button secondary">刷新草稿列表</button></div>
+      <label class="field">我的草稿<select id="draft-picker"></select></label>
+      <p id="draft-meta" class="muted"></p>
+      <div class="editor-grid">
+        <nav id="file-tree" class="file-tree" aria-label="草稿文件"></nav>
+        <div class="editor-area"><div class="editor-heading"><strong id="file-title">选择一个文件</strong><span id="save-state" class="muted"></span></div>
+          <textarea id="file-editor" class="file-editor" aria-label="完整文件内容" spellcheck="false" disabled></textarea>
+          <div class="button-row editor-actions"><button id="save-button" class="action-button" disabled>保存文件</button><button id="doctor-button" class="action-button secondary" disabled>运行 doctor</button><button id="ready-button" class="action-button secondary" hidden>进入评测准备</button></div>
+          <section id="conflict" class="notice" hidden><strong>服务器版本已变化，本地内容已保留</strong><p>先比较服务器正文。采用新基线只更新下一次保存的校验值，不会立即覆盖服务器。</p><pre id="conflict-content" class="studio-text"></pre><button id="conflict-rebase" class="action-button secondary">保留本地内容，采用新基线</button></section>
+        </div>
+      </div>
+      <div id="doctor-result" class="report-block" role="status"></div>
+    </section>
+    <section class="panel eval-panel">
+      <div class="panel-title"><span class="section-label">03</span><h2>有预算的真实评测</h2></div>
+      <p id="eval-help" class="muted">先保存并通过 doctor，再确认预算。此操作会调用配置的模型，不会自动重复。</p>
+      <form id="eval-form" class="inline-form"><label class="field">本次总费用上限（USD）<input id="eval-budget" type="number" min="0.01" step="0.01" required value="0.20"></label><button id="eval-button" class="action-button" disabled>核对并开始评测</button></form>
+      <div class="button-row"><button id="job-refresh" class="action-button secondary" hidden>核对评测状态</button><button id="job-cancel" class="action-button secondary" hidden>停止本次评测</button></div>
+      <div id="evaluation-result" class="report-block" role="status"></div>
+      <form id="rework-form" class="inline-form" hidden><label class="field">需要修订的内容<input id="rework-reason" required maxlength="1000" placeholder="说明要修改的用例、Skill 或工作流"></label><button id="rework-button" class="action-button secondary" type="submit">返回草稿修订</button></form>
+    </section>
+    <section class="panel release-panel">
+      <div class="panel-title"><span class="section-label">04</span><h2>核对后发布</h2></div>
+      <p class="muted">发布生成经过验证的正式包。只有另行配置并完成准入后，新项目才采用它；已有项目继续使用原锁定版本。</p>
+      <button id="review-button" class="action-button" disabled>查看发布核对单</button>
+      <div id="release-review" class="report-block"></div>
+      <button id="publish-button" class="action-button" hidden>确认发布此版本</button>
+      <div id="release-receipt" class="report-block" role="status"></div>
+      <a id="archive-download" class="action-button secondary" download hidden>下载正式团队包</a>
+      <section id="activation" hidden>
+        <h3>让业务群的新项目采用此团队</h3>
+        <p class="muted">仅列出管理员服务明确准入的业务群。确认后更新默认团队与新项目预算，已有项目不会迁移。</p>
+        <form id="activation-form" class="inline-form">
+          <label class="field">业务群<select id="activation-channel"></select></label>
+          <label class="field">新项目总额（USD）<input id="activation-budget" type="number" min="0.01" max="10" step="0.01" required></label>
+          <label class="field">单步额度（USD）<input id="activation-step" type="number" min="0.01" max="2" step="0.01" required></label>
+          <button id="activation-button" class="action-button" type="submit">核对并启用</button>
+        </form>
+        <div id="activation-result" class="report-block" role="status"></div>
+      </section>
+    </section>
+  </main>
+  <script type="module" src="/studio.js"></script>
+</body>
+</html>

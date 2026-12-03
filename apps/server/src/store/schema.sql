@@ -293,10 +293,50 @@ CREATE TABLE IF NOT EXISTS crewforge_sessions (
   release_json       TEXT,
   approval_token_sha TEXT,
   approval_card_id   TEXT,
+  approval_channel   TEXT,
+  approval_expires_at TEXT,
   created_at         TEXT NOT NULL,
   updated_at         TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_crewforge_owner ON crewforge_sessions(actor_union_id,chat_id,updated_at);
+
+-- Web 工坊的付费评测只运行一次；进程重启后未完成请求保持中断，不自动重发。
+CREATE TABLE IF NOT EXISTS forge_eval_jobs (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES crewforge_sessions(id),
+  actor_union_id TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  request_id TEXT NOT NULL UNIQUE,
+  request_hash TEXT NOT NULL,
+  pack_hash TEXT NOT NULL,
+  provider_id TEXT NOT NULL,
+  pricing_base_url TEXT NOT NULL,
+  case_count INTEGER NOT NULL,
+  max_output_tokens INTEGER NOT NULL,
+  max_cost_usd REAL NOT NULL,
+  estimated_max_cost_usd REAL NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('queued','running','canceling','succeeded','failed','canceled','interrupted')),
+  report_name TEXT,
+  error_code TEXT,
+  usage_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_forge_eval_active ON forge_eval_jobs(session_id)
+  WHERE status IN ('queued','running','canceling');
+
+CREATE TABLE IF NOT EXISTS forge_web_requests (
+  request_id TEXT PRIMARY KEY,
+  actor_union_id TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  session_id TEXT,
+  kind TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','complete')),
+  result_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS admin_action_receipts (
   idempotency_key    TEXT PRIMARY KEY,
