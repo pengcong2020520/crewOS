@@ -884,7 +884,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
             : code === 'CHAT_ALREADY_RUNNING' ? '本项目已有一条角色讨论在处理中，请稍后再问。'
               : '角色讨论未完成；请稍后重试或查看服务状态。';
           await channel.send(inbound.chatId, { text: replyText }, discussionReply);
-        });
+        }).finally(() => syncSummary(project.id));
       options.lifecycle?.track(work);
       return;
     }
