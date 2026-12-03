@@ -344,11 +344,30 @@ function renderDetail() {
   budget.append(total, track, element('div', 'muted', `${Math.round(ratio * 100)}% 已使用 · 数据来自项目账本`));
   const traces = $('traces');
   traces.replaceChildren();
-  if (!detail.steps.length) traces.append(element('div', 'empty-state', '尚无完成步骤的计费记录。'));
-  for (const item of detail.steps.slice(-8).reverse()) {
+  const billing = detail.billing;
+  if (!billing) {
+    traces.append(element('div', 'empty-state', '计费事件明细暂不可用；完成书签不能代表全部费用。'));
+  } else {
+    budget.append(element('div', 'muted', `保留的计费明细合计 ${money(billing.explainedUsd)} · 项目累计 ${money(billing.totalUsd)}`));
+    if (billing.differenceUsd !== 0) {
+      budget.append(element('p', 'control-result', billing.differenceUsd > 0
+        ? `未归因金额 ${money(billing.differenceUsd)}：现有计费事件不足以解释项目累计，需进一步核账。`
+        : `未归因差异 −${money(Math.abs(billing.differenceUsd))}：计费明细高于项目累计，需进一步核账。`));
+    } else budget.append(element('div', 'muted', '保留的计费事件与项目累计一致；实际费用以服务商账单为准。'));
+    if (billing.unpricedEntries) budget.append(element('p', 'muted', `${billing.unpricedEntries} 条记录缺少有效费用，未按零计入明细合计。`));
+    traces.append(element('p', 'muted', `计费明细 · 最近 ${billing.shownEntries} 笔／共 ${billing.totalEntries} 笔${billing.hasMore ? '；合计包含未展开的记录' : ''}`));
+    if (!billing.entries.length) traces.append(element('div', 'empty-state', '尚无可展示的已登记计费事件。'));
+  }
+  const billingLabels = { telemetry_span: '执行尝试', agent_execution_failed: '失败尝试',
+    agent_execution_budget_paused: '预算暂停尝试', agent_execution_cancelled: '取消尝试',
+    role_chat_usage: '角色讨论', agent_reply: '历史角色问答' };
+  for (const item of billing?.entries || []) {
     const row = element('div', 'trace-row');
-    row.append(element('span', '', `${item.node_id} · ${item.model_used || item.runtime_kind}`),
-      element('span', '', `${money(item.cost_usd)} · ${item.duration_ms}ms`));
+    const step = detail.workflow.nodes?.find(node => node.id === item.nodeId);
+    const info = element('span', '', `${billingLabels[item.kind] || '计费记录'} · ${step?.label || item.nodeId || item.roleId || '项目用量'} · ${item.model || '模型未记录'}`);
+    const time = item.createdAt ? new Date(item.createdAt).toLocaleString('zh-CN') : '时间未记录';
+    info.append(element('div', 'muted', `记录 #${item.seq} · ${time}${item.durationMs !== null ? ` · ${item.durationMs}ms` : ''}`));
+    row.append(info, element('span', '', money(item.costUsd)));
     traces.append(row);
   }
 

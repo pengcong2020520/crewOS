@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { RoleExecutor, ExecutionResult } from '../engine/workflow.js';
 import type { CrewDb } from '../store/db.js';
-import type { NodeSandbox } from '../sandbox/docker-node.js';
+import { SandboxInfrastructureError, type NodeSandbox } from '../sandbox/docker-node.js';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
 import { contentValidationFailure, docDeliveryClaimFailure, type DraftContentValidator } from '../../../../packages/protocol/src/content-validator.js';
@@ -233,6 +233,7 @@ export class ModelToolExecutor implements RoleExecutor {
     const testSourceIds = node.validatorConfig?.sandbox_unit_tests_exit_zero?.sourceArtifacts ?? [];
     const needsTest = node.validators?.includes('sandbox_unit_tests_exit_zero') ?? false;
     if (needsTest && (!testCommand || !this.options.sandbox)) throw new Error('AGENT_TEST_SANDBOX_NOT_CONFIGURED');
+    if (needsTest) await this.options.sandbox?.preflight?.(toolWorkspace.stageDir, input.signal);
     const questionId = node.validatorConfig?.max_three_clarify_questions?.artifactId;
     const tools = [
       tool('load_skill', '加载当前节点声明的技能原文', { type: 'object', additionalProperties: false,
@@ -475,15 +476,16 @@ export class ModelToolExecutor implements RoleExecutor {
         } catch (error) {
           if (error instanceof ToolExecutionError) throw error;
           assertActive();
-          const reason = String(error).slice(0, 8_500);
-          const denied = hardToolError(error) || /(?:SKILL_NOT_DECLARED|TOOL_SCOPE_DENIED|TOOL_COMMAND_DENIED|TOOL_TEST_NOT_DECLARED|TOOL_QUESTIONS_NOT_DECLARED)/.test(reason);
+          const infrastructure = error instanceof SandboxInfrastructureError;
+          const reason = infrastructure ? error.message : String(error).slice(0, 8_500);
+          const denied = !infrastructure && (hardToolError(error) || /(?:SKILL_NOT_DECLARED|TOOL_SCOPE_DENIED|TOOL_COMMAND_DENIED|TOOL_TEST_NOT_DECLARED|TOOL_QUESTIONS_NOT_DECLARED)/.test(reason));
           // Record the input shape, never its values, so malformed calls can be diagnosed after the fact.
           const target = isRecord(call.input) ? [call.input.artifact_id, call.input.path, call.input.skill].find((item) => typeof item === 'string') : undefined;
           const inputShape = isRecord(call.input)
             ? Object.fromEntries(Object.entries(call.input).slice(0, 12).map(([key, item]) => [key.slice(0, 40), inputKind(item)])) : undefined;
           this.db.emitEvent(project.id, 'agent_tool_rejected', { nodeId: node.id, roleId: node.role, tool: call.name, target,
             reason: (error instanceof Error ? error.message : String(error)).split(':')[0], inputShape, status: denied ? 'denied' : 'failed' });
-          if (denied) throw failure(reason);
+          if (infrastructure || denied) throw failure(reason);
           if (++recoverableFailures > 4) throw failure(`AGENT_TOOL_FAILURE_LIMIT: ${reason}`);
           results.push({ type: 'tool_result', tool_use_id: call.id, is_error: true, content: reason });
         }

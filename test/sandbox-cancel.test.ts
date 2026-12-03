@@ -11,8 +11,16 @@ test('aborting Docker test kills the CLI and force-removes its named container',
   const removed = path.join(root, 'removed');
   const docker = path.join(root, 'docker.cjs');
   await writeFile(docker, `#!/usr/bin/env node
-const { writeFileSync } = require('node:fs');
+const { writeFileSync, readFileSync } = require('node:fs');
+const { createHash } = require('node:crypto');
+const path = require('node:path');
 if (process.argv[2] === 'run') {
+  if (process.argv.includes('--eval')) {
+    const mount = process.argv[process.argv.indexOf('--mount') + 1];
+    const source = mount.slice('type=bind,source='.length, -',target=/work,readonly'.length);
+    process.stdout.write(createHash('sha256').update(readFileSync(path.join(source, process.argv.at(-1)))).digest('hex'));
+    return;
+  }
   writeFileSync(${JSON.stringify(ready)}, 'ready');
   setInterval(() => {}, 1000);
 } else if (process.argv[2] === 'rm') {
