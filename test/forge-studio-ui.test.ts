@@ -47,7 +47,7 @@ async function browser(fetchImpl: typeof fetch, storage = new Storage(), session
   const source = (await readFile(new URL('studio.js', publicRoot), 'utf8')).replace(/^void loadSession\(\);\n?/m, '');
   const context = createContext({ document: { getElementById: get, createElement: (tag: string) => new Element(tag.toUpperCase()) },
     fetch: fetchImpl, crypto: { randomUUID }, sessionStorage: storage, setTimeout: () => 0, clearTimeout() {}, console });
-  const api = runInContext(`${source}\n({state,applySession,clearPrivate,expire,loadLists,selectDraft,openFile,saveFile,doctor,ready,prepareEvaluation,prepareCancellation,refreshJob,acceptConfirmation,preparePublish,prepareActivation,loadChannels,loadReview,recover,refreshDraft,navigate,finishNavigation,loadSession,renderButtons})`, context);
+  const api = runInContext(`${source}\n({state,applySession,clearPrivate,expire,loadLists,selectDraft,openFile,saveFile,doctor,ready,prepareEvaluation,prepareCancellation,refreshJob,acceptConfirmation,preparePublish,prepareActivation,loadChannels,loadReview,recover,refreshDraft,navigate,finishNavigation,loadSession,renderButtons,renderSessions})`, context);
   api.applySession(session);
   api.state.draft = draft(); api.state.capabilities = { ...caps }; api.state.plan = plan();
   api.renderButtons(); get('eval-budget').value = '0.20';
@@ -84,10 +84,38 @@ test('studio reads full text and saves exact content with file and pack CAS, wit
   assert.doesNotMatch(JSON.stringify([...f.storage.rows.values()]), /PRIVATE_LOCAL_TEXT|PRIVATE_CSRF|完整正文/);
 });
 
+test('a populated unfrozen scaffold keeps its actual hash and replaces save guidance after doctor passes', async () => {
+  let content = '完整草稿内容', packHash = hash, sha = fileHash;
+  const writes: string[] = [];
+  const f = await browser((async (url: string, init?: RequestInit) => {
+    if (init?.method === 'PUT') {
+      writes.push(url); content = JSON.parse(String(init.body)).content; packHash = nextHash; sha = nextFileHash;
+      return json({ receipt: {}, packHash });
+    }
+    if (init?.method === 'POST') { writes.push(url); return json({ ok: true, issues: [], packHash }); }
+    if (url === `/api/forge/sessions/${sessionId}`) return json({ session: { ...draft(), stage: 'scaffold', pack_hash: null }, packHash,
+      capabilities: { edit: true, doctor: true, ready: true, evaluate: false, publish: false } });
+    if (url.endsWith('/assets')) return json({ assets: [{ relativePath: 'roles/writer/wiki/guide.md', sha256: sha, size: content.length }], packHash });
+    if (url.includes('/assets?')) return json({ relativePath: 'roles/writer/wiki/guide.md', content, sha256: sha, packHash });
+    if (url.endsWith('/evaluations/plan')) return json({ available: false, reason: 'FORGE_STAGE_CONFLICT', packHash });
+    return defaultRead(url);
+  }) as typeof fetch);
+  await f.api.selectDraft(sessionId); await f.api.openFile('roles/writer/wiki/guide.md');
+  assert.match(f.get('draft-meta').textContent, new RegExp(hash)); assert.doesNotMatch(f.get('draft-meta').textContent, /尚未生成/);
+  assert.match(f.get('eval-help').textContent, /先保存.*doctor.*进入评测准备/); assert.doesNotMatch(f.get('eval-help').textContent, /FORGE_STAGE_CONFLICT/);
+  const editor = f.get('file-editor'); editor.value += '\n修订'; await editor.fire('input');
+  assert.equal(await f.api.saveFile(), true); assert.equal(f.get('file-editor'), editor); assert.equal(editor.value, content);
+  assert.match(f.get('draft-meta').textContent, new RegExp(nextHash)); assert.doesNotMatch(f.get('draft-meta').textContent, /尚未生成/);
+  assert.match(f.get('result').textContent, /需要重新检查/);
+  await f.api.doctor(); assert.match(f.get('result').textContent, /doctor 检查通过/);
+  assert.doesNotMatch(f.get('result').textContent, /需要重新检查/); assert.equal(writes.length, 2);
+  assert.ok(writes.every(url => /\/assets\?|\/doctor$/.test(url)));
+});
+
 test('studio CAS conflict preserves local input and adopts a new baseline only after explicit choice', async () => {
   let reads = 0, writes = 0;
   const f = await browser((async (url: string, init?: RequestInit) => {
-    if (init?.method === 'PUT') { writes++; return json({ error: 'FORGE_ASSET_CONFLICT' }, 409); }
+    if (init?.method === 'PUT') { writes++; return json({ error: 'FORGE_PACK_CHANGED' }, 409); }
     if (url.includes('/assets?')) { reads++; return json({ relativePath: 'roles/writer/wiki/guide.md', content: reads === 1 ? 'baseline' : 'concurrent server text', sha256: reads === 1 ? fileHash : nextFileHash, packHash: reads === 1 ? hash : nextHash }); }
     return defaultRead(url);
   }) as typeof fetch);
@@ -95,6 +123,7 @@ test('studio CAS conflict preserves local input and adopts a new baseline only a
   assert.equal(await f.api.saveFile(), false); assert.equal(writes, 1);
   assert.equal(f.get('file-editor').value, 'my private revision'); assert.equal(f.api.state.file.sha256, fileHash);
   assert.equal(f.get('conflict').hidden, false); assert.equal(f.get('conflict-content').textContent, 'concurrent server text');
+  assert.match(f.get('result').textContent, /其他页面更新.*本地内容已保留.*FORGE_PACK_CHANGED/);
   assert.equal(f.get('save-button').disabled, true);
   await f.get('conflict-rebase').fire('click');
   assert.equal(writes, 1); assert.equal(f.get('file-editor').value, 'my private revision');
@@ -147,6 +176,19 @@ test('eval confirmation freezes budget, Escape and double accept send nothing ex
   assert.equal(g.api.state.job.id, 'job-1'); assert.match(g.get('evaluation-result').textContent, /通过 5\/5/);
 });
 
+test('a real evaluation submission replaces an earlier Escape cancellation before and after dispatch', async () => {
+  const dispatched = deferred<Response>(); let posts = 0;
+  const f = await browser((async () => { posts++; return dispatched.promise; }) as typeof fetch);
+  f.api.prepareEvaluation({ preventDefault() {} }); await f.get('confirmation').fire('keydown', 'Escape');
+  assert.match(f.get('result').textContent, /已取消，操作尚未发送/);
+  f.api.prepareEvaluation({ preventDefault() {} }); const accepted = f.api.acceptConfirmation();
+  assert.equal(posts, 1); assert.match(f.get('result').textContent, /正在提交启动评测/);
+  assert.doesNotMatch(f.get('result').textContent, /已取消|尚未发送/);
+  dispatched.resolve(json({ job: { id: jobId, status: 'running', packHash: hash, maxCostUsd: .2 } })); await accepted;
+  assert.equal(f.api.state.job.status, 'running'); assert.match(f.get('result').textContent, /评测任务已登记：评测中/);
+  assert.doesNotMatch(f.get('result').textContent, /已取消|尚未发送/);
+});
+
 test('an old unauthorized file response cannot expire a newer paired identity', async () => {
   const pending = deferred<Response>(); const f = await browser((async () => pending.promise) as typeof fetch);
   const read = f.api.openFile('private.md'); const fresh = auth('8'.repeat(64)); f.api.applySession(fresh);
@@ -178,7 +220,14 @@ test('ready freezes editing and loads the actual plan without trying scaffold-on
     return defaultRead(url);
   }) as typeof fetch);
   f.api.state.draft.stage = 'scaffold'; f.api.state.capabilities.ready = true;
+  f.api.state.sessions = [{ ...draft(), stage: 'scaffold' }]; f.api.renderSessions();
+  const option = f.get('draft-picker').children.find(child => child.value === sessionId)!;
+  assert.match(option.textContent, /草稿编辑/);
+  const editor = f.get('file-editor'); editor.value = '保留已读取正文'; f.get('eval-budget').focus();
   await f.api.ready(); assert.equal(assetReads, 0); assert.equal(f.get('eval-button').disabled, false);
+  assert.equal(f.get('draft-picker').children.find(child => child.value === sessionId), option);
+  assert.match(option.textContent, /待评测/); assert.doesNotMatch(option.textContent, /草稿编辑/);
+  assert.equal(f.get('file-editor'), editor); assert.equal(editor.value, '保留已读取正文'); assert.equal(f.get('eval-budget').focused, true);
   assert.equal(f.get('file-editor').disabled, true); assert.match(f.get('file-tree').textContent, /冻结/);
 });
 
