@@ -37,6 +37,20 @@ test('config preserves the selected team and editable values without placing set
   assert.ok(nodes(card).some((node) => node.tag === 'button' && node.form_action_type === 'submit'));
 });
 
+test('raw group identifiers receive readable presentation without changing callbacks or saved configuration', () => {
+  const raw = `oc_${'a'.repeat(32)}`;
+  const original = renderChannelConfigCard(config);
+  const substituted = renderChannelConfigCard({ ...config, chatName: raw });
+  assert.match(visible(substituted), /当前业务群/);
+  assert.ok(!visible(substituted).includes(raw));
+  assert.deepEqual(callbacks(substituted), callbacks(original));
+  assert.deepEqual(nodes(substituted).filter(node => node.tag === 'input'), nodes(original).filter(node => node.tag === 'input'));
+  assert.match(visible(renderBusinessHelpCard({ configured: true, chatName: raw })), /当前业务群已配置/);
+  assert.ok(!visible(renderBusinessHelpCard({ configured: true, chatName: raw })).includes(raw));
+  assert.match(visible(renderBusinessHelpCard({ configured: true, chatName: '售后业务群' })), /售后业务群已配置/);
+  assert.equal(config.chatName, '业务协作群');
+});
+
 test('invalid budgets, missing teams and stale configuration identity fail before rendering a misleading form', () => {
   for (const current of [
     { ...config.current, projectBudgetUsd: NaN }, { ...config.current, stepBudgetUsd: Infinity },

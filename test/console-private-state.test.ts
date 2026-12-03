@@ -22,16 +22,37 @@ class MemoryStorage {
 class Element {
   children: Array<Element | string> = [];
   private ownText = '';
-  readonly handlers = new Map<string, Array<() => unknown>>();
+  readonly handlers = new Map<string, Array<(event: { preventDefault(): void; target: Element; currentTarget: Element; key?: string }) => unknown>>();
+  readonly attributes = new Map<string, string>();
   readonly classList = { add: () => {}, remove: () => {} };
-  value = ''; hidden = false; disabled = false; className = '';
+  readonly style: Record<string, string> = {};
+  readonly tagName: string;
+  constructor(tag = 'div') { this.tagName = tag.toUpperCase(); }
+  value = ''; hidden = false; disabled = false; className = ''; id = '';
+  isConnected = true; focused = false;
   get textContent(): string { return this.ownText + this.children.map(child => typeof child === 'string' ? child : child.textContent).join(''); }
   set textContent(value: string) { this.ownText = value; this.children = []; }
-  replaceChildren(...children: Array<Element | string>): void { this.ownText = ''; this.children = children; }
-  append(...children: Array<Element | string>): void { this.children.push(...children); }
-  setAttribute(): void {}
-  addEventListener(name: string, handler: () => unknown): void { this.handlers.set(name, [...(this.handlers.get(name) ?? []), handler]); }
-  async fire(name: string): Promise<void> { for (const handler of this.handlers.get(name) ?? []) await handler(); }
+  replaceChildren(...children: Array<Element | string>): void {
+    for (const child of this.children) if (child instanceof Element) child.connect(false);
+    this.ownText = ''; this.children = []; this.append(...children);
+  }
+  connect(value: boolean): void {
+    this.isConnected = value;
+    for (const child of this.children) if (child instanceof Element) child.connect(value);
+  }
+  append(...children: Array<Element | string>): void {
+    for (const child of children) if (child instanceof Element) child.connect(this.isConnected);
+    this.children.push(...children);
+  }
+  setAttribute(name: string, value: string): void { this.attributes.set(name, value); }
+  focus(): void { this.focused = true; }
+  addEventListener(name: string, handler: (event: { preventDefault(): void; target: Element; currentTarget: Element; key?: string }) => unknown): void {
+    this.handlers.set(name, [...(this.handlers.get(name) ?? []), handler]);
+  }
+  async fire(name: string, key?: string): Promise<void> {
+    if (this.disabled) return;
+    for (const handler of this.handlers.get(name) ?? []) await handler({ preventDefault() {}, target: this, currentTarget: this, key });
+  }
 }
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -48,21 +69,211 @@ const studio = () => ({ packs: [{ id: 'private-team', version: '1', hash: 'a'.re
     identity: 'PRIVATE_STUDIO_BODY', soul: '', instructions: '', skills: [], wiki: [] }],
   workflow: [], cases: [], release: { status: 'active', antiHollowPassed: true, evalPassed: true, report: {} } }],
   editing: { enabled: false, reason: 'read only' } });
-async function browser(fetchImpl: typeof fetch, storage = new MemoryStorage()) {
+async function browser(fetchImpl: typeof fetch, storage = new MemoryStorage(), now = Date.now) {
   const elements = new Map<string, Element>();
-  const get = (id: string) => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id)!; };
-  const document = { getElementById: get, createElement: () => new Element(), createTextNode: (value: string) => {
+  const get = (id: string) => {
+    for (const root of elements.values()) {
+      const found = descendants(root).find(node => node.id === id && node.isConnected);
+      if (found) return found;
+    }
+    if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id)!;
+  };
+  get('control-confirmation').hidden = true;
+  const document = { getElementById: get, createElement: (tag: string) => new Element(tag), createTextNode: (value: string) => {
     const node = new Element(); node.textContent = value; return node;
   } };
   // Execute the shipped console logic, with only its bootstrap and ESM imports supplied by the fixture.
   const source = (await readFile(new URL('console.js', publicRoot), 'utf8')).replace(/^import .*;\n/gm, '')
     .replace(/^void loadSession\(\)\.catch.*\n/gm, '').replace(/^void refresh\.request\(\)\.then.*\n?/gm, '');
-  const context = createContext({ document, sessionStorage: storage, fetch: fetchImpl, createConsolePrivateState,
+  const context = createContext({ document, sessionStorage: storage, fetch: fetchImpl,
+    createConsolePrivateState: (options: { storage?: MemoryStorage }) => createConsolePrivateState({ ...options, now }),
     createRefreshCoordinator, diffLines, ...revision, crypto: { randomUUID }, console,
-    setTimeout: () => 0, clearTimeout: () => {}, confirm: () => true });
-  const api = runInContext(`${source}\n({state,applySession,loadSession,loadStudio,runControl,renderAccess})`, context);
+    setTimeout: () => 0, clearTimeout: () => {} });
+  const api = runInContext(`${source}\n({state,applySession,loadSession,loadStudio,runControl,renderAccess,renderControls,
+    renderChannelConfig,renderChannels,renderBoard,applySnapshot,loadDetail,clearDetail})`, context);
   return { api, get, storage };
 }
+
+function descendants(root: Element): Element[] {
+  return [root, ...root.children.flatMap(child => child instanceof Element ? descendants(child) : [])];
+}
+function findButton(root: Element, label: string): Element {
+  const found = descendants(root).find(node => node.tagName === 'BUTTON' && node.textContent === label);
+  assert.ok(found, `Missing button ${label}`); return found;
+}
+function formControl(form: Element, label: string): Element {
+  const field = descendants(form).find(node => node.tagName === 'LABEL' && node.textContent.includes(label));
+  const control = field && descendants(field).find(node => ['INPUT', 'TEXTAREA'].includes(node.tagName));
+  assert.ok(control, `Missing field ${label}`); return control;
+}
+async function confirmationFixture(status = 'failed', session = auth(), now = Date.now) {
+  const project = { id: '11111111-1111-4111-8111-111111111111', code: 'P-0001', title: '售后协作', chatId: 'chat',
+    status, nodeId: 'build', packId: 'brief-team', packVersion: '1', spentUsd: .08, budgetUsd: 2,
+    updatedAt: '2026-12-03T00:00:00Z' };
+  const other = { ...project, id: '22222222-2222-4222-8222-222222222222', code: 'P-0002', title: '另一个项目' };
+  const model = {
+    snapshot: { seq: 1, channels: [
+      { chatId: 'chat', name: `oc_${'a'.repeat(32)}`, packId: 'brief-team', defaultBudgetUsd: 2,
+        stepBudgetUsd: .4, configHash: 'a'.repeat(64), context: '原业务范围' },
+      { chatId: 'other-chat', name: '另一个业务群', packId: 'brief-team', defaultBudgetUsd: 2,
+        stepBudgetUsd: .4, configHash: 'b'.repeat(64), context: '' },
+    ], projects: [project, other], lanes: null },
+    detail: { project, stepBudgetUsd: .4, controls: { owner: true, available: true },
+      workflow: { nodes: [] }, roles: [], steps: [], artifacts: [], documents: [], preview: null },
+    uncertain: false,
+  };
+  const requests: Array<{ body: Record<string, unknown>; csrf: string | null }> = [];
+  const fixture = await browser((async (url: string | URL | Request, init?: RequestInit) => {
+    if (url === '/api/control') {
+      requests.push({ body: JSON.parse(String(init?.body)) as Record<string, unknown>, csrf: new Headers(init?.headers).get('x-csrf-token') });
+      return model.uncertain ? json({ uncertain: true, message: 'outcome unknown' }, 503) : json({ ok: true, message: 'done' });
+    }
+    if (url === '/api/snapshot') return json(model.snapshot);
+    if (url === `/api/projects/${project.id}`) return json(model.detail);
+    if (url === `/api/projects/${other.id}`) return json({ ...model.detail, project: other });
+    if (url === '/api/logout') return json({ paired: false });
+    throw new Error(`Unexpected fixture request ${String(url)}`);
+  }) as typeof fetch, new MemoryStorage(), now);
+  fixture.api.applySession(session);
+  fixture.api.state.snapshot = structuredClone(model.snapshot);
+  fixture.api.state.chatId = project.chatId; fixture.api.state.projectId = project.id;
+  fixture.api.state.detail = structuredClone(model.detail);
+  fixture.api.renderChannels(); fixture.api.renderControls(); fixture.api.renderChannelConfig();
+  return { ...fixture, model, requests };
+}
+
+test('all four mutation controls require accessible in-page confirmation and send their frozen nonce once', async () => {
+  for (const action of ['stop', 'retry', 'budget_raise', 'channel_config']) {
+    const f = await confirmationFixture(action === 'budget_raise' ? 'budget_paused' : 'failed');
+    if (action === 'channel_config') {
+      const form = descendants(f.get('channel-config')).find(node => node.tagName === 'FORM')!;
+      formControl(form, '默认团队').value = 'full-team';
+      formControl(form, '新项目总额').value = '3.00';
+      formControl(form, '新项目单步').value = '.60';
+      formControl(form, '群背景').value = '仅用于本轮文档评审';
+      await form.fire('submit');
+      assert.match(f.get('confirmation-values').textContent, /brief-team → full-team/);
+      assert.match(f.get('confirmation-values').textContent, /原业务范围/);
+      assert.match(f.get('confirmation-values').textContent, /仅用于本轮文档评审/);
+      assert.match(f.get('confirmation-impact').textContent, /已有项目保留/);
+    } else if (action === 'budget_raise') {
+      const form = descendants(f.get('project-controls')).find(node => node.tagName === 'FORM')!;
+      formControl(form, '单步额度').value = '.60'; formControl(form, '项目总额').value = '3.00';
+      await form.fire('submit');
+      assert.match(f.get('confirmation-values').textContent, /\$2\.0000 → \$3\.0000/);
+      assert.match(f.get('confirmation-values').textContent, /\$0\.4000 → \$0\.6000/);
+    } else await findButton(f.get('project-controls'), action === 'stop' ? '停止项目' : '从失败步骤重试').fire('click');
+    assert.equal(f.requests.length, 0, `${action} must not send before confirmation`);
+    assert.equal(f.get('control-confirmation').hidden, false);
+    assert.equal(f.get('control-confirmation').focused, true);
+    assert.match(f.get('confirmation-values').textContent, /业务群 1/);
+    const pending = f.api.state.confirmation;
+    assert.equal(Object.isFrozen(pending.command), true);
+    assert.equal(pending.command.action, action);
+    await f.get('confirmation-accept').fire('click');
+    await f.get('confirmation-accept').fire('click');
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0]!.body.requestId, pending.command.requestId);
+    assert.equal(f.requests[0]!.body.action, action);
+    assert.equal(f.requests[0]!.csrf, auth().csrf);
+    assert.equal(f.get('control-confirmation').hidden, true);
+    assert.equal(f.api.state.confirmation, null);
+  }
+  const html = await readFile(new URL('index.html', publicRoot), 'utf8');
+  assert.match(html, /id="control-confirmation"[^>]*aria-labelledby="confirmation-title"[^>]*role="region"[^>]*tabindex="-1"[^>]*hidden/);
+  assert.doesNotMatch(await readFile(new URL('console.js', publicRoot), 'utf8'), /\bconfirm\s*\(|innerHTML/);
+});
+
+test('confirmation retains captured form values through unrelated SSE and later form edits, while cancel and Escape send nothing', async () => {
+  const f = await confirmationFixture();
+  const form = descendants(f.get('channel-config')).find(node => node.tagName === 'FORM')!;
+  const pack = formControl(form, '默认团队'), context = formControl(form, '群背景');
+  pack.value = 'chosen-team'; context.value = '已核对的业务背景';
+  await form.fire('submit');
+  const pending = f.api.state.confirmation;
+  pack.value = 'later-team'; context.value = '后改内容不能替换待确认内容';
+  f.model.snapshot.seq++;
+  f.model.snapshot.projects[1]!.status = 'done';
+  await f.api.applySnapshot(structuredClone(f.model.snapshot));
+  assert.equal(f.api.state.confirmation, pending);
+  assert.match(f.get('confirmation-values').textContent, /chosen-team/);
+  assert.ok(!f.get('confirmation-values').textContent.includes('later-team'));
+  await form.fire('submit');
+  assert.equal(f.api.state.confirmation, pending, 'A second submit cannot replace the pending payload');
+  await f.get('confirmation-accept').fire('click');
+  assert.equal(f.requests[0]!.body.defaultPackId, 'chosen-team');
+  assert.equal(f.requests[0]!.body.context, '已核对的业务背景');
+  assert.equal(f.requests[0]!.body.expectedConfigHash, 'a'.repeat(64));
+  for (const cancel of ['button', 'escape']) {
+    const isolated = await confirmationFixture();
+    await findButton(isolated.get('project-controls'), '停止项目').fire('click');
+    if (cancel === 'button') await isolated.get('confirmation-cancel').fire('click');
+    else await isolated.get('control-confirmation').fire('keydown', 'Escape');
+    await isolated.get('confirmation-accept').fire('click');
+    assert.equal(isolated.requests.length, 0);
+    assert.equal(isolated.get('control-confirmation').hidden, true);
+    assert.equal(isolated.get('confirmation-values').textContent, '');
+    assert.equal(findButton(isolated.get('project-controls'), '停止项目').focused, true);
+  }
+});
+
+test('selection, identity, expiry and relevant SSE changes invalidate confirmation instead of sending to a new target', async () => {
+  for (const change of ['channel', 'project', 'logout', 'identity', 'auth-revision', 'project-status', 'project-budget', 'detail-owner', 'channel-config']) {
+    const f = await confirmationFixture();
+    if (change === 'channel-config') await descendants(f.get('channel-config')).find(node => node.tagName === 'FORM')!.fire('submit');
+    else await findButton(f.get('project-controls'), '停止项目').fire('click');
+    if (change === 'channel') { f.get('channel-select').value = 'other-chat'; await f.get('channel-select').fire('change'); }
+    else if (change === 'project') {
+      f.api.renderBoard();
+      const other = descendants(f.get('board')).find(node => node.tagName === 'BUTTON' && node.textContent.includes('P-0002'))!;
+      await other.fire('click');
+    } else if (change === 'logout') await f.get('logout-button').fire('click');
+    else if (change === 'identity') f.api.applySession(auth('b'.repeat(64)));
+    else if (change === 'auth-revision') f.api.state.authRevision++;
+    else if (change === 'detail-owner') { f.model.detail.controls.owner = false; await f.api.loadDetail(); }
+    else {
+      if (change === 'project-status') f.model.snapshot.projects[0]!.status = 'done';
+      if (change === 'project-budget') f.model.snapshot.projects[0]!.budgetUsd = 3;
+      if (change === 'channel-config') f.model.snapshot.channels[0]!.configHash = 'c'.repeat(64);
+      f.model.snapshot.seq++; await f.api.applySnapshot(structuredClone(f.model.snapshot));
+    }
+    await f.get('confirmation-accept').fire('click');
+    assert.equal(f.requests.length, 0, `${change} must invalidate the old confirmation`);
+    assert.equal(f.api.state.confirmation, null);
+    assert.equal(f.get('control-confirmation').hidden, true);
+  }
+  let now = Date.now();
+  const expiring = auth(); expiring.expiresAt = now + 1000;
+  const expired = await confirmationFixture('failed', expiring, () => now);
+  await findButton(expired.get('project-controls'), '停止项目').fire('click');
+  assert.ok(expired.api.state.confirmation);
+  now += 1000;
+  await expired.get('confirmation-accept').fire('click');
+  assert.equal(expired.requests.length, 0);
+  assert.equal(expired.api.state.confirmation, null);
+});
+
+test('human channel labels preserve option identity and a confirmed uncertain control keeps its original replay nonce', async () => {
+  const f = await confirmationFixture();
+  const firstOption = f.get('channel-select').children[0] as Element;
+  assert.equal(firstOption.textContent, '业务群 1');
+  assert.equal(firstOption.value, 'chat');
+  assert.equal((f.get('channel-select').children[1] as Element).textContent, '另一个业务群');
+  f.model.uncertain = true;
+  await findButton(f.get('project-controls'), '停止项目').fire('click');
+  await f.get('confirmation-accept').fire('click');
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.api.state.pendingCommand.requestId, f.requests[0]!.body.requestId);
+  assert.ok(f.storage.rows.size);
+  await findButton(f.get('project-controls'), '停止项目').fire('click');
+  assert.equal(f.api.state.confirmation, null, 'An unresolved operation prevents a new intent');
+  assert.equal(f.requests.length, 1);
+  f.model.uncertain = false;
+  const replay = descendants(f.get('project-controls')).find(node => node.tagName === 'BUTTON' && node.textContent.startsWith('核对原操作'))!;
+  await replay.fire('click');
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(f.requests[1]!.body, f.requests[0]!.body);
+});
 
 test('an uncertain command survives reload only in the same live session and never stores credentials', () => {
   let now = 1000;

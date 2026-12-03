@@ -18,6 +18,13 @@
     <div><strong id="access-status">当前为只读浏览</strong><p id="access-help">在飞书确认身份后，可操作自己负责的项目。</p><code id="pairing-code" hidden></code></div>
     <div class="button-row"><button id="pair-button" class="action-button" type="button">连接飞书身份</button><button id="logout-button" class="action-button secondary" type="button" hidden>退出身份</button></div>
   </section>
+  <section id="control-confirmation" class="control-confirmation" aria-labelledby="confirmation-title" aria-describedby="confirmation-impact confirmation-note" role="region" tabindex="-1" hidden>
+    <h2 id="confirmation-title"></h2>
+    <p id="confirmation-impact"></p>
+    <dl id="confirmation-values" class="confirmation-values"></dl>
+    <p id="confirmation-note" class="muted">将按这里显示的内容执行。需要修改时，请先取消再提交；切换对象或状态变化后须重新确认。</p>
+    <div class="confirmation-actions"><button id="confirmation-cancel" class="action-button secondary" type="button">取消</button><button id="confirmation-accept" class="action-button" type="button">确认执行</button></div>
+  </section>
   <div class="lane-strip"><span class="section-label">W-02</span><strong>运行车道</strong><div id="lane-summary" class="lane-summary"></div></div>
   <main>
     <section class="overview">

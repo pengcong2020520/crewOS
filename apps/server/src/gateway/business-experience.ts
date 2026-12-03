@@ -85,7 +85,8 @@ export class BusinessExperience {
   }
   pendingSummaryIds(): string[] {
     return (this.db.raw.prepare(`SELECT s.project_id,p.feishu_chat_id FROM business_project_summaries s
-      JOIN projects p ON p.id=s.project_id WHERE s.render_hash IS NULL OR s.render_hash='sending' LIMIT 100`)
+      JOIN projects p ON p.id=s.project_id WHERE s.render_hash IS NULL OR s.render_hash='sending'
+      OR s.project_status!=p.status OR s.node_id!=p.current_node_id LIMIT 100`)
       .all() as Array<{ project_id: string; feishu_chat_id: string }>).flatMap(row => {
         try { this.actions.configuration.snapshot(row.feishu_chat_id); return [row.project_id]; }
         catch { return []; }
