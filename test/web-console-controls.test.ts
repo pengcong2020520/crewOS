@@ -101,6 +101,22 @@ test('non-default console port preserves exact Host, Origin and CSRF requirement
   } finally { await state.close(); }
 });
 
+test('preview release uses the existing paired owner, CSRF and strict lease-bound control envelope', async () => {
+  const state = await setup();
+  const command = { action: 'preview_stop', projectId: state.own.id, leaseId: state.own.id, requestId: 'preview-stop-web-0001' };
+  try {
+    assert.equal((await state.post('/api/control', command)).status, 401);
+    const auth = await state.pair();
+    assert.equal((await state.post('/api/control', command, { Cookie: auth.Cookie })).status, 403);
+    assert.equal((await state.post('/api/control', { ...command, projectId: state.other.id }, auth)).status, 403);
+    assert.equal((await state.post('/api/control', { ...command, projectId: state.foreign.id }, auth)).status, 404);
+    assert.equal((await state.post('/api/control', { ...command, leaseId: 'bad-lease' }, auth)).status, 400);
+    assert.equal((await state.post('/api/control', { ...command, actorUnionId: 'owner' }, auth)).status, 400);
+    assert.equal((await state.post('/api/control', command, auth)).status, 200);
+    assert.deepEqual(state.calls, [{ actor: { actorUnionId: 'owner', chatId: 'chat-a' }, command }]);
+  } finally { await state.close(); }
+});
+
 test('console rejects unknown commands, actor spoofing and malformed bodies without executing', async () => {
   const state = await setup();
   try {

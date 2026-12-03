@@ -120,7 +120,8 @@ async function confirmationFixture(status = 'failed', session = auth(), now = Da
         stepBudgetUsd: .4, configHash: 'b'.repeat(64), context: '' },
     ], projects: [project, other], lanes: null },
     detail: { project, stepBudgetUsd: .4, controls: { owner: true, available: true },
-      workflow: { nodes: [] }, roles: [], steps: [], artifacts: [], documents: [], preview: null },
+      workflow: { nodes: [] }, roles: [], steps: [], artifacts: [], documents: [],
+      preview: null as null | { leaseId: string; url: string; expiresAt: string } },
     uncertain: false,
   };
   const requests: Array<{ body: Record<string, unknown>; csrf: string | null }> = [];
@@ -142,6 +143,119 @@ async function confirmationFixture(status = 'failed', session = auth(), now = Da
   fixture.api.renderChannels(); fixture.api.renderControls(); fixture.api.renderChannelConfig();
   return { ...fixture, model, requests };
 }
+
+async function previewFixture(session = auth()) {
+  const f = await confirmationFixture('done', session);
+  const leaseId = '33333333-3333-4333-8333-333333333333';
+  f.model.detail.preview = { leaseId, url: `http://${leaseId}.localhost:4871/`, expiresAt: new Date(Date.now() + 120_000).toISOString() };
+  f.api.state.detail = structuredClone(f.model.detail);
+  f.api.renderDetail();
+  return f;
+}
+
+test('stopping a preview is an owner control with its own frozen lease confirmation and preserves the completed project', async () => {
+  const f = await previewFixture();
+  assert.ok(!descendants(f.get('project-controls')).some(node => node.tagName === 'BUTTON' && node.textContent === '停止项目'));
+  const iframe = descendants(f.get('preview')).find(node => node.tagName === 'IFRAME')!;
+  assert.equal(iframe.attributes.get('sandbox'), 'allow-scripts allow-forms allow-same-origin');
+  assert.equal(iframe.attributes.get('referrerpolicy'), 'no-referrer');
+  for (const cancel of ['button', 'escape']) {
+    await findButton(f.get('project-controls'), '停止预览').fire('click');
+    assert.equal(f.requests.length, 0);
+    assert.match(f.get('confirmation-title').textContent, /停止预览/);
+    assert.equal(f.get('confirmation-impact').textContent, '停止预览访问并回收容器，项目完成状态、文档、费用保留。');
+    assert.match(f.get('confirmation-values').textContent, /P-0001.*售后协作/);
+    assert.equal(f.api.state.confirmation.command.leaseId, f.model.detail.preview!.leaseId);
+    if (cancel === 'button') await f.get('confirmation-cancel').fire('click'); else await f.get('control-confirmation').fire('keydown', 'Escape');
+    await f.get('confirmation-accept').fire('click');
+    assert.equal(f.requests.length, 0, 'Cancel and Escape cannot stop preview access');
+  }
+  await findButton(f.get('project-controls'), '停止预览').fire('click');
+  const command = f.api.state.confirmation.command;
+  assert.equal(Object.isFrozen(command), true);
+  await f.get('confirmation-accept').fire('click'); await f.get('confirmation-accept').fire('click');
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0]!.body.action, 'preview_stop');
+  assert.equal(f.requests[0]!.body.leaseId, f.model.detail.preview!.leaseId);
+  assert.equal(f.requests[0]!.body.requestId, command.requestId);
+  assert.equal(f.api.state.detail.project.status, 'done'); assert.equal(f.api.state.detail.project.spentUsd, .08);
+  for (const restriction of ['owner', 'paired', 'control', 'foreign-chat', 'no-preview', 'expired']) {
+    const blocked = await previewFixture();
+    if (restriction === 'owner') blocked.api.state.detail.controls.owner = false;
+    if (restriction === 'paired') blocked.api.applySession({ enabled: true, paired: false });
+    if (restriction === 'control') blocked.api.state.auth.controlsAvailable = false;
+    if (restriction === 'foreign-chat') blocked.api.state.auth.chatId = 'other-chat';
+    if (restriction === 'no-preview') blocked.api.state.detail.preview = null;
+    if (restriction === 'expired') blocked.api.state.detail.preview.expiresAt = new Date(Date.now() - 1000).toISOString();
+    blocked.api.renderControls();
+    assert.ok(!descendants(blocked.get('project-controls')).some(node => node.tagName === 'BUTTON' && node.textContent === '停止预览'), restriction);
+    assert.equal(blocked.requests.length, 0);
+  }
+});
+
+test('preview confirmation is invalidated by lease, project, chat or identity changes and survives unrelated SSE', async () => {
+  for (const change of ['lease-id', 'lease-url', 'lease-expiry', 'lease-removed', 'expired', 'owner', 'project-status', 'project', 'chat', 'identity']) {
+    const f = await previewFixture();
+    await findButton(f.get('project-controls'), '停止预览').fire('click');
+    assert.ok(f.api.state.confirmation);
+    if (change === 'project') { f.api.state.projectId = f.model.snapshot.projects[1]!.id; f.api.clearDetail(); }
+    else if (change === 'chat') { f.get('channel-select').value = 'other-chat'; await f.get('channel-select').fire('change'); }
+    else if (change === 'identity') f.api.applySession(auth('b'.repeat(64)));
+    else if (change === 'expired') f.api.state.detail.preview.expiresAt = new Date(Date.now() - 1000).toISOString();
+    else {
+      if (change === 'lease-id') f.model.detail.preview!.leaseId = '44444444-4444-4444-8444-444444444444';
+      if (change === 'lease-url') f.model.detail.preview!.url = 'http://changed.localhost:4871/';
+      if (change === 'lease-expiry') f.model.detail.preview!.expiresAt = new Date(Date.now() + 300_000).toISOString();
+      if (change === 'lease-removed') f.model.detail.preview = null;
+      if (change === 'owner') f.model.detail.controls.owner = false;
+      if (change === 'project-status') f.model.detail.project.status = 'stopped';
+      await f.api.loadDetail();
+    }
+    await f.get('confirmation-accept').fire('click');
+    assert.equal(f.requests.length, 0, `${change} cannot send a stale preview lease`);
+    assert.equal(f.api.state.confirmation, null);
+  }
+  const f = await previewFixture();
+  await findButton(f.get('project-controls'), '停止预览').fire('click');
+  const pending = f.api.state.confirmation;
+  f.model.snapshot.seq++; f.model.snapshot.projects[1]!.status = 'failed';
+  await f.api.applySnapshot(structuredClone(f.model.snapshot));
+  assert.equal(f.api.state.confirmation, pending);
+  await f.get('confirmation-accept').fire('click');
+  assert.equal(f.requests[0]!.body.leaseId, pending.command.leaseId);
+});
+
+test('an uncertain preview stop restores the original lease and nonce after reload without stopping a replacement lease', async () => {
+  const session = auth(), f = await previewFixture(session);
+  f.model.uncertain = true;
+  await findButton(f.get('project-controls'), '停止预览').fire('click');
+  await f.get('confirmation-accept').fire('click');
+  assert.equal(f.requests.length, 1);
+  const original = structuredClone(f.requests[0]!.body);
+  f.model.detail.preview!.leaseId = '44444444-4444-4444-8444-444444444444';
+  f.model.detail.preview!.url = `http://${f.model.detail.preview!.leaseId}.localhost:4871/`;
+  const replays: Array<Record<string, unknown>> = [];
+  const reload = await browser((async (url: string | URL | Request, init?: RequestInit) => {
+    if (url === '/api/control') { replays.push(JSON.parse(String(init?.body))); return json({ ok: true, message: 'original lease result reconciled' }); }
+    if (url === '/api/snapshot') return json(f.model.snapshot);
+    if (url === `/api/projects/${f.model.detail.project.id}`) return json(f.model.detail);
+    throw new Error(`Unexpected fixture request ${String(url)}`);
+  }) as typeof fetch, f.storage);
+  reload.api.applySession(session);
+  reload.api.state.snapshot = structuredClone(f.model.snapshot); reload.api.state.chatId = 'chat';
+  reload.api.state.projectId = f.model.detail.project.id; reload.api.state.detail = structuredClone(f.model.detail);
+  reload.api.renderControls();
+  assert.equal(replays.length, 0, 'Reload must not automatically resend a preview stop');
+  await findButton(reload.get('project-controls'), '停止预览').fire('click');
+  assert.equal(reload.api.state.confirmation, null, 'An unknown original operation blocks a fresh stop for the replacement lease');
+  assert.equal(replays.length, 0);
+  const replay = descendants(reload.get('project-controls')).find(node => node.tagName === 'BUTTON' && node.textContent.startsWith('核对原操作'))!;
+  await replay.fire('click');
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(replays, [original]);
+  assert.equal(replays[0]!.leaseId, '33333333-3333-4333-8333-333333333333');
+  assert.equal(reload.api.state.detail.project.status, 'done'); assert.equal(f.storage.rows.size, 0);
+});
 
 test('all four mutation controls require accessible in-page confirmation and send their frozen nonce once', async () => {
   for (const action of ['stop', 'retry', 'budget_raise', 'channel_config']) {

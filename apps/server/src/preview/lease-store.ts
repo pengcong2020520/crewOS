@@ -82,7 +82,9 @@ export class PreviewLeaseStore {
   resolve(projectId: string, leaseId: string): PreviewLease | undefined {
     if (!idPattern.test(projectId) || !idPattern.test(leaseId)) return undefined;
     const lease = this.db.raw.prepare(`SELECT l.* FROM preview_leases l JOIN projects p ON p.id=l.project_id
-      WHERE l.lease_id=? AND l.project_id=? AND l.state='healthy' AND l.expires_at>? AND p.status='done'`)
+      WHERE l.lease_id=? AND l.project_id=? AND l.state='healthy' AND l.expires_at>? AND p.status='done'
+        AND NOT EXISTS (SELECT 1 FROM project_events e WHERE e.project_id=l.project_id AND e.kind='preview_stop_requested'
+          AND json_extract(e.payload_json,'$.leaseId')=l.lease_id)`)
       .get(leaseId, projectId, new Date().toISOString()) as unknown as PreviewLease | undefined;
     return lease;
   }

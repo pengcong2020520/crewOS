@@ -3,6 +3,7 @@ import { CrewDb } from '../store/db.js';
 import { loadProjectPack, PreviewAutoLauncher } from './auto-launch.js';
 import { DockerCliCommand, DockerPreviewManager } from './docker-manager.js';
 import { createPreviewGateway } from './gateway.js';
+import { PreviewStopWorker } from './stop-requests.js';
 
 async function main(): Promise<void> {
   const command = process.argv[2];
@@ -20,7 +21,7 @@ async function main(): Promise<void> {
       if (!projectId) throw new Error('PREVIEW_PROJECT_ID_REQUIRED');
       const project = db.getProject(projectId);
       if (!project) throw new Error('PREVIEW_PROJECT_PACK_INVALID');
-      const result = await manager.launch(projectId, await loadProjectPack(repoRoot, project));
+      const result = await manager.launch(projectId, await loadProjectPack(repoRoot, project, db));
       console.log(JSON.stringify({ url: result.url, expiresAt: result.lease.expires_at }));
     } else if (command === 'release') {
       const leaseId = process.argv[3];
@@ -34,6 +35,7 @@ async function main(): Promise<void> {
       await manager.sweep();
       const server = createPreviewGateway(manager.leases);
       const autoLauncher = new PreviewAutoLauncher(db, manager);
+      const stopWorker = new PreviewStopWorker(db, manager);
       // Sweep and automatic launches share Docker resources, so they run one at a time.
       let work: Promise<unknown> = Promise.resolve();
       const enqueue = (label: string, task: () => Promise<unknown>) => {
@@ -41,11 +43,14 @@ async function main(): Promise<void> {
       };
       const sweepTimer = setInterval(() => enqueue('sweep', () => manager.sweep()), 60_000);
       const launchTimer = setInterval(() => enqueue('auto-launch', () => autoLauncher.tick()), 10_000);
+      const stopTimer = setInterval(() => enqueue('stop', () => stopWorker.tick()), 5000);
       sweepTimer.unref();
       launchTimer.unref();
+      stopTimer.unref();
       const close = () => {
         clearInterval(sweepTimer);
         clearInterval(launchTimer);
+        clearInterval(stopTimer);
         server.close(() => { void work.finally(() => db.close()); });
       };
       process.once('SIGINT', close);
