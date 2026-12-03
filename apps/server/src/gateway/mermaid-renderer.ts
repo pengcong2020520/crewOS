@@ -29,7 +29,10 @@ export class MmdcRenderer implements MermaidRenderer {
   }
   async render(code: string, signal?: AbortSignal): Promise<Buffer> {
     signal?.throwIfAborted();
-    if (!code.trim() || code.length > 30_000 || /%%\{|(?:https?|file|data|javascript):|<\/?[a-z!]|^\s*click\b/mi.test(code)) {
+    if (!code.trim() || code.length > 30_000) throw new Error('MERMAID_RENDERER_INPUT_REJECTED');
+    // Treat only these bare label breaks as spacing; HTML never reaches mmdc.
+    const renderedCode = code.replace(/<br(?: ?\/)?>/gi, ' ');
+    if (!renderedCode.trim() || /%%\{|(?:https?|file|data|javascript):|<\/?[a-z!]|^\s*click\b/mi.test(renderedCode)) {
       throw new Error('MERMAID_RENDERER_INPUT_REJECTED');
     }
     await this.checkVersion(signal);
@@ -38,7 +41,7 @@ export class MmdcRenderer implements MermaidRenderer {
     const input = path.join(dir, 'diagram.mmd');
     const output = path.join(dir, 'diagram.png');
     try {
-      await writeFile(input, code, { mode: 0o600, signal });
+      await writeFile(input, renderedCode, { mode: 0o600, signal });
       signal?.throwIfAborted();
       await run(this.executablePath, ['-i', input, '-o', output, '-b', 'white', '-s', '2'], { timeout: 30_000, maxBuffer: 100_000, env: rendererEnvironment(), signal });
       const bytes = await readFile(output, { signal });
