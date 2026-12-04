@@ -248,6 +248,28 @@ test('text stop rejects another actor, group or project thread without changing 
   f.billingReleased.resolve(); await f.drain();
 });
 
+test('Feishu budget reply shows only scoped unsettled runtime totals and keeps zero-usage uncertainty', async t => {
+  const f = await fixture(t), project = await f.start();
+  f.db.transaction(() => {
+    f.db.addCost(project.id, .02);
+    f.db.emitEvent(project.id, 'agent_execution_failed', { costUsd: .02, nodeId: 'build' });
+  });
+  for (const [id, state, cost, charged] of [
+    ['partial', 'unknown', .02, .02], ['zero', 'running', 0, 0],
+  ] as const) f.db.raw.prepare(`INSERT INTO runtime_attempts(attempt_id,project_id,node_id,role_id,runtime_kind,
+    pack_hash,request_key,intent_epoch,owner_instance_id,owner_pid,state,cost_usd,charged_usd,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, project.id, 'build', 'builder', 'openclaw', project.pack_hash,
+    `PRIVATE_REQUEST_${id}`, 0, 'PRIVATE_OWNER', 123, state, cost, charged,
+    '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');
+  await f.receive(message('budget-unsettled', '/budget', 'root'));
+  const reply = f.sent.at(-1)!;
+  assert.match(reply, /已确认部分，仍待核账：2 次运行时尝试未结算；已知部分 \$0\.0200，其中已入账 \$0\.0200/);
+  assert.doesNotMatch(reply, /PRIVATE_|partial|zero/);
+  await f.receive(message('budget-cross-chat', `/budget ${f.db.projectCode(project.id)}`, undefined, 'other', 'other-chat'));
+  assert.doesNotMatch(f.sent.at(-1)!, /已确认部分，仍待核账|\$0\.0200/);
+  f.billingReleased.resolve();
+});
+
 test('startup repairs a confirmed but stale summary after an offline state or node commit without executing models', async t => {
   const f = await fixture(t);
   for (const [index, change] of ['status', 'node'].entries()) {

@@ -28,6 +28,7 @@ export interface ProjectBilling {
   shownEntries: number;
   unpricedEntries: number;
   hasMore: boolean;
+  unsettledRuntime: { attempts: number; knownPartialUsd: number; chargedPartialUsd: number };
   entries: BillingEntry[];
 }
 interface BillingRow {
@@ -49,6 +50,21 @@ function count(value: number | null): number | null {
 }
 function identifier(value: string | null): string | null {
   return value !== null && /^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,127}$/.exec(value)?.[0] === value ? value : null;
+}
+
+/** Project-scoped aggregate only; request keys, receipts and owner identities stay in the private ledger. */
+export function readUnsettledRuntimeBilling(db: CrewDb, projectId: string): ProjectBilling['unsettledRuntime'] {
+  const row = db.raw.prepare(`SELECT count(*) AS attempts,coalesce(sum(cost_usd),0) AS known_partial_usd,
+    coalesce(sum(charged_usd),0) AS charged_partial_usd FROM runtime_attempts
+    WHERE project_id=? AND state IN ('running','unknown')`).get(projectId) as
+    { attempts: number; known_partial_usd: number; charged_partial_usd: number };
+  if (!Number.isSafeInteger(row.attempts) || row.attempts < 0 || !Number.isFinite(row.known_partial_usd)
+    || row.known_partial_usd < 0 || !Number.isFinite(row.charged_partial_usd)
+    || row.charged_partial_usd < 0 || row.charged_partial_usd > row.known_partial_usd + 1e-9) {
+    throw new Error('RUNTIME_BILLING_SUM_INVALID');
+  }
+  return { attempts: row.attempts, knownPartialUsd: row.known_partial_usd,
+    chargedPartialUsd: row.charged_partial_usd };
 }
 
 /** Capture the project total and every retained charge in one SQLite snapshot. */
@@ -86,6 +102,7 @@ export function readProjectBillingSnapshot(db: CrewDb, projectId: string, limit 
     return { project, billing: { source: 'retained_project_events', totalUsd: project.spent_usd, explainedUsd,
       differenceUsd: Math.abs(difference) < 1e-9 ? 0 : difference, totalEntries: entries.length,
       shownEntries: Math.min(limit, entries.length), unpricedEntries, hasMore: entries.length > limit,
+      unsettledRuntime: readUnsettledRuntimeBilling(db, projectId),
       entries: entries.slice(0, limit) } };
   });
 }

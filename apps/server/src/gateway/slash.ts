@@ -2,6 +2,7 @@ import type { CrewDb, ProjectRow } from '../store/db.js';
 import type { Lanes } from '../engine/lanes.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
 import { publicFailureSummary } from './public-error.js';
+import { readUnsettledRuntimeBilling } from '../web/project-billing.js';
 
 export interface SlashInput { text: string; chatId: string; rootId?: string; messageId?: string; actorId: string; currentProject?: ProjectRow; roles?: string[];
   releaseGateIds?: ReadonlySet<string>;
@@ -18,6 +19,13 @@ const roleAliases: Record<string, string> = {
 const projectRef = /^(?:[a-f0-9-]{36}|P-\d{1,12})$/i;
 const statusLabel: Record<string, string> = { queued: '执行中', waiting_gate: '待确认', failed: '失败',
   budget_paused: '预算暂停', stopped: '已停止', done: '已完成' };
+function unsettledBudgetNote(db: CrewDb, projectId: string): string {
+  const pending = readUnsettledRuntimeBilling(db, projectId);
+  const amount = (value: number) => `$${value > 0 && value < .00005 ? value.toPrecision(3) : value.toFixed(4)}`;
+  return pending.attempts
+    ? `\n已确认部分，仍待核账：${pending.attempts} 次运行时尝试未结算；已知部分 ${amount(pending.knownPartialUsd)}，其中已入账 ${amount(pending.chargedPartialUsd)}。未决金额不重复加入项目累计。`
+    : '';
+}
 
 // Synchronous database/control path. It does not call a model or queue a task.
 export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashResponse {
@@ -55,7 +63,7 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
         const updated = input.runner.restartBudgetPaused(target.id, input.actorId, stepCents, totalCents, input.messageId);
         if (updated.duplicate) return { handled: true, text: '这条预算指令已处理；不会再次提高额度或重新执行。' };
         return { handled: true,
-          text: `${db.projectLabel(updated.project)}：单步上限 $${previousStep.toFixed(2)} → $${updated.project.step_limit_usd.toFixed(2)}；项目总额 $${previousTotal.toFixed(2)} → $${updated.project.budget_limit_usd.toFixed(2)}。上一轮已计费 $${updated.priorAttemptCostUsd.toFixed(4)}，项目累计 $${updated.project.spent_usd.toFixed(4)} 均保留。正在重新执行 ${updated.project.current_node_id}，这是一轮新的尝试，可能再次计费。`,
+          text: `${db.projectLabel(updated.project)}：单步上限 $${previousStep.toFixed(2)} → $${updated.project.step_limit_usd.toFixed(2)}；项目总额 $${previousTotal.toFixed(2)} → $${updated.project.budget_limit_usd.toFixed(2)}。上一轮已计费 $${updated.priorAttemptCostUsd.toFixed(4)}，项目累计 $${updated.project.spent_usd.toFixed(4)} 均保留。正在重新执行 ${updated.project.current_node_id}，这是一轮新的尝试，可能再次计费。${unsettledBudgetNote(db, updated.project.id)}`,
           resumeProjectId: updated.project.id };
       } catch (error) {
         const code = error instanceof Error ? error.message : String(error);
@@ -83,7 +91,7 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
         : '当前群没有活动项目。' };
     }
     const usage = db.modelUsage(target.id);
-    return { handled: true, text: `${db.projectLabel(target)}：模型估算费用 $${target.spent_usd.toFixed(4)} / $${target.budget_limit_usd.toFixed(2)}；单步上限 $${target.step_limit_usd.toFixed(2)}；${usage.replies} 次执行/回复，输入 ${usage.inputTokens}、输出 ${usage.outputTokens} token。实际费用以服务商账单为准。` };
+    return { handled: true, text: `${db.projectLabel(target)}：模型估算费用 $${target.spent_usd.toFixed(4)} / $${target.budget_limit_usd.toFixed(2)}；单步上限 $${target.step_limit_usd.toFixed(2)}；${usage.replies} 次执行/回复，输入 ${usage.inputTokens}、输出 ${usage.outputTokens} token。实际费用以服务商账单为准。${unsettledBudgetNote(db, target.id)}` };
   }
   if (cmd === 'approve' || cmd === 'reject') {
     const arg = match[2]?.trim() ?? '';
