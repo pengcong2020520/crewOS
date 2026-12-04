@@ -1,8 +1,9 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { ACP_ROLE_BOOTSTRAP_MAX_BYTES, type AcpRoleBootstrapFile } from './acp-role-bootstrap.js';
 
 const execute = promisify(execFile);
 export async function stopAcpResources(operations:{closeBroker():Promise<void>;stopContainer():Promise<void>;notifyCancel?():Promise<unknown>}):Promise<{brokerClosed:boolean;containerClean:boolean}> {
@@ -21,13 +22,15 @@ export interface LinuxAcpMounts {
   inputs: string; skills: string; wiki: string; outputs: string; scratch: string;
 }
 export interface LinuxAcpOptions {
-  /** Explicit, preflight-only profile. OS fencing remains mandatory and inspected. */
+  /** Explicit native profile; outer OS fencing is inspected before a task prompt. */
   profile?: 'workspace-write' | 'verified-outer-container-code-mode';
   mounts: LinuxAcpMounts;
   nodeModulesPath: string;
   bridgeScript: string;
   socketPath: string;
   capability: string;
+  /** Parent-owned pinned role rules; mandatory for the production native profile. */
+  roleBootstrap?: AcpRoleBootstrapFile;
   dockerBin?: string;
   /** Trusted offline probes may replace the agent with a mounted fixed script. */
   probeScript?: string;
@@ -45,6 +48,15 @@ export async function linuxAcpArguments(options: LinuxAcpOptions, name: string):
   if (!/^crewos-acp-[a-f0-9-]{36}$/.test(name) || !/^[a-f0-9]{64}$/.test(options.capability)) {
     throw new Error('ACP_LINUX_CONFIG_INVALID');
   }
+  if (options.profile === 'verified-outer-container-code-mode' && !options.probeScript && !options.roleBootstrap) {
+    throw new Error('ACP_ROLE_BOOTSTRAP_REQUIRED');
+  }
+  if (options.roleBootstrap) {
+    const file = await safeExisting(options.roleBootstrap.file, 'file');
+    const bytes = await readFile(file);
+    if (!bytes.length || bytes.length > ACP_ROLE_BOOTSTRAP_MAX_BYTES || !/^[a-f0-9]{64}$/.test(options.roleBootstrap.sha256)
+      || createHash('sha256').update(bytes).digest('hex') !== options.roleBootstrap.sha256) throw new Error('ACP_ROLE_BOOTSTRAP_UNVERIFIED');
+  }
   const args = ['run', '--interactive', '--rm', '--pull=never', '--name', name, '--label', 'crewos.acp.candidate=true',
     '--network=none', '--read-only', '--user=65534:65534', '--cap-drop=ALL',
     '--security-opt=no-new-privileges', `--pids-limit=${ACP_NATIVE_PIDS}`, '--memory=256m', '--cpus=1',
@@ -59,6 +71,7 @@ export async function linuxAcpArguments(options: LinuxAcpOptions, name: string):
     const source = await safeExisting(options.mounts[scope], 'directory');
     args.push('--mount', `type=bind,source=${source},target=/work/${scope}${scope === 'outputs' || scope === 'scratch' ? '' : ',readonly'}`);
   }
+  if (options.roleBootstrap) args.push('--mount', `type=bind,source=${options.roleBootstrap.file},target=/work/AGENTS.md,readonly`);
   args.push('--mount', `type=bind,source=${await safeExisting(options.nodeModulesPath, 'directory')},target=/opt/runtime/node_modules,readonly`,
     '--mount', `type=bind,source=${await safeExisting(options.bridgeScript, 'file')},target=/opt/crewos/acp-bridge.mjs,readonly`,
     '--mount', `type=bind,source=${await safeExisting(options.socketPath, 'socket')},target=/run/crewos-broker.sock,readonly`);
@@ -114,6 +127,7 @@ export class LinuxAcpContainer {
           expected.set('/opt/runtime/node_modules',{source:this.options.nodeModulesPath,rw:false});
           expected.set('/opt/crewos/acp-bridge.mjs',{source:this.options.bridgeScript,rw:false});
           expected.set('/run/crewos-broker.sock',{source:this.options.socketPath,rw:false});
+          if(this.options.roleBootstrap)expected.set('/work/AGENTS.md',{source:this.options.roleBootstrap.file,rw:false});
           if(this.options.probeScript)expected.set('/opt/crewos/probe.mjs',{source:this.options.probeScript,rw:false});
           const binds=info.Mounts.filter((m:{Type:string})=>m.Type==='bind');
           if(binds.length!==expected.size||binds.some((m:{Destination:string;Source:string;RW:boolean})=>{

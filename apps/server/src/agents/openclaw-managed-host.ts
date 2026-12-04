@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { OpenClawGatewayTransport, type GatewayRpc } from './openclaw-gateway-transport.js';
+import { stageGatewayRoleBootstrap, type GatewayRoleBootstrap } from './openclaw-role-bootstrap.js';
 
 export interface ManagedGatewayHost {
   gateway: GatewayRpc;
@@ -15,6 +16,7 @@ export interface ManagedGatewayHost {
 export interface ManagedGatewayHostOptions {
   directory: string; nodePath: string; openclawEntry: string; dockerHost: string; sandboxImage: string;
   brokerBaseUrl: string; capability: string; maxOutputTokens?: number; signal: AbortSignal;
+  roleBootstrap: GatewayRoleBootstrap;
 }
 export function boundGatewayOperation<T>(work: Promise<T>, ms: number, code: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -29,11 +31,11 @@ export function managedGatewayConfig(options: ManagedGatewayHostOptions, port: n
     logging: { file: path.join(options.directory, 'gateway.log') },
     gateway: { mode: 'local', bind: 'loopback', port, auth: { mode: 'token', token }, controlUi: { enabled: false } },
     browser: { enabled: false }, cron: { enabled: false }, discovery: { mdns: { mode: 'off' } },
-    agents: { defaults: { workspace: path.join(options.directory, 'workspace'),
+    agents: { defaults: { workspace: path.join(options.directory, 'workspace'), skipOptionalBootstrapFiles: ['USER.md'],
       model: { primary: 'go/gpt-6-luna' }, models: { 'go/gpt-6-luna': { agentRuntime: { id: 'openclaw' }, params: { maxTokens: options.maxOutputTokens ?? 2048 } } },
       sandbox: { mode: 'all', backend: 'docker', scope: 'session', workspaceAccess: 'none',
         docker: { image: options.sandboxImage, user: '0:0', network: 'none', readOnlyRoot: true, capDrop: ['ALL'], pidsLimit: 64, memory: '256m' } } },
-      entries: { crewos: {} } },
+      entries: { crewos: { skills: options.roleBootstrap.skills.map(skill => skill.id) } } },
     tools: { allow: ['read', 'write', 'edit', 'apply_patch'], deny: ['skills_read', 'skills_search'], toolSearch: false, codeMode: false,
       sessions: { visibility: 'self' }, agentToAgent: { enabled: false } },
     models: { mode: 'replace', providers: { go: { baseUrl: options.brokerBaseUrl, api: 'openai-responses',
@@ -72,8 +74,9 @@ export async function launchManagedGateway(options: ManagedGatewayHostOptions): 
     || !options.dockerHost.startsWith('unix:///')) throw new Error('GATEWAY_HOST_CONFIG_INVALID');
   options.signal.throwIfAborted();
   const node = await realpath(options.nodePath); const entry = await realpath(options.openclawEntry);
-  const directories = ['home', 'state', 'workspace', 'tmp'];
+  const directories = ['home', 'state', 'tmp'];
   for (const dir of directories) await mkdir(path.join(options.directory, dir), { mode: 0o700 });
+  await stageGatewayRoleBootstrap(options.directory, options.roleBootstrap);
   const port = await unusedPort(); const token = randomBytes(32).toString('hex');
   const configFile = path.join(options.directory, 'config.json');
   await writeFile(configFile, JSON.stringify(managedGatewayConfig(options, port, token)), { mode: 0o600, flag: 'wx' });
