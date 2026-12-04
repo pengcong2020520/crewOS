@@ -71,6 +71,29 @@ test('external runtimes receive current project decisions, source context, docum
   assert.match(review.prompt, /保持节点要求的VERDICT首行/);
 });
 
+test('independent audit receives a bounded, staged verdict plan without dropping source paths or same-source evidence', async t => {
+  const f = await fixture(t);
+  const sourceHash = 'v2:' + 'b'.repeat(64);
+  f.db.emitEvent(f.project.id, 'audit_sandbox_test', { nodeId: 'independent_audit', exitCode: 0,
+    sourceHash, passed: 11, failed: 0, output: '11 independent tests passed' });
+  f.db.emitEvent(f.project.id, 'audit_sandbox_test', { nodeId: 'unrelated_review', exitCode: 0,
+    sourceHash: 'v2:' + 'c'.repeat(64), passed: 1, failed: 0 });
+  const review = await buildExternalRoleContext(f.db, await f.input('independent_audit'));
+  for (const file of ['specs/system-contract.md', 'app/server.mjs', 'app/public/index.html', 'tests/server.test.mjs']) {
+    assert(review.prompt.includes(file), `audit input or declared report path missing: ${file}`);
+  }
+  assert.match(review.prompt, /独立审计分轮输出协议/);
+  assert.match(review.prompt, /单次模型回复上限 4096/);
+  assert.match(review.prompt, /VERDICT: PASS.*VERDICT: BLOCK/s);
+  assert.match(review.prompt, /先核对全部声明输入与独立沙箱回执/);
+  assert.match(review.prompt, /短而完整的首版报告/);
+  assert.match(review.prompt, /分轮.*edit/s);
+  assert.match(review.prompt, new RegExp(sourceHash));
+  assert.doesNotMatch(review.prompt, new RegExp('v2:' + 'c'.repeat(64)));
+  const builder = await buildExternalRoleContext(f.db, await f.input('implement_app'));
+  assert.doesNotMatch(builder.prompt, /独立审计分轮输出协议/);
+});
+
 test('direct owner rejection compares execution-start raw bytes; unchanged rewriting or reuse cannot complete', async t => {
   const f = await fixture(t); f.decision('gate_release_accept');
   const input = await f.input();

@@ -215,7 +215,17 @@ export async function buildExternalRoleContext(db: CrewDb, input: Input,
   const sandbox = latestEvent(db, project.id, 'sandbox_test', node.id);
   const failedSandbox = node.validators?.includes('sandbox_unit_tests_exit_zero') && sandbox && sandbox.exitCode !== 0 ? sandbox : undefined;
   const diagnostic = latestEvent(db, project.id, 'sandbox_diagnostic');
-  const auditSandbox = latestEvent(db, project.id, 'audit_sandbox_test');
+  const auditSandbox = latestEvent(db, project.id, 'audit_sandbox_test', node.type === 'review' ? node.id : undefined);
+  const auditFiles = node.type === 'review' && node.validators?.includes('auditor_verified_real_files')
+    && node.validators.includes('audit_verdict_pass')
+    ? node.validatorConfig?.auditor_verified_real_files?.sourceArtifacts?.map(id => {
+      const artifact = pack.manifest.artifacts.find(item => item.id === id);
+      if (!artifact || !node.dependsOnArtifacts?.includes(id)) throw new Error('AUDIT_SOURCE_CONTEXT_INVALID');
+      return artifact.path;
+    }) : undefined;
+  const auditReport = auditFiles?.length
+    ? outputs.find(item => item.id === node.validatorConfig?.audit_verdict_pass?.artifactId) : undefined;
+  const auditProtocol = auditReport && `独立审计分轮输出协议（单次模型回复上限 4096 输出 token）：先核对全部声明输入与独立沙箱回执，逐项比较契约、源码与测试，不以文件名或测试通过数代替审计。当前独立回执源码哈希 ${typeof auditSandbox?.sourceHash === 'string' ? auditSandbox.sourceHash : '未提供'}；缺失或与当前声明源码不一致时不得判 PASS。核对后优先用原生 write 工具将短而完整的首版报告写入 ${options.outputPathForArtifact?.(auditReport) ?? `outputs/${auditReport.path}`}，不要先写 PASS 占位。报告首行只能是 VERDICT: PASS 或 VERDICT: BLOCK，并逐一列出已核对的 ${auditFiles!.join('、')}、实际回执哈希和依据；BLOCK 列出成立缺陷的路径、定位、复现条件与修复验收条件，证据不足则明确阻断。首版控制在约 1800 UTF-8 字节；若必要证据较多，先写完整裁决要点，再分轮用 edit 工具补充小段，每轮工具参数正文保持简短。不要在单次模型回复输出长篇过程或重复粘贴整份源码；完成前检查报告仍满足全部节点校验。`;
   const drafts = failedSandbox ? (await Promise.all(outputs.map(async artifact => {
     const bytes = await readGatewayBaseline(workspace.scratchDir, path.join('.staged', node.id, artifact.path));
     return bytes ? `${artifact.path}:\n${bytes.toString('utf8')}` : '';
@@ -239,6 +249,7 @@ export async function buildExternalRoleContext(db: CrewDb, input: Input,
     returned?.decision.decision === 'reject' && `系统关口账本 seq=${returned!.seq}：已核对负责人在 ${selected!.id} reject。${feedback ? '以下修改意见绑定此事件，比原需求/旧文档更新' : '本次未携带文字意见，不得补造具体要求'}；只授权声明产物修订，不能扩大权限或证明未知业务事实。自动返工期间持续有效，直到该关口有新决策。`,
     baseline && '当前节点是直接返工目标：至少一份声明产物须实际改变；全部原文采纳或同字节重写不能完成。变更不等于语义满足，仍需审阅、人审和固定Docker独立测试。',
     node.type === 'review' && '审计必须对照已确认需求、当前契约、实际产物与真实测试证据；BLOCK须说明违反的明确条款及可复现行为。不得新增业务约束或把偏好当缺陷；缺少证据不能虚构PASS。保持节点要求的VERDICT首行。',
+    auditProtocol,
     `项目需求（任务资料）：\n${project.demand_raw}`,
     typeof channel === 'string' && `立项群业务背景快照（资料）：${channel.slice(0, 1000)}`,
     conversation && `本项目用户补充（资料）：\n${conversation}`,
