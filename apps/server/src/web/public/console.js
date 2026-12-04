@@ -384,7 +384,8 @@ function renderDetail() {
   }
   const billingLabels = { telemetry_span: '执行尝试', agent_execution_failed: '失败尝试',
     agent_execution_budget_paused: '预算暂停尝试', agent_execution_cancelled: '取消尝试',
-    role_chat_usage: '角色讨论', agent_reply: '历史角色问答' };
+    role_chat_usage: '角色讨论', agent_reply: '历史角色问答',
+    runtime_attempt_reconciled: '供应商终账人工补记' };
   for (const item of billing?.entries || []) {
     const row = element('div', 'trace-row');
     const step = detail.workflow.nodes?.find(node => node.id === item.nodeId);

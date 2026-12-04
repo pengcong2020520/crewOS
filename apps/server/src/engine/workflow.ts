@@ -18,6 +18,7 @@ import { commitArtifactRevisions, discardOrphanRevisionSnapshots, discardUncommi
   type PreparedArtifactRevision } from './artifact-revisions.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 import { runtimeChargeDelta } from '../agents/durable-runtime-executor.js';
+import { isAcpUnknownReconciled } from '../ops/acp-unknown-reconciliation.js';
 import type { RuntimeUsageProof } from '../agents/runtime-error.js';
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
@@ -625,8 +626,11 @@ export class WorkflowRunner {
       if (!project) throw new Error('PROJECT_NOT_FOUND');
       if (project.owner_union_id !== actorId) throw new Error('RETRY_FORBIDDEN');
       if (project.status !== 'failed') throw new Error('RETRY_NOT_FAILED');
-      if (this.db.raw.prepare("SELECT 1 FROM runtime_attempts WHERE project_id=? AND state IN ('running','unknown') LIMIT 1")
-        .get(projectId)) throw new Error('RETRY_RUNTIME_UNSETTLED');
+      const openAttempts = this.db.raw.prepare("SELECT * FROM runtime_attempts WHERE project_id=? AND state IN ('running','unknown')")
+        .all(projectId) as Array<Parameters<typeof isAcpUnknownReconciled>[1]>;
+      if (openAttempts.some(attempt => attempt.state === 'running' || !isAcpUnknownReconciled(this.db, attempt))) {
+        throw new Error('RETRY_RUNTIME_UNSETTLED');
+      }
       if (project.spent_usd >= project.budget_limit_usd) throw new Error('RETRY_BUDGET_EXHAUSTED');
       const failedNode = nodeById(this.pack, project.current_node_id);
       const auditRepair = failedNode.type === 'review' && Boolean(failedNode.onFailRetry) && project.error_message === 'AUDIT_RETRY_EXHAUSTED';

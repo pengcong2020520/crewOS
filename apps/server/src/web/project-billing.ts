@@ -1,9 +1,10 @@
 import type { CrewDb, ProjectRow } from '../store/db.js';
+import { isAcpUnknownReconciled } from '../ops/acp-unknown-reconciliation.js';
 
 // Current usage markers and the legacy charged reply format. Execution/reply
 // echoes and budget restart references must not be counted a second time.
 const chargeKinds = ['telemetry_span', 'agent_execution_failed', 'agent_execution_budget_paused',
-  'agent_execution_cancelled', 'role_chat_usage', 'agent_reply'] as const;
+  'agent_execution_cancelled', 'role_chat_usage', 'agent_reply', 'runtime_attempt_reconciled'] as const;
 type ChargeKind = typeof chargeKinds[number];
 
 export interface BillingEntry {
@@ -54,10 +55,11 @@ function identifier(value: string | null): string | null {
 
 /** Project-scoped aggregate only; request keys, receipts and owner identities stay in the private ledger. */
 export function readUnsettledRuntimeBilling(db: CrewDb, projectId: string): ProjectBilling['unsettledRuntime'] {
-  const row = db.raw.prepare(`SELECT count(*) AS attempts,coalesce(sum(cost_usd),0) AS known_partial_usd,
-    coalesce(sum(charged_usd),0) AS charged_partial_usd FROM runtime_attempts
-    WHERE project_id=? AND state IN ('running','unknown')`).get(projectId) as
-    { attempts: number; known_partial_usd: number; charged_partial_usd: number };
+  const rows = db.raw.prepare("SELECT * FROM runtime_attempts WHERE project_id=? AND state IN ('running','unknown')")
+    .all(projectId) as Array<Parameters<typeof isAcpUnknownReconciled>[1]>;
+  const pending = rows.filter(attempt => attempt.state === 'running' || !isAcpUnknownReconciled(db, attempt));
+  const row = { attempts: pending.length, known_partial_usd: pending.reduce((n, a) => n + a.cost_usd, 0),
+    charged_partial_usd: pending.reduce((n, a) => n + a.charged_usd, 0) };
   if (!Number.isSafeInteger(row.attempts) || row.attempts < 0 || !Number.isFinite(row.known_partial_usd)
     || row.known_partial_usd < 0 || !Number.isFinite(row.charged_partial_usd)
     || row.charged_partial_usd < 0 || row.charged_partial_usd > row.known_partial_usd + 1e-9) {
