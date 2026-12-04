@@ -264,6 +264,8 @@ test('Feishu budget reply shows only scoped unsettled runtime totals and keeps z
   await f.receive(message('budget-unsettled', '/budget', 'root'));
   const reply = f.sent.at(-1)!;
   assert.match(reply, /已确认部分，仍待核账：2 次运行时尝试未结算；已知部分 \$0\.0200，其中已入账 \$0\.0200/);
+  assert.match(reply, /输入／输出 token 尚未完整核定/);
+  assert.doesNotMatch(reply, /输入 0、输出 0 token/);
   assert.doesNotMatch(reply, /PRIVATE_|partial|zero/);
   await f.receive(message('budget-cross-chat', `/budget ${f.db.projectCode(project.id)}`, undefined, 'other', 'other-chat'));
   assert.doesNotMatch(f.sent.at(-1)!, /已确认部分，仍待核账|\$0\.0200/);

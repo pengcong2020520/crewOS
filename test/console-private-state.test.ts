@@ -373,6 +373,24 @@ test('all four mutation controls require accessible in-page confirmation and sen
   assert.doesNotMatch(await readFile(new URL('console.js', publicRoot), 'utf8'), /\bconfirm\s*\(|innerHTML/);
 });
 
+test('unsettled runtime fees hide Web retry and invalidate an already opened retry confirmation', async () => {
+  const f = await confirmationFixture('failed');
+  await findButton(f.get('project-controls'), '从失败步骤重试').fire('click');
+  assert.equal(f.get('control-confirmation').hidden, false);
+  f.api.state.detail = { ...f.api.state.detail, billing: {
+    unsettledRuntime: { attempts: 1, knownPartialUsd: .03, chargedPartialUsd: .02 },
+  } };
+  f.api.renderControls();
+  assert.ok(!descendants(f.get('project-controls')).some(node => node.tagName === 'BUTTON' && node.textContent === '从失败步骤重试'));
+  assert.match(f.get('project-controls').textContent, /费用待核对，暂不能重试/);
+  await f.get('confirmation-accept').fire('click');
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.api.state.confirmation, null);
+  f.api.state.detail.billing.unsettledRuntime.attempts = 0;
+  f.api.renderControls();
+  assert.ok(findButton(f.get('project-controls'), '从失败步骤重试'));
+});
+
 test('confirmation retains captured form values through unrelated SSE and later form edits, while cancel and Escape send nothing', async () => {
   const f = await confirmationFixture();
   const form = descendants(f.get('channel-config')).find(node => node.tagName === 'FORM')!;

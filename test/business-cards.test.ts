@@ -90,6 +90,15 @@ test('the same project summary moves from waiting to failed to done with only va
   assert.match(visible(waiting), /仅跳转，不会确认或推进流程/);
   const failed = renderProjectSummaryCard({ ...project, status: 'failed' });
   assert.deepEqual(callbacks(failed).map((item) => item.operation), ['status', 'budget', 'retry']);
+  const awaitingSettlement = renderProjectSummaryCard({ ...project, status: 'failed',
+    runtimeUnsettled: { attempts: 1, knownPartialUsd: .03, chargedPartialUsd: .02 } });
+  assert.deepEqual(callbacks(awaitingSettlement).map((item) => item.operation), ['status', 'budget']);
+  assert.match(visible(awaitingSettlement), /费用待核对，暂不能重试/);
+  assert.match(visible(awaitingSettlement), /已知部分 \$0\.0300，其中已入账 \$0\.0200/);
+  assert.doesNotMatch(visible(awaitingSettlement), /处理阻塞原因后重试|重试这一步/);
+  const settled = renderProjectSummaryCard({ ...project, status: 'failed',
+    runtimeUnsettled: { attempts: 0, knownPartialUsd: 0, chargedPartialUsd: 0 } });
+  assert.deepEqual(callbacks(settled).map((item) => item.operation), ['status', 'budget', 'retry']);
   const done = renderProjectSummaryCard({ ...project, status: 'done', documents });
   assert.deepEqual(callbacks(done).map((item) => item.operation), ['status', 'budget']);
   assert.match(visible(done), /已完成/);

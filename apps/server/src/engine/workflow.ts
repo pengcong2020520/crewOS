@@ -625,6 +625,8 @@ export class WorkflowRunner {
       if (!project) throw new Error('PROJECT_NOT_FOUND');
       if (project.owner_union_id !== actorId) throw new Error('RETRY_FORBIDDEN');
       if (project.status !== 'failed') throw new Error('RETRY_NOT_FAILED');
+      if (this.db.raw.prepare("SELECT 1 FROM runtime_attempts WHERE project_id=? AND state IN ('running','unknown') LIMIT 1")
+        .get(projectId)) throw new Error('RETRY_RUNTIME_UNSETTLED');
       if (project.spent_usd >= project.budget_limit_usd) throw new Error('RETRY_BUDGET_EXHAUSTED');
       const failedNode = nodeById(this.pack, project.current_node_id);
       const auditRepair = failedNode.type === 'review' && Boolean(failedNode.onFailRetry) && project.error_message === 'AUDIT_RETRY_EXHAUSTED';
