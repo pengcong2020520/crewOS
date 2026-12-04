@@ -50,7 +50,7 @@
 - **至多一次入账**：费用结算与账本 `charge` 标记必须在**同一个 SQLite 事务**中完成，保证单次 attempt 至多入账一次；任何中断、失败或取消场景下，已获得的已知部分费用均须保留在账本中。
 - **前置与外发后状态严格分离**：未实际发出外部调用的记录保持 `not_started`；一旦外发即进入 `running`，终态只能落为 `settled` 或 `unknown`，不得混用。
 - **派发标记的提交顺序**：适配器在每条可能收费或产生副作用的远端 RPC 前，同步调用 `runtimeAttempt.markDispatched()`，并确认承载该标记的 SQLite 事务已提交后才调用远端。回调首次只对本 attempt 执行 `not_started → running` 的条件更新；同一 owner、PID 与已落库时间戳的后续调用幂等且不重记事件。若外层事务回滚，以持久账本状态而非进程内布尔值判断并允许重新标记。未标记却返回产物或费用时保守进入 `unknown`。
-- **用量证明**：结算声明必须附带与本次具体请求键一致、来源匹配运行时且带收束状态的 `RuntimeUsageProof`（Gateway `gateway_usage`；ACP `broker_receipts`），以及完整的输入、输出和缓存读取 token 计数；证明的哈希只确认适配器引用了具体回执，实际 SDK 回执核验仍由各适配器及真实联调负责。缺证据的结果不能因 `costUsd=0` 被标为已结算，已知部分费用仍单独保留。
+- **用量证明**：结算声明必须附带与本次具体请求键一致、来源匹配运行时且带收束状态的 `RuntimeUsageProof`（OpenClaw 经受管付款 broker 的完整持久回执为 `gateway_broker_receipts`；ACP 为 `broker_receipts`），以及完整的输入、输出和缓存读取 token 计数。低层 `gateway_usage` 只代表原始用量观察，不能单独证明货币费用可结算；证明的哈希只确认适配器引用了具体回执，实际 SDK 回执核验仍由各适配器及真实联调负责。缺证据的结果不能因 `costUsd=0` 被标为已结算，已知部分费用仍单独保留。
 - **恢复与扣费绑定**：恢复缓存只取白名单中的声明产物、用量与回执字段；不保存 SDK 原始响应或调试字段。扣费前核对 attempt 与项目、节点、角色、运行时、包哈希及 `settled`/`unknown` 状态，并与项目费用写入共用事务。确未派发且零费用的 `not_started` 失败允许再次预检，但不能借其他 attempt 的收费标记。
 - **活动所有者保守判定**：同一项目节点的 `running` attempt 只有确认原进程 PID 不存在（`ESRCH`）才降为 `unknown`；PID 复用或权限导致无法证明死亡时只阻止第二派发。此处不声称具备跨主机租约或远端主动查询能力。
 - **显式 `outcome` 与取消收束条件**：所有完成、失败与取消结果都必须明确标注 `outcome`。其中，取消（含 `/stop`）只有在**远端请求或运行容器已确认收束**且**费用与用量账本完整**时，才允许标记为 `settled`；凡缺乏远端收束确认或完整账本证据的，一律保留为 `unknown` 并阻断自动续跑，等待按 `receipt` 核账。
@@ -59,7 +59,7 @@
 
 从已持久化的 attempt 缓存恢复输出，**仅代表外部调用产物已取回**，绝不意味着该产物已通过质量、安全或流程验收。以下既有门禁必须全部保持且按原约束执行：
 
-1. **产物校验与角色约束**：仍须通过节点声明的 `validatorConfig` 纯校验与声明输出完整性检查；恢复结果不能跳过校验。 Gateway/ACP 的人审关口另以与书签同事务提交的 `artifact_revisions` 核对路径、角色和原文字节 SHA，不能只依据 SDK 进度事件或缓存结果接受审批。
+1. **产物校验与角色约束**：仍须通过节点声明的 `validatorConfig` 纯校验与声明输出完整性检查；恢复结果不能跳过校验。 Gateway/ACP 的人审关口，包括直接审计终审和隔文档节点的发布关口，须以与书签同事务提交的 `artifact_revisions` 核对本项目、声明路径、产出角色和原文字节 SHA；直接 Messages 继续核 `agent_tool_call`，不能只依据 SDK 进度事件或缓存结果接受审批。篡改或缺失审计证据时，批准不得消费关口。
 2. **独立 Docker 沙箱复测**：具有相应声明的研发和审计节点仍须由独立无网 Linux Docker 沙箱复跑声明测试并记入 `audit_sandbox_test` 与 `v2:<sha256>` 源码哈希。
 3. **人工关口、预算与终审流**：既有 `budget_paused` 限额检查、两道人工关口（`gate_decision`）、Docx outbox 幂等投递与确认、终审预览以及负责人 `/stop` 急停机制均不放宽。
 4. **打回真实变更核验**：负责人打回后的直接返工节点仍执行原字节基线比对，必须存在至少一份声明产物发生字节变化；是否满足意见仍由后续审阅与人工关口确认。不得因恢复旧 attempt 缓存输出而绕过返工修改要求。
@@ -162,3 +162,20 @@ PR04 另验：两个群选择不同默认包；改默认后旧项目续跑仍命
 [PR19 飞书关口打回记录](../archive/acceptance/2026-11-30-feishu-gate-reject-resume-live.md)覆盖合成范围需求在同一话题内通过卡片与 `/reject` 连续两次返工，未重启即生成新卡；未覆盖五角色完整交付或异常分支现场注入。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
+
+## 外部运行时服务装配契约（实现前规范）
+
+### 1. 基线与正式链保留
+主分支 `ffc54a81` 仍直接服务 `ModelToolExecutor`；本地候选 PR57（Wiki）、58（持久调用）、59（待核账展示）、60（准入）尚未合并，也未经过真实供应商验收。外部适配器统一走 `DurableRuntimeExecutor`，服务装配须完整保留现有 `ModelToolExecutor` 正式链、独立 Docker 测试及审批守卫，且不修改 `docs/source`。
+
+### 2. 准入配置与拒绝规则
+运行拓扑限定为 Linux 常驻双 UID / rootless Docker，Mac 仅作控制端，不在 Mac 宿主运行原生 ACP。新 factory 仅声明已配置且通过路径、版本与无模型预检的运行时：OpenClaw `2026.11.12` + 同版 Gateway SDK（wire 4），以及 ACP SDK `2.12.0` / `codex-acp` `2.12.1` / Codex `0.172.0`（stable 1）。实际 factory inventory 与 `HostEnvironment.runtimeCapabilities` 取交集，共用于业务 Registry 与管理工坊/发布评测。仅核准固定 OpenCodeGo HTTPS origin 与 `gpt-6-luna`，禁止将任意 `MODEL_BASE_URL` 密钥发往固定别站。未知运行时、缺配置或版本不符一律拒绝，不降级。
+
+### 3. 启动约束、隔离与上下文契约
+工厂构造及管理员启动不发供应商请求，不启动任务 Gateway/ACP 会话；启用时仅做无模型 Docker/rootless/镜像/版本预检。
+- **OpenClaw**：每 attempt 分配私有 Gateway config/state/workspace 与短 capability，仅开放 `read`/`write`/`edit`/`apply_patch`；父进程保留真 key，通过共享 bounded broker 固定工具 schema、模型、请求数、token 与金额，Gateway 四 token 与供应商 `list_cost` 核验后形成 `gateway_broker_receipts` 证明。
+- **ACP**：运行于无网、只读 root、UID `65534`、`capDropALL`/NNP 独立 Linux 容器，`inputs`/`skills` 只读、`outputs`/`scratch` 可写，仅连本次 UDS broker；策略固定 schema，拒绝 `permission`/`elicitation`。原生工具目录与内层工具须实际预检确认，未确认不入生产。
+- **Shared external context**：按项目锁定 `packHash` 读取身份/`skills`、最新需求、负责人关口、上游产物与返工；Wiki 仅角色静态检索命中并保留 path/source SHA，属低信任参考，不全文塞库，不当附件 `source_ledger`。
+
+### 4. 验收边界与方案差异
+零供应商 planner 仅能证明协议与隔离。真正验收须完成低成本真实模型文件工具循环 + Wiki 引用、主动停止/重启/费用核验及飞书审批/打回/文档/预览。本方案采用独立 Gateway + Codex ACP 桥，与原始 source 要求的 OpenClaw 原生 ACP 挂载/Claude/Hermes 存在差异，故本轮不宣称原始方案全部完成。
