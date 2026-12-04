@@ -1226,6 +1226,53 @@ test('resident admin channel retries a transient approved release without restar
   }
 });
 
+test('admin publication recovery closes Feishu cards but never treats a Web approval marker as a message', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-forge-publication-channels-'));
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const forge = new CrewForge(db, root, {}, new Set([actor.unionId]));
+  const published = (packId: string, channel: string | null, cardId: string): string => {
+    const session = forge.start(actor, packId, '验证发布卡恢复渠道', `start-${packId}`);
+    db.raw.prepare(`UPDATE crewforge_sessions SET stage='published',pack_hash=?,
+      approval_channel=?,approval_card_id=? WHERE id=?`)
+      .run('a'.repeat(64), channel, cardId, session.id);
+    return session.id;
+  };
+  const webId = published('web-approved-team', 'web', 'web:5c75229b-fe4f-40ba-b507-849ca54450ae');
+  const feishuId = published('feishu-approved-team', 'feishu-card', 'om_feishu_card');
+  const legacyId = published('legacy-approved-team', null, 'om_legacy_card');
+  const updates: string[] = [];
+  const channel = { on: () => () => {}, connect: async () => {}, disconnect: async () => {},
+    send: async () => ({ messageId: 'unused' }),
+    updateCard: async (messageId: string, card: object) => {
+      assert.match(JSON.stringify(card), /已定型/);
+      updates.push(messageId);
+    },
+  } as unknown as LarkChannel;
+  let connection: Awaited<ReturnType<typeof connectAdminChannel>> | undefined;
+  try {
+    connection = await connectAdminChannel({ appId: 'admin-app', appSecret: 'secret', domain: 'feishu',
+      db, forge, policy: { unionIds: new Set([actor.unionId]), opsChatIds: new Set([actor.chatId]) },
+      notifyChatId: actor.chatId, publicationRecoveryIntervalMs: 20,
+      channelFactory: (() => channel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+    const receipts = () => (db.raw.prepare(`SELECT idempotency_key FROM admin_action_receipts
+      WHERE action_kind='forge_published_card' ORDER BY idempotency_key`).all() as Array<{ idempotency_key: string }>)
+      .map((row) => row.idempotency_key);
+    assert.deepEqual(updates, ['om_feishu_card', 'om_legacy_card']);
+    assert.deepEqual(receipts(), [`forge:published-card:${feishuId}`, `forge:published-card:${legacyId}`].sort());
+    await new Promise<void>((resolve) => setTimeout(resolve, 70));
+    assert.deepEqual(updates, ['om_feishu_card', 'om_legacy_card']);
+    assert.deepEqual(receipts(), [`forge:published-card:${feishuId}`, `forge:published-card:${legacyId}`].sort());
+    assert.equal(forge.get(webId, actor).stage, 'published');
+    assert.equal((db.raw.prepare('SELECT approval_card_id FROM crewforge_sessions WHERE id=?')
+      .get(webId) as { approval_card_id: string }).approval_card_id,
+      'web:5c75229b-fe4f-40ba-b507-849ca54450ae');
+  } finally {
+    connection?.stopAccepting();
+    if (connection) await connection.closeTransport();
+    db.close(); await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('admin incident pump sends one card then edits it for the ten-minute aggregate', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-admin-alert-'));
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
