@@ -60,7 +60,30 @@ factory 启动只做**无模型预检**：检查版本号、路径、Docker root
 - **`unknown` 处置**：一旦出现 `unknown` 需立即停止复派，不以 `/retry` 或重启绕过；仅保留已知部分费用，预算展示为「待核账」，不能当免费。
 - **正常恢复**：`result` 恢复复用已保存产物，但仍需经过 validator、独立 Docker、人审与 Docx 流程。
 
-### 2. 未完成边界与 merge 前置条件
+### 2. ACP 未知终账的人工核对
+
+有官方请求级精确终账且能与本地唯一缺口对应时，可运行候选 `runtime:reconcile` CLI。在源码目录先执行 `npm run build`，再于活库的一致性副本上演练，并对活库 dry run；这两次 dry run 都只读。CLI 需要同会话最后一条已完整回执的官方 JSON、最终未知请求的官方 JSON、以及记录官方筛选页请求总数与末条顺序的私有 observation JSON。三份证据及本地 `receipts.jsonl` 都须由运行 CLI 的 UID 持有、模式 `0600`、不是符号链接。筛选页总数是操作者见证，原始 JSON 没有本地逐请求 ID；需另行复核供应商会话与本地顺序。
+
+```sh
+npm run runtime:reconcile -- dry-run \
+  --db=/absolute/guest/data/crewos.sqlite --attempt=<attempt-uuid> \
+  --workspace-root=/absolute/guest/workspace \
+  --anchor=/private/anchor.json --final=/private/final.json \
+  --observation=/private/session-observation.json \
+  --session-count=<observed-count> --attested-by=<operator-id>
+
+npm run runtime:reconcile -- apply \
+  --db=/absolute/guest/data/crewos.sqlite --attempt=<attempt-uuid> \
+  --workspace-root=/absolute/guest/workspace \
+  --anchor=/private/anchor.json --final=/private/final.json \
+  --observation=/private/session-observation.json \
+  --session-count=<observed-count> --attested-by=<operator-id> \
+  --plan=<dry-run-plan-sha256>
+```
+
+`apply` 在同一事务里重新核证据、原 attempt、费用与 plan hash，另记供应商补充费用；原 `unknown` 和回执保持原样。同一计划重复执行返回 `applied: false`。核账不会发起模型或改变项目关口；只有核账记录仍可复核时，负责人新的飞书 `/retry` 才能续跑。P-0019 的实际证据与限制见[ACP 现场记录](../archive/acceptance/2026-12-04-acp-live-stop.md)及[当前交接](../implementation/current-handoff.md)。
+
+### 3. 未完成边界与 merge 前置条件
 
 - **能力边界**：Wiki 当前是锁定角色静态 Markdown 的本地字面检索，不是联网、向量库或可写知识库；原方案的 OpenClaw 原生 ACP plugin、Claude 与 Hermes 与当前独立桥实现不同，不能宣称全部完成。
 - **真实发布（merge）门禁**：要求业务与 admin 两服务库存一致且不会产生重复消费者，采用正式已签名评测团队包新版本，并完成真实模型工具 + Wiki 来源 + 飞书审批打回/文档/预览/`stop`/`restart` 验证之后才可 merge。

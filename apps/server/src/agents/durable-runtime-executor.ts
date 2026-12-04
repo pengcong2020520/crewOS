@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { CrewDb } from '../store/db.js';
 import type { ExecutionResult, RoleExecutor } from '../engine/workflow.js';
 import { RuntimeExecutionError, type RuntimeOutcome, type RuntimeUsageProof } from './runtime-error.js';
+import { isAcpUnknownReconciled } from '../ops/acp-unknown-reconciliation.js';
 
 type Input = Parameters<RoleExecutor['execute']>[0];
 interface Attempt {
@@ -119,8 +120,9 @@ export class DurableRuntimeExecutor implements RoleExecutor {
         AND kind IN ('gate_decision','project_retry_requested','audit_blocked','audit_manual_repair','budget_attempt_restarted')`)
         .get(input.project.id) as { seq: number };
       const key = digest(`${input.idempotencyKey}\0${epoch.seq}\0${this.runtime}`);
-      const blocked = this.db.raw.prepare(`SELECT * FROM runtime_attempts WHERE project_id=? AND node_id=?
-        AND state IN ('running','unknown') ORDER BY created_at LIMIT 1`).get(input.project.id, input.node.id) as Attempt | undefined;
+      const blocked = (this.db.raw.prepare(`SELECT * FROM runtime_attempts WHERE project_id=? AND node_id=?
+        AND state IN ('running','unknown') ORDER BY created_at`).all(input.project.id, input.node.id) as unknown as Attempt[])
+        .find(attempt => attempt.state === 'running' || !isAcpUnknownReconciled(this.db, attempt));
       if (blocked) {
         if (blocked.state === 'running' && ownerDead(blocked.owner_pid)) {
           this.db.raw.prepare("UPDATE runtime_attempts SET state='unknown',error_code='RUNTIME_INTERRUPTED',updated_at=? WHERE attempt_id=?")
