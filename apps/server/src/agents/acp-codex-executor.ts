@@ -15,6 +15,7 @@ import { RuntimeExecutionError } from './runtime-error.js';
 import { readAcpOutput } from './acp-output-reader.js';
 import { stageAcpRoleBootstrap } from './acp-role-bootstrap.js';
 import { createAcpSocketDirectory, type AcpSocketDirectory } from './acp-socket-directory.js';
+import { stageAcpOutput } from './acp-output-staging.js';
 export { readAcpOutput } from './acp-output-reader.js';
 /** Fixed catalog identity, not runtime/model admission. Root must separately admit the proven profile. */
 export const ACP_LUNA_CODE_MODE_TOOL_HASHES = [
@@ -140,7 +141,7 @@ export class AcpCodexExecutor implements RoleExecutor {
         const target = await assertSafePath(mounts.outputs, a.path); await mkdir(path.dirname(target), { recursive: true, mode: 0o777 });
         // Make only this isolated task tree writable to the subordinate container UID.
         let dir = path.dirname(target); while (dir !== mounts.outputs) { await chmod(dir, 0o777); dir = path.dirname(dir); }
-        try { await writeFile(target, await tools.readOutput(a.id), { mode: 0o666 }); } catch (e) {
+        try { await stageAcpOutput(mounts.outputs, a.path, await tools.readOutput(a.id)); } catch (e) {
           if (!/TOOL_OUTPUT_FILE_MISSING/.test(String(e))) throw e;
         }
       }

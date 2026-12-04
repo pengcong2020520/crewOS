@@ -71,6 +71,14 @@ PR68 真 ACP smoke 因 `broker.sock` 置于 257-byte workspace 绝对路径，�
 #### 双确认清理与验收要求
 仅当 `brokerClosed` 与 `containerClean` 双确认时，才删除本次创建的短 socket 目录；任一未确认或清理状态不可信，必须保留该目录并将 outcome 记为 `unknown`，严禁全局扫描或删除其他容器目录，且不得覆盖持久回执。无真实供应商费用的验收须覆盖：长 project 路径下真实 listen、capability 正反校验、完整回执仍写入长 stage 目录，以及双确认清理与不确认保留对照。正式供应商 smoke 须待新版本 CI 全绿后由维护者单独下达 GO，禁止自动重试。
 
+### 1.7 ACP 私有输出预置权限目标规范
+
+`4eec0e4` 真实 ACP smoke 已完成 5 回执及完整 `settled`/`usageProof`（`0.00371522` 美元），旧结算保留且不重放失败请求。已独立确定的权限缺陷在于 smoke 进程 `umask 022` 将 `writeFile(mode 0666)` 掩为 `0644` 且源码未显式 `chmod`，属独立权限缺陷：stage 遗留 `math.mjs`（44B，`uid 501:gid 1000`，`mode 0644`，`mtime` 早于 broker claim）在 `0777` 父目录下对容器 `UID 65534` 不可写；因回执仅记 `observed`、未存 `EACCES` 原文，不得声称看见模型实际报该错，不能据此先归因于 `maxRounds` 不足；已确认声明文件缺失导致 read-back 首个 `ENOENT`。
+
+改动限 ACP executor、最小 staging helper、有意义 tests 及 module12，不改 broker、费用、sandbox 权限、供应商配置或正式服务。新 attempt 私有 `outputs` 须核对同一 fd／路径 inode 并保持既有路径边界，拒绝已有文件、符号链接及不安全路径；禁止依赖或修改全局 `process.umask`，须用 exclusive/no-follow 句柄按 `0600` 创建，写入后同 `fd` 显式 `chmod 0666`，并保持目录围栏与 `inputs`/`skills`/`wiki`/`role`/`sourcepack` 只读权限不变。
+
+已通过 `umask 022/077` 单测及真实 rootless 固定 Node 容器对照：`UID 65534` 直接打开旧预置文件均得 `EACCES`，新机制均能原位改写、inode 保持、Node 测试 `2/2`；宿主／跨项目／符号链接／网络／只读负测和实际资源限制均保持。本轮零供应商结果不能补造旧模型工具错误原文。相对 PR71 的 stack PR、完整 `npm test`、CI/CD 及 native 候选 `build/check/full` 仍须逐项通过，方允许一次新真实 smoke（不自动重试、不抹账）。
+
 ---
 
 ## 2. 候选实现与真实验证（Guest 私有 Candidate）
