@@ -66,7 +66,7 @@ export function projectOpenClawToolAudit(data: unknown, pending: ReadonlyMap<str
 export class OpenClawGatewayExecutor implements RoleExecutor {
   constructor(readonly db: CrewDb, readonly gateway: GatewayRpc,
     readonly agentMap: Readonly<Record<string, string>>,
-    readonly options: { wikiContext?: GatewayWikiContextProvider; brokerBinding?: TrustedGatewayBrokerBinding } = {}) {}
+    readonly options: { wikiContext?: GatewayWikiContextProvider; brokerBinding?: TrustedGatewayBrokerBinding; maxResponseTokens?: number } = {}) {}
 
   private row(project: ProjectRow, roleId: string): SessionRow | undefined {
     return this.db.raw.prepare('SELECT * FROM runtime_sessions WHERE project_id=? AND role_id=? AND runtime_kind=?')
@@ -192,6 +192,8 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
     await toolWorkspace.prepare();
     const outputPrefix = `outputs/${hash(`attempt:${input.idempotencyKey}`)}`;
     const context = await buildExternalRoleContext(this.db, input, { wikiContext: this.options.wikiContext,
+      ...(this.options.maxResponseTokens ? { runtimeInstructions:
+        `只使用私有会话实际提供的 read/write/edit/apply_patch 文件工具，不调用 shell 或网络。每次模型响应上限 ${this.options.maxResponseTokens} output tokens；长文档按本节点声明路径分块 write/edit，每次工具参数保持在单响应额度内，先短写再分段补全，不在一次调用中塞入超限全文。请求次数与总预算仍受原门禁约束，未完整写入或失败时不得虚构成功。` } : {}),
       outputPathForArtifact: artifact => `${outputPrefix}/${artifact.path}` });
     const prompt = context.prompt;
     const outputPaths = context.outputs.map(artifact => ({ id: artifact.id, path: `${outputPrefix}/${artifact.path}` }));

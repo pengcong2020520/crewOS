@@ -65,6 +65,25 @@ test('missing vendor usage is unknown and seals campaign; zero balance does not 
   finally { await c.broker.close(); }
 });
 
+test('real local broker persists complete rejected-response bills, withholds their bodies and seals further forwarding', async () => {
+  for(const failure of ['incomplete','limit-breach']){
+    let calls=0;
+    const a=await setup({mode:'native-tools',toolDefinitionHashes:[acpToolDefinitionHash(tool)]},{maxRequests:3,maxOutputTokens:4096,
+      fetchImpl:async()=>{calls++;return new Response(JSON.stringify({status:calls===1?'completed':failure==='incomplete'?'incomplete':'completed',
+        output:calls===1?[]:[{type:'function_call',name:'write',arguments:'PARTIAL_BODY_MUST_NOT_FORWARD'}],
+        usage:{input_tokens:calls===1?150:100,output_tokens:calls===1?30:failure==='incomplete'?2048:4097,
+          input_tokens_details:{cached_tokens:calls===1?10:50},opencode:{list_cost:calls===1?.0002:.0003}}}),{headers:{'content-type':'application/json'}});}});
+    try{
+      assert.equal((await a.request(body())).status,200);
+      const rejected=await a.request(body());assert.equal(rejected.status,502);assert(!(await rejected.text()).includes('PARTIAL_BODY_MUST_NOT_FORWARD'));
+      const last=a.receipts.at(-1)!;assert.equal(last.status,'completed');assert.equal(last.usageComplete,true);assert.equal(last.costUsd,.0003);
+      assert.equal(last.errorCode,failure==='incomplete'?'ACP_BROKER_VENDOR_INCOMPLETE':'ACP_BROKER_VENDOR_LIMIT_BREACH');
+      assert.equal(a.broker.snapshot().attempted,2);assert.equal(a.broker.snapshot().completed,2);assert.equal(a.broker.snapshot().unknown,0);
+      assert.equal(a.broker.snapshot().costUsd,.0005);assert.equal((await a.request(body())).status,409);assert.equal(calls,2);
+    }finally{await a.broker.close();}
+  }
+});
+
 test('UDS broker accepts only capability and fixed local host; mount plan contains no host credentials/socket', async () => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'crewos-acp-uds-test-'))); await mkdir(path.join(root, 'private'), { mode: 0o700 });
   const socketPath = path.join(root, 'private/broker.sock');

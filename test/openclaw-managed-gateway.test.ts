@@ -9,6 +9,7 @@ import { gatewayReceiptSha256 } from '../apps/server/src/agents/openclaw-gateway
 import { managedGatewayConfig } from '../apps/server/src/agents/openclaw-managed-host.js';
 import { loadGatewayRoleBootstrap } from '../apps/server/src/agents/openclaw-role-bootstrap.js';
 import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
+import { DurableRuntimeExecutor } from '../apps/server/src/agents/durable-runtime-executor.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
@@ -32,6 +33,7 @@ async function fixture(t: TestContext, scenario = 'success',
   const privatePath = path.join(root, 'managed'); await mkdir(privatePath, { mode: 0o700 });
   const privateRoot = await realpath(privatePath);
   const brokers: Array<{ options: Parameters<GatewayBrokerFactory>[0]; receipts: GatewayBrokerReceipt[]; closed: boolean }> = [];
+  const gateways: FakeGateway[] = [];
   let hosts = 0; let stopped = 0; let marked = 0;
   const controller = new AbortController();
   let enteredWait = () => {};
@@ -40,9 +42,11 @@ async function fixture(t: TestContext, scenario = 'success',
     assert.equal(options.apiKey, 'supplier-secret-fixture'); await options.claimSession();
     const state = { options, receipts: [] as GatewayBrokerReceipt[], closed: false }; brokers.push(state);
     return { baseUrl: `http://127.0.0.1:${20000 + brokers.length}/v1`, capability: 'short-lived-capability',
-      snapshot: () => ({ attempted: state.receipts.length ? 1 : 0, completed: scenario === 'unknown' ? 0 : state.receipts.length ? 1 : 0,
-        unknown: scenario === 'unknown' && state.receipts.length ? 1 : 0, costUsd: state.receipts.length ? .0002 : 0 }),
-      close: async () => { state.closed = true; } };
+      snapshot: () => ({ attempted: state.receipts.filter(r => r.status === 'started').length,
+        completed: state.receipts.filter(r => r.status === 'completed').length,
+        unknown: state.receipts.filter(r => r.status === 'unknown').length,
+        costUsd: state.receipts.filter(r => r.status !== 'started').reduce((sum,r) => sum + (r.costUsd ?? 0),0) }),
+      close: async () => { if (scenario.includes('broker-close-fails')) throw new Error('BROKER_CLOSE_UNCONFIRMED'); state.closed = true; } };
   };
   const executor = new ManagedOpenClawGatewayExecutor(db, { privateRoot, apiKey: 'supplier-secret-fixture',
     nodePath: '/fixed/node', openclawEntry: '/fixed/openclaw.mjs', dockerHost: 'unix:///fixed/docker.sock', sandboxImage: 'sha256:' + 'a'.repeat(64),
@@ -57,9 +61,12 @@ async function fixture(t: TestContext, scenario = 'success',
         if (options.signal.aborted) { clearTimeout(timer); reject(options.signal.reason); }
       });
       const state = brokers.at(-1)!; const gateway = new FakeGateway(scenario === 'abort-active' ? 'stop' : 'success', 'crewos', options.brokerBaseUrl);
+      gateways.push(gateway);
       const request = gateway.request.bind(gateway);
       gateway.request = async (method, params, signal) => {
         if (method === 'agent.wait') enteredWait();
+        if (method === 'sessions.usage' && gateway.agentParams.length > 0
+          && ['withheld-only', 'no-meter-success'].includes(scenario)) throw new Error('GATEWAY_USAGE_UNAVAILABLE');
         if (method === 'agent') {
           state.options.markDispatched();
           if (scenario === 'zero-rejected') throw new Error('ACP_BROKER_TOOL_SCHEMA_DENIED');
@@ -67,20 +74,90 @@ async function fixture(t: TestContext, scenario = 'success',
           const final: GatewayBrokerReceipt = { ...intent, status: scenario === 'unknown' ? 'unknown' : 'completed', costUsd: .0002,
             inputTokens: scenario === 'mismatch' ? 999 : 150, outputTokens: 30, cacheReadTokens: 10, usageComplete: true,
             usageSource: 'vendor_list_cost', provider: 'opencode-go', model: 'gpt-6-luna', inputTokenSemantics: 'provider-inclusive-input' };
-          state.receipts.push(intent); await state.options.recordReceipt(intent);
-          state.receipts.push(final);
-          if (scenario === 'journal-fails') throw new Error('FINAL_RECEIPT_FSYNC_FAILED');
-          await state.options.recordReceipt(final);
+          const only = scenario.startsWith('withheld-only');
+          if (!only) {
+            if (scenario === 'incomplete-bad-prefix') final.inputTokens = 999;
+            if (scenario === 'incomplete-nonterminal') final.errorCode = 'ACP_BROKER_VENDOR_INCOMPLETE';
+            state.receipts.push(intent); await state.options.recordReceipt(intent);
+            state.receipts.push(final);
+            if (scenario === 'journal-fails') throw new Error('FINAL_RECEIPT_FSYNC_FAILED');
+            await state.options.recordReceipt(final);
+            if (scenario === 'extra-invalid-status') {
+              const corrupt = { requestId: 'unrecognized-row', ordinal: 1, status: 'invalid-status' } as unknown as GatewayBrokerReceipt;
+              state.receipts.push(corrupt); await state.options.recordReceipt(corrupt);
+            }
+          }
+          if (scenario.startsWith('incomplete') || scenario === 'limit-after-success' || only) {
+            const next: GatewayBrokerReceipt = { requestId: `withheld-request-${hosts}`, ordinal: only ? 1 : 2, status: 'started' };
+            const last: GatewayBrokerReceipt = { ...next, status: 'completed', costUsd: .0003, inputTokens: 100,
+              outputTokens: 2048, cacheReadTokens: 50, usageComplete: true, usageSource: 'vendor_list_cost', provider:'opencode-go',
+              model:'gpt-6-luna',inputTokenSemantics:'provider-inclusive-input',errorCode: scenario === 'limit-after-success'
+                ? 'ACP_BROKER_VENDOR_LIMIT_BREACH' : 'ACP_BROKER_VENDOR_INCOMPLETE' };
+            if (scenario === 'incomplete-unknown-code') last.errorCode = 'UNREVIEWED_ERROR';
+            if (scenario === 'incomplete-missing-usage') last.usageComplete = undefined;
+            if (scenario === 'incomplete-unknown-receipt') last.status = 'unknown';
+            if (scenario === 'incomplete-nonterminal') delete last.errorCode;
+            state.receipts.push(next); await state.options.recordReceipt(next);
+            state.receipts.push(last); await state.options.recordReceipt(last);
+          }
         }
         return request(method, params, signal);
       };
-      return { gateway, stop: async () => { stopped++; if (scenario === 'stop-fails') throw new Error('HOST_EXIT_UNCONFIRMED'); } };
+      return { gateway, stop: async () => { stopped++; if (scenario.includes('stop-fails')) throw new Error('HOST_EXIT_UNCONFIRMED'); } };
     } });
-  const execute = (key = 'attempt-one') => executor.execute({ project, node, workspace, pack,
-    idempotencyKey: key, signal: controller.signal,
+  const inputFor = (key = 'attempt-one') => ({ project, node, workspace, pack, idempotencyKey: key, signal: controller.signal });
+  const execute = (key = 'attempt-one') => executor.execute({ ...inputFor(key),
     runtimeAttempt: { attemptId: key, markDispatched: () => { marked++; } } });
-  return { root, db, project, node, pack, workspace, execute, brokers, controller, waitEntered, counters: () => ({ hosts, stopped, marked }) };
+  return { root, db, project, node, pack, workspace, execute, executor, inputFor, brokers, gateways, controller, waitEntered, counters: () => ({ hosts, stopped, marked }) };
 }
+
+test('complete withheld terminal bills settle as failure and audit only the successfully forwarded subtotal', async t => {
+  for (const scenario of ['incomplete-after-success', 'limit-after-success']) {
+    const f = await fixture(t, scenario);
+    await assert.rejects(f.execute(), error => {
+      assert(error instanceof RuntimeExecutionError); assert.equal(error.outcome,'settled');
+      assert.equal(error.incurredCostUsd,.0005); assert.equal(error.inputTokens,190);
+      assert.equal(error.outputTokens,2078); assert.equal(error.cacheReadTokens,60);
+      assert(error.usageProof); return true;
+    });
+    const event=f.db.raw.prepare("SELECT payload_json FROM project_events WHERE kind='gateway_broker_receipts'").get() as {payload_json:string};
+    const p=JSON.parse(event.payload_json);assert.deepEqual(p.forwardedRequestOrdinals,[1]);assert.deepEqual(p.withheldRequestOrdinals,[2]);
+    assert.equal(p.receipts.filter((r:GatewayBrokerReceipt)=>r.status==='completed').length,2);
+    assert.equal(p.nativeAudit,'matched_forwarded_subtotal');assert.equal(p.gatewayBudgetAudit.outputTokens,30);
+    assert.equal((f.db.raw.prepare('SELECT state FROM runtime_sessions').get() as {state:string}).state,'completed');
+  }
+});
+
+test('a first withheld response can settle complete bills without fabricating unavailable native usage', async t => {
+  const f=await fixture(t,'withheld-only');
+  await assert.rejects(f.execute(), error=>{
+    assert(error instanceof RuntimeExecutionError);assert.equal(error.outcome,'settled');assert.equal(error.incurredCostUsd,.0003);
+    assert.equal(error.inputTokens,50);assert.equal(error.outputTokens,2048);assert.equal(error.cacheReadTokens,50);assert(error.usageProof);return true;
+  });
+  const p=JSON.parse((f.db.raw.prepare("SELECT payload_json FROM project_events WHERE kind='gateway_broker_receipts'").get() as {payload_json:string}).payload_json);
+  assert.equal(p.nativeAudit,'unavailable_no_forwarded_response');assert.equal(p.gatewayMetering,null);assert.equal(p.gatewayBudgetAudit,null);
+  assert.deepEqual(p.forwardedRequestOrdinals,[]);assert.deepEqual(p.withheldRequestOrdinals,[1]);
+});
+
+test('withheld classification cannot excuse unknown usage, unreviewed errors, nonterminal failures or a mismatched prefix', async t => {
+  for(const scenario of ['incomplete-unknown-code','incomplete-missing-usage','incomplete-unknown-receipt',
+    'incomplete-nonterminal','incomplete-bad-prefix','withheld-only-nonzero-meter','no-meter-success','extra-invalid-status',
+    'incomplete-stop-fails','incomplete-broker-close-fails']){
+    const f=await fixture(t,scenario);
+    await assert.rejects(f.execute(),error=>{assert(error instanceof RuntimeExecutionError);assert.equal(error.outcome,'unknown');assert.equal(error.usageProof,undefined);return true;});
+    assert.equal((f.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='gateway_broker_receipts'").get() as {n:number}).n,0);
+  }
+});
+
+test('durable replay of a settled withheld failure keeps the billed attempt and does not launch a new model route',async t=>{
+  const f=await fixture(t,'incomplete-after-success');const durable=new DurableRuntimeExecutor(f.db,'openclaw',f.executor);
+  for(let i=0;i<2;i++)await assert.rejects(durable.execute(f.inputFor('one-owner-intent')),error=>{
+    assert(error instanceof RuntimeExecutionError);assert.equal(error.outcome,'settled');assert.equal(error.incurredCostUsd,.0005);return true;
+  });
+  assert.equal(f.counters().hosts,1);const row=f.db.raw.prepare('SELECT state,cost_known,cost_usd FROM runtime_attempts').get() as {state:string;cost_known:number;cost_usd:number};
+  assert.equal(row.state,'settled');assert.equal(row.cost_known,1);assert.equal(row.cost_usd,.0005);
+  assert.equal((f.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get() as {n:number}).n,0);
+});
 
 test('managed Gateway binds each attempt to a private cap and bills the durable supplier receipt once', async t => {
   const f = await fixture(t); const result = await f.execute();
@@ -194,6 +271,12 @@ test('trusted large-context limits reserve each request conservatively without r
     await assert.rejects(denied.execute(), /GATEWAY_MANAGED_BUDGET_INVALID/);
     assert.equal(denied.brokers.length, 0);
   }
+});
+
+test('the actual configured 4096 response bound reaches the native catalog and chunked file-writing prompt', async t => {
+  const f=await fixture(t,'success',{maxRequests:8,budgetUsd:.3,maxRequestBytes:256*1024,maxOutputTokens:4096});
+  await f.execute();assert.equal(f.brokers[0]!.options.maxOutputTokens,4096);assert.equal(f.brokers[0]!.options.requestReserveUsd,.134144);
+  const message=String(f.gateways[0]!.agentParams[0]!.message);assert.match(message,/4096 output tokens/);assert.match(message,/分块 write\/edit/);
 });
 
 test('declarative request rounds tighten the host cap while unsupported native tool-count limits fail before dispatch', async t => {
