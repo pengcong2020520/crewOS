@@ -7,6 +7,8 @@ import { test, type TestContext } from 'node:test';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { readProjectBillingSnapshot } from '../apps/server/src/web/project-billing.js';
 import { startConsoleServer } from '../apps/server/src/web/console-server.js';
+import { handleSlash } from '../apps/server/src/gateway/slash.js';
+import { Lanes } from '../apps/server/src/engine/lanes.js';
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'crewos-project-billing-'));
@@ -162,4 +164,54 @@ test('the real detail API returns a separate safe billing projection without cha
     assert.equal(detail.billing.entries[0]!.costUsd, .483698);
     assert.equal(detail.billing.differenceUsd, 0); assert.deepEqual(detail.steps, []);
   } finally { await server.close(); }
+});
+
+test('unsettled runtime charges stay project-scoped, do not double count and remain visible when totals agree', async t => {
+  const { db, root, project, charge } = await fixture(t);
+  const other = db.createProject({ title: 'another project', demand: 'synthetic', chatId: 'other-chat', rootId: 'other-root',
+    ownerId: 'other-owner', packId: 'test-crew', packVersion: '1', packHash: 'a'.repeat(64),
+    entryNodeId: 'build', budgetLimitUsd: 2.5, stepLimitUsd: 1.2 });
+  const insert = (id: string, projectId: string, state: 'running' | 'unknown', cost: number, charged: number) =>
+    db.raw.prepare(`INSERT INTO runtime_attempts(attempt_id,project_id,node_id,role_id,runtime_kind,pack_hash,
+      request_key,intent_epoch,owner_instance_id,owner_pid,state,cost_usd,charged_usd,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, projectId, 'build', 'builder', 'openclaw', 'a'.repeat(64),
+      `PRIVATE_REQUEST_${id}`, 0, 'PRIVATE_OWNER', 123, state, cost, charged, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');
+  charge('agent_execution_failed', .03);
+  insert('unknown-partial', project.id, 'unknown', .03, .03);
+  insert('running-zero', project.id, 'running', 0, 0);
+  insert('other-project', other.id, 'unknown', .9, 0);
+  const snapshot = readProjectBillingSnapshot(db, project.id)!;
+  assert.deepEqual(snapshot.billing.unsettledRuntime, { attempts: 2, knownPartialUsd: .03, chargedPartialUsd: .03 });
+  assert.equal(snapshot.project.spent_usd, .03);
+  assert.equal(snapshot.billing.explainedUsd, .03);
+  assert.equal(snapshot.billing.differenceUsd, 0);
+  assert.doesNotMatch(JSON.stringify(snapshot.billing), /PRIVATE_REQUEST|PRIVATE_OWNER|other-project|\.9/);
+  assert.deepEqual(readProjectBillingSnapshot(db, other.id)!.billing.unsettledRuntime,
+    { attempts: 1, knownPartialUsd: .9, chargedPartialUsd: 0 });
+  const budget = handleSlash(db, new Lanes(), { text: '/budget', chatId: 'chat', rootId: 'root', actorId: 'owner' }).text!;
+  assert.match(budget, /已确认部分，仍待核账：2 次运行时尝试未结算；已知部分 \$0\.0300，其中已入账 \$0\.0300/);
+  assert.doesNotMatch(budget, /PRIVATE_|0\.9000/);
+  const clean = handleSlash(db, new Lanes(), { text: '/budget', chatId: 'other-chat', rootId: 'other-root', actorId: 'other-owner' }).text!;
+  assert.match(clean, /1 次运行时尝试未结算/);
+  const server = await startConsoleServer({ db, repoRoot: root, allowedChatIds: new Set(['chat']), port: 0 });
+  try {
+    const response = await fetch(`${server.address}/api/projects/${project.id}`);
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.match(body, /"unsettledRuntime":\{"attempts":2,"knownPartialUsd":0\.03,"chargedPartialUsd":0\.03\}/);
+    assert.doesNotMatch(body, /PRIVATE_REQUEST|PRIVATE_OWNER|other-project|0\.9/);
+    assert.equal((await fetch(`${server.address}/api/projects/${other.id}`)).status, 404);
+  } finally { await server.close(); }
+});
+
+test('tiny confirmed partial usage is not rendered as zero in the Feishu budget reply', async t => {
+  const { db, project } = await fixture(t);
+  db.raw.prepare(`INSERT INTO runtime_attempts(attempt_id,project_id,node_id,role_id,runtime_kind,pack_hash,
+    request_key,intent_epoch,owner_instance_id,state,cost_usd,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run('tiny', project.id, 'build', 'builder', 'openclaw',
+      'a'.repeat(64), 'private-request', 0, 'private-owner', 'unknown', .000001,
+      '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');
+  const text = handleSlash(db, new Lanes(), { text: '/budget', chatId: 'chat', rootId: 'root', actorId: 'owner' }).text!;
+  assert.match(text, /已知部分 \$0\.00000100，其中已入账 \$0\.0000/);
+  assert.doesNotMatch(text, /private-request|private-owner/);
 });

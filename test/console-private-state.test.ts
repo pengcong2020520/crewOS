@@ -472,6 +472,7 @@ test('the budget panel renders charged paused and failed attempts, full retained
   });
   const billing: ProjectBilling = { source: 'retained_project_events', totalUsd: .51394582, explainedUsd: .51394582,
     differenceUsd: 0, totalEntries: 4, shownEntries: 2, unpricedEntries: 0, hasMore: true,
+    unsettledRuntime: { attempts: 0, knownPartialUsd: 0, chargedPartialUsd: 0 },
     entries: [entry(592, 'agent_execution_failed', 'gpt-6-luna', .02208162),
       entry(563, 'agent_execution_budget_paused', 'kimi-k3.1-pro', .483698)] };
   f.api.state.detail.project.spentUsd = billing.totalUsd;
@@ -498,6 +499,27 @@ test('the budget panel exposes positive or negative unresolved differences and d
     assert.doesNotMatch(f.get('traces').textContent, /预算暂停尝试|失败尝试/);
     assert.match(f.get('traces').textContent, /尚无可展示的已登记计费事件/);
   }
+});
+
+test('the budget panel warns for zero and nonzero unsettled runtime usage even when retained charges agree', async () => {
+  const f = await confirmationFixture();
+  const detail = f.api.state.detail;
+  detail.project.spentUsd = .03;
+  for (const knownPartialUsd of [0, .03, .000001]) {
+    detail.billing = { source: 'retained_project_events', totalUsd: .03, explainedUsd: .03,
+      differenceUsd: 0, totalEntries: 0, shownEntries: 0, unpricedEntries: 0, hasMore: false, entries: [],
+      unsettledRuntime: { attempts: 1, knownPartialUsd,
+        chargedPartialUsd: knownPartialUsd === .000001 ? 0 : knownPartialUsd } };
+    f.api.renderDetail();
+    assert.match(f.get('budget').textContent, /已确认部分，仍待核账：1 次运行时尝试未结算/);
+    assert.doesNotMatch(f.get('budget').textContent, /保留的计费事件与项目累计一致/);
+    assert.match(f.get('budget').textContent, knownPartialUsd === .000001 ? /已知部分 \$0\.00000100/
+      : knownPartialUsd ? /已知部分 \$0\.0300/ : /已知部分 \$0\.0000/);
+  }
+  detail.billing.unsettledRuntime = { attempts: 0, knownPartialUsd: 0, chargedPartialUsd: 0 };
+  f.api.renderDetail();
+  assert.match(f.get('budget').textContent, /保留的计费事件与项目累计一致/);
+  assert.doesNotMatch(f.get('budget').textContent, /已确认部分，仍待核账/);
 });
 
 test('an uncertain command survives reload only in the same live session and never stores credentials', () => {

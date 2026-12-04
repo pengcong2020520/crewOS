@@ -21,6 +21,7 @@ function element(tag, className, text) {
 }
 
 function money(value) { return `$${Number(value || 0).toFixed(4)}`; }
+function pendingMoney(value) { return value > 0 && value < .00005 ? `$${Number(value).toPrecision(3)}` : money(value); }
 function statusLabel(status) {
   return ({ queued: '排队', running: '执行中', waiting_gate: '待确认', budget_paused: '预算暂停', done: '已完成', failed: '异常', stopped: '已停止' })[status] || status;
 }
@@ -367,11 +368,14 @@ function renderDetail() {
     traces.append(element('div', 'empty-state', '计费事件明细暂不可用；完成书签不能代表全部费用。'));
   } else {
     budget.append(element('div', 'muted', `保留的计费明细合计 ${money(billing.explainedUsd)} · 项目累计 ${money(billing.totalUsd)}`));
+    if (billing.unsettledRuntime?.attempts) {
+      budget.append(element('p', 'control-result', `已确认部分，仍待核账：${billing.unsettledRuntime.attempts} 次运行时尝试未结算；已知部分 ${pendingMoney(billing.unsettledRuntime.knownPartialUsd)}，其中已入账 ${pendingMoney(billing.unsettledRuntime.chargedPartialUsd)}。未决金额不重复加入项目累计。`));
+    }
     if (billing.differenceUsd !== 0) {
       budget.append(element('p', 'control-result', billing.differenceUsd > 0
         ? `未归因金额 ${money(billing.differenceUsd)}：现有计费事件不足以解释项目累计，需进一步核账。`
         : `未归因差异 −${money(Math.abs(billing.differenceUsd))}：计费明细高于项目累计，需进一步核账。`));
-    } else budget.append(element('div', 'muted', '保留的计费事件与项目累计一致；实际费用以服务商账单为准。'));
+    } else if (!billing.unsettledRuntime?.attempts) budget.append(element('div', 'muted', '保留的计费事件与项目累计一致；实际费用以服务商账单为准。'));
     if (billing.unpricedEntries) budget.append(element('p', 'muted', `${billing.unpricedEntries} 条记录缺少有效费用，未按零计入明细合计。`));
     traces.append(element('p', 'muted', `计费明细 · 最近 ${billing.shownEntries} 笔／共 ${billing.totalEntries} 笔${billing.hasMore ? '；合计包含未展开的记录' : ''}`));
     if (!billing.entries.length) traces.append(element('div', 'empty-state', '尚无可展示的已登记计费事件。'));
