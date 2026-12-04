@@ -1,6 +1,8 @@
 # 配置参考
 
-本页对应业务 `npm run feishu:dev`、管理员 `npm run admin:dev` 与两套 macOS 常驻服务入口。先复制仓库根目录的 `.env.local.example` 为 `.env.local`，填写当前测试应用和模型的值。`.env.local` 被 Git 忽略，常驻安装前须属于当前用户且权限为 `600`。
+本页对应业务 `npm run feishu:dev`、管理员 `npm run admin:dev` 与常驻服务入口。当前本机使用 [Linux 原生常驻部署](resident-linux-runtime.md)，保留 macOS 兼容入口。先复制仓库根目录的 `.env.local.example` 为 `.env.local`，填写当前测试应用和模型的值。`.env.local` 被 Git 忽略，常驻安装前须属于当前用户且权限为 `600`。
+
+OpenClaw / ACP 的显式启用、固定依赖与隔离边界单独见[外部运行时配置](external-runtimes.md)。未启用时继续使用原 Messages 执行器。
 
 | 变量 | 默认值 | 必填 | 作用 |
 | --- | --- | --- | --- |
@@ -12,7 +14,7 @@
 | `MODEL_BASE_URL` | 无 | 是 | Anthropic 兼容模型服务基址；运行时请求其 `/v1/messages`。 |
 | `MODEL_API_KEY` | 无 | 是 | 模型服务密钥。 |
 | `MODEL_NAME` | 无 | 是 | 默认工具调用模型名称。 |
-| `MODEL_BUILDER_NAME` | `MODEL_NAME` | 否 | 仅覆盖 `fullstack-builder` 角色的模型。 |
+| `MODEL_BUILDER_NAME` | `MODEL_NAME` | 否 | 仅覆盖 Messages 执行器的 `fullstack-builder` 角色模型；外部运行时按其固定配置选择。 |
 | `CREWOS_DEFAULT_PACK_ID` | `mvp-fullstack-crew` | 否 | 新准入群首次写入 `channels` 时的团队包 ID。已有群按表中 `default_pack_id` 运行，不受重启时此变量变更影响。 |
 | `CREWOS_PACK_DIR` | 无 | 否 | 旧配置兼容项；未设 `CREWOS_DEFAULT_PACK_ID` 时取目录名作为初始包 ID，实际包仍从仓库 `crews/<ID>/` 读取。 |
 | `CREWOS_HOST_ENVIRONMENT_FILE` | 无 | 激活已发布 CrewForge 包时是 | 本机实际宿主能力 JSON 文件。业务服务据此复验正式 ZIP 的 CrewOS 版本、模型、工具与沙箱契约；缺失时只允许既有无 Forge 会话的 canary 包。示例见[宿主能力文件](host-environment.example.json)。 |

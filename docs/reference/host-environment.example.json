@@ -4,5 +4,6 @@
     "default": ["tool_use", "structured_output"]
   },
   "mcpTools": ["docker_no_network", "feishu_docx"],
-  "sandboxProfiles": ["py-node-calc"]
+  "sandboxProfiles": ["py-node-calc"],
+  "runtimeCapabilities": []
 }

@@ -4,6 +4,9 @@ import { CrewDb } from './store/db.js';
 import { Lanes } from './engine/lanes.js';
 import { WorkflowRunner } from './engine/workflow.js';
 import { ModelToolExecutor } from './agents/model-tool-executor.js';
+import { createExternalRuntimeAdapters } from './agents/external-runtime-factory.js';
+import { RuntimeExecutorRouter } from './agents/runtime-executor-router.js';
+import { serviceRuntimeCapabilities } from './agents/runtime-admission.js';
 import { DockerNodeSandbox, preflightNodeWorkspace } from './sandbox/docker-node.js';
 import { FeishuDocSink } from './gateway/feishu-doc-sink.js';
 import { connectBusinessChannel, type BusinessChannelConnection } from './gateway/lark-channel.js';
@@ -45,7 +48,9 @@ async function main(): Promise<void> {
       typeof candidate.modelCapabilities !== 'object' || Array.isArray(candidate.modelCapabilities) ||
       Object.values(candidate.modelCapabilities).some((value) => !Array.isArray(value) || value.some((item) => typeof item !== 'string')) ||
       !Array.isArray(candidate.mcpTools) || candidate.mcpTools.some((item) => typeof item !== 'string') ||
-      !Array.isArray(candidate.sandboxProfiles) || candidate.sandboxProfiles.some((item) => typeof item !== 'string')) {
+      !Array.isArray(candidate.sandboxProfiles) || candidate.sandboxProfiles.some((item) => typeof item !== 'string') ||
+      (candidate.runtimeCapabilities !== undefined && (!Array.isArray(candidate.runtimeCapabilities) ||
+        candidate.runtimeCapabilities.some(id => typeof id !== 'string' || !/^(?:openclaw|acp:codex)$/.test(id))))) {
       throw new Error('CREWOS_HOST_ENVIRONMENT_INVALID');
     }
     host = candidate;
@@ -57,11 +62,15 @@ async function main(): Promise<void> {
   const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
   const roleModels = process.env.MODEL_BUILDER_NAME ? { 'fullstack-builder': process.env.MODEL_BUILDER_NAME } : undefined;
   const executor = new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels, sandbox });
+  const external = await createExternalRuntimeAdapters(db, {repoRoot});
+  const router = new RuntimeExecutorRouter({'messages-tool-use':executor,...external.executors});
+  const availableRuntimes = serviceRuntimeCapabilities(host,router.availableRuntimeIds());
   const roleDiscussion = new RoleDiscussion(db, { baseUrl, apiKey, model, repoRoot });
   const channelDiscussion = new ChannelDiscussion(db, { baseUrl, apiKey, model, lanes });
   const intake = new IntakeParser(db, { snapshotRoot: path.join(repoRoot, 'data', 'intake') });
   const docSink = new FeishuDocSink(db, appId, appSecret, domain);
-  const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, executor, lanes, sandbox, docSink), host);
+  const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, router, lanes, sandbox, docSink),
+    host, availableRuntimes);
   if (!/^[a-z][a-z0-9-]*$/.test(defaultPackId)) throw new Error('CREWOS_DEFAULT_PACK_ID_INVALID');
   const unconfigured = chatIds.filter((chatId) => !db.raw.prepare('SELECT 1 FROM channels WHERE chat_id=?').get(chatId));
   if (unconfigured.length) {
@@ -138,6 +147,7 @@ async function main(): Promise<void> {
     }
   }
   maintenance.start();
+  console.log(`CrewOS business admitted runtimes: ${[...availableRuntimes].sort().join(',')}`);
   console.log(`CrewOS ${domain} workflow connected for ${chatIds.length} allowlisted group(s); default packs come from channels.`);
   lifecycle.registerSignals(({ drained, pending }) => {
     console.log(`CrewOS shutdown: drained=${drained}, pending=${pending}`);

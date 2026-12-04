@@ -10,6 +10,8 @@ import { ForgeEvalJobs } from './ops/forge-eval-jobs.js';
 import { resolveForgeStudioPort, startForgeStudioServer, type ForgeStudioHandle } from './web/forge-studio-server.js';
 import type { HostEnvironment } from '../../../packages/cli/src/doctor.js';
 import { fatalStartup } from './ops/fatal-startup.js';
+import { createExternalRuntimeAdapters } from './agents/external-runtime-factory.js';
+import { serviceRuntimeCapabilities } from './agents/runtime-admission.js';
 
 let startupDb: CrewDb | undefined;
 
@@ -44,13 +46,14 @@ async function main(): Promise<void> {
   }
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
   startupDb = db;
-  // The admin process does not itself execute an external runtime. An operator
-  // host JSON alone cannot grant one; the runtime factory supplies inventory later.
-  const forge = new CrewForge(db, repoRoot, createForgeReleaseAdapters(repoRoot, host), unionIds,
-    undefined, false, host);
+  // Inventory probes do not open a native agent or make a supplier request.
+  const external = await createExternalRuntimeAdapters(db, {repoRoot});
+  console.log(`CrewOS admin admitted runtimes: ${[...serviceRuntimeCapabilities(host,external.availableRuntimeIds)].sort().join(',')}`);
+  const forge = new CrewForge(db, repoRoot, createForgeReleaseAdapters(repoRoot, host, external.availableRuntimeIds), unionIds,
+    undefined, false, host, external.availableRuntimeIds);
   const hotfix = new HotfixApproval(db, repoRoot, unionIds);
   const studioSessions = new ConsoleSessions(opsChatIds);
-  const jobs = new ForgeEvalJobs(db, forge, repoRoot, host);
+  const jobs = new ForgeEvalJobs(db, forge, repoRoot, host, process.env, undefined, external.availableRuntimeIds);
   const interrupted = jobs.recoverInterrupted();
   if (interrupted) console.error(`CrewOS admin evaluation recovery interrupted ${interrupted} paid job(s); no automatic retry.`);
   const mutations = await forge.recoverMutationIntents();
@@ -67,7 +70,8 @@ async function main(): Promise<void> {
       .split(',').map((value) => value.trim()).filter(Boolean));
     try {
       studio = await startForgeStudioServer({ db, forge, jobs, sessions: studioSessions, repoRoot,
-        adminUnionIds: unionIds, opsChatIds, businessChatIds, hostEnvironment: host, port: studioPort });
+        adminUnionIds: unionIds, opsChatIds, businessChatIds, hostEnvironment: host,
+        configuredAdapters:external.availableRuntimeIds, port: studioPort });
       console.log(`CrewOS admin studio listening at ${studio.address}`);
     } catch (error) { console.error('CrewOS admin studio unavailable:', error instanceof Error ? error.message : String(error)); }
   }

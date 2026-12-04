@@ -110,9 +110,9 @@ OpenClaw 桥接移植后必须与当前 `main`（`ffc54a81`）具备等价的上
 
 ### 4.3 Wiki 检索上下文接缝（双 Runtime 对齐）
 
-- **接口设计**：在桥接上下文装配层预留可注入的 `role` + `packHash` 作用域检索接口，确保后续接入正式 Wiki 时，Messages 与 OpenClaw 两个 runtime 均通过统一接缝获取知识，避免任一路径遗漏 Wiki。
+- **接口设计**：Messages、OpenClaw 与 ACP 复用同一角色 Wiki 编译与字面检索实现；外部适配器经 `role` + `packHash` 作用域接口接收命中片段，具体检索契约见 [模块18](18-agent-wiki.md)。
 - **回包安全校验**：检索片段校验 `role`、`packHash`、授权源文件 SHA、文本确实包含于对应行、最多 8 片段 / 12000 bytes。引用使用独立 `[wiki:<64hex>]` 命名空间；`chunkSha256` 是完整 chunk 的哈希，不与截断 excerpt 混用，可另以 `excerptSha256` 核片段原文。真实编译/检索的长 chunk 回归覆盖该差异。
-- **当前默认实现**：本轮默认实现**仅提供本角色母包内自带 Wiki 的有界资料**（明确标记为非正式检索）；待后续 root 统一 Wiki API 就绪后再替换注入实现。
+- **服务装配**：统一 factory 向 OpenClaw / ACP 注入项目锁定版本的静态 Wiki 检索，并记录引用路径、行号和页面、块及片段哈希。低层适配器在未注入 provider 时仍只提供本角色母包的有界参考，明确标记为非检索结果；服务入口使用检索 provider。
 
 ---
 
