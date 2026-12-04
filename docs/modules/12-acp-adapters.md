@@ -1,21 +1,84 @@
 # 12-acp-adapters · ACP 特种角色插槽
 
-状态：未开始。
+状态：**候选验证中（G1 OS 隔离、原生协议与本地 planner 读写测试已通过；共享集成、供应商、活动取消与飞书待验）**
 
-## Spec
+---
 
-- **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L3，里程碑 M2，目标源码 `runtime/acp-adapters.ts`。
-- **责任与外部契约**：按角色声明挂 Codex/Claude/Hermes 等运行时；只向节点授予声明目录和工具。
-- **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
+## 0. 状态边界与实现范围
 
-## Plan / Tasks
+| 维度 | 当前状态与事实边界 | 判定效力 |
+| :--- | :--- | :--- |
+| **候选代码范围** | `apps/server/src/agents/acp-codex-executor.ts`、`apps/server/src/agents/acp-response-broker.ts`、`apps/server/src/agents/acp-linux-launcher.ts`；桥接与预检脚本 `scripts/acp-uds-bridge.mjs`、`scripts/acp-linux-preflight.mjs`、`scripts/acp-linux-native-tools-preflight.mjs`；纯文件回收器 `acp-output-reader.ts`。 | 候选实现；不动共享 `schema`/`router`/`error`（由统一层维护） |
+| **已通过验证** | Guest 私有 candidate + 独立 `runtime-prefix`（26 packages）通过 G1 与 G2 本地夹具；早前全量 `520` 项通过，最新 `13` 项定向测试 + 类型构建通过。 | **仅证明**真实原生代理、工具与 UDS/OS 隔离；planner 为本地夹具，供应商与整模块待验 |
+| **本阶段硬边界** | 无正式 `env`、主库、常驻服务或 Bot 改动；**不提交、不部署、不产生模型费**；不依赖未安装的 `bwrap`，不关闭 AppArmor/userns。 | 真实模型联调、供应商计费与飞书接入均须单独放行 |
 
-1. 固定输入输出类型、失败语义和持久化字段，并补对应测试夹具。
-2. 核实 OpenClaw ACP 实际配置；输出使用量/中断/审计统一格式。
-3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
+---
 
-## Harness 验收
+## 1. 规范（目标态与共享契约）
 
-重型节点在 Heavy 车道启动；越权工具拒绝；断连后节点可恢复或明确失败；不泄漏跨角色会话。
+- **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L3，里程碑 M2；原规范目标 `runtime/acp-adapters.ts`。
 
-**完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
+### 1.1 外层 Attempt、幂等与 UsageProof
+
+1. **派发与 CAS**：外层 `DurableRuntimeExecutor` 在 dispatch 前持久 claim，向 executor 提供稳定 `input.idempotencyKey` 与 `runtimeAttempt: { attemptId, markDispatched(): void }`；父 broker 仅在真实上游 `fetch` 前同步幂等 CAS 调用 `markDispatched()`，`initialize` 不触发。
+2. **持久回执与 Proof**：父 broker `intent`/`receipt` 须执行 `fsync + readback`。终态 `settled` 必须具备 `usageProof: { source: "broker_receipts", requestKey, receiptSha256, settled: true, usageComplete: true }`（`receiptSha256` 为排序键 canonical 持久 receipts SHA）。
+3. **计费与缺证语义**：已知费用只信固定 Go 路线 `usage.opencode.list_cost`，`usage.cost` 余额实扣不可替代（缺 `list_cost` 即 `unknown`）；Responses `input_tokens` 为 provider-inclusive，未核 `cacheWrite` 不得造 `0`。无完整 proof 记为 `unknown` 并保留已知部分费，**禁止自动重新派费**。 费用结算独立于产物成功：错误／取消时，只要双端清理及全部 durable 回执完整即可 settled；成功交付仍必须 native end_turn 与完整声明产物。
+
+### 1.2 上下文、Wiki 与产物发布边界
+
+1. **必填 ContextBuilder**：ACP 构造器必填 `contextBuilder`，使用共享 `external-role-context` helper，须包含：已批准选项、自然补充、来源附件/授权上游、旧 `BLOCK` 只待核、审计真实测试证据、文档类型规范、负责人打回反馈。
+2. **Wiki 最小注入**：Wiki 仅注入本角色 query hits，不 stage 其他角色或整包。
+3. **基线与产物回收**：执行开始捕获旧 baseline；回收仅取节点声明清单并逐项校验拒 `symlink`、合法 UTF-8、大小上限与内容 `hash`（落入 `RoleToolWorkspace`），收集全部声明输出后调用 `assertChanged`；负责人直接打回的目标不得全部保持已发布基线原字节，禁止空返工。fresh 无网 Docker 测试与发布仍由 Workflow 独立执行。
+
+### 1.3 生产 ACP 固定外层隔离候选
+
+实际 `workspace-write` 的四个原生命令均被固定 Codex 的 `bwrap` 拒绝创建 namespace；同期 PID peak 59/64、pids.events max 0、内存 peak 90.5 MiB/256 MiB、OOM 0，不能归因为 Docker 资源耗尽。保留 AppArmor/userns/seccomp/NNP，不关闭限制绕过。
+
+维护者因此明确准入 `verified-outer-container-code-mode` 为唯一生产 ACP profile 候选：Codex 内层为 full-access，权限边界由每次 inspect 核实的外层 rootless、network-none、RO root、UID 65534、caps0/NNP、精确 mount 与 UDS 实施；不允许宿主无围栏运行，也不静默切换 profile。原生工具与资源容量须实测通过；本轮单角色由 CrewOS engine 编排，不支持原生派生 child，目录常量不表示运行已就绪。
+
+固定资源候选改为 pids 128、256 MiB、1 CPU：原64的outer工具夹具在PID peak64/pids.events max2时Node测试超时，内存peak100.7 MiB且OOM0；本轮只调PID额度，继续保留全部文件、网络、UID与权限限制，需用同一夹具对照验证。
+
+收到取消时先并行 abort/drain 父 broker 和回收容器；ACP cancel notify 最多等待 250 ms，不能让其背压或容器清理延后上游 abort。供应商 input 保留 inclusive 原回执；进入 Workflow 的普通 input 为 total−cacheRead，金额仍只用原 list_cost。
+
+`functions.exec` 内部函数次数不等于 ACP 展示事件数。节点显式声明 `maxToolCalls` 时必须在任何供应商派发前以 `ACP_TOOL_CALL_LIMIT_UNSUPPORTED` 拒绝，doctor 同样诊断；未声明时仍有固定 OS 与该 attempt 的请求／费用／时长硬界；本轮原生 child 未准入，已测 child 请求按 schema 拒绝，不把未完成的派生执行宣称为预算共享验收。展示事件保护不能冒充精确总工具次数。
+
+### 1.4 双模式 Broker 与容器隔离基线
+
+- **`echo` 策略（基线）**：保持单请求且 `tool_choice: "none"`。
+- **`native-tools` 策略（受控候选，非真实模型验收）**：单次上限 `8` 请求 / `$0.30` USD / `256 KiB` 每请求 / `8192` output（native 默认 64 KiB / 4096；echo 仍 57 KiB / 512），每次 reserve 按保守上界预留；仅允许 exact `function`/`custom` schema canonical SHA 白名单；显式拒绝 provider `web`、MCP、`remoteinput`、`redirect` 及任何未知字段。
+- **本轮补强契约**：请求大小、输出 token 与 reserve 只由可信构造项决定；reserve 至少覆盖声明上界的 `bytes × 0.5 / 1e6 + outputTokens × 0.75 / 1e6`，模型不能升限。UDS 与回环 HTTP 两种 listener 均保留相同固定路由与回执规则。
+- **CodeMode 审批**：固定 0.172 首次请求可以在零供应商 capture-only 模式保存工具定义；捕获不等于授权。宿主审读后才把完整 canonical hash 与版本写入 agent 未挂载的私有策略文件。`input.additional_tools` 的 namespace 目录仅限显式 `codex-responses-lite` 协议，默认 Responses 模式拒绝该目录；不得从任意请求自动生成允许列表。原生 read/write/edit/Node test 夹具与供应商模型分列，外层 Linux 容器隔离不得退化为宿主无围栏执行。
+- **回收读取补强**：在容器已停止后，按声明路径以 nofollow/nonblock 打开，执行有界循环读取，并核对 fd/path 前后 inode、大小与时间；替换、截断、部分读取及无效 UTF-8 均拒绝。
+- **容器与 UDS 约束**：UID 501 rootless 固定 Node 容器（`uid 65534`），强制 `--network none`、只读 rootfs、`capEff=0`、`noNewPriv=1` 及 `memory.max=268435456`、`pids=128`、`cpu.max=100000 100000`；仅 `inputs/`、`skills/`、`wiki/` 挂载 `ro`，`outputs/`、`scratch/` 挂载 `rw`；禁止挂载 DB/`env`/HMAC/`home`/Docker socket。容器经 `127.0.0.1 -> UDS` 访问父 broker（UDS 权限实测且不依赖 `cwd`），取消时下发 ACP 取消并强制回收容器。
+
+---
+
+## 2. 候选实现与真实验证（Guest 私有 Candidate）
+
+- **G0 · 依赖与宿主环境**：锁定 `@agentclientprotocol/sdk` `2.12.0`、`codex-acp` `2.12.1`、`@openai/codex` `0.172.0`（Linux arm64 native `0.172.0-linux-arm64`）；最小独立 `runtime-prefix`（26 packages）已解决依赖就绪。宿主为 Node `24.17`、UID 501 rootless Docker `29.10.1`、`cgroup2`/`systemd`（Landlock ABI 8 不等于 Codex 已施加隔离）。
+- **G1 · OS 隔离负测（已通过，可写核验）**：
+  - 容器实测以 `uid 65534` 运行，生效 `network none`、RO root、`capEff=0`、`noNewPriv=1`、`memory.max=268435456`、`pids=128`、`cpu.max=100000 100000`，未挂 DB/`env`/HMAC/`home`/Docker socket。
+  - `inputs/`、`skills/`、`wiki/` 实际读成功写拒；`outputs/`、`scratch/` 实际读写成功；宿主合成文件、符号链接（`symlink`）、派生子进程读写及公网/其他 loopback 访问均被拒绝。
+  - 容器 `65534` 经 loopback -> 当前 UDS 访问父 broker 返回 `401`（socket `666`、宿主 parent 目录 `700`）；清理核实通过。
+- **G2 · 本地夹具协议贯通（已通过）**：在 G1 同款隔离容器内真实启动 Codex ACP 完成 `initialize(protocol 1)` → `gateway authenticate` → `session/new` → `prompt/end_turn`（父 broker 上游以本地固定 Responses planner 夹具替代），严格返回 `ACP_OK`、1 次本地 broker 请求、0 真实供应商 / 0 工具 / 0 权限请求，清理核实通过。
+- **原生工具本地 planner（已通过）**：固定已审的 functions/clock/collaboration 目录三 SHA，实际 `functions.exec` 调用4条 native exec，读取只读 Skill/Wiki/input、写40后改42，Node `--test` 实跑2/2，同源SHA核对；18项 host/cross-project/symlink/readonly/网络负测全通过。PID peak76，说明原64不足且128足够本夹具；内存保持256 MiB、1 CPU。所有供应商调用为0，两个本地broker请求完整、unknown0，容器回收已核。目录仍包含协作与问询，不能称仅exec/wait；实际 MCP 资源／模板发现均为空，inner ALL_TOOLS 为11项且无连接专属外链目录。另测最小 fork-none child 的首请求被固定schema前置拒绝，parent3请求完整、child0转发、容器已清理；这只证明该路径 fail-closed，不是子Agent功能验收，本轮不扩大授权。活动取消及供应商仍待独立验收。
+- **Preflight 复现命令**（于 Linux 私有 candidate 根目录执行）：
+  - G1+G2 全预检：`CREWOS_ACP_NODE_MODULES=<独立runtime>/node_modules node scripts/acp-linux-preflight.mjs --fixture`
+  - 仅 G1 OS 负测：`CREWOS_ACP_NODE_MODULES=<独立runtime>/node_modules node scripts/acp-linux-preflight.mjs --fixture --os-only`
+
+---
+
+## 3. 验证边界与精确待验
+
+> **验收红线**：严禁将 G1/G2 局部预检当作真实供应商模型、原生工具循环或整模块已完成。
+
+| 验证域 | 当前状态 | 精确待验缺口与准出条件 |
+| :--- | :--- | :--- |
+| **G0–G2 依赖、OS 隔离与夹具握手** | **已通过** | 仅覆盖私有 candidate 本地夹具闭环，不涉及正式 env/主库/Bot |
+| **共享 Attempt 与 Context 整合** | **待验** | 与 `DurableRuntimeExecutor`（claim/`markDispatched`）及 `external-role-context`/`assertChanged` 真实联调 |
+| **原生工具／供应商 planner** | **本地 planner 已通过，供应商待验** | 固定 catalog 下实际4条 exec：目录取证、读写、修改／Node测试、18项负测；Node `2/2`、源SHA与工具回执一致。真实供应商仍须独立放行 |
+| **活动取消与跨重启恢复** | **待验** | 运行中 ACP 取消 + 容器强制回收、跨重启及中断 `unknown` 禁重派实测 |
+| **真实供应商与计费核对** | **待验** | 单独放行后验证 `usage.opencode.list_cost`、`usageProof` 完整回执与缺费 `unknown` 语义 |
+| **飞书通道与 Workflow 发布** | **待验** | 飞书生产通道接入，以及 Workflow 独立 fresh 无网 Docker 测试与发布验收 |
+
+外部原生模型请求采用与现有 Go 执行器一致的 180 秒单次等待上限；无供应商 echo 预检仍为 30 秒。节点总时长与负责人取消信号继续优先生效，延长单次等待不能延缓主动停止或扩大请求数、token 与费用上限。
