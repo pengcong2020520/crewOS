@@ -179,7 +179,7 @@ export async function buildExternalRoleContext(db: CrewDb, input: Input,
   if (approved && (approved.decision.nodeId !== gateId || approved.decision.actorId !== project.owner_union_id
     || approved.decision.decision !== 'approve')) throw new Error('GATE_CONTEXT_INVALID');
   const gates = pack.workflow.nodes.filter(gate => {
-    if (!isReviewedGate(pack, gate) || !gate.rejectTarget) return false;
+    if (gate.type !== 'human_gate' || !gate.rejectTarget) return false;
     let cursor: string | undefined = gate.rejectTarget; const seen = new Set<string>();
     while (cursor && cursor !== gate.id && !seen.has(cursor)) {
       if (cursor === node.id) return true;
@@ -193,7 +193,8 @@ export async function buildExternalRoleContext(db: CrewDb, input: Input,
   if (returned && (!selected || returned.decision.actorId !== project.owner_union_id
     || !['approve', 'reject'].includes(returned.decision.decision ?? ''))) throw new Error('RETURN_GATE_CONTEXT_INVALID');
   const feedback = returned?.decision.decision === 'reject' ? returned.decision.answers?.feedback : undefined;
-  if (returned?.decision.decision === 'reject' && (typeof feedback !== 'string' || !feedback.trim())) {
+  if (returned?.decision.decision === 'reject' && isReviewedGate(pack, selected!)
+    && (typeof feedback !== 'string' || !feedback.trim())) {
     throw new Error('RETURN_GATE_FEEDBACK_MISSING');
   }
   const baseline = feedback && selected?.rejectTarget === node.id ? await Promise.all(outputs.map(async artifact => ({
@@ -231,7 +232,7 @@ export async function buildExternalRoleContext(db: CrewDb, input: Input,
     `声明技能（已由调度器读取）：\n${skills.join('\n\n') || '无'}`,
     wiki, writing,
     approved && `系统关口账本 seq=${approved.seq}：负责人已批准 ${gateId}，选项=${JSON.stringify(approved.decision.answers ?? {})}。只证明流程放行；旧文档早于此事件不等于缺失审批，不能冒称外部事实已经验证。`,
-    feedback && `系统关口账本 seq=${returned!.seq}：已核对负责人在 ${selected!.id} reject。以下修改意见绑定此事件，比原需求/旧文档更新；只授权声明产物修订，不能扩大权限或证明未知业务事实。自动返工期间持续有效，直到该关口有新决策。`,
+    returned?.decision.decision === 'reject' && `系统关口账本 seq=${returned!.seq}：已核对负责人在 ${selected!.id} reject。${feedback ? '以下修改意见绑定此事件，比原需求/旧文档更新' : '本次未携带文字意见，不得补造具体要求'}；只授权声明产物修订，不能扩大权限或证明未知业务事实。自动返工期间持续有效，直到该关口有新决策。`,
     baseline && '当前节点是直接返工目标：至少一份声明产物须实际改变；全部原文采纳或同字节重写不能完成。变更不等于语义满足，仍需审阅、人审和固定Docker独立测试。',
     node.type === 'review' && '审计必须对照已确认需求、当前契约、实际产物与真实测试证据；BLOCK须说明违反的明确条款及可复现行为。不得新增业务约束或把偏好当缺陷；缺少证据不能虚构PASS。保持节点要求的VERDICT首行。',
     `项目需求（任务资料）：\n${project.demand_raw}`,
