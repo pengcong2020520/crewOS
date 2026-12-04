@@ -82,6 +82,18 @@ PR68 真 ACP smoke 因 `broker.sock` 置于 257-byte workspace 绝对路径，�
 
 ---
 
+### 同会话有界产物补全
+
+P19 的 ACP 真实重试已完成 4 张完整供应商回执、费用 `0.00577655`，原生返回 `end_turn`，但隔离输出仅有 `tests/server.test.mjs`，两个 app 声明文件缺失；原适配器停止容器后首个 `lstat` 返回 ENOENT。SDK 2.12.0 的 `PromptResponse.stopReason` 只描述一个 prompt turn 的结束，不证明任务产物齐全。原账与失败草稿保留，不能据此猜测未持久化的原生消息或自动重放旧 attempt。
+
+在同一 container／session／durable attempt／broker 内最多执行 3 次 `session.prompt`。每次仅 `end_turn` 且无权限违反时，在原生空闲阶段用现有有界、nofollow 读取器逐项检查声明输出；仅 ENOENT 可列为缺失，非法链接／编码／超限／变化立即失败。缺失时用固定反馈列出声明 artifact id 和 `/work/outputs/` 路径，不改业务要求，不清空已存在文件。第 3 turn 后仍缺失以 `ACP_OUTPUT_REQUIRED` 失败，不发布。
+
+第 2／3 turn 前必须重核取消／总期限与完整 durable 账本：已发请求全有完整合法回执、无 unknown／terminal error，父 broker 当前未关闭／忙碌／熔断且仍有实际请求数及下一请求 reserve 余额。任何未知、终止、预算／请求耗尽或 stop 都不得续发。任何 broker 拒绝（含未产生费用的模型／schema／路由拒绝）都阻止该 turn 验收与后续 prompt，healthy 检查及紧邻续发门禁均须复核 `lastRejection`。所有 turn 共用原 24 请求／`$0.30`／4096 output 与 180s 单请求硬界；沿用 ACP 默认 300s 总期限与节点更紧限制，不扩成 600s。全齐后仍先停止和双端确认，再安全重读所有产物、校验 no-op baseline；Workflow 的独立 fresh Docker 测试、审计和发布不变。
+
+固定 codex-acp 2.12.1 的 `TitleGenerator` 在首 turn 后自动使用硬编码 `gpt-5.6-luna`；本平台不允许该辅助模型。固定 codex-acp 2.12.1 已实现的 title 扩展 `session/set_title` 在此 core 内确认显式标题后调用 `markExistingTitle`，可在主任务前阻止自动生成。接口分层依据为随 SDK 2.12.0 发布的 `MIGRATION_STABLE_UNSTABLE.md`。该方法不属于默认 stable 导出；仅经 stable client 已有 generic RPC overload 调用这一锁定 core 的 metadata 扩展并校验回包，不全局启用其它 unstable 能力。生产在 `session.new` 后、首 prompt 前设置可信 `CrewOS ${role.id}` 标题并严格核 echo，不带需求／附件；失败以稳定前置码拒绝，不能放宽原 `gpt-6-luna` 路由。原未设置标题的零供应商探针留下 `ACP_BROKER_MODEL_DENIED`，保留为严格拒绝反例；新门禁须另测无任何拒绝。
+
+可观测性只投影官方 `tool_call_update` 的固定状态枚举及阶段计数、prompt 序号、调用 ID 的 SHA；不保存 title/name/content/locations/rawInput/rawOutput、原生正文或参数；最多 32 个 ID，取消或违反围栏后不再投影新事件。外层 completed 不等于其内部 Node 测试成功。回归须证明同 session 补齐、3 turn 硬限、非法文件不补全、stop 竞态及全部费用／reserve／unknown／terminal 边界零续发；供应商调用与负责人真实链须另行授权。当前候选定向 28/28、全量 `npm test` 676/676、类型与空白检查通过；实际固定 Linux 原生会话在零供应商本地 planner 下完成两 turn、3 产物与 Node 2/2，4 张本地完整回执、拒绝 0／unknown 0，停止后重读与容器／短 socket 清理通过。这不等于供应商模型或正式飞书完整链已验收。
+
 ### 私有 bridge 的跨 UID 只读副本
 
 正式 P19 首次 `implement_app` 在任何供应商请求前失败：attempt 为 `not_started`、无 `dispatched_at` 与回执、费用 0。正式可信 bridge 源文件为 UID501 的 `0600`，而原 launcher 将它直接只读挂载给 UID65534；固定无网、非 root 容器实测读取返回 `EACCES`，该次容器启动后 exit1 并回收。来源权限不能靠宿主可读或只读挂载本身推断为容器可读。

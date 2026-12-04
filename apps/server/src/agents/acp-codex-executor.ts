@@ -17,6 +17,7 @@ import { stageAcpRoleBootstrap } from './acp-role-bootstrap.js';
 import { createAcpSocketDirectory, type AcpSocketDirectory } from './acp-socket-directory.js';
 import { stageAcpOutput } from './acp-output-staging.js';
 import { stageAcpBridge } from './acp-bridge-staging.js';
+import { AcpToolStatusAudit, assertAcpTurnAccounting, canContinueAcpTurn, completeAcpTurns, pinAcpSessionTitle } from './acp-completion-turns.js';
 export { readAcpOutput } from './acp-output-reader.js';
 /** Fixed catalog identity, not runtime/model admission. Root must separately admit the proven profile. */
 export const ACP_LUNA_CODE_MODE_TOOL_HASHES = [
@@ -89,6 +90,7 @@ export class AcpCodexExecutor implements RoleExecutor {
     let effectiveMaxRequests: number | undefined;
     const toolLimit = new AbortController();
     const toolIds = new Set<string>();
+    const toolAudit = new AcpToolStatusAudit(); let promptOrdinal = 0;
     const receipts: AcpBrokerReceipt[] = [];
     let receiptFile: string | undefined;
     const duration = AbortSignal.timeout(node.agentLimits?.maxDurationMs ?? 300_000);
@@ -190,13 +192,19 @@ export class AcpCodexExecutor implements RoleExecutor {
         violation = 'ACP_CLIENT_METHOD_DENIED'; throw RequestError.methodNotFound(method);
       });
       acp.onNotification(methods.client.session.update, ({ params }) => {
+        if (signal.aborted || violation) return;
         if (params.sessionId !== sessionId) violation = 'ACP_SESSION_CROSSING';
+        if (params.sessionId !== sessionId) return;
+        const metadata = toolAudit.observe(params.update);
+        if (metadata) this.db.emitEvent(project.id, 'acp_native_tool_status',
+          {nodeId:node.id,roleId:role.id,promptOrdinal,...metadata});
         // Optional ACP usage_update is deliberately not the charge authority.
         if (params.update.sessionUpdate === 'tool_call' && !toolIds.has(params.update.toolCallId)) {
           toolIds.add(params.update.toolCallId);
           if (toolIds.size > 32) { violation = 'ACP_OBSERVED_TOOL_EVENT_LIMIT'; toolLimit.abort(); }
           this.db.emitEvent(project.id, 'agent_tool_call',
-            { nodeId: node.id, roleId: role.id, tool: 'acp_native_tool', status: 'observed', remoteToolId: params.update.toolCallId });
+            { nodeId: node.id, roleId: role.id, tool: 'acp_native_tool', status: 'observed',
+              remoteToolIdSha256: createHash('sha256').update(params.update.toolCallId).digest('hex') });
         }
       });
       // Node's stream/web and SDK DOM stream declarations describe the same
@@ -211,9 +219,16 @@ export class AcpCodexExecutor implements RoleExecutor {
         baseUrl: broker.baseUrl, headers: { authorization: `Bearer ${broker.capability}` }, providerName:'CrewOS bounded broker' } } }, request);
       phase = 'session_new'; const session = await connection.agent.request(methods.agent.session.new, { cwd:'/work',mcpServers:[],additionalDirectories:[] }, request);
       sessionId = session.sessionId; if (!sessionId || session.modes?.currentModeId !== 'agent-full-access') throw new Error('ACP_MODE_UNVERIFIED');
-      phase = 'prompt'; const result = await connection.agent.request(methods.agent.session.prompt,
-        { sessionId, prompt:[{type:'text',text:context.prompt}] }, request);
-      if (result.stopReason !== 'end_turn' || violation) throw new Error(violation ?? 'ACP_TURN_INCOMPLETE');
+      phase = 'session_title'; await pinAcpSessionTitle(sessionId, role.id,
+        // Fixed core implements this full-v1 extension; stable SDK exposes its
+        // generic RPC overload without enabling the remaining unstable surface.
+        params => connection!.agent.request('session/set_title', params, request));
+      phase = 'prompt'; await completeAcpTurns({root:mounts.outputs,outputs:context.outputs,initialPrompt:context.prompt,signal,
+        sendPrompt:async(text,ordinal)=>{ promptOrdinal=ordinal; if(violation)throw new Error(violation);
+          const result=await connection!.agent.request(methods.agent.session.prompt,{sessionId:sessionId!,prompt:[{type:'text',text}]},request);
+          if(violation)throw new Error(violation);return result; },
+        assertHealthy:()=>assertAcpTurnAccounting(broker!,receipts,receiptFile!),canContinue:()=>!violation&&canContinueAcpTurn(broker!),
+        onTurn:value=>this.db.emitEvent(project.id,'acp_prompt_turn',{nodeId:node.id,roleId:role.id,...value,toolStatusCounts:toolAudit.counts()})});
       await stop(); container = undefined;
       const snapshot = broker.snapshot();
       if (!cleanupVerified || snapshot.unknown || snapshot.attempted !== snapshot.completed || !snapshot.attempted) throw new Error('ACP_ACCOUNTING_UNKNOWN');
