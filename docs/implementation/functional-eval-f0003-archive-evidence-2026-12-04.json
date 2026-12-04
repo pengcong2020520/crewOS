@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "kind": "archive_report",
+    "complete": false,
+    "projectRef": "F-0003",
+    "capturedAt": "2026-12-04T15:42:18Z",
+    "reference": "docs/archive/acceptance/2026-11-30-f0003-crewforge-live.md"
+  },
+  "project": {
+    "status": "not_observed",
+    "packId": "not_recorded_in_archive",
+    "packVersion": "not_recorded_in_archive",
+    "packHash": "not_recorded_for_project"
+  },
+  "eventCount": 0,
+  "events": [],
+  "artifacts": [],
+  "sourceHashFromSnapshots": null,
+  "deliveries": [],
+  "integrityIssues": []
+}

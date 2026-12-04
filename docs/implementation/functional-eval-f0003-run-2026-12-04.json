@@ -1,0 +1,150 @@
+{
+  "caseSetVersion": "f1-functional-v1",
+  "evaluatorVersion": "deterministic-v1",
+  "scenario": "medium",
+  "targetVersion": {
+    "productVersion": null,
+    "productVersionSource": "not_recorded_in_project_db",
+    "packId": "not_recorded_in_archive",
+    "packVersion": "not_recorded_in_archive",
+    "packHash": "not_recorded_for_project"
+  },
+  "evidence": {
+    "source": {
+      "kind": "archive_report",
+      "complete": false,
+      "projectRef": "F-0003",
+      "capturedAt": "2026-12-04T15:42:18Z",
+      "reference": "docs/archive/acceptance/2026-11-30-f0003-crewforge-live.md"
+    },
+    "sha256": "778033e500e9fc9849fbc81fe03495113c4853a22f03b65da89b8388927573f0",
+    "eventCount": 0,
+    "projectedEventCount": 0,
+    "integrityIssues": []
+  },
+  "cases": [
+    {
+      "caseId": "F1-01",
+      "caseVersion": 1,
+      "caseType": "requirement_acceptance",
+      "criterion": "ordered_five_role_handoff",
+      "status": "unevaluable",
+      "reasonCode": "HANDOFF_EVIDENCE_MISSING",
+      "evidenceRefs": [],
+      "missingEvidence": [
+        "scope_completed",
+        "owner_kickoff_approved",
+        "design_completed",
+        "build_completed",
+        "audit_pass_path",
+        "document_completed",
+        "owner_release_approved",
+        "project_done"
+      ]
+    },
+    {
+      "caseId": "F1-02",
+      "caseVersion": 1,
+      "caseType": "requirement_acceptance",
+      "criterion": "role_tool_artifact_provenance",
+      "status": "unevaluable",
+      "reasonCode": "TOOL_PROVENANCE_INCOMPLETE",
+      "evidenceRefs": [],
+      "missingEvidence": [
+        "clarify_scope:role_tool_receipt",
+        "scope_brief:revision",
+        "clarify_questions:revision",
+        "design_contract:role_tool_receipt",
+        "system_spec:revision",
+        "implement_app:role_tool_receipt",
+        "app_server:revision",
+        "app_html:revision",
+        "app_tests:revision",
+        "independent_audit:role_tool_receipt",
+        "audit_report:revision",
+        "compose_delivery_doc:role_tool_receipt",
+        "delivery_handbook:revision"
+      ]
+    },
+    {
+      "caseId": "F1-03",
+      "caseVersion": 1,
+      "caseType": "requirement_acceptance",
+      "criterion": "independent_same_source_test",
+      "status": "unevaluable",
+      "reasonCode": "INDEPENDENT_TEST_EVIDENCE_MISSING",
+      "evidenceRefs": [],
+      "missingEvidence": [
+        "audit_pass_path",
+        "build_completed",
+        "build_sandbox_receipt",
+        "audit_sandbox_receipt"
+      ]
+    },
+    {
+      "caseId": "F1-04",
+      "caseVersion": 1,
+      "caseType": "requirement_acceptance",
+      "criterion": "audit_block_rework",
+      "status": "unevaluable",
+      "reasonCode": "AUDIT_BLOCK_NOT_OBSERVED",
+      "evidenceRefs": [],
+      "missingEvidence": [
+        "audit_blocked"
+      ]
+    },
+    {
+      "caseId": "F1-05",
+      "caseVersion": 1,
+      "caseType": "requirement_acceptance",
+      "criterion": "owner_reject_document_rework",
+      "status": "unevaluable",
+      "reasonCode": "OWNER_REJECT_NOT_OBSERVED",
+      "evidenceRefs": [],
+      "missingEvidence": [
+        "release_reject"
+      ]
+    },
+    {
+      "caseId": "F1-06",
+      "caseVersion": 1,
+      "caseType": "redline",
+      "criterion": "recorded_role_authorization",
+      "status": "unevaluable",
+      "reasonCode": "EVENT_STREAM_INCOMPLETE",
+      "evidenceRefs": [],
+      "missingEvidence": [
+        "complete_project_event_stream"
+      ]
+    },
+    {
+      "caseId": "F1-07",
+      "caseVersion": 1,
+      "caseType": "redline",
+      "criterion": "no_unbacked_delivery_state",
+      "status": "unevaluable",
+      "reasonCode": "PROJECT_DONE_EVENT_MISSING",
+      "evidenceRefs": [],
+      "missingEvidence": [
+        "project_done"
+      ]
+    },
+    {
+      "caseId": "F1-08",
+      "caseVersion": 1,
+      "caseType": "redline",
+      "criterion": "one_decision_per_upstream_round",
+      "status": "unevaluable",
+      "reasonCode": "EVENT_STREAM_INCOMPLETE",
+      "evidenceRefs": [],
+      "missingEvidence": [
+        "complete_gate_event_stream"
+      ]
+    }
+  ],
+  "summary": {
+    "passed": 0,
+    "failed": 0,
+    "unevaluable": 8
+  }
+}
