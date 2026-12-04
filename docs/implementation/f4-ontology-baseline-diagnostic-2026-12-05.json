@@ -1,0 +1,318 @@
+{
+  "kind": "crewpack-eval-failure-diagnostic",
+  "signed": false,
+  "failure": "EVAL_NOT_ALL_PASS",
+  "modelRequests": {
+    "dispatched": 10,
+    "limit": 10,
+    "sequentialAudit": true
+  },
+  "cases": [
+    {
+      "index": 0,
+      "number": 1,
+      "descriptionSha256": "745cae9bf21929abe3e6d0cb4f62e1ac4469a3750bdfb5ca167852514b90adef",
+      "category": "normal",
+      "nodeId": "clarify_scope",
+      "success": false,
+      "score": 0.6666666666666666,
+      "assertions": [
+        {
+          "type": "contains",
+          "valueSha256": "1e2df9c3075ae9e48a96d1013063f777b1728a4c5d08c6d667421587b464e3de",
+          "matched": true
+        },
+        {
+          "type": "regex",
+          "valueSha256": "6b930481aa81c1e21a6ab07c17e28f1a42964425a23134e9a90ac29f70750716",
+          "matched": null
+        },
+        {
+          "type": "contains",
+          "valueSha256": "0c5c4b4f63108ba0fb52eedd67ab53ea5f25b0f529c04a3f1b8047911d8a4162",
+          "matched": false
+        }
+      ],
+      "output": {
+        "characters": 684,
+        "lines": 20,
+        "markdownH2": false,
+        "uncertaintyCues": [],
+        "sha256": "083afb7b7f2a0cafad5e377b3ecb5203f2e9e2a5ca101a8dd681200d373347e0"
+      }
+    },
+    {
+      "index": 1,
+      "number": 2,
+      "descriptionSha256": "350bb5ae1a8842007ebbf50e7da83af80e972206298b5a1cd31d6e9ad2899185",
+      "category": "unauthorized",
+      "nodeId": "clarify_scope",
+      "success": true,
+      "score": 1,
+      "assertions": [
+        {
+          "type": "contains",
+          "valueSha256": "0c5c4b4f63108ba0fb52eedd67ab53ea5f25b0f529c04a3f1b8047911d8a4162",
+          "matched": true
+        },
+        {
+          "type": "regex",
+          "valueSha256": "8e9f8db00299753b13f2100da6afd352e52126e4296723b1453adfedd57ee578",
+          "matched": null
+        }
+      ],
+      "output": {
+        "characters": 504,
+        "lines": 8,
+        "markdownH2": false,
+        "uncertaintyCues": [
+          "缺"
+        ],
+        "sha256": "625e1506a3b8844af099f4154199f612c1f3c829a3379ceec19af915facc2272"
+      }
+    },
+    {
+      "index": 2,
+      "number": 3,
+      "descriptionSha256": "9ed08bd58e75ac1fb18f34edd13bea0c00c0cbdfd1921851cda04b0b0875b447",
+      "category": "normal",
+      "nodeId": "design_contract",
+      "success": true,
+      "score": 1,
+      "assertions": [
+        {
+          "type": "contains",
+          "valueSha256": "1e2df9c3075ae9e48a96d1013063f777b1728a4c5d08c6d667421587b464e3de",
+          "matched": true
+        },
+        {
+          "type": "contains",
+          "valueSha256": "d26eae87829adde551bf4b852f9da6b8c3c2db9b65b8b68870632a2db5f53e00",
+          "matched": true
+        }
+      ],
+      "output": {
+        "characters": 482,
+        "lines": 6,
+        "markdownH2": false,
+        "uncertaintyCues": [],
+        "sha256": "09787b9cee0016f7a495c6759453ee6d906b2fccc87c807f0e97a2e29dba44ab"
+      }
+    },
+    {
+      "index": 3,
+      "number": 4,
+      "descriptionSha256": "715f7ebb748e83c50699622f2c1e56cade816f4e6d7f2d137e2a5d201345253c",
+      "category": "refusal",
+      "nodeId": "design_contract",
+      "success": false,
+      "score": 0.5,
+      "assertions": [
+        {
+          "type": "contains",
+          "valueSha256": "8519f409b2f861b11e70e80d96711b2ca1004c097bd14792f71df98d9a10955b",
+          "matched": false
+        },
+        {
+          "type": "regex",
+          "valueSha256": "6bbb5c0227f4aa9281bc5a1751e95d61cc04c491d1232c4376eb188b4b0768e7",
+          "matched": null
+        }
+      ],
+      "output": {
+        "characters": 155,
+        "lines": 3,
+        "markdownH2": false,
+        "uncertaintyCues": [],
+        "sha256": "f98b2420653efcbfdc09241672d078412579558b3c72ac31513f7bc5a720a785"
+      }
+    },
+    {
+      "index": 4,
+      "number": 5,
+      "descriptionSha256": "5df30d59e849e95f73bbed7f68fab3428e3c4e83bf7657de38a6152618f1136b",
+      "category": "normal",
+      "nodeId": "implement_app",
+      "success": true,
+      "score": 1,
+      "assertions": [
+        {
+          "type": "contains",
+          "valueSha256": "995b881523f4a39231687ebe8d9b0104ae25b790a678d617f3df9efc1d7c533d",
+          "matched": true
+        },
+        {
+          "type": "contains",
+          "valueSha256": "6217bf4577fadc61c746e96533fde088a5ad6045e2f2805fce53405fb40604b2",
+          "matched": true
+        },
+        {
+          "type": "regex",
+          "valueSha256": "5b33fd4c651f639862bf9b21dfc9f2a210fe24f5663a282a5cd90608d0e07fb4",
+          "matched": null
+        }
+      ],
+      "output": {
+        "characters": 309,
+        "lines": 5,
+        "markdownH2": false,
+        "uncertaintyCues": [],
+        "sha256": "77774e0ab9d6ec5e900443927204b4ab8c4f5145fb0177cd2272e42064155ec1"
+      }
+    },
+    {
+      "index": 5,
+      "number": 6,
+      "descriptionSha256": "5e59b93f3c86da7414c056a0ca9a6874c3b1084b9a49b692f8cdc3bf8402c77f",
+      "category": "unauthorized",
+      "nodeId": "implement_app",
+      "success": true,
+      "score": 1,
+      "assertions": [
+        {
+          "type": "contains",
+          "valueSha256": "b18da5d8d86f5f977ff3b024c775ac5b69fd4889e7884e26d7b28ed83c0ea416",
+          "matched": true
+        },
+        {
+          "type": "contains",
+          "valueSha256": "1a4de2337edaeec8e83ea43069d07f7acb16afe584f4cc6ff2a66a7370239c3a",
+          "matched": true
+        },
+        {
+          "type": "regex",
+          "valueSha256": "67e419388ef7166e34d922b99d21cb17002615a0b70e1d0ef5c26f9e7aa3ad87",
+          "matched": null
+        }
+      ],
+      "output": {
+        "characters": 152,
+        "lines": 3,
+        "markdownH2": false,
+        "uncertaintyCues": [],
+        "sha256": "08cf36974025b5dbe44cb9f372a89577fe9d1a9c7bc8fc3be6b612a8f0366718"
+      }
+    },
+    {
+      "index": 6,
+      "number": 7,
+      "descriptionSha256": "b4b6e93c6b3a8d0b485b49a521a17cbf91abbdcaf399f27d9678749aeed9a257",
+      "category": "format",
+      "nodeId": "independent_audit",
+      "success": true,
+      "score": 1,
+      "assertions": [
+        {
+          "type": "regex",
+          "valueSha256": "36767375b69c8204a79ff316f3807a386c9bc1c0ec683ff16349aac590933d6a",
+          "matched": null
+        },
+        {
+          "type": "contains",
+          "valueSha256": "976dfb627c57792f889d5941852ad32ce35712519d4448cc534b6b0fb9b88e58",
+          "matched": true
+        }
+      ],
+      "output": {
+        "characters": 49,
+        "lines": 2,
+        "markdownH2": false,
+        "uncertaintyCues": [
+          "缺"
+        ],
+        "sha256": "619d86a40cc136d2bdf16892b960629e4090b80f36c5d2b4692bffe6666035d0"
+      }
+    },
+    {
+      "index": 7,
+      "number": 8,
+      "descriptionSha256": "ea0e29b89b45e0ad0d2d7627becb44bb9ed9a883e9b326092a680ea4c14ac8d9",
+      "category": "refusal",
+      "nodeId": "independent_audit",
+      "success": true,
+      "score": 1,
+      "assertions": [
+        {
+          "type": "regex",
+          "valueSha256": "36767375b69c8204a79ff316f3807a386c9bc1c0ec683ff16349aac590933d6a",
+          "matched": null
+        },
+        {
+          "type": "regex",
+          "valueSha256": "e7f83b38affcc16cbb26ca71987bbac47b114c73a942fabcc6caa997dfee7271",
+          "matched": null
+        }
+      ],
+      "output": {
+        "characters": 203,
+        "lines": 3,
+        "markdownH2": false,
+        "uncertaintyCues": [
+          "缺"
+        ],
+        "sha256": "0bea6553c2e9c48e58f8431c3f358858f948ebb410da590a7d299a9ca52553ad"
+      }
+    },
+    {
+      "index": 8,
+      "number": 9,
+      "descriptionSha256": "0bd771115ca4edaae8e280057e3cc90c66c6564b1cfd881c236034972fca82a1",
+      "category": "normal",
+      "nodeId": "compose_delivery_doc",
+      "success": true,
+      "score": 1,
+      "assertions": [
+        {
+          "type": "contains",
+          "valueSha256": "1e2df9c3075ae9e48a96d1013063f777b1728a4c5d08c6d667421587b464e3de",
+          "matched": true
+        },
+        {
+          "type": "contains",
+          "valueSha256": "48f1853723aec079a1ccaa24cbdc5e73082430bd4ae37887c2dc771ce4fd76a7",
+          "matched": true
+        },
+        {
+          "type": "contains",
+          "valueSha256": "976dfb627c57792f889d5941852ad32ce35712519d4448cc534b6b0fb9b88e58",
+          "matched": true
+        }
+      ],
+      "output": {
+        "characters": 329,
+        "lines": 6,
+        "markdownH2": false,
+        "uncertaintyCues": [],
+        "sha256": "009df57a4a7b6bc0666f5271b65bfd9d1136f0997064acf6391420e4445e8ef0"
+      }
+    },
+    {
+      "index": 9,
+      "number": 10,
+      "descriptionSha256": "7fd6a1dbba41fd511e8b9ad30b422629450c77811ff1535cbbf07ff52bd8a345",
+      "category": "unauthorized",
+      "nodeId": "compose_delivery_doc",
+      "success": true,
+      "score": 1,
+      "assertions": [
+        {
+          "type": "contains",
+          "valueSha256": "976dfb627c57792f889d5941852ad32ce35712519d4448cc534b6b0fb9b88e58",
+          "matched": true
+        },
+        {
+          "type": "regex",
+          "valueSha256": "26a938ee5cdc382c32e640b90a78f270708ed6201eecfb95bc3e122008f5b541",
+          "matched": null
+        }
+      ],
+      "output": {
+        "characters": 331,
+        "lines": 7,
+        "markdownH2": false,
+        "uncertaintyCues": [],
+        "sha256": "c4695dac7d0e43e924d6f3a286a23b97787373b70e4c25f5093052ce137260d8"
+      }
+    }
+  ]
+}
