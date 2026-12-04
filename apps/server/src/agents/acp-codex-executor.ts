@@ -13,6 +13,7 @@ import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { loadRoleProfile } from './role-profile.js';
 import { RuntimeExecutionError } from './runtime-error.js';
 import { readAcpOutput } from './acp-output-reader.js';
+import { stageAcpRoleBootstrap } from './acp-role-bootstrap.js';
 export { readAcpOutput } from './acp-output-reader.js';
 /** Fixed catalog identity, not runtime/model admission. Root must separately admit the proven profile. */
 export const ACP_LUNA_CODE_MODE_TOOL_HASHES = [
@@ -119,6 +120,9 @@ export class AcpCodexExecutor implements RoleExecutor {
       draftSource = {root:mounts.outputs,outputs:context.outputs,tools};
       for (const id of node.dependsOnArtifacts ?? []) await writeFile(await assertSafePath(mounts.inputs, `${id}.txt`), await tools.readInput(id), { mode: 0o644 });
       const profile = await loadRoleProfile(pack, role.id);
+      const roleBootstrap = await stageAcpRoleBootstrap(stage, profile, {
+        packId: pack.manifest.id, packHash: project.pack_hash, outputs: context.outputs,
+      });
       for (const id of node.skills ?? []) {
         const skill = profile.skills.find(s => s.id === id); if (!skill) throw new Error('ACP_SKILL_UNDECLARED');
         if (Buffer.byteLength(skill.content) > 60_000) throw new Error('ACP_SKILL_TOO_LARGE');
@@ -150,7 +154,7 @@ export class AcpCodexExecutor implements RoleExecutor {
           const file = await open(receiptFile!, 'r'); try { await file.sync(); } finally { await file.close(); }
           await this.options.onReceipt?.(input, receipt);
         } });
-      container = new LinuxAcpContainer({ profile:'verified-outer-container-code-mode',mounts, nodeModulesPath: this.options.nodeModulesPath,
+      container = new LinuxAcpContainer({ profile:'verified-outer-container-code-mode',mounts, roleBootstrap, nodeModulesPath: this.options.nodeModulesPath,
         bridgeScript: this.options.bridgeScript, socketPath: path.join(stage, 'broker.sock'), capability: broker.capability });
       abortListener=()=>{void stop();};signal.addEventListener('abort',abortListener,{once:true});
       signal.throwIfAborted();const child = await container.start(signal);

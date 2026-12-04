@@ -8,6 +8,7 @@ import { gatewayReceiptSha256 } from './openclaw-gateway-metering.js';
 import { verifyGatewaySessionIdle } from './openclaw-host-policy.js';
 import { boundGatewayOperation, launchManagedGateway, type ManagedGatewayHost, type ManagedGatewayHostOptions } from './openclaw-managed-host.js';
 import type { GatewayWikiContextProvider } from './external-role-context.js';
+import { loadGatewayRoleBootstrap } from './openclaw-role-bootstrap.js';
 
 type Input = Parameters<RoleExecutor['execute']>[0] & { runtimeAttempt?: { attemptId: string; markDispatched(): void } };
 export interface GatewayBrokerReceipt {
@@ -90,6 +91,8 @@ export class ManagedOpenClawGatewayExecutor implements RoleExecutor {
         names.add(tool.name!); return gatewayReceiptSha256(value);
       }) ?? OPENCLAW_NATIVE_FILE_TOOL_HASHES;
       if (!hashes.length || hashes.length > 4) throw new Error('GATEWAY_MANAGED_TOOL_SCHEMA_INVALID');
+      const roleBootstrap = await loadGatewayRoleBootstrap(input.pack, input.project, input.node);
+      input.signal.throwIfAborted();
       directory = path.join(root, gatewayReceiptSha256({ requestKey: input.idempotencyKey }));
       await mkdir(directory, { mode: 0o700 }); // An existing claim is never deleted or reused.
       const receiptFile = path.join(directory, 'receipts.jsonl');
@@ -108,7 +111,7 @@ export class ManagedOpenClawGatewayExecutor implements RoleExecutor {
       if (input.signal.aborted) { aborted(); input.signal.throwIfAborted(); }
       host = await (this.options.launchHost ?? launchManagedGateway)({ directory, nodePath: this.options.nodePath,
         openclawEntry: this.options.openclawEntry, dockerHost: this.options.dockerHost, sandboxImage: this.options.sandboxImage,
-        brokerBaseUrl: broker.baseUrl, capability: broker.capability, maxOutputTokens, signal: input.signal });
+        brokerBaseUrl: broker.baseUrl, capability: broker.capability, maxOutputTokens, roleBootstrap, signal: input.signal });
       if (input.signal.aborted) { aborted(); input.signal.throwIfAborted(); }
       this.db.transaction(() => {
         const current = row();

@@ -116,6 +116,31 @@ OpenClaw 桥接移植后必须与当前 `main`（`ffc54a81`）具备等价的上
 
 ---
 
+## 4.4 OpenClaw 本体身份与受限 Skill 装配
+
+> 状态：候选已实现，定向与零供应商原生验证通过；真实供应商模型与飞书全链仍待验。
+
+### 现状根因与既有边界
+修复前 Managed 模式每 attempt 私有 workspace 为空，角色的 `IDENTITY`/`SOUL`/`AGENTS` 仅进入 `agent` RPC 用户消息；而固定 `OpenClaw 2026.11.12` 本体按配置的 agent workspace 装配 bootstrap 至系统上下文，缺文件时会自动种入默认 `AGENTS`/`SOUL`/`IDENTITY`/`USER` 与 onboarding `BOOTSTRAP`（私有零供应商旧夹具已证实生成上述默认文件；core 默认上限单文件 20000 chars、总 60000 chars）。本修复保留现有可信 parent broker 费用/急停、4 工具、禁用 `skills_read` 别名、未知结果守卫，以及 4.2 角色 `context`/低信任/返工和 4.3 Wiki 的用户态隔离。
+
+### 修复方案与硬约束
+1. **父进程启动前装配**：启动前由父进程校验 pinned pack hash、当前 `role` 与 `node`，将该 `role` 的 `IDENTITY.md`/`SOUL.md`/`AGENTS.md` 写入本 attempt 私有 workspace。bootstrap 仅允许可信 pack/profile/node 契约；项目需求、4.3 Wiki 及旧 `BLOCK` 严禁升格为系统指令，仍留 4.2 用户 `context`。
+2. **AGENTS 运行时适配前置**：在 `AGENTS.md` 前置可信适配规则，明确原文平台 `load_skill`/`read_file`/`write_file`/`test`/`submit_questions` 非实际可用接口，保留其职责并映射为实际 4 工具（`read`/`write`/`edit`/`apply_patch`），问题 JSON 按声明产物写出，测试由 Workflow 独立 Docker 执行。
+3. **最小 Skill 挂载**：仅当前 `node` 声明且属于该 `role` 的 Skill 落入私有 workspace 的 `.agents/skills`（core 自动接纳并只读映射至 sandbox），可补充 native 所需 `name`/`description` frontmatter 但保留原文；`agent.skills` 仅允许该集合，禁止自动装插件或携带其他角色/节点 Skill。固定本体将选中 Skill 转为 `/workspace/skills/<id>/SKILL.md`；AGENTS 指向原生 `available_skills` location，不能把宿主 staging 路径当作模型工具路径。
+4. **安全、容量与配置约束**：
+   - Source 读取须经安全路径校验 + `O_NOFOLLOW`、strict UTF-8 与 bounded 句柄；
+   - 三份 bootstrap 各 `<= 20000` UTF-8 bytes、合计 `<= 50000` UTF-8 bytes（含适配前缀），超界直接失败，不得静默截断身份；Skill 单个 `<= 20000` bytes、合计 `<= 50000` bytes；
+   - 目标目录逐层独占新建、文件以 `wx` 创建，不覆盖旧 attempt，不向子进程传真实 key；`sandbox.workspaceAccess` 保持 `none`，host 侧 bootstrap 不可被模型工具写入；
+   - 不得设 `skipBootstrap=true`；通过 pre-seed 自定义 profile 使 core 认定已配置，且 `skipOptionalBootstrapFiles` 仅填 `USER.md` 屏蔽默认用户模板。
+
+### 验收要求
+1. **红绿单测**：覆盖 hash/`role`/`node` 绑定、仅声明 Skill 挂载、无任务/Wiki/BLOCK 升入 system，以及路径越界/symlink/非法 ID/UTF-8/超限/`wx` 重复写入拒绝。
+2. **零供应商本地捕获**：在 fixed native + 真实 broker 下执行本地 Responses capture（0 供应商请求），确认 `system` 含真实角色 marker 与受限 Skill 名单（非默认模板且未触发 onboarding），真实 tool 可读只读 Skill 并写出产物，host 三文件未变、仍为 4 工具；0 供应商请求不得冒称真实模型或飞书验收通过。
+
+本切片定向 `15/15`、`npm run check` 和空白检查通过；最终零供应商原生捕获 `6` 次本地 Responses / 派发 marker `1` 次：system 完整包含当前角色 IDENTITY、SOUL 和适配 AGENTS，bootstrap 列表仅三文件；唯一 Skill 在 `/workspace/skills/scope-clarify-and-dispatch/SKILL.md` 被真实读取，Skill 写与 host 身份写均被拒绝，两份声明产物收齐，host 三文件与 Skill 原文未变。实际工具仍为 `read/write/edit/apply_patch`，父 broker 返回完整合成 `gateway_broker_receipts`，私有 Gateway / sandbox 收束；供应商请求 `0`、合成费用 `0`。该结果覆盖原生装配和隔离，真实供应商与飞书尚未验。
+
+---
+
 ## 5. 历史基线与已固化工程经验（Messages 路径）
 
 以下记录源自开发期直接 Messages API 适配器的真实联调与加固（映射见[旧项目调研](../implementation/legacy-agent-handoff.md)，现场记录见[真实工具联调](../implementation/mvp-tool-workflow-live-2026-11-29.md)）。它们确立了平台工具围栏与错误恢复语义，**但不计入 OpenClaw Gateway 协议验收**：

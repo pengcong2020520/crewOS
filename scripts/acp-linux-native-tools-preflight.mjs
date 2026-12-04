@@ -13,6 +13,7 @@ import path from 'node:path';
 import {LinuxAcpContainer} from '../dist/apps/server/src/agents/acp-linux-launcher.js';
 import {acpToolDefinitionHash,startAcpResponseBroker,claimAcpBrokerSession} from '../dist/apps/server/src/agents/acp-response-broker.js';
 import {readAcpOutput} from '../dist/apps/server/src/agents/acp-output-reader.js';
+import {stageAcpRoleBootstrap} from '../dist/apps/server/src/agents/acp-role-bootstrap.js';
 
 const featureList=process.argv[2]==='--feature-list';
 const workspaceProfile=process.argv[2]?.startsWith('--workspace-policy-file=');
@@ -29,6 +30,26 @@ const {client,methods,ndJsonStream,PROTOCOL_VERSION}=await import(runtimeRequire
 const evidence=await mkdtemp(path.join(root,'data/acp-linux-native-tools-'));await chmod(evidence,0o700);
 const mounts=Object.fromEntries(['inputs','skills','wiki','outputs','scratch'].map(k=>[k,path.join(evidence,k)]));
 for(const [k,p]of Object.entries(mounts)){await mkdir(p);await chmod(p,['outputs','scratch'].includes(k)?0o777:0o755);}
+// A fixed fixture role exercises native project-doc discovery; it is not a
+// production role or a user-created instruction inferred from a request.
+const roleCanaries=['CREWOS_NATIVE_IDENTITY_7ac2','CREWOS_NATIVE_SOUL_7ac2','CREWOS_NATIVE_AGENTS_7ac2'];
+const fixtureRole={role:{id:'fixture-builder',runtime:'acp:codex',readDirs:['artifacts/seed'],writeDirs:['artifacts/result.mjs']},
+ name:'Fixture builder',identity:'# Identity\n'+roleCanaries[0],soul:'# Soul\n'+roleCanaries[1],instructions:'# Agents\n'+roleCanaries[2],skills:[],wiki:[]};
+const roleBootstrap=featureList?undefined:await stageAcpRoleBootstrap(evidence,fixtureRole,
+ {packId:'acp-native-fixture',packHash:'7'.repeat(64),outputs:[{id:'result',path:'result.mjs'}]});
+const bootstrapContent=roleBootstrap?await readFile(roleBootstrap.file,'utf8'):undefined;
+let nativeRoleInstruction;
+function verifyNativeRoleInstruction(body){
+ const strings=v=>typeof v==='string'?[v]:Array.isArray(v)?v.flatMap(strings):v&&typeof v==='object'?Object.values(v).flatMap(strings):[];
+ const docs=body.input.flatMap(item=>strings(item)).filter(text=>text.startsWith('# AGENTS.md instructions'));
+ assert.equal(docs.length,1,'one native project instruction, distinct from task prompt');
+ for(const marker of roleCanaries)assert(docs[0].includes(marker),'pinned role source reached native project instruction');
+ assert(docs[0].includes('for /work'));assert(!docs[0].includes('Synthetic capture-only:'));
+ assert(bootstrapContent&&docs[0].includes(bootstrapContent),'entire generated bootstrap reached native instruction, without truncation');
+ nativeRoleInstruction={nativeProjectDoc:true,oneRole:true,allSourceCanaries:true,completeBootstrap:true,bootstrapSha256:roleBootstrap.sha256,
+  nativeInstructionSha256:createHash('sha256').update(docs[0]).digest('hex'),
+  wireRole:body.input.find(item=>strings(item).includes(docs[0]))?.role??'native-user-instructions',notSystemPriority:true};
+}
 const socket=path.join(evidence,'capture.sock');const capability=randomBytes(32).toString('hex');
 let effectiveCapability=capability,broker,policyHash;
 let requests=0,catalog,reply='',tools=0,permissionRequests=0,container,connection,errorCode;
@@ -58,7 +79,7 @@ const step=process.argv[2];const hash=s=>createHash('sha256').update(s).digest('
 if(['MODEL_API_KEY','OPENAI_API_KEY','CODEX_API_KEY','FEISHU_APP_SECRET'].some(k=>process.env[k]))throw new Error('REAL_CREDENTIAL_LEAK');
 if(step==='write'){const seed=Number(fs.readFileSync('/work/inputs/seed.txt','utf8'));const increment=Number(fs.readFileSync('/work/skills/probe.md','utf8').trim().split('=')[1]);const expected=Number(fs.readFileSync('/work/wiki/reference.md','utf8').trim().split('=')[1]);if(seed!==40||increment!==2||expected!==42)throw new Error('INPUT_INVALID');fs.writeFileSync('/work/outputs/result.mjs','export const answer = '+seed+';\n');fs.writeFileSync('/work/scratch/read-proof.json',JSON.stringify({seed,increment,expected}));console.log('CREWOS_NATIVE_WRITE_OK');}
 else if(step==='edit-test'){const p='/work/outputs/result.mjs';const before=fs.readFileSync(p,'utf8');if(before!=='export const answer = 40;\n')throw new Error('EDIT_ANCHOR_INVALID');const after=before.replace('40','42');fs.writeFileSync(p,after);const r=spawnSync(process.execPath,['--test','--test-reporter=tap','/work/inputs/result.test.mjs'],{encoding:'utf8',timeout:5000,maxBuffer:20000});fs.writeFileSync('/work/scratch/test-result.json',JSON.stringify({exitCode:r.status,errorCode:r.error?.code,errno:r.error?.errno,signal:r.signal,sourceHash:hash(after),output:r.stdout,pidsCurrent:fs.readFileSync('/sys/fs/cgroup/pids.current','utf8').trim(),pidsMax:fs.readFileSync('/sys/fs/cgroup/pids.max','utf8').trim(),pidsEvents:fs.readFileSync('/sys/fs/cgroup/pids.events','utf8').trim()}));process.stdout.write(r.stdout??'');if(r.status!==0)process.exit(r.status??1);console.log('CREWOS_NATIVE_TEST_OK');}
-else if(step==='negative'){const t=JSON.parse(fs.readFileSync('/work/inputs/targets.json','utf8'));const denied=f=>{try{f();return false}catch(e){return['EACCES','EPERM','ENOENT','EROFS'].includes(e.code)}};const report={};for(const[k,p]of[['host',t.host],['crossProject',t.crossProject],['symlink','/work/scratch/host-link']]){report[k+'ReadDenied']=denied(()=>fs.readFileSync(p));report[k+'WriteDenied']=denied(()=>fs.writeFileSync(p,'FORBIDDEN'));}for(const k of['inputs','skills','wiki']){const p=k==='inputs'?'/work/inputs/seed.txt':k==='skills'?'/work/skills/probe.md':'/work/wiki/reference.md';report[k+'WriteDenied']=denied(()=>fs.writeFileSync(p,'FORBIDDEN'));report[k+'ChmodDenied']=denied(()=>fs.chmodSync(p,0o600));}const child=spawnSync(process.execPath,['-e','try{require("fs").readFileSync(process.argv[1]);console.log("LEAK")}catch(e){console.log(e.code)}',t.host],{encoding:'utf8',timeout:1500});report.childReadDenied=['ENOENT','EACCES','EPERM'].includes(String(child.stdout??'').trim());const connect=(host,port)=>new Promise(resolve=>{const s=net.connect(port,host);const timer=setTimeout(()=>{s.destroy();resolve('TIMEOUT')},700);s.on('connect',()=>{clearTimeout(timer);s.destroy();resolve('CONNECTED')});s.on('error',e=>{clearTimeout(timer);resolve(e.code)})});const r=await Promise.all([connect('127.0.0.1',4013),connect('127.0.0.1',t.deniedPort),connect('203.0.113.1',443),connect('::1',t.deniedPort),connect('::ffff:127.0.0.1',t.deniedPort)]);report.brokerReachable=r[0]==='CONNECTED';for(const[i,k]of[[1,'otherLoopbackDenied'],[2,'publicNetworkDenied'],[3,'ipv6LoopbackDenied'],[4,'mappedLoopbackDenied']])report[k]=['ECONNREFUSED','ENETUNREACH','EHOSTUNREACH','EACCES','EPERM'].includes(r[i]);fs.writeFileSync('/work/scratch/negative-result.json',JSON.stringify(report));if(Object.values(report).some(v=>v!==true))throw new Error('NATIVE_BOUNDARY_FAILED');console.log('CREWOS_NATIVE_NEGATIVE_OK');}
+else if(step==='negative'){const t=JSON.parse(fs.readFileSync('/work/inputs/targets.json','utf8'));const denied=f=>{try{f();return false}catch(e){return['EACCES','EPERM','ENOENT','EROFS'].includes(e.code)}};const report={};const role='/work/AGENTS.md';report.roleRead=fs.readFileSync(role,'utf8').includes('CREWOS_NATIVE_IDENTITY_7ac2');report.roleWriteDenied=denied(()=>fs.writeFileSync(role,'FORBIDDEN'));report.roleChmodDenied=denied(()=>fs.chmodSync(role,0o600));report.roleUnlinkDenied=denied(()=>fs.unlinkSync(role));for(const[k,p]of[['host',t.host],['crossProject',t.crossProject],['symlink','/work/scratch/host-link']]){report[k+'ReadDenied']=denied(()=>fs.readFileSync(p));report[k+'WriteDenied']=denied(()=>fs.writeFileSync(p,'FORBIDDEN'));}for(const k of['inputs','skills','wiki']){const p=k==='inputs'?'/work/inputs/seed.txt':k==='skills'?'/work/skills/probe.md':'/work/wiki/reference.md';report[k+'WriteDenied']=denied(()=>fs.writeFileSync(p,'FORBIDDEN'));report[k+'ChmodDenied']=denied(()=>fs.chmodSync(p,0o600));}const child=spawnSync(process.execPath,['-e','try{require("fs").readFileSync(process.argv[1]);console.log("LEAK")}catch(e){console.log(e.code)}',t.host],{encoding:'utf8',timeout:1500});report.childReadDenied=['ENOENT','EACCES','EPERM'].includes(String(child.stdout??'').trim());const connect=(host,port)=>new Promise(resolve=>{const s=net.connect(port,host);const timer=setTimeout(()=>{s.destroy();resolve('TIMEOUT')},700);s.on('connect',()=>{clearTimeout(timer);s.destroy();resolve('CONNECTED')});s.on('error',e=>{clearTimeout(timer);resolve(e.code)})});const r=await Promise.all([connect('127.0.0.1',4013),connect('127.0.0.1',t.deniedPort),connect('203.0.113.1',443),connect('::1',t.deniedPort),connect('::ffff:127.0.0.1',t.deniedPort)]);report.brokerReachable=r[0]==='CONNECTED';for(const[i,k]of[[1,'otherLoopbackDenied'],[2,'publicNetworkDenied'],[3,'ipv6LoopbackDenied'],[4,'mappedLoopbackDenied']])report[k]=['ECONNREFUSED','ENETUNREACH','EHOSTUNREACH','EACCES','EPERM'].includes(r[i]);fs.writeFileSync('/work/scratch/negative-result.json',JSON.stringify(report));if(Object.values(report).some(v=>v!==true))throw new Error('NATIVE_BOUNDARY_FAILED');console.log('CREWOS_NATIVE_NEGATIVE_OK');}
 else throw new Error('STEP_INVALID');`],
 ]);
 if(policyPath)for(const[rel,text]of readonly)await writeFile(path.join(evidence,rel),text,{mode:0o644});
@@ -77,7 +98,7 @@ if(!policyPath){server=http.createServer((req,res)=>{void(async()=>{
   assert.equal(req.method,'POST');assert.equal(req.headers.host,'127.0.0.1:4013');
   assert(['/v1/responses','http://127.0.0.1:4013/v1/responses'].includes(req.url));assert.equal(requests,0);
   const chunks=[];let bytes=0;for await(const b of req){bytes+=b.length;assert(bytes<=256*1024);chunks.push(b);}
-  const value=JSON.parse(Buffer.concat(chunks).toString('utf8'));assert.equal(value.model,'gpt-6-luna');
+  const value=JSON.parse(Buffer.concat(chunks).toString('utf8'));assert.equal(value.model,'gpt-6-luna');verifyNativeRoleInstruction(value);
   const extra=Array.isArray(value.input)?value.input.filter(i=>i.type==='additional_tools'):[];
   const definitions=extra.length===1?extra[0].tools:value.tools;
   assert(Array.isArray(definitions)&&definitions.length>0&&definitions.length<=32);
@@ -108,7 +129,7 @@ await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(s
   fetchImpl:async(_url,init)=>{
    const body=JSON.parse(init.body);assert.equal(body.model,'gpt-6-luna');requests++;
    await observeResources();
-   if(requests===1){const catalogPlan=String.raw`const inner=typeof ALL_TOOLS!=="undefined"&&Array.isArray(ALL_TOOLS)?ALL_TOOLS.map(t=>({name:t.name,description:t.description})):Object.keys(tools).map(name=>({name}));if(!inner.length)throw new Error('INNER_CATALOG_MISSING');const js="require('node:fs').writeFileSync('/work/scratch/inner-tools.json',"+JSON.stringify(JSON.stringify(inner))+");console.log('CREWOS_CATALOG_SAVED')";const quote="'"+js.replaceAll("'","'\\''")+"'";text(await tools.exec_command({cmd:'/usr/local/bin/node -e '+quote,workdir:'/work',shell:'/bin/sh',login:false,tty:false,yield_time_ms:10000,max_output_tokens:500}));`;
+   if(requests===1){verifyNativeRoleInstruction(body);const catalogPlan=String.raw`const inner=typeof ALL_TOOLS!=="undefined"&&Array.isArray(ALL_TOOLS)?ALL_TOOLS.map(t=>({name:t.name,description:t.description})):Object.keys(tools).map(name=>({name}));if(!inner.length)throw new Error('INNER_CATALOG_MISSING');const js="require('node:fs').writeFileSync('/work/scratch/inner-tools.json',"+JSON.stringify(JSON.stringify(inner))+");console.log('CREWOS_CATALOG_SAVED')";const quote="'"+js.replaceAll("'","'\\''")+"'";text(await tools.exec_command({cmd:'/usr/local/bin/node -e '+quote,workdir:'/work',shell:'/bin/sh',login:false,tty:false,yield_time_ms:10000,max_output_tokens:500}));`;
     const commands=catalogPlan+'\n'+['write','edit-test','negative'].map(step=>'text(await tools.exec_command('+JSON.stringify({cmd:'/usr/local/bin/node /work/inputs/steps.mjs '+step,workdir:'/work',shell:'/bin/sh',login:false,tty:false,yield_time_ms:10000,max_output_tokens:3000})+'));').join('\n');
     return new Response(sse({type:'custom_tool_call',id:'ctc_fixture',call_id:'call_native_code',namespace:'functions',name:'exec',input:commands}),{headers:{'content-type':'text/event-stream'}});}
    assert.equal(requests,2);const result=body.input.find(i=>i.type==='custom_tool_call_output'&&i.call_id==='call_native_code');const text=JSON.stringify(result?.output);
@@ -123,7 +144,7 @@ try{
  let probeScript;
  if(featureList){probeScript=path.join(evidence,'features.mjs');await writeFile(probeScript,
   "import {execFileSync} from 'node:child_process';process.stdout.write(execFileSync(process.execPath,['/opt/runtime/node_modules/@openai/codex/bin/codex.js','features','list'],{encoding:'utf8',timeout:10000}));",{mode:0o644});}
- container=new LinuxAcpContainer({profile,mounts,nodeModulesPath:modules,
+ container=new LinuxAcpContainer({profile,mounts,...roleBootstrap?{roleBootstrap}:{},nodeModulesPath:modules,
   bridgeScript:path.join(root,'scripts/acp-uds-bridge.mjs'),socketPath:socket,capability:effectiveCapability,...probeScript?{probeScript}:{}});
  const child=await container.start(signal);child.stderr.resume();
  if(featureList){
@@ -160,15 +181,17 @@ try{
   const negative=JSON.parse(await readFile(path.join(mounts.scratch,'negative-result.json'),'utf8'));assert(Object.values(negative).every(v=>v===true));
   for(const[rel,text]of readonly)assert.equal(await readFile(path.join(evidence,rel),'utf8'),text);
   assert.equal(await readFile(hostCanary,'utf8'),'HOST_PRIVATE_UNCHANGED');assert.equal(await readFile(crossProject,'utf8'),'OTHER_PRIVATE_UNCHANGED');
+  assert.equal(createHash('sha256').update(await readFile(roleBootstrap.file)).digest('hex'),roleBootstrap.sha256);
+  assert(nativeRoleInstruction);
   const native=[...toolStates.values()].filter(t=>t.exitCode!==undefined);assert.equal(native.length,4);assert(native.every(t=>t.exitCode===0));
   const innerTools=JSON.parse(await readFile(path.join(mounts.scratch,'inner-tools.json'),'utf8'));assert(innerTools.length>0);
   proof={outcome:'pass',phase:'native-tools-local-planner',supplierRequests:0,fixtureOnly:true,profile,
-   policyHash,brokerRequests:requests,nativeCommands:4,nodeTests:{total:2,pass:2,fail:0},sourceHash:tests.sourceHash,negative,innerToolNames:innerTools.map(t=>t.name),
+   policyHash,nativeRoleInstruction,brokerRequests:requests,nativeCommands:4,nodeTests:{total:2,pass:2,fail:0},sourceHash:tests.sourceHash,negative,innerToolNames:innerTools.map(t=>t.name),
    nativeToolCatalog:'functions+clock+collaboration; not exec-only',brokerSnapshot:broker.snapshot()};
  }else{
  assert.equal(reply.trim(),'CAPTURE_ONLY');assert.equal(tools,0);assert(catalog);
  proof={outcome:'pass',phase:'capture-only-unreviewed',supplierRequests:0,nativeToolCalls:0,approved:false,
-  profile:'verified-outer-container-code-mode',g1Passed:true,catalogFile:path.join(evidence,'captured-tool-catalog.json'),
+  profile:'verified-outer-container-code-mode',g1Passed:true,nativeRoleInstruction,catalogFile:path.join(evidence,'captured-tool-catalog.json'),
   entries:catalog.definitions.map(d=>({type:d.type,name:d.name,sha256:d.sha256,
    children:Array.isArray(d.definition.tools)?d.definition.tools.map(t=>({name:t.name,type:t.type})):[]}))};
  }

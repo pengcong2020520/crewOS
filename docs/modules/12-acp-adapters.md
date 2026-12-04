@@ -8,8 +8,8 @@
 
 | 维度 | 当前状态与事实边界 | 判定效力 |
 | :--- | :--- | :--- |
-| **候选代码范围** | `apps/server/src/agents/acp-codex-executor.ts`、`apps/server/src/agents/acp-response-broker.ts`、`apps/server/src/agents/acp-linux-launcher.ts`；桥接与预检脚本 `scripts/acp-uds-bridge.mjs`、`scripts/acp-linux-preflight.mjs`、`scripts/acp-linux-native-tools-preflight.mjs`；纯文件回收器 `acp-output-reader.ts`。 | 候选实现；不动共享 `schema`/`router`/`error`（由统一层维护） |
-| **已通过验证** | Guest 私有 candidate + 独立 `runtime-prefix`（26 packages）通过 G1 与 G2 本地夹具；早前全量 `520` 项通过，最新 `13` 项定向测试 + 类型构建通过。 | **仅证明**真实原生代理、工具与 UDS/OS 隔离；planner 为本地夹具，供应商与整模块待验 |
+| **候选代码范围** | `apps/server/src/agents/acp-codex-executor.ts`、`apps/server/src/agents/acp-response-broker.ts`、`apps/server/src/agents/acp-linux-launcher.ts`；桥接与预检脚本 `scripts/acp-uds-bridge.mjs`、`scripts/acp-linux-preflight.mjs`、`scripts/acp-linux-native-tools-preflight.mjs`；纯文件回收器 `acp-output-reader.ts` 与原生角色指引生成器 `acp-role-bootstrap.ts`。 | 候选实现；不动共享 `schema`/`router`/`error`（由统一层维护） |
+| **已通过验证** | Guest 私有 candidate + 独立 `runtime-prefix`（26 packages）通过 G1 与 G2 本地夹具；本候选分支全量 `531/531` 通过，原生角色本体针对测试及类型构建通过；根分支共享整合另行验收。 | **仅证明**真实原生代理、工具与 UDS/OS 隔离；planner 为本地夹具，供应商与整模块待验 |
 | **本阶段硬边界** | 无正式 `env`、主库、常驻服务或 Bot 改动；**不提交、不部署、不产生模型费**；不依赖未安装的 `bwrap`，不关闭 AppArmor/userns。 | 真实模型联调、供应商计费与飞书接入均须单独放行 |
 
 ---
@@ -51,6 +51,15 @@
 - **回收读取补强**：在容器已停止后，按声明路径以 nofollow/nonblock 打开，执行有界循环读取，并核对 fd/path 前后 inode、大小与时间；替换、截断、部分读取及无效 UTF-8 均拒绝。
 - **容器与 UDS 约束**：UID 501 rootless 固定 Node 容器（`uid 65534`），强制 `--network none`、只读 rootfs、`capEff=0`、`noNewPriv=1` 及 `memory.max=268435456`、`pids=128`、`cpu.max=100000 100000`；仅 `inputs/`、`skills/`、`wiki/` 挂载 `ro`，`outputs/`、`scratch/` 挂载 `rw`；禁止挂载 DB/`env`/HMAC/`home`/Docker socket。容器经 `127.0.0.1 -> UDS` 访问父 broker（UDS 权限实测且不依赖 `cwd`），取消时下发 ACP 取消并强制回收容器。
 
+### 1.5 原生 Codex 角色本体注入与硬边界
+
+- **当前缺口与机制基准**：模块 12 固定 `@openai/codex` 0.172.0、`@agentclientprotocol/codex-acp` 2.12.1 与 SDK 2.12.0；现 ACP `session/new` 设 `cwd=/work`、`trust_level=trusted` 且未禁用 project docs，本次补齐此前仅置于 `session.prompt` 的角色本体：父进程生成并只读挂载 `/work/AGENTS.md`。官方默认 `project_doc_max_bytes=32768`，`context/user_instructions.rs` 仅将其作为 `agents_md.instructions` 的 user 片段注入，不能称作 system/developer 优先级。
+- **受控生成与内容门禁**：父进程按项目锁定 `pack+role` 生成独立 `AGENTS.md`（不改源 pack），整合该角色 `IDENTITY.md`、`SOUL.md`、`AGENTS.md` 原文并附加可信实际工具与目录适配；须显式声明 `load_skill`/`read_file`/`test` 等源文工具名并非原生可用 API，保留职责且不使用缺失接口。bootstrap 严禁包含需求、低信任 Wiki、旧 BLOCK、业务对话或用户附件；UTF-8 总字节必须 `<= 32768`，超出时明确拒派，严禁静默截断角色规则。
+- **只读挂载与运行时边界**：生产环境须精确只读单文件挂载至 `/work/AGENTS.md`，每次启动 `inspect` 新增校验 `source`、`target`、`RW=false` 并核实源为常规文件，模型不能修改该文件。维持现有 rootless Linux 沙箱（UID 65534、`netnone`、RO root、`cap0`、NNP、`pids128`、256Mi、CPU1、`inputs/skills/wiki` RO、`outputs/scratch` RW 及只读 bridge／当前 capability 的 UDS）、费用与取消逻辑、以及不改 broker（根分支已有 native 180s 单请求上限、echo 30s），不扩大任何工具、网络、预算或目录授权。
+- **验证要求与当前状态**：候选已实现，类型构建与本地定向测试已通过；真实零供应商本地 planner 已验证原生项目指引加载和只读边界，供应商模型与飞书仍待独立验收。pure OS/probe 的 preflight 不含 bootstrap 且不制造假 persona；真实 native canary 须在无供应商费用下检验项目指引实际进入首请求、身份唯一且 SHA 正确，并实测对 `/work/AGENTS.md` 的写、删、`chmod` 均被拒绝；不得把普通 `prompt` 复述当作原生加载证明。
+
+机制依据：[固定 Codex 0.172 配置 schema](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/config.schema.json)、[原生项目指引消息类型](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/context/user_instructions.rs)。
+
 ---
 
 ## 2. 候选实现与真实验证（Guest 私有 Candidate）
@@ -62,6 +71,7 @@
   - 容器 `65534` 经 loopback -> 当前 UDS 访问父 broker 返回 `401`（socket `666`、宿主 parent 目录 `700`）；清理核实通过。
 - **G2 · 本地夹具协议贯通（已通过）**：在 G1 同款隔离容器内真实启动 Codex ACP 完成 `initialize(protocol 1)` → `gateway authenticate` → `session/new` → `prompt/end_turn`（父 broker 上游以本地固定 Responses planner 夹具替代），严格返回 `ACP_OK`、1 次本地 broker 请求、0 真实供应商 / 0 工具 / 0 权限请求，清理核实通过。
 - **原生工具本地 planner（已通过）**：固定已审的 functions/clock/collaboration 目录三 SHA，实际 `functions.exec` 调用4条 native exec，读取只读 Skill/Wiki/input、写40后改42，Node `--test` 实跑2/2，同源SHA核对；18项 host/cross-project/symlink/readonly/网络负测全通过。PID peak76，说明原64不足且128足够本夹具；内存保持256 MiB、1 CPU。所有供应商调用为0，两个本地broker请求完整、unknown0，容器回收已核。目录仍包含协作与问询，不能称仅exec/wait；实际 MCP 资源／模板发现均为空，inner ALL_TOOLS 为11项且无连接专属外链目录。另测最小 fork-none child 的首请求被固定schema前置拒绝，parent3请求完整、child0转发、容器已清理；这只证明该路径 fail-closed，不是子Agent功能验收，本轮不扩大授权。活动取消及供应商仍待独立验收。
+- **原生角色本体（零供应商已通过）**：父进程从单角色三份源文生成只读 `/work/AGENTS.md`，首个真实 Codex 请求独立 `# AGENTS.md instructions for /work` 片段包含完整生成内容与三项 canary，wire role 为 `user`；来源文件 SHA 一致，原生工具读成功、写／chmod／unlink 均拒绝。原工具夹具 Node `2/2`、22 项边界布尔检查均通过，2 条本地 planner 回执完整、unknown 0、容器清理已核；这不代表供应商角色遵循能力或飞书已验收。
 - **Preflight 复现命令**（于 Linux 私有 candidate 根目录执行）：
   - G1+G2 全预检：`CREWOS_ACP_NODE_MODULES=<独立runtime>/node_modules node scripts/acp-linux-preflight.mjs --fixture`
   - 仅 G1 OS 负测：`CREWOS_ACP_NODE_MODULES=<独立runtime>/node_modules node scripts/acp-linux-preflight.mjs --fixture --os-only`

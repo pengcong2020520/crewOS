@@ -7,6 +7,7 @@ import { ManagedOpenClawGatewayExecutor, OPENCLAW_NATIVE_FILE_TOOL_HASHES,
   type GatewayBrokerFactory, type GatewayBrokerReceipt } from '../apps/server/src/agents/openclaw-managed-gateway.js';
 import { gatewayReceiptSha256 } from '../apps/server/src/agents/openclaw-gateway-metering.js';
 import { managedGatewayConfig } from '../apps/server/src/agents/openclaw-managed-host.js';
+import { loadGatewayRoleBootstrap } from '../apps/server/src/agents/openclaw-role-bootstrap.js';
 import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
@@ -139,10 +140,12 @@ test('a closed parent broker with zero external attempts proves zero fee after a
   assert.equal(proof.gatewayMeteringSha256, null);
 });
 
-test('native host config has no provider fallback, ambient credential or unsafe file tool', () => {
+test('native host config has no provider fallback, ambient credential or unsafe file tool', async t => {
+  const f = await fixture(t);
+  const roleBootstrap = await loadGatewayRoleBootstrap(f.pack, f.project, f.node);
   const config = managedGatewayConfig({ directory: '/private/attempt', nodePath: '/node', openclawEntry: '/openclaw.mjs',
     dockerHost: 'unix:///docker.sock', sandboxImage: 'sha256:' + 'a'.repeat(64), brokerBaseUrl: 'http://127.0.0.1:22222/v1',
-    capability: 'short-cap', signal: new AbortController().signal }, 33333, 'private-gateway-token');
+    capability: 'short-cap', roleBootstrap, signal: new AbortController().signal }, 33333, 'private-gateway-token');
   assert.equal(config.models.providers.go.apiKey, 'short-cap');
   assert.equal(config.models.providers.go.baseUrl, 'http://127.0.0.1:22222/v1');
   assert.deepEqual(config.tools.allow, ['read', 'write', 'edit', 'apply_patch']);
@@ -151,6 +154,8 @@ test('native host config has no provider fallback, ambient credential or unsafe 
   assert.equal(config.agents.defaults.sandbox.workspaceAccess, 'none');
   assert.equal(config.agents.defaults.sandbox.docker.user, '0:0', 'Rootless UID 0 maps to the unprivileged host owner');
   assert.equal(config.agents.defaults.models['go/gpt-6-luna'].agentRuntime.id, 'openclaw');
+  assert.deepEqual(config.agents.defaults.skipOptionalBootstrapFiles, ['USER.md']);
+  assert.deepEqual(config.agents.entries.crewos.skills, f.node.skills);
 });
 
 test('the default broker whitelist matches the real pinned Responses file tools, not the implicit installed-skill alias', async () => {
