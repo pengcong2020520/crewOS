@@ -490,6 +490,30 @@ export class WorkflowRunner {
         if (!realFile.startsWith(realRoot + path.sep)) throw new Error('GATE_ARTIFACT_PATH_INVALID');
         return realFile;
       };
+      const verifyAuditArtifact = (review: WorkflowNode, artifactId: string, bytes: Buffer, failure: string): void => {
+        const runtime = this.pack.manifest.roles.find((role) => role.id === review.role)?.runtime;
+        const actual = createHash('sha256').update(bytes).digest('hex');
+        if (runtime === 'openclaw' || runtime?.startsWith('acp:')) {
+          // The external executor does not emit ModelToolExecutor tool-call
+          // events. The committed revision and checkpoint are its publication
+          // proof; bind both to this review node and the declared artifact.
+          const checkpoint = this.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'")
+            .get(projectId, review.id);
+          const declaration = this.artifact(artifactId);
+          const revision = this.db.raw.prepare(`SELECT content_sha256,rel_path,created_by_agent,trigger_reason FROM artifact_revisions
+            WHERE project_id=? AND artifact_id=? ORDER BY version DESC LIMIT 1`)
+            .get(projectId, artifactId) as { content_sha256: string; rel_path: string; created_by_agent: string;
+              trigger_reason: string } | undefined;
+          if (!checkpoint || !revision || revision.rel_path !== declaration.path || revision.created_by_agent !== review.role
+            || revision.trigger_reason !== `workflow:${review.id}` || revision.content_sha256 !== actual) {
+            throw new Error(failure);
+          }
+          return;
+        }
+        const event = this.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
+          .get(projectId, review.id, artifactId) as { sha: string } | undefined;
+        if (!event?.sha || event.sha !== actual) throw new Error(failure);
+      };
       if (decision === 'approve' && predecessor) {
         const checkpoint = this.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'").get(projectId, predecessor.id);
         if (!checkpoint) throw new Error('GATE_UPSTREAM_NOT_COMPLETE');
@@ -536,9 +560,8 @@ export class WorkflowRunner {
           if (!binding?.feishu_doc_id || binding.last_synced_ver < 1) throw new Error('RELEASE_DOC_NOT_SYNCED');
           const audit = readFileSync(safePublished(this.artifact(release.auditArtifactId).path), 'utf8');
           if (!audit.startsWith('VERDICT: PASS')) throw new Error('RELEASE_AUDIT_NOT_PASSED');
-          const auditSha = this.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
-            .get(projectId, release.auditNodeId, release.auditArtifactId) as { sha: string } | undefined;
-          if (!auditSha?.sha || auditSha.sha !== createHash('sha256').update(audit).digest('hex')) throw new Error('RELEASE_AUDIT_TAMPERED');
+          verifyAuditArtifact(nodeById(this.pack, release.auditNodeId), release.auditArtifactId,
+            Buffer.from(audit), 'RELEASE_AUDIT_TAMPERED');
           const doc = readFileSync(safePublished(this.artifact(release.documentArtifactId).path), 'utf8');
           const synced = this.db.raw.prepare("SELECT json_extract(payload_json,'$.contentHash') AS sha FROM project_events WHERE project_id=? AND kind='feishu_doc_synced' AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
             .get(projectId, release.documentArtifactId) as { sha: string } | undefined;
@@ -553,11 +576,7 @@ export class WorkflowRunner {
         if (!verdictId) throw new Error('GATE_REVIEW_VERDICT_UNDECLARED');
         const verdict = readFileSync(safePublished(this.artifact(verdictId).path), 'utf8');
         if (!verdict.startsWith('VERDICT: PASS')) throw new Error('GATE_REVIEW_NOT_PASSED');
-        const evidence = this.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
-          .get(projectId, reviewPredecessor.id, verdictId) as { sha: string } | undefined;
-        if (!evidence?.sha || evidence.sha !== createHash('sha256').update(verdict).digest('hex')) {
-          throw new Error('GATE_REVIEW_ARTIFACT_TAMPERED');
-        }
+        verifyAuditArtifact(reviewPredecessor, verdictId, Buffer.from(verdict), 'GATE_REVIEW_ARTIFACT_TAMPERED');
         for (const artifact of this.pack.manifest.artifacts.filter((item) => item.syncFeishuDoc)) {
           const currentHash = createHash('sha256').update(readFileSync(safePublished(artifact.path))).digest('hex');
           const binding = this.db.raw.prepare('SELECT feishu_doc_id FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')

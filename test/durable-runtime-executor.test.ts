@@ -8,6 +8,7 @@ import { CrewDb } from '../apps/server/src/store/db.js';
 import { WorkflowRunner, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
+import { hashSourceArtifacts } from '../packages/protocol/src/source-hash.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { DurableRuntimeExecutor, runtimeChargeDelta } from '../apps/server/src/agents/durable-runtime-executor.js';
 import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
@@ -18,9 +19,98 @@ type Input = Parameters<RoleExecutor['execute']>[0];
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
 function usageProof(input: Input) {
   const runtime = input.pack.manifest.roles.find(role => role.id === input.node.role)?.runtime;
-  return { source: runtime === 'acp:codex' ? 'broker_receipts' as const : 'gateway_usage' as const, requestKey: input.idempotencyKey,
+  return { source: runtime === 'acp:codex' ? 'broker_receipts' as const : 'gateway_broker_receipts' as const, requestKey: input.idempotencyKey,
     receiptSha256: sha(`receipt:${input.idempotencyKey}`), settled: true as const, usageComplete: true as const };
 }
+
+test('external review and release gates authenticate committed audit bytes without consuming a tampered approval', async () => {
+  for (const runtime of ['openclaw', 'acp:codex'] as const) for (const topology of ['direct-review', 'release-evidence'] as const) {
+    const root = await mkdtemp(path.join(tmpdir(), 'crewos-durable-audit-gate-'));
+    const packDir = path.join(root, 'crews/mvp-fullstack-crew');
+    let db: CrewDb | undefined;
+    try {
+      await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), packDir, { recursive: true });
+      const pack = await loadCrewPack(packDir);
+      const review = pack.workflow.nodes.find(node => node.id === 'independent_audit')!;
+      const gate = pack.workflow.nodes.find(node => node.id === 'gate_release_accept')!;
+      const auditRole = pack.manifest.roles.find(role => role.id === review.role)!;
+      auditRole.runtime = runtime;
+      if (topology === 'direct-review') {
+        review.onPass = gate.id;
+        pack.workflow.nodes.find(node => node.id === 'compose_delivery_doc')!.next = 'done';
+        gate.rejectTarget = review.onFailRetry;
+        delete gate.releaseEvidence;
+        for (const artifact of pack.manifest.artifacts) artifact.syncFeishuDoc = false;
+      }
+      db = new CrewDb(path.join(root, 'data/state.sqlite'));
+      const project = db.createProject({ title: 'audit gate', demand: 'synthetic', chatId: 'chat', rootId: 'root',
+        ownerId: 'owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
+        packHash: await hashPack(packDir), entryNodeId: pack.workflow.entry, budgetLimitUsd: 3, stepLimitUsd: 1 });
+      const artifactRoot = path.join(root, 'workspace', project.id, 'artifacts');
+      const contents = new Map<string, string>();
+      const put = async (id: string, value: string) => {
+        const rel = pack.manifest.artifacts.find(artifact => artifact.id === id)!.path;
+        const file = path.join(artifactRoot, rel);
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, value);
+        contents.set(id, value);
+        return rel;
+      };
+      const audit = 'VERDICT: PASS\nIndependent fixture evidence';
+      const auditPath = await put('audit_report', audit);
+      db.saveCheckpoint(project.id, review.id, 'review-lineage', review.role!, runtime, .01, 1);
+      const insertRevision = db.raw.prepare(`INSERT INTO artifact_revisions
+        (project_id,artifact_id,version,rel_path,content_sha256,snapshot_path,upstream_hashes,created_by_agent,trigger_reason,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`);
+      insertRevision.run(project.id, 'audit_report', 1, auditPath, sha(audit), '.revisions/audit_report/fixture', '{}',
+        review.role!, `workflow:${review.id}`, new Date().toISOString());
+      if (topology === 'release-evidence') {
+        const docNode = pack.workflow.nodes.find(node => node.id === 'compose_delivery_doc')!;
+        const handbook = 'Final document';
+        await put('delivery_handbook', handbook);
+        db.saveCheckpoint(project.id, docNode.id, 'doc-lineage', docNode.role!, 'messages-tool-use', .01, 1);
+        db.emitEvent(project.id, 'agent_tool_call', { nodeId: docNode.id, artifactId: 'delivery_handbook', sha256: sha(handbook) });
+        const sourceArtifacts = ['app_server', 'app_html', 'app_tests'];
+        for (const id of sourceArtifacts) await put(id, `fixture:${id}`);
+        const sourceHash = hashSourceArtifacts(sourceArtifacts.map(id => ({ id, bytes: Buffer.from(contents.get(id)!) })));
+        db.emitEvent(project.id, 'audit_sandbox_test', { nodeId: review.id, sourceHash, exitCode: 0 });
+        db.raw.prepare(`INSERT INTO feishu_doc_bindings(project_id,artifact_id,feishu_doc_id,last_synced_ver)
+          VALUES (?,?,?,1)`).run(project.id, 'delivery_handbook', 'fixture-doc');
+        db.emitEvent(project.id, 'feishu_doc_synced', { artifactId: 'delivery_handbook', contentHash: sha(handbook) });
+      }
+      db.setProjectState(project.id, gate.id, 'waiting_gate');
+      const runner = new WorkflowRunner(db, root, pack, { execute: async () => { throw new Error('NOT_CALLED'); } });
+      const events = () => (db!.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='gate_decision'")
+        .get(project.id) as { n: number }).n;
+      const before = events();
+      await put('audit_report', `${audit}\nchanged after publication`);
+      assert.throws(() => runner.submitGate(project.id, 'owner', 'approve'),
+        topology === 'direct-review' ? /GATE_REVIEW_ARTIFACT_TAMPERED/ : /RELEASE_AUDIT_TAMPERED/);
+      assert.equal(db.getProject(project.id)!.status, 'waiting_gate');
+      assert.equal(events(), before);
+      await put('audit_report', audit);
+      for (const [column, changed, original] of [
+        ['rel_path', 'audit/other.md', auditPath],
+        ['created_by_agent', 'other-role', review.role!],
+        ['trigger_reason', 'workflow:other-review', `workflow:${review.id}`],
+      ] as const) {
+        db.raw.prepare(`UPDATE artifact_revisions SET ${column}=? WHERE project_id=? AND artifact_id='audit_report'`)
+          .run(changed, project.id);
+        assert.throws(() => runner.submitGate(project.id, 'owner', 'approve'),
+          topology === 'direct-review' ? /GATE_REVIEW_ARTIFACT_TAMPERED/ : /RELEASE_AUDIT_TAMPERED/);
+        assert.equal(db.getProject(project.id)!.status, 'waiting_gate');
+        assert.equal(events(), before);
+        db.raw.prepare(`UPDATE artifact_revisions SET ${column}=? WHERE project_id=? AND artifact_id='audit_report'`)
+          .run(original, project.id);
+      }
+      assert.equal(runner.submitGate(project.id, 'owner', 'approve').current_node_id, 'done');
+      assert.equal(events(), before + 1);
+    } finally {
+      db?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
 
 test('external runtime gates verify committed artifact bytes before accepting the owner decision', async () => {
   for (const runtime of ['openclaw', 'acp:codex']) {
@@ -274,7 +364,7 @@ test('a rolled-back dispatch can be marked again within the same adapter call', 
 });
 
 test('missing or mismatched complete usage proof keeps known cost but never marks a call settled', async () => {
-  for (const variant of ['missing', 'zero-without-proof', 'missing-tokens', 'wrong-source', 'wrong-key', 'wrong-receipt'] as const) {
+  for (const variant of ['missing', 'zero-without-proof', 'missing-tokens', 'wrong-source', 'raw-gateway-usage', 'wrong-key', 'wrong-receipt'] as const) {
     const f = await fixture();
     try {
       const e = await rejected(() => new DurableRuntimeExecutor(f.db, 'openclaw', { execute: async input => {
@@ -283,6 +373,7 @@ test('missing or mismatched complete usage proof keeps known cost but never mark
         if (variant === 'zero-without-proof') return { ...result, usageProof: undefined };
         if (variant === 'missing-tokens') return { ...result, inputTokens: undefined };
         if (variant === 'wrong-source') return { ...result, usageProof: { ...result.usageProof, source: 'broker_receipts' as const } };
+        if (variant === 'raw-gateway-usage') return { ...result, usageProof: { ...result.usageProof, source: 'gateway_usage' as const } };
         if (variant === 'wrong-key') return { ...result, usageProof: { ...result.usageProof, requestKey: 'wrong' } };
         return { ...result, usageProof: { ...result.usageProof, receiptSha256: 'bad' } };
       } }).execute(f.input));

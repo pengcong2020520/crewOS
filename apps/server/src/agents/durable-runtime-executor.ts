@@ -15,7 +15,7 @@ interface Attempt {
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const money = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
-const sourceFor = (runtime: string): RuntimeUsageProof['source'] => runtime === 'openclaw' ? 'gateway_usage' : 'broker_receipts';
+const sourceFor = (runtime: string): RuntimeUsageProof['source'] => runtime === 'openclaw' ? 'gateway_broker_receipts' : 'broker_receipts';
 const callKeyFor = (requestKey: string, attemptId: string) => digest(`${requestKey}\0${attemptId}`);
 
 function usageProof(value: unknown, runtime: string, requestKey: string): RuntimeUsageProof | undefined {
