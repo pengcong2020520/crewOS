@@ -10,6 +10,7 @@
 | 查环境变量、文档同步配置 | [运行配置](reference/configuration.md)、[飞书文档配置](reference/feishu-doc-sync-config.md) |
 | 配置 OpenClaw / ACP、核对隔离和恢复边界 | [外部运行时配置](reference/external-runtimes.md) |
 | 理解实施顺序与模块能力 | [施工总计划](implementation/roadmap.md)、[20 个模块规格与验收](modules/README.md) |
+| 对项目交接、审计返工和交付证据做功能评测 | [F1 功能评测基线与只读运行方法](implementation/functional-eval-baseline.md) |
 | 查工程差异与原始需求 | [项目分析](implementation/source-analysis.md)、[用户原始规范](source/00-总览导航与阅读索引.md) |
 | 核对历史实测范围 | [验收记录归档](archive/acceptance/) |
 | 接手当前施工与常驻服务 | [当前交接](implementation/current-handoff.md)、[本机 Linux 常驻运维](reference/resident-linux-runtime.md) |

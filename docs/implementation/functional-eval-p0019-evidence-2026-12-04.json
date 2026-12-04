@@ -1,0 +1,2292 @@
+{
+  "schemaVersion": 2,
+  "source": {
+    "kind": "project_sqlite",
+    "complete": true,
+    "projectRef": "P-0019",
+    "capturedAt": "2026-12-04T16:00:10.818Z",
+    "completenessReason": "PROJECT_CREATED_ANCHOR_VERIFIED",
+    "creationEventRef": "event:1473"
+  },
+  "project": {
+    "status": "done",
+    "packId": "studio-native-wiki-20261204",
+    "packVersion": "0.1.0",
+    "packHash": "d53b0caeeaa0e61f3af962e221c94a04d7c5bbf475fc222b669f5266f245c1a7"
+  },
+  "eventCount": 677,
+  "events": [
+    {
+      "seq": 1473,
+      "kind": "project_created"
+    },
+    {
+      "seq": 1477,
+      "kind": "external_wiki_retrieval",
+      "roleId": "coordinator"
+    },
+    {
+      "seq": 1480,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1481,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1482,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "write",
+      "status": "started"
+    },
+    {
+      "seq": 1483,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "write",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1484,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "write",
+      "status": "started"
+    },
+    {
+      "seq": 1485,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "write",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1486,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1487,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1488,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1489,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1491,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "artifactId": "scope_brief",
+      "tool": "gateway_output_collect",
+      "status": "succeeded",
+      "sha256": "d420ba2136da4a09cb7ea2fc19bbe7d0dc43de89583f510df260a69e204a05a1"
+    },
+    {
+      "seq": 1492,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "artifactId": "clarify_questions",
+      "tool": "gateway_output_collect",
+      "status": "succeeded",
+      "sha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+    },
+    {
+      "seq": 1493,
+      "kind": "agent_execution",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator"
+    },
+    {
+      "seq": 1500,
+      "kind": "step_completed",
+      "nodeId": "clarify_scope",
+      "next": "gate_kickoff"
+    },
+    {
+      "seq": 1501,
+      "kind": "artifact_revision_published",
+      "artifactId": "scope_brief",
+      "sha256": "d420ba2136da4a09cb7ea2fc19bbe7d0dc43de89583f510df260a69e204a05a1",
+      "version": 1
+    },
+    {
+      "seq": 1502,
+      "kind": "artifact_revision_published",
+      "artifactId": "clarify_questions",
+      "sha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+      "version": 1
+    },
+    {
+      "seq": 1506,
+      "kind": "gate_decision",
+      "nodeId": "gate_kickoff",
+      "decision": "reject",
+      "actorIsOwner": true
+    },
+    {
+      "seq": 1511,
+      "kind": "external_wiki_retrieval",
+      "roleId": "coordinator"
+    },
+    {
+      "seq": 1514,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1515,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1527,
+      "kind": "external_wiki_retrieval",
+      "roleId": "coordinator"
+    },
+    {
+      "seq": 1530,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1531,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1532,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "write",
+      "status": "started"
+    },
+    {
+      "seq": 1533,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "write",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1534,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "write",
+      "status": "started"
+    },
+    {
+      "seq": 1535,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "write",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1536,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1537,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1538,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1539,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1541,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "artifactId": "scope_brief",
+      "tool": "gateway_output_collect",
+      "status": "succeeded",
+      "sha256": "9c2b52de4aa3c10045aef8aa5590b9c1f6aab18fed1bce4d8ae40dd1e49b88cc"
+    },
+    {
+      "seq": 1542,
+      "kind": "agent_tool_call",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "artifactId": "clarify_questions",
+      "tool": "gateway_output_collect",
+      "status": "succeeded",
+      "sha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+    },
+    {
+      "seq": 1543,
+      "kind": "agent_execution",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator"
+    },
+    {
+      "seq": 1550,
+      "kind": "step_completed",
+      "nodeId": "clarify_scope",
+      "next": "gate_kickoff"
+    },
+    {
+      "seq": 1551,
+      "kind": "artifact_revision_published",
+      "artifactId": "scope_brief",
+      "sha256": "9c2b52de4aa3c10045aef8aa5590b9c1f6aab18fed1bce4d8ae40dd1e49b88cc",
+      "version": 2
+    },
+    {
+      "seq": 1555,
+      "kind": "gate_decision",
+      "nodeId": "gate_kickoff",
+      "decision": "approve",
+      "actorIsOwner": true
+    },
+    {
+      "seq": 1559,
+      "kind": "external_wiki_retrieval",
+      "roleId": "spec-architect"
+    },
+    {
+      "seq": 1562,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1563,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1564,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "write",
+      "status": "started"
+    },
+    {
+      "seq": 1565,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "write",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1566,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "started"
+    },
+    {
+      "seq": 1567,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1568,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "started"
+    },
+    {
+      "seq": 1569,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1570,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "started"
+    },
+    {
+      "seq": 1571,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1572,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "started"
+    },
+    {
+      "seq": 1573,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1574,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1575,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1576,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "started"
+    },
+    {
+      "seq": 1577,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "failed"
+    },
+    {
+      "seq": 1588,
+      "kind": "external_wiki_retrieval",
+      "roleId": "spec-architect"
+    },
+    {
+      "seq": 1591,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1592,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1593,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1594,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "read",
+      "status": "failed"
+    },
+    {
+      "seq": 1595,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "write",
+      "status": "started"
+    },
+    {
+      "seq": 1596,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "write",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1597,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "started"
+    },
+    {
+      "seq": 1598,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1599,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1600,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1601,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "started"
+    },
+    {
+      "seq": 1602,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "tool": "edit",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1604,
+      "kind": "agent_tool_call",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "artifactId": "system_spec",
+      "tool": "gateway_output_collect",
+      "status": "succeeded",
+      "sha256": "83c8cb65528c23b0284b4bd0c5a1910641544f55ed48166f5a774914422f6df1"
+    },
+    {
+      "seq": 1605,
+      "kind": "agent_execution",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect"
+    },
+    {
+      "seq": 1611,
+      "kind": "step_completed",
+      "nodeId": "design_contract",
+      "next": "implement_app"
+    },
+    {
+      "seq": 1612,
+      "kind": "artifact_revision_published",
+      "artifactId": "system_spec",
+      "sha256": "83c8cb65528c23b0284b4bd0c5a1910641544f55ed48166f5a774914422f6df1",
+      "version": 1
+    },
+    {
+      "seq": 1615,
+      "kind": "external_wiki_retrieval",
+      "roleId": "fullstack-builder"
+    },
+    {
+      "seq": 1622,
+      "kind": "external_wiki_retrieval",
+      "roleId": "fullstack-builder"
+    },
+    {
+      "seq": 1624,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1625,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1626,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1627,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1672,
+      "kind": "external_wiki_retrieval",
+      "roleId": "fullstack-builder"
+    },
+    {
+      "seq": 1675,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1678,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1681,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1684,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1692,
+      "kind": "external_wiki_retrieval",
+      "roleId": "fullstack-builder"
+    },
+    {
+      "seq": 1695,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1698,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1701,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1709,
+      "kind": "external_wiki_retrieval",
+      "roleId": "fullstack-builder"
+    },
+    {
+      "seq": 1712,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1715,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1718,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1721,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1724,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1727,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1730,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1732,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1735,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1738,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1741,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1744,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1747,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1750,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1868,
+      "kind": "external_wiki_retrieval",
+      "roleId": "fullstack-builder"
+    },
+    {
+      "seq": 1871,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1874,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1877,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1880,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1883,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1886,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1889,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1892,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1895,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1898,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1901,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1904,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1907,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1912,
+      "kind": "sandbox_test",
+      "nodeId": "implement_app",
+      "sourceHash": "v2:c5072d07bc763b2e4084489607c926f9fe3f499170f92377f9377f2512ae87a6",
+      "exitCode": 1,
+      "timedOut": false
+    },
+    {
+      "seq": 1918,
+      "kind": "external_wiki_retrieval",
+      "roleId": "fullstack-builder"
+    },
+    {
+      "seq": 1921,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1924,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1927,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1930,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1933,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1936,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1939,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1942,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1945,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1948,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1953,
+      "kind": "sandbox_test",
+      "nodeId": "implement_app",
+      "sourceHash": "v2:bab8bf94696c64ca54c7ecaf696afc060f496e7c97482a4244ac416e67a253ca",
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "seq": 1957,
+      "kind": "step_completed",
+      "nodeId": "implement_app",
+      "next": "independent_audit"
+    },
+    {
+      "seq": 1958,
+      "kind": "artifact_revision_published",
+      "artifactId": "app_server",
+      "sha256": "de91eb6247cf65123c792a02e159e9db282c4686b622e8a81bfdc4e9ceb2a007",
+      "version": 1
+    },
+    {
+      "seq": 1959,
+      "kind": "artifact_revision_published",
+      "artifactId": "app_html",
+      "sha256": "52fbb348bc6463a64b69e2958316248698d75d39a956e730ee80d22fb323ece0",
+      "version": 1
+    },
+    {
+      "seq": 1960,
+      "kind": "artifact_revision_published",
+      "artifactId": "app_tests",
+      "sha256": "926556b1162b79431c35239794128eaffdd5235a473e94afb8796c6428ba0939",
+      "version": 1
+    },
+    {
+      "seq": 1962,
+      "kind": "audit_sandbox_test",
+      "nodeId": "independent_audit",
+      "sourceHash": "v2:bab8bf94696c64ca54c7ecaf696afc060f496e7c97482a4244ac416e67a253ca",
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "seq": 1964,
+      "kind": "external_wiki_retrieval",
+      "roleId": "qa-security-auditor"
+    },
+    {
+      "seq": 1967,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1968,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1969,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "write",
+      "status": "started"
+    },
+    {
+      "seq": 1970,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "write",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1971,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 1972,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1973,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "edit",
+      "status": "started"
+    },
+    {
+      "seq": 1974,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "edit",
+      "status": "succeeded"
+    },
+    {
+      "seq": 1976,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "artifactId": "audit_report",
+      "tool": "gateway_output_collect",
+      "status": "succeeded",
+      "sha256": "07e37e9103b8e00b3c6ac98455a83bb188ce1193d8ac23f5c2917957c7846389"
+    },
+    {
+      "seq": 1977,
+      "kind": "agent_execution",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor"
+    },
+    {
+      "seq": 1983,
+      "kind": "audit_blocked",
+      "nodeId": "independent_audit"
+    },
+    {
+      "seq": 1984,
+      "kind": "step_completed",
+      "nodeId": "independent_audit",
+      "next": "implement_app"
+    },
+    {
+      "seq": 1985,
+      "kind": "artifact_revision_published",
+      "artifactId": "audit_report",
+      "sha256": "07e37e9103b8e00b3c6ac98455a83bb188ce1193d8ac23f5c2917957c7846389",
+      "version": 1
+    },
+    {
+      "seq": 1988,
+      "kind": "external_wiki_retrieval",
+      "roleId": "fullstack-builder"
+    },
+    {
+      "seq": 1991,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1994,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1997,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 1999,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2001,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2003,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2009,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2012,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2016,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2019,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2022,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2027,
+      "kind": "sandbox_test",
+      "nodeId": "implement_app",
+      "sourceHash": "v2:485194c62a83cbdd972b5eb60a56848205b989257a8b7fef087df883fe333e93",
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "seq": 2031,
+      "kind": "step_completed",
+      "nodeId": "implement_app",
+      "next": "independent_audit"
+    },
+    {
+      "seq": 2032,
+      "kind": "artifact_revision_published",
+      "artifactId": "app_html",
+      "sha256": "84983f001772cfa1d49a0e0331f45c7c1fddb6f7a2ef44ea7d7ab0eff6c5114b",
+      "version": 2
+    },
+    {
+      "seq": 2034,
+      "kind": "audit_sandbox_test",
+      "nodeId": "independent_audit",
+      "sourceHash": "v2:485194c62a83cbdd972b5eb60a56848205b989257a8b7fef087df883fe333e93",
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "seq": 2037,
+      "kind": "external_wiki_retrieval",
+      "roleId": "qa-security-auditor"
+    },
+    {
+      "seq": 2040,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2041,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2050,
+      "kind": "audit_sandbox_test",
+      "nodeId": "independent_audit",
+      "sourceHash": "v2:485194c62a83cbdd972b5eb60a56848205b989257a8b7fef087df883fe333e93",
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "seq": 2053,
+      "kind": "external_wiki_retrieval",
+      "roleId": "qa-security-auditor"
+    },
+    {
+      "seq": 2056,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2057,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2058,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2059,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "failed"
+    },
+    {
+      "seq": 2060,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2061,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "failed"
+    },
+    {
+      "seq": 2062,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2063,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "failed"
+    },
+    {
+      "seq": 2064,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2065,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "failed"
+    },
+    {
+      "seq": 2066,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2067,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "failed"
+    },
+    {
+      "seq": 2077,
+      "kind": "audit_sandbox_test",
+      "nodeId": "independent_audit",
+      "sourceHash": "v2:485194c62a83cbdd972b5eb60a56848205b989257a8b7fef087df883fe333e93",
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "seq": 2080,
+      "kind": "external_wiki_retrieval",
+      "roleId": "qa-security-auditor"
+    },
+    {
+      "seq": 2083,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2084,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2085,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "write",
+      "status": "started"
+    },
+    {
+      "seq": 2086,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "write",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2087,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2088,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2090,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "artifactId": "audit_report",
+      "tool": "gateway_output_collect",
+      "status": "succeeded",
+      "sha256": "54f5f75394097b3b5d8a155387f9c5d413291f4ccc57fa7d5bbdc5c5fa42e1d5"
+    },
+    {
+      "seq": 2091,
+      "kind": "agent_execution",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor"
+    },
+    {
+      "seq": 2097,
+      "kind": "audit_blocked",
+      "nodeId": "independent_audit"
+    },
+    {
+      "seq": 2098,
+      "kind": "step_completed",
+      "nodeId": "independent_audit",
+      "next": "implement_app"
+    },
+    {
+      "seq": 2099,
+      "kind": "artifact_revision_published",
+      "artifactId": "audit_report",
+      "sha256": "54f5f75394097b3b5d8a155387f9c5d413291f4ccc57fa7d5bbdc5c5fa42e1d5",
+      "version": 2
+    },
+    {
+      "seq": 2102,
+      "kind": "external_wiki_retrieval",
+      "roleId": "fullstack-builder"
+    },
+    {
+      "seq": 2105,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2108,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2111,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2114,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2117,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2120,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2123,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2126,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2129,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2132,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2137,
+      "kind": "sandbox_test",
+      "nodeId": "implement_app",
+      "sourceHash": "v2:746fcd72ad974666fa28bc0a231baf782d132f0ff54516a5861f1cfcac8227ce",
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "seq": 2141,
+      "kind": "step_completed",
+      "nodeId": "implement_app",
+      "next": "independent_audit"
+    },
+    {
+      "seq": 2142,
+      "kind": "artifact_revision_published",
+      "artifactId": "app_tests",
+      "sha256": "fec559350a604bf230199e155b999029863cd0ddb122172d8c2ffc7649835606",
+      "version": 2
+    },
+    {
+      "seq": 2144,
+      "kind": "audit_sandbox_test",
+      "nodeId": "independent_audit",
+      "sourceHash": "v2:746fcd72ad974666fa28bc0a231baf782d132f0ff54516a5861f1cfcac8227ce",
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "seq": 2147,
+      "kind": "external_wiki_retrieval",
+      "roleId": "qa-security-auditor"
+    },
+    {
+      "seq": 2150,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2151,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2152,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "write",
+      "status": "started"
+    },
+    {
+      "seq": 2153,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "write",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2154,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "edit",
+      "status": "started"
+    },
+    {
+      "seq": 2155,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "edit",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2156,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2157,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2159,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "artifactId": "audit_report",
+      "tool": "gateway_output_collect",
+      "status": "succeeded",
+      "sha256": "37f43349d27dd982a342e8e58cbbd0b9c869acaa7503352fc4f792e95f472891"
+    },
+    {
+      "seq": 2160,
+      "kind": "agent_execution",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor"
+    },
+    {
+      "seq": 2166,
+      "kind": "audit_retry_exhausted",
+      "nodeId": "independent_audit"
+    },
+    {
+      "seq": 2167,
+      "kind": "artifact_revision_published",
+      "artifactId": "audit_report",
+      "sha256": "37f43349d27dd982a342e8e58cbbd0b9c869acaa7503352fc4f792e95f472891",
+      "version": 3
+    },
+    {
+      "seq": 2171,
+      "kind": "audit_manual_repair"
+    },
+    {
+      "seq": 2174,
+      "kind": "external_wiki_retrieval",
+      "roleId": "fullstack-builder"
+    },
+    {
+      "seq": 2177,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2180,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2183,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2186,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2189,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2192,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2195,
+      "kind": "agent_tool_call",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "tool": "acp_native_tool",
+      "status": "observed"
+    },
+    {
+      "seq": 2200,
+      "kind": "sandbox_test",
+      "nodeId": "implement_app",
+      "sourceHash": "v2:d3d18f35cd7db4c4eee70d5d1211eadf01e8e74f703e1eb8f4346d816a71f3d5",
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "seq": 2204,
+      "kind": "step_completed",
+      "nodeId": "implement_app",
+      "next": "independent_audit"
+    },
+    {
+      "seq": 2205,
+      "kind": "artifact_revision_published",
+      "artifactId": "app_server",
+      "sha256": "5431ed9db75519ea08657210b4125cb28448518e67eadae569b6140fc292fe36",
+      "version": 2
+    },
+    {
+      "seq": 2206,
+      "kind": "artifact_revision_published",
+      "artifactId": "app_tests",
+      "sha256": "897d7ca309f056ff8b7dc7a9aa325178b7b0621e285039afbea18383515abf5a",
+      "version": 3
+    },
+    {
+      "seq": 2208,
+      "kind": "audit_sandbox_test",
+      "nodeId": "independent_audit",
+      "sourceHash": "v2:d3d18f35cd7db4c4eee70d5d1211eadf01e8e74f703e1eb8f4346d816a71f3d5",
+      "exitCode": 0,
+      "timedOut": false
+    },
+    {
+      "seq": 2211,
+      "kind": "external_wiki_retrieval",
+      "roleId": "qa-security-auditor"
+    },
+    {
+      "seq": 2214,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2215,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2216,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "write",
+      "status": "started"
+    },
+    {
+      "seq": 2217,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "write",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2218,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "edit",
+      "status": "started"
+    },
+    {
+      "seq": 2219,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "edit",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2220,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2221,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2223,
+      "kind": "agent_tool_call",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "artifactId": "audit_report",
+      "tool": "gateway_output_collect",
+      "status": "succeeded",
+      "sha256": "8a43438bb95086f7a99f520bb191be2f040e25d7728f7ef942ceef2a52316633"
+    },
+    {
+      "seq": 2224,
+      "kind": "agent_execution",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor"
+    },
+    {
+      "seq": 2230,
+      "kind": "step_completed",
+      "nodeId": "independent_audit",
+      "next": "compose_delivery_doc"
+    },
+    {
+      "seq": 2231,
+      "kind": "artifact_revision_published",
+      "artifactId": "audit_report",
+      "sha256": "8a43438bb95086f7a99f520bb191be2f040e25d7728f7ef942ceef2a52316633",
+      "version": 4
+    },
+    {
+      "seq": 2234,
+      "kind": "external_wiki_retrieval",
+      "roleId": "docs-growth-specialist"
+    },
+    {
+      "seq": 2237,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2238,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2239,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "write",
+      "status": "started"
+    },
+    {
+      "seq": 2240,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "write",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2241,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2242,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2244,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "artifactId": "delivery_handbook",
+      "tool": "gateway_output_collect",
+      "status": "succeeded",
+      "sha256": "3a6a170493744b07cc88c59594ac96309dcc45a9a11d06f61ac594a48f3bcdf6"
+    },
+    {
+      "seq": 2245,
+      "kind": "agent_execution",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist"
+    },
+    {
+      "seq": 2251,
+      "kind": "step_completed",
+      "nodeId": "compose_delivery_doc",
+      "next": "gate_release_accept"
+    },
+    {
+      "seq": 2252,
+      "kind": "artifact_revision_published",
+      "artifactId": "delivery_handbook",
+      "sha256": "3a6a170493744b07cc88c59594ac96309dcc45a9a11d06f61ac594a48f3bcdf6",
+      "version": 1
+    },
+    {
+      "seq": 2254,
+      "kind": "feishu_doc_synced",
+      "nodeId": "compose_delivery_doc",
+      "artifactId": "delivery_handbook",
+      "sha256": "3a6a170493744b07cc88c59594ac96309dcc45a9a11d06f61ac594a48f3bcdf6",
+      "bindingMatches": true
+    },
+    {
+      "seq": 2258,
+      "kind": "gate_decision",
+      "nodeId": "gate_release_accept",
+      "decision": "reject",
+      "actorIsOwner": true
+    },
+    {
+      "seq": 2262,
+      "kind": "external_wiki_retrieval",
+      "roleId": "docs-growth-specialist"
+    },
+    {
+      "seq": 2265,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2266,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2267,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2268,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "read",
+      "status": "failed"
+    },
+    {
+      "seq": 2269,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "write",
+      "status": "started"
+    },
+    {
+      "seq": 2270,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "write",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2271,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "read",
+      "status": "started"
+    },
+    {
+      "seq": 2272,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "tool": "read",
+      "status": "succeeded"
+    },
+    {
+      "seq": 2274,
+      "kind": "agent_tool_call",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "artifactId": "delivery_handbook",
+      "tool": "gateway_output_collect",
+      "status": "succeeded",
+      "sha256": "64e92060b6e33f35afcb2c5ff53b4b2cf7c2712ad1b949083ecbbf9755bede3f"
+    },
+    {
+      "seq": 2275,
+      "kind": "agent_execution",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist"
+    },
+    {
+      "seq": 2281,
+      "kind": "step_completed",
+      "nodeId": "compose_delivery_doc",
+      "next": "gate_release_accept"
+    },
+    {
+      "seq": 2282,
+      "kind": "artifact_revision_published",
+      "artifactId": "delivery_handbook",
+      "sha256": "64e92060b6e33f35afcb2c5ff53b4b2cf7c2712ad1b949083ecbbf9755bede3f",
+      "version": 2
+    },
+    {
+      "seq": 2284,
+      "kind": "feishu_doc_synced",
+      "nodeId": "compose_delivery_doc",
+      "artifactId": "delivery_handbook",
+      "sha256": "64e92060b6e33f35afcb2c5ff53b4b2cf7c2712ad1b949083ecbbf9755bede3f",
+      "bindingMatches": true
+    },
+    {
+      "seq": 2287,
+      "kind": "gate_decision",
+      "nodeId": "gate_release_accept",
+      "decision": "approve",
+      "actorIsOwner": true
+    },
+    {
+      "seq": 2290,
+      "kind": "project_done"
+    }
+  ],
+  "artifacts": [
+    {
+      "artifactId": "app_html",
+      "version": 1,
+      "sha256": "52fbb348bc6463a64b69e2958316248698d75d39a956e730ee80d22fb323ece0",
+      "createdByRole": "fullstack-builder",
+      "triggerNode": "implement_app",
+      "bytesVerified": true,
+      "auditVerdict": null
+    },
+    {
+      "artifactId": "app_html",
+      "version": 2,
+      "sha256": "84983f001772cfa1d49a0e0331f45c7c1fddb6f7a2ef44ea7d7ab0eff6c5114b",
+      "createdByRole": "fullstack-builder",
+      "triggerNode": "implement_app",
+      "bytesVerified": true,
+      "auditVerdict": null
+    },
+    {
+      "artifactId": "app_server",
+      "version": 1,
+      "sha256": "de91eb6247cf65123c792a02e159e9db282c4686b622e8a81bfdc4e9ceb2a007",
+      "createdByRole": "fullstack-builder",
+      "triggerNode": "implement_app",
+      "bytesVerified": true,
+      "auditVerdict": null
+    },
+    {
+      "artifactId": "app_server",
+      "version": 2,
+      "sha256": "5431ed9db75519ea08657210b4125cb28448518e67eadae569b6140fc292fe36",
+      "createdByRole": "fullstack-builder",
+      "triggerNode": "implement_app",
+      "bytesVerified": true,
+      "auditVerdict": null
+    },
+    {
+      "artifactId": "app_tests",
+      "version": 1,
+      "sha256": "926556b1162b79431c35239794128eaffdd5235a473e94afb8796c6428ba0939",
+      "createdByRole": "fullstack-builder",
+      "triggerNode": "implement_app",
+      "bytesVerified": true,
+      "auditVerdict": null
+    },
+    {
+      "artifactId": "app_tests",
+      "version": 2,
+      "sha256": "fec559350a604bf230199e155b999029863cd0ddb122172d8c2ffc7649835606",
+      "createdByRole": "fullstack-builder",
+      "triggerNode": "implement_app",
+      "bytesVerified": true,
+      "auditVerdict": null
+    },
+    {
+      "artifactId": "app_tests",
+      "version": 3,
+      "sha256": "897d7ca309f056ff8b7dc7a9aa325178b7b0621e285039afbea18383515abf5a",
+      "createdByRole": "fullstack-builder",
+      "triggerNode": "implement_app",
+      "bytesVerified": true,
+      "auditVerdict": null
+    },
+    {
+      "artifactId": "audit_report",
+      "version": 1,
+      "sha256": "07e37e9103b8e00b3c6ac98455a83bb188ce1193d8ac23f5c2917957c7846389",
+      "createdByRole": "qa-security-auditor",
+      "triggerNode": "independent_audit",
+      "bytesVerified": true,
+      "auditVerdict": "BLOCK"
+    },
+    {
+      "artifactId": "audit_report",
+      "version": 2,
+      "sha256": "54f5f75394097b3b5d8a155387f9c5d413291f4ccc57fa7d5bbdc5c5fa42e1d5",
+      "createdByRole": "qa-security-auditor",
+      "triggerNode": "independent_audit",
+      "bytesVerified": true,
+      "auditVerdict": "BLOCK"
+    },
+    {
+      "artifactId": "audit_report",
+      "version": 3,
+      "sha256": "37f43349d27dd982a342e8e58cbbd0b9c869acaa7503352fc4f792e95f472891",
+      "createdByRole": "qa-security-auditor",
+      "triggerNode": "independent_audit",
+      "bytesVerified": true,
+      "auditVerdict": "BLOCK"
+    },
+    {
+      "artifactId": "audit_report",
+      "version": 4,
+      "sha256": "8a43438bb95086f7a99f520bb191be2f040e25d7728f7ef942ceef2a52316633",
+      "createdByRole": "qa-security-auditor",
+      "triggerNode": "independent_audit",
+      "bytesVerified": true,
+      "auditVerdict": "PASS"
+    },
+    {
+      "artifactId": "clarify_questions",
+      "version": 1,
+      "sha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+      "createdByRole": "coordinator",
+      "triggerNode": "clarify_scope",
+      "bytesVerified": true,
+      "auditVerdict": null
+    },
+    {
+      "artifactId": "delivery_handbook",
+      "version": 1,
+      "sha256": "3a6a170493744b07cc88c59594ac96309dcc45a9a11d06f61ac594a48f3bcdf6",
+      "createdByRole": "docs-growth-specialist",
+      "triggerNode": "compose_delivery_doc",
+      "bytesVerified": true,
+      "auditVerdict": null
+    },
+    {
+      "artifactId": "delivery_handbook",
+      "version": 2,
+      "sha256": "64e92060b6e33f35afcb2c5ff53b4b2cf7c2712ad1b949083ecbbf9755bede3f",
+      "createdByRole": "docs-growth-specialist",
+      "triggerNode": "compose_delivery_doc",
+      "bytesVerified": true,
+      "auditVerdict": null
+    },
+    {
+      "artifactId": "scope_brief",
+      "version": 1,
+      "sha256": "d420ba2136da4a09cb7ea2fc19bbe7d0dc43de89583f510df260a69e204a05a1",
+      "createdByRole": "coordinator",
+      "triggerNode": "clarify_scope",
+      "bytesVerified": true,
+      "auditVerdict": null
+    },
+    {
+      "artifactId": "scope_brief",
+      "version": 2,
+      "sha256": "9c2b52de4aa3c10045aef8aa5590b9c1f6aab18fed1bce4d8ae40dd1e49b88cc",
+      "createdByRole": "coordinator",
+      "triggerNode": "clarify_scope",
+      "bytesVerified": true,
+      "auditVerdict": null
+    },
+    {
+      "artifactId": "system_spec",
+      "version": 1,
+      "sha256": "83c8cb65528c23b0284b4bd0c5a1910641544f55ed48166f5a774914422f6df1",
+      "createdByRole": "spec-architect",
+      "triggerNode": "design_contract",
+      "bytesVerified": true,
+      "auditVerdict": null
+    }
+  ],
+  "sourceHashFromSnapshots": "v2:d3d18f35cd7db4c4eee70d5d1211eadf01e8e74f703e1eb8f4346d816a71f3d5",
+  "deliveries": [
+    {
+      "artifactId": "delivery_handbook",
+      "sha256": "3a6a170493744b07cc88c59594ac96309dcc45a9a11d06f61ac594a48f3bcdf6",
+      "status": "delivered",
+      "bindingPresent": true
+    },
+    {
+      "artifactId": "delivery_handbook",
+      "sha256": "64e92060b6e33f35afcb2c5ff53b4b2cf7c2712ad1b949083ecbbf9755bede3f",
+      "status": "delivered",
+      "bindingPresent": true
+    }
+  ],
+  "integrityIssues": []
+}
