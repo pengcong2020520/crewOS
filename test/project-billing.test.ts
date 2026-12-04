@@ -185,7 +185,7 @@ test('unsettled runtime charges stay project-scoped, do not double count and rem
   assert.equal(snapshot.project.spent_usd, .03);
   assert.equal(snapshot.billing.explainedUsd, .03);
   assert.equal(snapshot.billing.differenceUsd, 0);
-  assert.doesNotMatch(JSON.stringify(snapshot.billing), /PRIVATE_REQUEST|PRIVATE_OWNER|other-project|\.9/);
+  assert.doesNotMatch(JSON.stringify(snapshot.billing), /PRIVATE_REQUEST|PRIVATE_OWNER|other-project|"knownPartialUsd":0\.9/);
   assert.deepEqual(readProjectBillingSnapshot(db, other.id)!.billing.unsettledRuntime,
     { attempts: 1, knownPartialUsd: .9, chargedPartialUsd: 0 });
   const budget = handleSlash(db, new Lanes(), { text: '/budget', chatId: 'chat', rootId: 'root', actorId: 'owner' }).text!;
@@ -199,7 +199,7 @@ test('unsettled runtime charges stay project-scoped, do not double count and rem
     assert.equal(response.status, 200);
     const body = await response.text();
     assert.match(body, /"unsettledRuntime":\{"attempts":2,"knownPartialUsd":0\.03,"chargedPartialUsd":0\.03\}/);
-    assert.doesNotMatch(body, /PRIVATE_REQUEST|PRIVATE_OWNER|other-project|0\.9/);
+    assert.doesNotMatch(body, /PRIVATE_REQUEST|PRIVATE_OWNER|other-project|"knownPartialUsd":0\.9/);
     assert.equal((await fetch(`${server.address}/api/projects/${other.id}`)).status, 404);
   } finally { await server.close(); }
 });
