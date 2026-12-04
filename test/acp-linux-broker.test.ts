@@ -1,0 +1,171 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { acpBrokerUsageTotals, acpToolDefinitionHash, startAcpResponseBroker, type AcpBrokerReceipt, type AcpBrokerPolicy } from '../apps/server/src/agents/acp-response-broker.js';
+import { linuxAcpArguments, stopAcpResources } from '../apps/server/src/agents/acp-linux-launcher.js';
+
+const tool = { type: 'function', name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } };
+const body = (extra = {}) => ({ model: 'gpt-6-luna', input: 'synthetic', tools: [tool], ...extra });
+const usage = () => new Response(JSON.stringify({ status: 'completed', usage: { input_tokens: 10, output_tokens: 2,
+  input_tokens_details:{cached_tokens:0},cost: 0, opencode: { list_cost: .00001 } } }), { headers: { 'content-type': 'application/json' } });
+
+async function setup(policy: AcpBrokerPolicy = { mode: 'echo' }, extra = {}) {
+  const receipts: AcpBrokerReceipt[] = []; const forwarded: Record<string, unknown>[] = [];
+  const broker = await startAcpResponseBroker({ apiKey: 'supplier-key-parent-only', sessionId: 'synthetic-test', policy,
+    claimSession: async () => {}, readReceipts: async () => receipts,
+    recordReceipt: async r => { receipts.push(r); },
+    fetchImpl: async (_url, init) => { forwarded.push(JSON.parse(String(init?.body))); return usage(); }, ...extra });
+  const request = (payload: unknown) => fetch(broker.baseUrl + '/responses', { method: 'POST',
+    headers: { authorization: `Bearer ${broker.capability}`, 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+  return { broker, receipts, forwarded, request };
+}
+
+test('echo remains one request/tool_choice none; native reviewed schema enables bounded repeat without duplicate charge', async () => {
+  const a = await setup();
+  try { assert.equal((await a.request(body())).status, 200); assert.equal(a.forwarded[0]!.tool_choice, 'none');
+    assert.equal((await a.request(body())).status, 409); assert.equal(a.broker.snapshot().costUsd, .00001); }
+  finally { await a.broker.close(); }
+  const b = await setup({ mode: 'native-tools', toolDefinitionHashes: [acpToolDefinitionHash(tool)] });
+  try { for (let i = 0; i < 3; i++) assert.equal((await b.request(body())).status, 200);
+    assert.equal((await b.request(body())).status, 409); assert.equal(b.forwarded[0]!.tool_choice, 'auto');
+    assert.equal(b.receipts.filter(r => r.status === 'completed').length, 3); assert.equal(b.broker.snapshot().unknown, 0); }
+  finally { await b.broker.close(); }
+
+});
+
+test('native policy rejects tool schema drift/provider tools/remote input/foreign fields before supplier', async () => {
+  const a = await setup({ mode: 'native-tools', toolDefinitionHashes: [acpToolDefinitionHash(tool)] });
+  try {
+    for (const payload of [body({ tools: [{ ...tool, name: 'exec' }] }), body({ tools: [{ type: 'web_search' }] }),
+      body({ input: [{ type: 'input_file', file_url: 'https://example.test/file' }] }),
+      body({input:[{type:'tool_search_output',tools:[tool]}]}),body({input:[{type:'mcp_call',name:'remote'}]}),
+      body({ previous_response_id: 'foreign' })]) {
+      assert.equal((await a.request(payload)).status, 400);
+    }
+    assert.equal(a.forwarded.length, 0); assert.equal(a.broker.snapshot().attempted, 0);
+  } finally { await a.broker.close(); }
+});
+
+test('missing vendor usage is unknown and seals campaign; zero balance does not erase list_cost', async () => {
+  const a = await setup({ mode: 'echo' }, { fetchImpl: async () => new Response('{}') });
+  try { assert.equal((await a.request(body())).status, 502); assert.equal(a.broker.snapshot().unknown, 1);
+    assert.equal(a.receipts.at(-1)?.status, 'unknown'); assert.equal((await a.request(body())).status, 409); }
+  finally { await a.broker.close(); }
+  const b = await setup({ mode: 'echo' }, { fetchImpl: async () => new Response(JSON.stringify({
+    usage: { input_tokens: 10, output_tokens: 1, cost: 0 } })) });
+  try { assert.equal((await b.request(body())).status, 502); assert.equal(b.broker.snapshot().unknown, 1); }
+  finally { await b.broker.close(); }
+  const c = await setup({ mode:'echo' },{ fetchImpl:async()=>new Response(JSON.stringify({usage:{input_tokens:10,output_tokens:1,
+    cost:0,opencode:{list_cost:.0002}}})) });
+  try { assert.equal((await c.request(body())).status,502);assert.equal(c.broker.snapshot().unknown,1);
+    assert.equal(c.broker.snapshot().costUsd,.0002);assert.equal(c.receipts.at(-1)?.costUsd,.0002); }
+  finally { await c.broker.close(); }
+});
+
+test('UDS broker accepts only capability and fixed local host; mount plan contains no host credentials/socket', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'crewos-acp-uds-test-'))); await mkdir(path.join(root, 'private'), { mode: 0o700 });
+  const socketPath = path.join(root, 'private/broker.sock');
+  const a = await setup({ mode: 'echo' }, { unixSocketPath: socketPath });
+  try {
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request({ socketPath, path: '/v1/responses', method: 'POST', headers: { host: '127.0.0.1:4013',
+        'content-type': 'application/json', authorization: 'Bearer bad' } }, res => { res.resume(); resolve(res.statusCode!); });
+      req.on('error', reject); req.end('{}');
+    }); assert.equal(status, 401); assert.equal(a.forwarded.length, 0);
+    const mounts = Object.fromEntries(await Promise.all(['inputs','skills','wiki','outputs','scratch'].map(async key => {
+      const dir = path.join(root, key); await mkdir(dir); return [key, dir]; }))) as Parameters<typeof linuxAcpArguments>[0]['mounts'];
+    const modules = path.join(root, 'node_modules'); await mkdir(modules); const bridge = path.join(root, 'bridge.mjs'); await writeFile(bridge, '');
+    const config = { mounts, nodeModulesPath: modules, bridgeScript: bridge, socketPath, capability: a.broker.capability };
+    const args = await linuxAcpArguments(config, 'crewos-acp-00000000-0000-0000-0000-000000000000');
+    assert(args.includes('--network=none')); assert(args.includes('--user=65534:65534'));
+    assert(!args.join(' ').includes('supplier-key-parent-only')); assert(!args.join(' ').includes('/var/run/docker.sock'));
+    assert(args.some(x => x.endsWith('target=/work/wiki,readonly')));
+    const linked = path.join(root, 'linked'); await symlink(mounts.outputs, linked);
+    await assert.rejects(linuxAcpArguments({ ...config, mounts: { ...mounts, outputs: linked } }, 'crewos-acp-00000000-0000-0000-0000-000000000000'), /PATH_UNSAFE/);
+  } finally { await a.broker.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('dispatch CAS precedes supplier and close waits for unknown receipt after in-flight cancellation', async () => {
+  const order: string[] = []; let ready!: () => void;
+  const started = new Promise<void>(resolve => { ready = resolve; });
+  const receipts: AcpBrokerReceipt[] = [];
+  const broker = await startAcpResponseBroker({ apiKey:'parent-only',sessionId:'cancel-fixture',
+    claimSession:async()=>{},readReceipts:async()=>receipts,
+    recordReceipt:async r=>{ await new Promise(resolve=>setTimeout(resolve,5));receipts.push(r);order.push(r.status); },
+    markDispatched:()=>{ order.push('dispatch-cas'); },
+    fetchImpl:async(_url,init)=>{ order.push('supplier');ready();return new Promise((_resolve,reject)=>{
+      init!.signal!.addEventListener('abort',()=>reject(new Error('aborted')),{once:true}); }); } });
+  const response=fetch(broker.baseUrl+'/responses',{method:'POST',headers:{authorization:`Bearer ${broker.capability}`,
+    'content-type':'application/json'},body:JSON.stringify(body())}).catch(()=>undefined);
+  await started;await broker.close();await response;
+  assert.deepEqual(order.slice(0,3),['started','dispatch-cas','supplier']);
+  assert.equal(receipts.at(-1)?.status,'unknown');assert.equal(broker.snapshot().unknown,1);
+  await broker.close();
+});
+
+test('native trusted body/output limits grow within reserve while model and echo cannot lift caps',async()=>{
+ const policy={mode:'native-tools' as const,toolDefinitionHashes:[acpToolDefinitionHash(tool)]};
+ const a=await setup(policy,{maxRequestBytes:256*1024,maxOutputTokens:8192});
+ try{
+  assert.equal((await a.request(body({input:'x'.repeat(180*1024),max_output_tokens:4096}))).status,200);
+  assert.equal(a.forwarded[0]!.max_output_tokens,4096);
+  assert.equal((await a.request(body({max_output_tokens:8193}))).status,400);
+  assert.equal((await a.request(body({input:'x'.repeat(257*1024)}))).status,400);
+  assert.equal(a.forwarded.length,1);
+ }finally{await a.broker.close();}
+ await assert.rejects(setup({mode:'echo'},{maxOutputTokens:4096}),/CONFIG_INVALID/);
+ await assert.rejects(setup(policy,{maxRequestBytes:256*1024,maxOutputTokens:4096,requestReserveUsd:.01}),/CONFIG_INVALID/);
+});
+
+test('native requests permit the existing Go coding deadline while echo keeps its tighter preflight bound',async()=>{
+ const policy={mode:'native-tools' as const,toolDefinitionHashes:[acpToolDefinitionHash(tool)]};
+ const a=await setup(policy,{timeoutMs:180_000});
+ try{assert.equal((await a.request(body())).status,200);assert.equal(a.forwarded.length,1);}
+ finally{await a.broker.close();}
+ await assert.rejects(setup(policy,{timeoutMs:180_001}),/CONFIG_INVALID/);
+ await assert.rejects(setup({mode:'echo'},{timeoutMs:30_001}),/CONFIG_INVALID/);
+});
+
+test('CodeMode catalog requires reviewed whole namespace and closes nested additional_tools bypass',async()=>{
+ const ns={type:'namespace',name:'functions',tools:[{type:'custom',name:'exec',format:{type:'grammar',syntax:'lark',definition:'start: /.+/'}}]};
+ const envelope={type:'additional_tools',id:'at_00000000-0000-0000-0000-000000000000',role:'developer',tools:[ns]};
+ const request=body({tools:undefined,input:[envelope,{type:'message',role:'user',content:'synthetic'}]});
+ const a=await setup({mode:'native-tools',toolDefinitionHashes:[acpToolDefinitionHash(ns)]});
+ try{assert.equal((await a.request(request)).status,400);assert.equal(a.forwarded.length,0);}finally{await a.broker.close();}
+ const b=await setup({mode:'native-tools',protocol:'codex-responses-lite',toolDefinitionHashes:[acpToolDefinitionHash(ns)]});
+ try{
+  assert.equal((await b.request(request)).status,200);
+  assert.equal((await b.request({...request,input:[{...envelope,tools:[{...ns,name:'foreign'}]}]})).status,400);
+  assert.equal((await b.request({...request,input:[{...envelope,foreign_tools:[tool]}]})).status,400);
+  assert.equal((await b.request({...request,input:[{...envelope,role:'system'}]})).status,400);
+  assert.equal((await b.request(body({input:[{type:'message',content:[{type:'additional_tools',tools:[ns]}]}]}))).status,400);
+  assert.equal(b.forwarded.length,1);
+ }finally{await b.broker.close();}
+});
+
+test('Workflow token normalization subtracts cached input while authoritative list cost is charged once',async()=>{
+ const a=await setup({mode:'echo'},{fetchImpl:async()=>new Response(JSON.stringify({status:'completed',usage:{input_tokens:100,
+  output_tokens:5,input_tokens_details:{cached_tokens:80},cost:0,opencode:{list_cost:.0005}}}))});
+ try{assert.equal((await a.request(body())).status,200);assert.equal(a.receipts.at(-1)?.inputTokens,100);
+  assert.deepEqual(acpBrokerUsageTotals(a.receipts),{costUsd:.0005,inputTokens:20,providerInputTokens:100,outputTokens:5,cacheReadTokens:80});
+ }finally{await a.broker.close();}
+});
+
+test('stop aborts broker immediately and kills container despite stuck native cancel, settling only after both drains',async()=>{
+ let closeStarted=false,killStarted=false,releaseBroker!:()=>void,releaseContainer!:()=>void,notifyKill!:()=>void;
+ const broker=new Promise<void>(resolve=>{releaseBroker=resolve;});const container=new Promise<void>(resolve=>{releaseContainer=resolve;});
+ const killed=new Promise<void>(resolve=>{notifyKill=resolve;});
+ const stop=stopAcpResources({closeBroker:async()=>{closeStarted=true;await broker;},
+  notifyCancel:()=>new Promise(()=>{}),stopContainer:async()=>{killStarted=true;notifyKill();await container;}});
+ await Promise.resolve();assert(closeStarted);assert(!killStarted);
+ let timer:ReturnType<typeof setTimeout>|undefined;
+ try{await Promise.race([killed,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('OS kill delayed behind native cancel')),1500);})]);}
+ finally{clearTimeout(timer);}
+ assert(killStarted);releaseContainer();let settled=false;void stop.then(()=>{settled=true;});await Promise.resolve();assert(!settled);
+ releaseBroker();assert.deepEqual(await stop,{brokerClosed:true,containerClean:true});
+ const failed=await stopAcpResources({closeBroker:async()=>{},stopContainer:async()=>{throw new Error('daemon failed');}});
+ assert.deepEqual(failed,{brokerClosed:true,containerClean:false});
+});
