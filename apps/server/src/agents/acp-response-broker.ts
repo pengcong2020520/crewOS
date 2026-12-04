@@ -53,6 +53,8 @@ export interface AcpBrokerReceipt {
 export interface AcpResponseBroker {
   baseUrl: string;
   capability: string;
+  /** Current trusted admission state, sharing the exact supplier-dispatch caps. */
+  canDispatch(): boolean;
   snapshot(): { attempted: number; completed: number; unknown: number; costUsd: number; lastRejection?: string; rejectedBodyBytes?: number };
   close(): Promise<void>;
 }
@@ -380,6 +382,8 @@ export async function startAcpResponseBroker(options: {
     await chmod(options.unixSocketPath, 0o666);
   } else if (typeof address !== 'string') port = address.port;
   return { baseUrl: `http://127.0.0.1:${port}/v1`, capability,
+    canDispatch: () => !closing && !busy && !unknown && !terminalFailure && attempted < maxRequests
+      && costUsd + requestReserveUsd <= budgetUsd + 1e-12,
     snapshot: () => ({ attempted, completed, unknown, costUsd, ...lastRejection ? { lastRejection } : {},
       ...rejectedBodyBytes === undefined ? {} : { rejectedBodyBytes } }),
     close: async () => {

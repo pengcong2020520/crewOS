@@ -9,6 +9,7 @@ import { Readable, Writable } from 'node:stream';
 import { createRequire } from 'node:module';
 import net from 'node:net';
 import { LinuxAcpContainer } from '../dist/apps/server/src/agents/acp-linux-launcher.js';
+import { pinAcpSessionTitle } from '../dist/apps/server/src/agents/acp-completion-turns.js';
 import { startAcpResponseBroker, claimAcpBrokerSession } from '../dist/apps/server/src/agents/acp-response-broker.js';
 
 if (process.platform !== 'linux' || process.argv.some(a => a === '--live')) throw new Error('ACP_ZERO_MODEL_LINUX_ONLY');
@@ -135,6 +136,7 @@ try {
     await connection.agent.request(methods.agent.authenticate,{methodId:'gateway',_meta:{gateway:{baseUrl:broker.baseUrl,
       headers:{authorization:`Bearer ${broker.capability}`},providerName:'CrewOS local protocol fixture'}}},options);
     const session=await connection.agent.request(methods.agent.session.new,{cwd:'/work',mcpServers:[],additionalDirectories:[]},options);
+    await pinAcpSessionTitle(session.sessionId,'preflight',params=>connection.agent.request('session/set_title',params,options));
     const result=await connection.agent.request(methods.agent.session.prompt,{sessionId:session.sessionId,
       prompt:[{type:'text',text:'Synthetic local protocol fixture: reply exactly ACP_OK. Do not use tools.'}]},options);
     assert.equal(result.stopReason,'end_turn');assert.equal(reply,'ACP_OK');assert.equal(toolEvents,0);assert.equal(permissionRequests,0);

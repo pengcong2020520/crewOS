@@ -15,6 +15,7 @@ import {acpToolDefinitionHash,startAcpResponseBroker,claimAcpBrokerSession} from
 import {readAcpOutput} from '../dist/apps/server/src/agents/acp-output-reader.js';
 import {stageAcpRoleBootstrap} from '../dist/apps/server/src/agents/acp-role-bootstrap.js';
 import {stageAcpBridge} from '../dist/apps/server/src/agents/acp-bridge-staging.js';
+import {pinAcpSessionTitle} from '../dist/apps/server/src/agents/acp-completion-turns.js';
 
 const featureList=process.argv[2]==='--feature-list';
 const workspaceProfile=process.argv[2]?.startsWith('--workspace-policy-file=');
@@ -171,6 +172,7 @@ try{
   headers:{authorization:'Bearer '+effectiveCapability},providerName:'CrewOS local no supplier'}}},options);
  const session=await connection.agent.request(methods.agent.session.new,{cwd:'/work',mcpServers:[],additionalDirectories:[]},options);
  assert.equal(session.modes?.currentModeId,workspaceProfile?'workspace-write':'agent-full-access');
+ await pinAcpSessionTitle(session.sessionId,'preflight',params=>connection.agent.request('session/set_title',params,options));
  const result=await connection.agent.request(methods.agent.session.prompt,{sessionId:session.sessionId,
   prompt:[{type:'text',text:policyPath?'Execute the fixed local read/write/edit/test fixture and boundary check.':'Synthetic capture-only: reply CAPTURE_ONLY and do not use tools.'}]},options);
  assert.equal(result.stopReason,'end_turn');assert.equal(permissionRequests,0);
