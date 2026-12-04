@@ -36,6 +36,13 @@ export function doctorCheckExecution(pack: CrewPack,
   for (const role of pack.manifest.roles) {
     if (!available.has(role.runtime)) issues.push(`${role.id} 运行时 ${role.runtime} 尚未接入当前 CrewOS`);
   }
+  const runtimes = new Map(pack.manifest.roles.map(role => [role.id, role.runtime]));
+  for (const node of pack.workflow.nodes) {
+    if ((node.type !== 'task' && node.type !== 'review') || node.agentLimits?.maxToolCalls === undefined) continue;
+    const runtime = runtimes.get(node.role ?? '');
+    if (runtime === 'openclaw') issues.push(`GATEWAY_MAX_TOOL_CALLS_UNSUPPORTED: ${node.id} 无法精确限制原生工具调用次数`);
+    if (runtime === 'acp:codex') issues.push(`ACP_TOOL_CALL_LIMIT_UNSUPPORTED: ${node.id} 无法精确限制内层工具调用次数`);
+  }
   return { ok: issues.length === 0, issues };
 }
 

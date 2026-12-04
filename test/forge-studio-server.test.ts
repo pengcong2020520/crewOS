@@ -181,6 +181,30 @@ test('registered no-eval tuple clone gets reviewable node cases, reaches ready, 
     const ready = await webAction('ready', 'clone-ready');
     assert.equal(ready.status, 200);
     assert.equal((await ready.json() as { session: { stage: string } }).session.stage, 'trial');
+    const harnessDraft = forge.start(actor, 'clone-harness-team', '验证正式服务拒绝离线运行时', 'clone-harness-start');
+    await forge.cloneRegisteredScaffold(harnessDraft.id, actor, tuple);
+    const harnessAsset = await forge.readScaffoldAssetFull(harnessDraft.id, actor, 'crew.yaml');
+    const harnessManifest = YAML.parse(harnessAsset.content) as { roles: Array<{ runtime: string }> };
+    for (const role of harnessManifest.roles) role.runtime = 'harness';
+    const harnessContent = YAML.stringify(harnessManifest);
+    await forge.applyAssetChange(harnessDraft.id, actor, { relativePath: 'crew.yaml',
+      beforeSha256: harnessAsset.sha256, afterSha256: sha(harnessContent), content: harnessContent },
+    'clone-harness-runtime');
+    const harnessHash = await forge.scaffoldContentHash(harnessDraft.id, actor);
+    const harnessAction = (kind: 'doctor' | 'ready', requestId: string) =>
+      fetch(`${origin}/api/forge/sessions/${harnessDraft.id}/${kind}`, { method: 'POST',
+        headers: { origin, cookie, 'content-type': 'application/json', 'x-csrf-token': auth.csrf },
+        body: JSON.stringify({ requestId, expectedPackHash: harnessHash }) });
+    for (const kind of ['doctor', 'ready'] as const) {
+      const response = await harnessAction(kind, `clone-harness-${kind}`);
+      assert.equal(response.status, 200);
+      const result = await response.json() as { ok: boolean; issues: string[] };
+      assert.equal(result.ok, false);
+      assert.ok(result.issues.some(issue => /harness.*尚未接入/.test(issue)));
+    }
+    assert.equal(forge.get(harnessDraft.id, actor).stage, 'scaffold');
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM crew_packs WHERE pack_id='clone-harness-team'")
+      .get() as { n: number }).n, 0);
     const jobId = randomUUID();
     const now = new Date().toISOString();
     const usage = { schemaVersion: 1, priceTable: 'opencode-go-local-2026-11-29',

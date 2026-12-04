@@ -12,7 +12,7 @@ import { doctorCheckExecution, runtimeCapabilities, validatePackAssets, type Hos
 import { bindPackCases, doctorCheckEvalDraft, evalCrewPack, evaluationScope, packEvalPrompt, summarizeEvalFailure, validateEvalConfig, validatePromptfooOutput, verifyEvalReport, type EvalReport } from '../packages/cli/src/eval.js';
 import { buildPackArchive, collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/pack.js';
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
-import { initCrewPack, installCrewPack, packRelease } from '../packages/cli/src/release.js';
+import { initCrewPack, installCrewPack, installCrewPackBytes, packRelease } from '../packages/cli/src/release.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { PackRuntimeRegistry } from '../apps/server/src/engine/pack-runtime-registry.js';
 import { CrewForge } from '../apps/server/src/ops/crew-forge.js';
@@ -306,6 +306,19 @@ test('external runtime admission stays consistent across CLI release, archive in
       /FORGE_SOURCE_EXECUTION_UNSUPPORTED/);
     const admittedForge = new CrewForge(db, dir, {}, new Set([actor.unionId]), undefined, false,
       externalHost, new Set(['openclaw']));
+    const limited = admittedForge.start(actor, 'external-limit-team', '静态拒绝无法精确计数的工具上限', 'external-limit-start');
+    await admittedForge.cloneRegisteredScaffold(limited.id, actor, source);
+    const workflowAsset = await admittedForge.readScaffoldAssetFull(limited.id, actor, 'workflow.yaml');
+    const limitedWorkflow = YAML.parse(workflowAsset.content) as { nodes: Array<{ id: string;
+      agentLimits?: { maxToolCalls: number } }> };
+    limitedWorkflow.nodes.find(node => node.id === 'clarify_scope')!.agentLimits = { maxToolCalls: 1 };
+    const limitedText = YAML.stringify(limitedWorkflow);
+    await admittedForge.applyAssetChange(limited.id, actor, { relativePath: 'workflow.yaml',
+      beforeSha256: workflowAsset.sha256, afterSha256: sha256(Buffer.from(limitedText)), content: limitedText },
+    'external-limit-workflow');
+    await assert.rejects(admittedForge.recordScaffold(limited.id, actor),
+      /FORGE_STATIC_GATE_FAILED:.*GATEWAY_MAX_TOOL_CALLS_UNSUPPORTED/);
+    assert.equal(admittedForge.get(limited.id, actor).stage, 'scaffold');
     const started = admittedForge.start(actor, 'external-admitted-team', '克隆外部运行时包', 'external-admitted-start');
     assert.equal((await admittedForge.cloneRegisteredScaffold(started.id, actor, source)).stage, 'scaffold');
     assert.equal((await admittedForge.recordScaffold(started.id, actor)).stage, 'trial');
@@ -329,6 +342,54 @@ test('external runtime admission stays consistent across CLI release, archive in
     if (prior === undefined) delete process.env.CREWOS_EVAL_STATE_DIR;
     else process.env.CREWOS_EVAL_STATE_DIR = prior;
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('unsupported external maxToolCalls is rejected by eval, pack, ZIP doctor and install before model use', async () => {
+  for (const [runtime, code] of [
+    ['openclaw', 'GATEWAY_MAX_TOOL_CALLS_UNSUPPORTED'],
+    ['acp:codex', 'ACP_TOOL_CALL_LIMIT_UNSUPPORTED'],
+  ] as const) {
+    const { dir, packDir } = await sourcePack();
+    const prior = process.env.CREWOS_EVAL_STATE_DIR;
+    process.env.CREWOS_EVAL_STATE_DIR = path.join(dir, 'state');
+    try {
+      const manifestPath = path.join(packDir, 'crew.yaml');
+      const manifest = YAML.parse(await readFile(manifestPath, 'utf8')) as { roles: Array<{ runtime: string }> };
+      manifest.roles[0]!.runtime = runtime;
+      await writeFile(manifestPath, YAML.stringify(manifest));
+      const workflowPath = path.join(packDir, 'workflow.yaml');
+      const workflow = YAML.parse(await readFile(workflowPath, 'utf8')) as { nodes: Array<{ id: string;
+        agentLimits?: { maxToolCalls: number } }> };
+      workflow.nodes.find(node => node.id === 'clarify_scope')!.agentLimits = { maxToolCalls: 1 };
+      await writeFile(workflowPath, YAML.stringify(workflow));
+      const available = new Set(['messages-tool-use', runtime]);
+      const externalHost = { ...host, runtimeCapabilities: [runtime] };
+      const pack = await loadCrewPack(packDir);
+      assert.ok(doctorCheckExecution(pack, available).issues.some(issue => issue.includes(code)));
+      await assert.rejects(evalCrewPack(packDir, externalHost, path.join(dir, 'no-model-report.json'), undefined,
+        { availableRuntimes: available }), new RegExp(`EVAL_DOCTOR_FAILED:.*${code}`));
+      const report = await fixtureReport(packDir, process.env.CREWOS_EVAL_STATE_DIR);
+      const reportPath = path.join(dir, 'signed-report.json');
+      const reportBytes = Buffer.from(JSON.stringify(report) + '\n');
+      await writeFile(reportPath, reportBytes);
+      await assert.rejects(packRelease(packDir, reportPath, path.join(dir, 'denied.crew.zip'),
+        { host: externalHost, availableRuntimes: available }), new RegExp(`PACK_NOT_READY:.*${code}`));
+      const files = await collectPackFiles(packDir);
+      const lock = { schemaVersion: 2, packId: pack.manifest.id, version: pack.manifest.version, evalPassed: true,
+        packContentHash: packContentHash(files), reportSha256: sha256(reportBytes),
+        files: files.map(file => ({ path: file.path, size: file.bytes.length, sha256: file.sha256 })) };
+      const archive = buildPackArchive(files, lock, { 'crewpack.eval.json': reportBytes });
+      const diagnosis = await doctorArchiveBytes(archive, externalHost, available);
+      assert.equal(diagnosis.ok, false);
+      assert.ok(diagnosis.issues.some(issue => issue.includes(code)));
+      await assert.rejects(installCrewPackBytes(archive, externalHost, path.join(dir, 'installed', 'crews'), available),
+        new RegExp(`CREWPACK_INSTALL_REJECTED:.*${code}`));
+    } finally {
+      if (prior === undefined) delete process.env.CREWOS_EVAL_STATE_DIR;
+      else process.env.CREWOS_EVAL_STATE_DIR = prior;
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 });
 

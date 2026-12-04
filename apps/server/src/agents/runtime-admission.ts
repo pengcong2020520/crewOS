@@ -4,6 +4,6 @@ import { runtimeCapabilities, type HostEnvironment } from '../../../../packages/
 export function serviceRuntimeCapabilities(host?: HostEnvironment,
   configuredAdapters: ReadonlySet<string> = new Set()): ReadonlySet<string> {
   const declared = runtimeCapabilities(host);
-  return new Set(['harness', 'messages-tool-use',
+  return new Set(['messages-tool-use',
     ...[...configuredAdapters].filter(id => /^(?:openclaw|acp:codex)$/.test(id) && declared.has(id))]);
 }
