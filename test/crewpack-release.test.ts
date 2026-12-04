@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHmac, randomBytes } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import YAML from 'yaml';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { doctorArchive, doctorArchiveBytes } from '../packages/cli/src/archive-doctor.js';
-import { doctorCheckExecution, validatePackAssets, type HostEnvironment } from '../packages/cli/src/doctor.js';
+import { doctorCheckExecution, runtimeCapabilities, validatePackAssets, type HostEnvironment } from '../packages/cli/src/doctor.js';
 import { bindPackCases, doctorCheckEvalDraft, evalCrewPack, evaluationScope, packEvalPrompt, summarizeEvalFailure, validateEvalConfig, validatePromptfooOutput, verifyEvalReport, type EvalReport } from '../packages/cli/src/eval.js';
 import { buildPackArchive, collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/pack.js';
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { initCrewPack, installCrewPack, packRelease } from '../packages/cli/src/release.js';
+import { CrewDb } from '../apps/server/src/store/db.js';
+import { PackRuntimeRegistry } from '../apps/server/src/engine/pack-runtime-registry.js';
+import { CrewForge } from '../apps/server/src/ops/crew-forge.js';
+import { createForgeReleaseAdapters } from '../apps/server/src/ops/forge-release-adapters.js';
 
 const host: HostEnvironment = { crewosVersion: '0.2.0', modelCapabilities: { default: ['tool_use', 'structured_output'] },
   mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'] };
@@ -250,6 +254,82 @@ test('synthetic signed fixture checks deterministic ZIP, tamper rejection and at
     assert.equal(tampered.evalPassed, false);
     assert.ok(tampered.issues.some((issue) => issue.includes('评测报告哈希不匹配')));
   } finally { if (prior === undefined) delete process.env.CREWOS_EVAL_STATE_DIR; else process.env.CREWOS_EVAL_STATE_DIR = prior; }
+});
+
+test('external runtime admission stays consistent across CLI release, archive install, registry and Forge clone', async () => {
+  const { dir, packDir } = await sourcePack();
+  const prior = process.env.CREWOS_EVAL_STATE_DIR;
+  process.env.CREWOS_EVAL_STATE_DIR = path.join(dir, 'state');
+  const db = new CrewDb(path.join(dir, 'data/crewos.sqlite'));
+  try {
+    const manifestPath = path.join(packDir, 'crew.yaml');
+    const manifest = YAML.parse(await readFile(manifestPath, 'utf8')) as { roles: Array<{ runtime: string }> };
+    manifest.roles[0]!.runtime = 'openclaw';
+    await writeFile(manifestPath, YAML.stringify(manifest));
+    const externalHost: HostEnvironment = { ...host, runtimeCapabilities: ['openclaw'] };
+    const pack = await loadCrewPack(packDir);
+    assert.equal(doctorCheckExecution(pack).ok, false);
+    assert.equal(doctorCheckExecution(pack, new Set(['openclaw', 'messages-tool-use'])).ok, true);
+    const unknown = structuredClone(pack);
+    unknown.manifest.roles[0]!.runtime = 'acp:invented';
+    assert.equal(doctorCheckExecution(unknown,
+      runtimeCapabilities({ ...externalHost, runtimeCapabilities: ['acp:invented'] })).ok, false);
+    await assert.rejects(evalCrewPack(packDir, externalHost, path.join(dir, 'denied-eval.json'), undefined,
+      { availableRuntimes: new Set(['messages-tool-use']) }), /EVAL_DOCTOR_FAILED/);
+    const reportPath = path.join(dir, 'report.json');
+    await writeFile(reportPath, JSON.stringify(await fixtureReport(packDir, process.env.CREWOS_EVAL_STATE_DIR)));
+    const archivePath = path.join(dir, 'external.crew.zip');
+    await assert.rejects(packRelease(packDir, reportPath, archivePath), /PACK_NOT_READY/);
+    await packRelease(packDir, reportPath, archivePath, { host: externalHost });
+    assert.equal((await doctorArchive(archivePath, host)).ok, false);
+    assert.equal((await doctorArchive(archivePath, externalHost)).ok, true);
+    assert.equal((await doctorArchive(archivePath, externalHost, new Set(['messages-tool-use']))).ok, false);
+    const installedRoot = path.join(dir, 'installed/crews');
+    await assert.rejects(installCrewPack(archivePath, externalHost, installedRoot,
+      new Set(['messages-tool-use'])), /CREWPACK_INSTALL_REJECTED/);
+    assert.equal((await installCrewPack(archivePath, externalHost, installedRoot,
+      new Set(['messages-tool-use', 'openclaw']))).packId, pack.manifest.id);
+
+    const canonical = path.join(dir, 'crews', pack.manifest.id);
+    await cp(packDir, canonical, { recursive: true });
+    const withoutAdapter = new PackRuntimeRegistry(db, dir, value => value, externalHost,
+      new Set(['messages-tool-use']));
+    await assert.rejects(withoutAdapter.forPackId(pack.manifest.id), /PACK_NOT_EXECUTABLE/);
+    const withAdapter = new PackRuntimeRegistry(db, dir, value => value, externalHost,
+      new Set(['messages-tool-use', 'openclaw']));
+    const registered = await withAdapter.forPackId(pack.manifest.id);
+    const actor = { unionId: 'admin-union', chatId: 'ops-chat' };
+    const source = { packId: pack.manifest.id, version: pack.manifest.version, packHash: registered.packHash };
+    const forgedHostOnly = new CrewForge(db, dir, {}, new Set([actor.unionId]), undefined, false, externalHost);
+    const denied = forgedHostOnly.start(actor, 'external-denied-team', '克隆外部运行时包', 'external-denied-start');
+    await assert.rejects(forgedHostOnly.cloneRegisteredScaffold(denied.id, actor, source),
+      /FORGE_SOURCE_EXECUTION_UNSUPPORTED/);
+    const admittedForge = new CrewForge(db, dir, {}, new Set([actor.unionId]), undefined, false,
+      externalHost, new Set(['openclaw']));
+    const started = admittedForge.start(actor, 'external-admitted-team', '克隆外部运行时包', 'external-admitted-start');
+    assert.equal((await admittedForge.cloneRegisteredScaffold(started.id, actor, source)).stage, 'scaffold');
+    assert.equal((await admittedForge.recordScaffold(started.id, actor)).stage, 'trial');
+    const clonedDir = path.join(dir, 'crews/external-admitted-team');
+    assert.equal((await loadCrewPack(clonedDir)).manifest.roles[0]!.runtime, 'openclaw');
+    const forgeReportDir = path.join(dir, 'data/forge-reports');
+    await mkdir(forgeReportDir, { recursive: true });
+    await writeFile(path.join(forgeReportDir, 'external.json'),
+      JSON.stringify(await fixtureReport(clonedDir, process.env.CREWOS_EVAL_STATE_DIR)));
+    const adapters = createForgeReleaseAdapters(dir, externalHost, new Set(['openclaw']));
+    const publishingForge = new CrewForge(db, dir, adapters, new Set([actor.unionId]), undefined, false,
+      externalHost, new Set(['openclaw']));
+    assert.equal((await publishingForge.recordTrialReportName(started.id, actor, 'external.json', 'external-report')).stage, 'review');
+    assert.equal((await publishingForge.reviewEvidence(started.id, actor)).packId, 'external-admitted-team');
+    const approval = await publishingForge.armReview(started.id, actor, 'external-card');
+    assert.equal((await publishingForge.publish(started.id, actor, 'external-card', approval.token)).stage, 'published');
+    await assert.rejects(withoutAdapter.forPackId('external-admitted-team'), /PACK_/);
+    assert.equal((await withAdapter.forPackId('external-admitted-team')).pack.manifest.id, 'external-admitted-team');
+  } finally {
+    db.close();
+    if (prior === undefined) delete process.env.CREWOS_EVAL_STATE_DIR;
+    else process.env.CREWOS_EVAL_STATE_DIR = prior;
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('archive doctor independently rejects hollow role assets even with a consistent local signature', async () => {

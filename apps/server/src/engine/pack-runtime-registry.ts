@@ -9,6 +9,7 @@ import { doctorCheckExecution, validatePackAssets, type HostEnvironment } from '
 import { evaluationScope, type EvalReport } from '../../../../packages/cli/src/eval.js';
 import { collectPackFiles, packContentHash, sha256 } from '../../../../packages/cli/src/pack.js';
 import { installCrewPackBytes } from '../../../../packages/cli/src/release.js';
+import { serviceRuntimeCapabilities } from '../agents/runtime-admission.js';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import { sharePreviewSnapshot } from './share-preview-snapshot.js';
 
@@ -39,7 +40,7 @@ interface TrialRecord { source: string; packHash: string; reportSha256: string; 
 export class PackRuntimeRegistry<T> {
   private readonly runners = new Map<string, PackRuntime<T>>();
   constructor(readonly db: CrewDb, readonly repoRoot: string, readonly createRunner: (pack: CrewPack) => T,
-    readonly host?: HostEnvironment) {}
+    readonly host?: HostEnvironment, readonly availableRuntimes?: ReadonlySet<string>) {}
 
   // New channels need the same approved manifest that their first project will
   // run; reading a mutable Forge draft for its budget would break this rule.
@@ -119,7 +120,7 @@ export class PackRuntimeRegistry<T> {
   }
 
   private requireRunnable(pack: CrewPack): void {
-    const execution = doctorCheckExecution(pack);
+    const execution = doctorCheckExecution(pack, serviceRuntimeCapabilities(this.host, this.availableRuntimes));
     if (!execution.ok) throw new Error(`PACK_NOT_EXECUTABLE: ${execution.issues.join('; ')}`);
   }
 
@@ -212,7 +213,8 @@ export class PackRuntimeRegistry<T> {
       throw error;
     }
     if (sha256(archive) !== release.archiveSha256) throw new Error('PACK_RELEASE_ARCHIVE_HASH_MISMATCH');
-    const diagnosis = await doctorArchiveBytes(archive, this.host);
+    const diagnosis = await doctorArchiveBytes(archive, this.host,
+      serviceRuntimeCapabilities(this.host, this.availableRuntimes));
     if (!diagnosis.ok || !diagnosis.evalPassed || diagnosis.packId !== packId || !diagnosis.version)
       throw new Error(`PACK_RELEASE_ARCHIVE_INVALID: ${diagnosis.issues.join('; ')}`);
     const entries = unzipSync(archive);
@@ -230,7 +232,8 @@ export class PackRuntimeRegistry<T> {
     await assertSafePath(this.repoRoot, path.relative(this.repoRoot, snapshotDir));
     await mkdir(path.dirname(crewsRoot), { recursive: true, mode: 0o700 });
     await assertSafePath(this.repoRoot, path.relative(this.repoRoot, crewsRoot));
-    try { await installCrewPackBytes(archive, this.host, crewsRoot); }
+    try { await installCrewPackBytes(archive, this.host, crewsRoot,
+      serviceRuntimeCapabilities(this.host, this.availableRuntimes)); }
     catch (error) { if (!(error instanceof Error) || error.message !== 'CREWPACK_ALREADY_EXISTS') throw error; }
     await assertSafePath(this.repoRoot, path.relative(this.repoRoot, snapshotDir));
     await this.verifyArchiveSnapshot(snapshotDir, entries);
