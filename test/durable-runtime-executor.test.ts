@@ -253,6 +253,30 @@ test('invalid outputs still preserve a fully known provider fee rather than beco
   } finally { await f.dispose(); }
 });
 
+test('a settled ACP broker refusal keeps its exact code and fee across a database reopen', async () => {
+  const f = await fixture();
+  try {
+    f.input.pack.manifest.roles[0]!.runtime = 'acp:codex';
+    const code = 'ACP_BROKER_BODY_TOO_LARGE';
+    const executor = new DurableRuntimeExecutor(f.db, 'acp:codex', { execute: async input => {
+      input.runtimeAttempt!.markDispatched();
+      throw new RuntimeExecutionError(code, .006, 'gpt-6-luna', 100, 10, 0,
+        { outcome: 'settled', usageProof: usageProof(input) });
+    } });
+    const failure = await rejected(() => executor.execute(f.input));
+    assert.equal(failure.message, code);
+    assert.equal(failure.outcome, 'settled');
+    const reopened = new CrewDb(f.file);
+    try {
+      const row = reopened.raw.prepare('SELECT state,error_code,cost_usd,cost_known FROM runtime_attempts').get()!;
+      assert.deepEqual({ ...row }, { state: 'settled', error_code: code, cost_usd: .006, cost_known: 1 });
+      const event = reopened.raw.prepare("SELECT payload_json FROM project_events WHERE kind='runtime_attempt_failed'").get() as
+        { payload_json: string };
+      assert.equal(JSON.parse(event.payload_json).errorCode, code);
+    } finally { reopened.close(); }
+  } finally { await f.dispose(); }
+});
+
 test('post-dispatch not_started claim and unconfirmed cancellation stay unknown and cannot redispatch', async () => {
   for (const claimed of ['not_started', 'settled'] as const) {
     const f = await fixture(); let calls = 0;

@@ -30,10 +30,26 @@ export const ACP_LUNA_CODE_MODE_TOOL_HASHES = [
 type ExecuteInput = Parameters<RoleExecutor['execute']>[0];
 interface AcpUsageProof { source: 'broker_receipts'; requestKey: string; receiptSha256: string; settled: true; usageComplete: true }
 type AcpResult = ExecutionResult & { usageProof: AcpUsageProof };
-export function acpRuntimeFailureCode(error: unknown, phase: string): string {
+export function acpRuntimeFailureCode(error: unknown, phase: string, brokerRejection?:string): string {
   const phaseCode = ({container_start:'ACP_CONTAINER_START_FAILED',initialize:'ACP_INITIALIZE_FAILED',
     authenticate:'ACP_AUTHENTICATE_FAILED',session_new:'ACP_SESSION_NEW_FAILED'} as Record<string,string>)[phase] ?? 'ACP_RUNTIME_FAILED';
+  if(error instanceof Error && error.message==='ACP_BROKER_REJECTED' && brokerRejection)return brokerRejection;
   return error instanceof Error ? error.message.match(/^([A-Z][A-Z0-9_]+)(?::|$)/)?.[1] ?? phaseCode : phaseCode;
+}
+/** Keep the exact broker refusal without persisting any request material. */
+export function recordAcpBrokerRejection(db: Pick<CrewDb,'emitEvent'>,
+  location:{projectId:string;attemptId?:string;nodeId:string;roleId:string},
+  snapshot:ReturnType<AcpResponseBroker['snapshot']>|undefined):string|undefined {
+  const code=snapshot?.firstRejection ?? snapshot?.lastRejection;
+  if(!code || !/^ACP_BROKER_[A-Z_]{1,64}$/.test(code))return undefined;
+  const bytes=snapshot?.firstRejection ? snapshot.firstRejectedBodyBytes : snapshot?.rejectedBodyBytes;
+  const observedBodyBytes=code==='ACP_BROKER_BODY_TOO_LARGE' && Number.isSafeInteger(bytes)
+    && bytes!>0 && bytes!<=256*1024+1 ? bytes : undefined;
+  if(location.attemptId)db.emitEvent(location.projectId,'acp_broker_rejection',{
+    attemptId:location.attemptId,nodeId:location.nodeId,roleId:location.roleId,code,
+    ...observedBodyBytes===undefined?{}:{observedBodyBytes},
+  });
+  return code;
 }
 /** Fee settlement is independent of native turn/artifact success. Both resource
  * sides must be quiescent and every dispatched request durably accounted for. */
@@ -242,6 +258,7 @@ export class AcpCodexExecutor implements RoleExecutor {
       const proof = await usageProof(); if (!proof) throw new Error('ACP_USAGE_PROOF_REQUIRED');
       return { artifacts, ...cost, modelUsed:'gpt-6-luna', usageProof:proof };
     } catch (error) {
+      const beforeStop = broker?.snapshot();
       await stop();
       if (cleanupVerified && draftSource) {
         // Failed native files remain isolated drafts for an owner-authorized
@@ -255,9 +272,11 @@ export class AcpCodexExecutor implements RoleExecutor {
       const proof = await usageProof().catch(() => undefined);
       const outcome = !cleanupVerified || !brokerClosed ? 'unknown' : !snapshot?.attempted ? 'not_started' : proof ? 'settled' : 'unknown';
       const cost = totals();
+      const attemptId = (input as ExecuteInput & { runtimeAttempt?: { attemptId:string } }).runtimeAttempt?.attemptId;
+      const rejection = recordAcpBrokerRejection(this.db,{projectId:project.id,attemptId,nodeId:node.id,roleId:node.role!},beforeStop);
       const code = input.signal.aborted ? 'ACP_ABORTED' : duration.aborted ? 'ACP_TIME_LIMIT'
         : violation ?? (nativeRequestLimitReached(snapshot, effectiveMaxRequests) ? 'ACP_REQUEST_LIMIT' : undefined) ??
-        acpRuntimeFailureCode(error, phase);
+        acpRuntimeFailureCode(error, phase, rejection);
       const attempt:{outcome:'not_started'|'settled'|'unknown';usageProof?:AcpUsageProof}={outcome,...proof?{usageProof:proof}:{}};
       const failure = new RuntimeExecutionError(code, cost.costUsd,'gpt-6-luna',cost.inputTokens,cost.outputTokens,cost.cacheReadTokens,attempt);
       throw failure;

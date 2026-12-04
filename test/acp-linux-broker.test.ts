@@ -181,14 +181,66 @@ test('dispatch CAS precedes supplier and close waits for unknown receipt after i
 
 test('native trusted body/output limits grow within reserve while model and echo cannot lift caps',async()=>{
  const policy={mode:'native-tools' as const,toolDefinitionHashes:[acpToolDefinitionHash(tool)]};
- const a=await setup(policy,{maxRequestBytes:256*1024,maxOutputTokens:8192});
+ let dispatched=0;
+ const a=await setup(policy,{maxRequestBytes:256*1024,maxOutputTokens:8192,
+  markDispatched:()=>{dispatched++;}});
  try{
-  assert.equal((await a.request(body({input:'x'.repeat(180*1024),max_output_tokens:4096}))).status,200);
+  const accepted=body({input:'x'.repeat(180*1024),max_output_tokens:4096});
+  const acceptedBytes=Buffer.byteLength(JSON.stringify(accepted));
+  assert(acceptedBytes>128*1024 && acceptedBytes<=256*1024);
+  assert.equal((await a.request(accepted)).status,200);
   assert.equal(a.forwarded[0]!.max_output_tokens,4096);
-  assert.equal((await a.request(body({max_output_tokens:8193}))).status,400);
-  assert.equal((await a.request(body({input:'x'.repeat(257*1024)}))).status,400);
+  assert.equal((a.forwarded[0]!.input as string).length,180*1024);
+  assert.deepEqual(a.receipts.map(r=>r.status),['started','completed']);
+  assert.equal(a.receipts[1]!.usageComplete,true);
+  assert.equal(a.broker.snapshot().costUsd,.00001);
+  assert.equal(dispatched,1);
+
+  const nonBody=await a.request(body({max_output_tokens:8193}));
+  assert.equal(nonBody.status,400);
+  assert.equal((await nonBody.json()).error.code,'ACP_BROKER_OUTPUT_LIMIT_DENIED');
+  assert.equal(a.broker.snapshot().lastRejection,'ACP_BROKER_OUTPUT_LIMIT_DENIED');
+  assert.equal(a.broker.snapshot().rejectedBodyBytes,undefined);
+
+  const oversized=JSON.stringify(body({input:'x'.repeat(257*1024)}));
+  const declaredBytes=Buffer.byteLength(oversized)+1_000_000;
+  const rejected=await new Promise<{status:number;body:string}>((resolve,reject)=>{
+   const req=http.request(a.broker.baseUrl+'/responses',{method:'POST',headers:{
+    authorization:`Bearer ${a.broker.capability}`,'content-type':'application/json',
+    'content-length':declaredBytes}},res=>{
+    let response='';res.setEncoding('utf8');res.on('data',chunk=>{response+=chunk;});
+    res.on('end',()=>resolve({status:res.statusCode!,body:response}));
+   });
+   req.on('error',reject);req.end(oversized);
+  });
+  assert.equal(rejected.status,400);
+  assert.equal(JSON.parse(rejected.body).error.code,'ACP_BROKER_BODY_TOO_LARGE');
+  const snapshot=a.broker.snapshot();
+  assert.equal(snapshot.lastRejection,'ACP_BROKER_BODY_TOO_LARGE');
+  assert.equal(snapshot.firstRejection,'ACP_BROKER_OUTPUT_LIMIT_DENIED');
+  assert(snapshot.rejectedBodyBytes!==undefined && snapshot.rejectedBodyBytes>256*1024
+   && snapshot.rejectedBodyBytes<=256*1024+1);
+  assert.notEqual(snapshot.rejectedBodyBytes,declaredBytes);
   assert.equal(a.forwarded.length,1);
+  assert.equal(a.receipts.length,2,'oversized and non-body requests cannot create supplier intent or usage receipts');
+  assert.equal(dispatched,1,'oversized and non-body requests cannot mark the durable attempt dispatched');
+  assert.equal(snapshot.attempted,1);
+  assert.equal((await a.request(body({model:'unapproved-model'}))).status,400);
+  assert.equal(a.broker.snapshot().firstRejection,'ACP_BROKER_OUTPUT_LIMIT_DENIED');
+  assert.equal(a.broker.snapshot().lastRejection,'ACP_BROKER_MODEL_DENIED');
+  assert.equal(a.broker.snapshot().rejectedBodyBytes,undefined);
  }finally{await a.broker.close();}
+ const firstBody=await setup(policy,{maxRequestBytes:256*1024});
+ try{
+  assert.equal((await firstBody.request(body({input:'x'.repeat(257*1024)}))).status,400);
+  assert.equal((await firstBody.request(body({model:'unapproved-model'}))).status,400);
+  const snapshot=firstBody.broker.snapshot();
+  assert.equal(snapshot.firstRejection,'ACP_BROKER_BODY_TOO_LARGE');
+  assert.equal(snapshot.firstRejectedBodyBytes,256*1024+1);
+  assert.equal(snapshot.lastRejection,'ACP_BROKER_MODEL_DENIED');
+  assert.equal(snapshot.rejectedBodyBytes,undefined);
+  assert.equal(firstBody.forwarded.length,0);
+ }finally{await firstBody.broker.close();}
  await assert.rejects(setup({mode:'echo'},{maxOutputTokens:4096}),/CONFIG_INVALID/);
  await assert.rejects(setup(policy,{maxRequestBytes:256*1024,maxOutputTokens:4096,requestReserveUsd:.01}),/CONFIG_INVALID/);
 });

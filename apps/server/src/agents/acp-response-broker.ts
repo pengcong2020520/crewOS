@@ -55,7 +55,8 @@ export interface AcpResponseBroker {
   capability: string;
   /** Current trusted admission state, sharing the exact supplier-dispatch caps. */
   canDispatch(): boolean;
-  snapshot(): { attempted: number; completed: number; unknown: number; costUsd: number; lastRejection?: string; rejectedBodyBytes?: number };
+  snapshot(): { attempted: number; completed: number; unknown: number; costUsd: number;
+    firstRejection?: string; firstRejectedBodyBytes?: number; lastRejection?: string; rejectedBodyBytes?: number };
   close(): Promise<void>;
 }
 /** Workflow input excludes cache reads; receipts retain the provider-inclusive original. */
@@ -251,8 +252,16 @@ export async function startAcpResponseBroker(options: {
   let port = 4013;
   let lastRejection: string | undefined;
   let rejectedBodyBytes: number | undefined;
+  let firstRejection: string | undefined;
+  let firstRejectedBodyBytes: number | undefined;
   const deny = (res: ServerResponse, status: number, code: string) => {
-    lastRejection = code; reject(res, status, code);
+    if (!firstRejection) {
+      firstRejection = code;
+      if (code === 'ACP_BROKER_BODY_TOO_LARGE') firstRejectedBodyBytes = rejectedBodyBytes;
+    }
+    lastRejection = code;
+    if (code !== 'ACP_BROKER_BODY_TOO_LARGE') rejectedBodyBytes = undefined;
+    reject(res, status, code);
   };
   const active = new Set<AbortController>();
   const handlers = new Set<Promise<void>>();
@@ -297,11 +306,9 @@ export async function startAcpResponseBroker(options: {
         const bytes = Buffer.from(chunk);
         size += bytes.length;
         if (size > maxBodyBytes) {
-          const declared = req.headers['content-length'];
-          const declaredBytes = typeof declared === 'string' && /^\d+$/.test(declared) ? Number(declared) : undefined;
-          // Native preflight metadata only; no body text is logged. A request
-          // without Content-Length has only the bounded received byte count.
-          rejectedBodyBytes = count(declaredBytes) && declaredBytes >= size ? declaredBytes : size;
+          // Record only bytes actually received. Content-Length is untrusted,
+          // and the bounded snapshot must not retain a very large declaration.
+          rejectedBodyBytes = Math.min(size, nativeMaxBodyBytes + 1);
           throw new Error('ACP_BROKER_BODY_TOO_LARGE');
         }
         chunks.push(bytes);
@@ -311,7 +318,10 @@ export async function startAcpResponseBroker(options: {
       catch { throw new Error('ACP_BROKER_UTF8_INVALID'); }
       const request = parseRequest(text, policy, maxOutputTokens);
       const encodedRequest = JSON.stringify(request);
-      if (Buffer.byteLength(encodedRequest) > maxBodyBytes) throw new Error('ACP_BROKER_BODY_TOO_LARGE');
+      if (Buffer.byteLength(encodedRequest) > maxBodyBytes) {
+        rejectedBodyBytes = Math.min(size, nativeMaxBodyBytes + 1);
+        throw new Error('ACP_BROKER_BODY_TOO_LARGE');
+      }
       intent = { requestId: randomUUID(), ordinal: attempted + 1, status: 'started', provider:'opencode-go',model,
         inputTokenSemantics:'provider-inclusive-input' };
       await abortable(options.recordReceipt(intent), controller.signal);
@@ -385,6 +395,8 @@ export async function startAcpResponseBroker(options: {
     canDispatch: () => !closing && !busy && !unknown && !terminalFailure && attempted < maxRequests
       && costUsd + requestReserveUsd <= budgetUsd + 1e-12,
     snapshot: () => ({ attempted, completed, unknown, costUsd, ...lastRejection ? { lastRejection } : {},
+      ...firstRejection === undefined ? {} : { firstRejection },
+      ...firstRejectedBodyBytes === undefined ? {} : { firstRejectedBodyBytes },
       ...rejectedBodyBytes === undefined ? {} : { rejectedBodyBytes } }),
     close: async () => {
       closing = true;
