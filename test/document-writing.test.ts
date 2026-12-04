@@ -93,12 +93,13 @@ test('a broken installed policy blocks the real Messages executor before any mod
     const {ModelToolExecutor}=await import(${module('apps/server/src/agents/model-tool-executor.js')});
     const {CrewDb}=await import(${module('apps/server/src/store/db.js')});
     const {loadCrewPack}=await import(${module('packages/protocol/src/crew.js')});
+    const {hashPack}=await import(${module('packages/protocol/src/hash.js')});
     const pack=await loadCrewPack(${JSON.stringify(path.resolve('crews/mvp-brief-spec-crew'))});
     const db=new CrewDb(':memory:'); let calls=0;
     try {
       const executor=new ModelToolExecutor(db,{baseUrl:'https://fixture.invalid',apiKey:'fixture-only',model:'fixture',
         fetchImpl:async()=>{calls++;throw new Error('MODEL_CALL_FORBIDDEN')}});
-      await executor.execute({project:{},node:pack.workflow.nodes[0],workspace:{},pack,idempotencyKey:'fixture',signal:new AbortController().signal});
+      await executor.execute({project:{pack_hash:await hashPack(pack.dir)},node:pack.workflow.nodes[0],workspace:{},pack,idempotencyKey:'fixture',signal:new AbortController().signal});
       process.stdout.write(JSON.stringify({calls,code:'UNEXPECTED_SUCCESS'}));
     }catch(error){process.stdout.write(JSON.stringify({calls,code:error.message}));}
     finally{db.close();}`;

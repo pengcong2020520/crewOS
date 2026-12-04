@@ -242,6 +242,45 @@ test('fresh role workspace reads the pinned role Wiki without copying it into sc
   } finally { state.db.close(); }
 });
 
+test('wiki_search returns scoped provenance and audits hits without promoting Wiki text into system', async () => {
+  const steps = [
+    [use('search', 'wiki_search', { query: '范围防膨胀' })],
+    [use('skill', 'load_skill', { skill: 'scope-clarify-and-dispatch' }),
+      use('brief', 'write_file', { scope: 'output', artifact_id: 'scope_brief', content: '范围说明与风险' }),
+      use('questions', 'submit_questions', { questions: [] })],
+    [],
+  ];
+  const requests: Array<{ system: string; messages: Array<{ content: unknown }>;
+    tools: Array<{ name: string }> }> = [];
+  let step = 0;
+  const state = await fixture((async (_url, init) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return reply(steps[step++]!);
+  }) as typeof fetch);
+  try {
+    const output = await state.execute();
+    assert.equal(output.artifacts.scope_brief, '范围说明与风险');
+    assert.ok(requests[0]!.tools.some(item => item.name === 'wiki_search'));
+    assert.doesNotMatch(requests[0]!.system, /本知识库专门沉淀总协调官/);
+    const toolResult = (requests[1]!.messages.at(-1)!.content as Array<{ content: string }>)[0]!;
+    const found = JSON.parse(toolResult.content) as { found: boolean; hits: Array<{ refId: string; roleId: string;
+      packHash: string; path: string; lineStart: number; pageSha256: string; chunkSha256: string }> };
+    assert.equal(found.found, true);
+    assert.equal(found.hits[0]!.roleId, 'coordinator');
+    assert.equal(found.hits[0]!.packHash, state.project.pack_hash);
+    assert.match(found.hits[0]!.refId, /^wiki:[a-f0-9]{64}$/);
+    assert.ok(found.hits[0]!.lineStart > 0);
+    assert.equal(found.hits[0]!.path, 'wiki/WIKI.md');
+    const event = state.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.tool')='wiki_search'")
+      .get(state.project.id) as { payload_json: string };
+    const audit = JSON.parse(event.payload_json);
+    assert.equal(audit.wikiHits[0].refId, found.hits[0]!.refId);
+    assert.equal(audit.wikiHits[0].pageSha256, found.hits[0]!.pageSha256);
+    assert.equal(audit.wikiHits[0].chunkSha256, found.hits[0]!.chunkSha256);
+    assert.equal(state.db.raw.prepare('SELECT count(*) AS n FROM source_ledger WHERE project_id=?').get(state.project.id)!.n, 0);
+  } finally { state.db.close(); }
+});
+
 test('draft schema failure feeds back to the model for an in-loop edit before publication', async () => {
   const draft = '# 架构契约\n```ts\ninterface Input { title: string }\n```\n```mermaid\nflowchart TD\nA --> B\n```';
   const steps = [

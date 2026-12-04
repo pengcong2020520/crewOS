@@ -53,6 +53,19 @@ test('channel discussion persists an independent intent before fetch, has no too
   assert.equal(db.raw.prepare('SELECT status FROM channel_discussion_turns').get()!.status, 'completed');
 });
 
+test('channel discussion puts one-role Wiki hits in user reference context, never the system prompt', async t => {
+  const { db, input } = await fixture(t);
+  const chat = new ChannelDiscussion(db, { ...config, execute: async (profile, turns, options) => {
+    assert.equal(profile.role.id, 'coordinator');
+    assert.doesNotMatch(options.systemPrompt!, /本知识库专门沉淀总协调官/);
+    assert.match(turns.at(-1)!.content, /wiki:[a-f0-9]{64} wiki\/WIKI.md:/);
+    assert.match(turns.at(-1)!.content, /范围防膨胀/);
+    return response('先界定范围。');
+  } });
+  assert.equal(await chat.ask(input('wiki-turn', { text: '范围防膨胀怎么做？' })), '先界定范围。');
+  assert.equal(db.raw.prepare('SELECT count(*) AS n FROM projects').get()!.n, 0);
+});
+
 test('channel history is scoped to chat, actor and current pack bytes, and drops older bounded turns', async t => {
   const { db, root, input, pack } = await fixture(t);
   const requests: ChatTurn[][] = [];
