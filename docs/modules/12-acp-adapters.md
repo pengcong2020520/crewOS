@@ -82,6 +82,14 @@ PR68 真 ACP smoke 因 `broker.sock` 置于 257-byte workspace 绝对路径，�
 
 ---
 
+### 跨 UID 只读文件的显式权限
+
+`umask 077` 全量回归定位到实际 producer 缺陷：`stageAcpRoleBootstrap` 创建请求 `0444` 会落为 `0400`，输入／Skill 创建请求 `0644` 同样会落为 `0600`；容器 UID65534 无法读取 UID501 的这些文件。正式服务当前 `UMask=0002`，此缺陷不能通过降低只读断言或放宽生产门禁来掩盖。
+
+三类内容统一经过私有 attempt 的安全新文件句柄：`O_EXCL | O_NOFOLLOW | O_NONBLOCK` 以 `0600` 创建、写入、同 fd 显式 `fchmod`、fsync，再核普通文件／单链接／inode／字节 SHA。AGENTS 固定 `0444`，inputs 和 skills 固定 `0644`。私有祖先保持 `0700`；模型仍只能经既有精确 RO bind 读取，不能写／chmod／删除。禁止修改全局 umask、真实源文件、outputs 的 `0666`、bridge 的 `0444`、目录／网络／费用／取消门禁或已有签名与数据库。
+
+回归覆盖父 stage 归属与越界、符号链接／已有目标拒绝、源内容／权限不变，以及 `022/077` 下三种 producer 的精确 mode 与 SHA；两种 mask 均须全量通过，并用实际固定 rootless UID65534 容器读取三类内容、验证 RO 写／chmod／unlink 与宿主源访问拒绝及资源清理。原生初始化／title 扩展保持 0 供应商、0 broker 拒绝，不把纯权限预检冒充真实模型链。候选定向 20/20，host 全量 `022` 与 `077` 分别 681/681、类型和空白检查通过。固定 rootless UID65534 在两种 mask 下实际核对三类 SHA、9 项 RO 修改拒绝、宿主源不变；native 初始化／鉴权／新会话／title echo 均通过，未发 prompt，0 请求／0 拒绝，容器与短 socket 回收已确认。原生全量、CI/CD 与正式模型链仍分别核实。
+
 ### 同会话有界产物补全
 
 P19 的 ACP 真实重试已完成 4 张完整供应商回执、费用 `0.00577655`，原生返回 `end_turn`，但隔离输出仅有 `tests/server.test.mjs`，两个 app 声明文件缺失；原适配器停止容器后首个 `lstat` 返回 ENOENT。SDK 2.12.0 的 `PromptResponse.stopReason` 只描述一个 prompt turn 的结束，不证明任务产物齐全。原账与失败草稿保留，不能据此猜测未持久化的原生消息或自动重放旧 attempt。
