@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict';
+import { cp, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { ManagedOpenClawGatewayExecutor, OPENCLAW_NATIVE_FILE_TOOL_HASHES,
+  type GatewayBrokerFactory, type GatewayBrokerReceipt } from '../apps/server/src/agents/openclaw-managed-gateway.js';
+import { gatewayReceiptSha256 } from '../apps/server/src/agents/openclaw-gateway-metering.js';
+import { managedGatewayConfig } from '../apps/server/src/agents/openclaw-managed-host.js';
+import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
+import { CrewDb } from '../apps/server/src/store/db.js';
+import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
+import { hashPack } from '../packages/protocol/src/hash.js';
+import { FakeGateway } from './fixtures/fake-openclaw-gateway.js';
+
+async function fixture(t: TestContext, scenario = 'success',
+  limits: ConstructorParameters<typeof ManagedOpenClawGatewayExecutor>[1]['limits'] = { maxRequests: 3, budgetUsd: .09, maxRequestBytes: 57 * 1024 }) {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-managed-gateway-'));
+  const dir = path.join(root, 'crews/mvp-brief-spec-crew');
+  await cp(path.resolve('crews/mvp-brief-spec-crew'), dir, { recursive: true });
+  const pack = await loadCrewPack(dir); pack.manifest.roles[0]!.runtime = 'openclaw';
+  const db = new CrewDb(path.join(root, 'data/state.sqlite'));
+  t.after(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
+
+  const project = db.createProject({ title: '本地托管夹具', demand: '合成范围说明', chatId: 'chat', rootId: 'thread', ownerId: 'owner',
+    packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(dir), entryNodeId: pack.workflow.entry,
+    budgetLimitUsd: 2.5, stepLimitUsd: .45 });
+  const node = pack.workflow.nodes.find(node => node.id === 'clarify_scope')!;
+  const workspace = await prepareRoleWorkspace(root, pack.manifest.id, project.id, node.role!, dir);
+  const privatePath = path.join(root, 'managed'); await mkdir(privatePath, { mode: 0o700 });
+  const privateRoot = await realpath(privatePath);
+  const brokers: Array<{ options: Parameters<GatewayBrokerFactory>[0]; receipts: GatewayBrokerReceipt[]; closed: boolean }> = [];
+  let hosts = 0; let stopped = 0; let marked = 0;
+  const controller = new AbortController();
+  let enteredWait = () => {};
+  const waitEntered = new Promise<void>(resolve => { enteredWait = resolve; });
+  const startBroker: GatewayBrokerFactory = async options => {
+    assert.equal(options.apiKey, 'supplier-secret-fixture'); await options.claimSession();
+    const state = { options, receipts: [] as GatewayBrokerReceipt[], closed: false }; brokers.push(state);
+    return { baseUrl: `http://127.0.0.1:${20000 + brokers.length}/v1`, capability: 'short-lived-capability',
+      snapshot: () => ({ attempted: state.receipts.length ? 1 : 0, completed: scenario === 'unknown' ? 0 : state.receipts.length ? 1 : 0,
+        unknown: scenario === 'unknown' && state.receipts.length ? 1 : 0, costUsd: state.receipts.length ? .0002 : 0 }),
+      close: async () => { state.closed = true; } };
+  };
+  const executor = new ManagedOpenClawGatewayExecutor(db, { privateRoot, apiKey: 'supplier-secret-fixture',
+    nodePath: '/fixed/node', openclawEntry: '/fixed/openclaw.mjs', dockerHost: 'unix:///fixed/docker.sock', sandboxImage: 'sha256:' + 'a'.repeat(64),
+    limits, startBroker,
+    toolDefinitions: ['read', 'write', 'edit', 'apply_patch'].map(name => ({ type: 'function', name, parameters: { type: 'object' } })),
+    launchHost: async options => {
+      hosts++; assert.equal(JSON.stringify(options).includes('supplier-secret-fixture'), false);
+      assert.equal(options.capability, 'short-lived-capability');
+      if (scenario === 'slow-start') await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 350);
+        options.signal.addEventListener('abort', () => { clearTimeout(timer); reject(options.signal.reason); }, { once: true });
+        if (options.signal.aborted) { clearTimeout(timer); reject(options.signal.reason); }
+      });
+      const state = brokers.at(-1)!; const gateway = new FakeGateway(scenario === 'abort-active' ? 'stop' : 'success', 'crewos', options.brokerBaseUrl);
+      const request = gateway.request.bind(gateway);
+      gateway.request = async (method, params, signal) => {
+        if (method === 'agent.wait') enteredWait();
+        if (method === 'agent') {
+          state.options.markDispatched();
+          if (scenario === 'zero-rejected') throw new Error('ACP_BROKER_TOOL_SCHEMA_DENIED');
+          const intent: GatewayBrokerReceipt = { requestId: `vendor-request-${hosts}`, ordinal: 1, status: 'started' };
+          const final: GatewayBrokerReceipt = { ...intent, status: scenario === 'unknown' ? 'unknown' : 'completed', costUsd: .0002,
+            inputTokens: scenario === 'mismatch' ? 999 : 150, outputTokens: 30, cacheReadTokens: 10, usageComplete: true,
+            usageSource: 'vendor_list_cost', provider: 'opencode-go', model: 'gpt-6-luna', inputTokenSemantics: 'provider-inclusive-input' };
+          state.receipts.push(intent); await state.options.recordReceipt(intent);
+          state.receipts.push(final);
+          if (scenario === 'journal-fails') throw new Error('FINAL_RECEIPT_FSYNC_FAILED');
+          await state.options.recordReceipt(final);
+        }
+        return request(method, params, signal);
+      };
+      return { gateway, stop: async () => { stopped++; if (scenario === 'stop-fails') throw new Error('HOST_EXIT_UNCONFIRMED'); } };
+    } });
+  const execute = (key = 'attempt-one') => executor.execute({ project, node, workspace, pack,
+    idempotencyKey: key, signal: controller.signal,
+    runtimeAttempt: { attemptId: key, markDispatched: () => { marked++; } } });
+  return { root, db, project, node, pack, workspace, execute, brokers, controller, waitEntered, counters: () => ({ hosts, stopped, marked }) };
+}
+
+test('managed Gateway binds each attempt to a private cap and bills the durable supplier receipt once', async t => {
+  const f = await fixture(t); const result = await f.execute();
+  assert.equal(result.costUsd, .0002);
+  assert.equal(result.usageProof.source, 'gateway_broker_receipts');
+  assert.equal(result.usageProof.requestKey, 'attempt-one');
+  assert.match(result.usageProof.receiptSha256, /^[a-f0-9]{64}$/);
+  assert.equal(f.brokers[0]!.options.maxRequests, 3);
+  assert.equal(f.brokers[0]!.options.budgetUsd, .09);
+  assert.equal(f.brokers[0]!.options.policy.toolDefinitionHashes.length, 4);
+  assert.equal(f.brokers[0]!.closed, true);
+  assert.deepEqual(f.counters(), { hosts: 1, stopped: 1, marked: 1 });
+  assert.equal(f.db.getProject(f.project.id)!.spent_usd, 0, 'Only the outer durable workflow may add project cost');
+  await f.execute('attempt-two');
+  assert.equal((f.db.raw.prepare("SELECT count(*) n FROM project_events WHERE kind='gateway_runtime_session_archived'").get() as { n: number }).n, 1);
+  await assert.rejects(f.execute('attempt-two'), /EEXIST/);
+  assert.equal(f.counters().hosts, 2);
+});
+
+test('unknown receipts, mismatched token totals and unconfirmed host exit retain cost and never return accepted output', async t => {
+  for (const scenario of ['unknown', 'mismatch', 'stop-fails', 'journal-fails']) {
+    const f = await fixture(t, scenario);
+    await assert.rejects(f.execute(), error => {
+      assert.ok(error instanceof RuntimeExecutionError); assert.equal(error.outcome, 'unknown');
+      assert.equal(error.incurredCostUsd, .0002); assert.equal(error.usageProof, undefined); return true;
+    });
+    assert.equal(f.brokers[0]!.closed, true);
+    assert.equal((f.db.raw.prepare("SELECT count(*) n FROM project_events WHERE kind='gateway_broker_receipts'").get() as { n: number }).n, 0);
+  }
+});
+
+test('a previous unresolved physical session cannot be archived or replaced with another Gateway', async t => {
+  const f = await fixture(t);
+  f.db.raw.prepare(`INSERT INTO runtime_sessions(project_id,role_id,runtime_kind,session_key,session_id,state,updated_at)
+    VALUES (?,?,'openclaw','old-key','old-id','unknown',?)`).run(f.project.id, f.node.role!, new Date().toISOString());
+  await assert.rejects(f.execute(), error => error instanceof RuntimeExecutionError && error.outcome === 'unknown');
+  assert.equal(f.brokers.length, 0); assert.equal(f.counters().hosts, 0);
+  assert.equal((f.db.raw.prepare('SELECT session_id FROM runtime_sessions').get() as { session_id: string }).session_id, 'old-id');
+});
+
+test('a closed parent broker with zero external attempts proves zero fee after a local rejection, permitting explicit retry', async t => {
+  const f = await fixture(t, 'zero-rejected');
+  for (const key of ['zero-one', 'zero-owner-retry']) {
+    await assert.rejects(f.execute(key), error => {
+      assert.ok(error instanceof RuntimeExecutionError);
+      assert.equal(error.outcome, 'settled'); assert.equal(error.incurredCostUsd, 0);
+      assert.equal(error.usageProof?.source, 'gateway_broker_receipts');
+      assert.equal(error.usageProof?.requestKey, key); return true;
+    });
+  }
+  assert.equal(f.counters().hosts, 2);
+  const row = f.db.raw.prepare("SELECT payload_json FROM project_events WHERE kind='gateway_broker_receipts' ORDER BY seq LIMIT 1")
+    .get() as { payload_json: string };
+  const proof = JSON.parse(row.payload_json);
+  assert.equal(proof.vendorNeverDispatched, true);
+  assert.equal(proof.snapshot.attempted, 0); assert.deepEqual(proof.receipts, []);
+  assert.equal(proof.gatewayMeteringSha256, null);
+});
+
+test('native host config has no provider fallback, ambient credential or unsafe file tool', () => {
+  const config = managedGatewayConfig({ directory: '/private/attempt', nodePath: '/node', openclawEntry: '/openclaw.mjs',
+    dockerHost: 'unix:///docker.sock', sandboxImage: 'sha256:' + 'a'.repeat(64), brokerBaseUrl: 'http://127.0.0.1:22222/v1',
+    capability: 'short-cap', signal: new AbortController().signal }, 33333, 'private-gateway-token');
+  assert.equal(config.models.providers.go.apiKey, 'short-cap');
+  assert.equal(config.models.providers.go.baseUrl, 'http://127.0.0.1:22222/v1');
+  assert.deepEqual(config.tools.allow, ['read', 'write', 'edit', 'apply_patch']);
+  assert.equal(config.tools.toolSearch, false); assert.equal(config.tools.codeMode, false);
+  assert.equal(config.agents.defaults.sandbox.docker.network, 'none');
+  assert.equal(config.agents.defaults.sandbox.workspaceAccess, 'none');
+  assert.equal(config.agents.defaults.sandbox.docker.user, '0:0', 'Rootless UID 0 maps to the unprivileged host owner');
+  assert.equal(config.agents.defaults.models['go/gpt-6-luna'].agentRuntime.id, 'openclaw');
+});
+
+test('the default broker whitelist matches the real pinned Responses file tools, not the implicit installed-skill alias', async () => {
+  const definitions = JSON.parse(await readFile(path.resolve('test/fixtures/openclaw-tools-2026.11.12.json'), 'utf8')) as Array<{ type: string; name: string }>;
+  assert.deepEqual(definitions.map(tool => tool.name), ['apply_patch', 'edit', 'read', 'write']);
+  assert.ok(definitions.every(tool => tool.type === 'function'));
+  assert.deepEqual(definitions.map(gatewayReceiptSha256), [...OPENCLAW_NATIVE_FILE_TOOL_HASHES]);
+});
+
+test('owner abort closes the parent supplier outlet immediately while retaining a completely billed cancelled turn', async t => {
+  const f = await fixture(t, 'abort-active');
+  const outcome = f.execute().then(() => undefined, (error: unknown) => error);
+  await f.waitEntered;
+  f.controller.abort();
+  assert.equal(f.brokers[0]!.closed, true, 'The parent outlet must close before remote reconciliation finishes');
+  assert.equal(f.counters().stopped, 1, 'Host stop must start synchronously, without waiting for agent.wait to settle');
+  const error = await outcome;
+  assert.ok(error instanceof RuntimeExecutionError);
+  assert.equal(error.incurredCostUsd, .0002);
+  assert.equal(error.outcome, 'settled');
+  assert.equal(error.usageProof?.source, 'gateway_broker_receipts');
+  assert.equal(f.counters().stopped, 1);
+});
+
+test('trusted large-context limits reserve each request conservatively without reducing the total turn count', async t => {
+  const f = await fixture(t, 'success', { maxRequests: 8, budgetUsd: .3, maxRequestBytes: 256 * 1024, maxOutputTokens: 2048 });
+  await f.execute();
+  const options = f.brokers[0]!.options;
+  assert.equal(options.maxRequests, 8);
+  assert.equal(options.maxRequestBytes, 256 * 1024);
+  assert.equal(options.maxOutputTokens, 2048);
+  assert.equal(options.requestReserveUsd, .132608);
+  for (const invalid of [{ maxRequestBytes: 256 * 1024 + 1, maxOutputTokens: 2048 },
+    { maxRequestBytes: 256 * 1024, maxOutputTokens: 4097 }, { maxRequestBytes: 256 * 1024, maxOutputTokens: 0 }]) {
+    const denied = await fixture(t, 'success', { ...invalid, maxRequests: 8, budgetUsd: .3 });
+    await assert.rejects(denied.execute(), /GATEWAY_MANAGED_BUDGET_INVALID/);
+    assert.equal(denied.brokers.length, 0);
+  }
+});
+
+test('declarative request rounds tighten the host cap while unsupported native tool-count limits fail before dispatch', async t => {
+  const f = await fixture(t);
+  f.node.agentLimits = { maxRounds: 1 };
+  await f.execute();
+  assert.equal(f.brokers[0]!.options.maxRequests, 1);
+  const unsupported = await fixture(t);
+  unsupported.node.agentLimits = { maxToolCalls: 24 };
+  await assert.rejects(unsupported.execute(), /GATEWAY_MAX_TOOL_CALLS_UNSUPPORTED/);
+  assert.equal(unsupported.brokers.length, 0);
+});
+
+test('the node total deadline covers host startup before any supplier request, not only the later model turn', async t => {
+  const f = await fixture(t, 'slow-start');
+  f.node.agentLimits = { maxDurationMs: 100 };
+  await assert.rejects(f.execute(), error => {
+    assert.ok(error instanceof RuntimeExecutionError); assert.equal(error.message, 'GATEWAY_TIME_LIMIT');
+    assert.equal(error.outcome, 'not_started'); assert.equal(error.incurredCostUsd, 0); return true;
+  });
+  assert.equal(f.counters().marked, 0);
+  assert.ok(f.brokers.every(broker => broker.closed));
+});

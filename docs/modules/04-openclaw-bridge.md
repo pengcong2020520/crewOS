@@ -1,39 +1,163 @@
 # 04-openclaw-bridge · OpenClaw 角色调度
 
-状态：OpenClaw 桥接未开始；开发期直接 Messages 工具适配器已完成五角色真实项目。
+状态：部分。以主线 `ffc54a81` 为基线的独立候选已实现固定 Gateway 桥接、每次尝试独立托管进程、父进程有界 broker 与共享上下文；移植冻结基线在独立工作树全量 `566/566`、类型和空白检查通过；根集成追加两项实际协议兼容与正式 schema 测试校准后，三套定向 `46/46` 通过，全量由 root 另记。Linux 私有本体的零供应商握手、SDK 文件隔离正反探针、四文件工具 schema 捕获及 Managed 组合真实写文件均通过。尚未完成供应商模型驱动工具循环或真实飞书全链验收，Messages 五角色结果不能替代本模块验收。
 
-## Spec
+> **三态边界声明（实现、审查与验收必须严格区分）**
+> 1. **主线现状（`main` / `ffc54a81`）**：仅包含直接 Messages API 执行路径及其上下文注入、沙箱修复、产物约束与返工校验逻辑，不存在 Gateway 适配器。
+> 2. **候选代码与本轮移植范围**：原 PR13（`76e8229`）包含独立 Gateway RPC 候选实现，尚未合入主线。本轮按固定 SDK `2026.11.12` 契约移植并补齐当前 `main` 能力、Wiki 接缝及托管预算围栏。仅启动独立私有预检进程，不启停常驻 Bot、不调用真实供应商模型、不上生产；根集成文件由 root 单独接线。
+> 3. **测试夹具 vs 真实结果**：单测与集测中的 Fake Gateway RPC 仅用于验证协议状态机与安全/计量逻辑，严禁充当真实 Gateway 握手或端到端验收证据；过往 Messages 路径及 PR13 局部预检记录均按实际范围如实记账，未实测项一律保持未验证状态。
 
-- **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L3，里程碑 M1，目标源码 `runtime/openclaw-bridge.ts`。
-- **责任与外部契约**：通过真实 Gateway 协议运行角色节点，传递锁定包版本、隔离空间、远端幂等键和取消信号；失败明确返回。
-- **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
+---
 
-## Plan / Tasks
+## 1. 模块定位、来源与交付路线
 
-1. 固定输入输出类型、失败语义和持久化字段，并补对应测试夹具。
-2. 核实实际 SDK v4 接口；实现适配层和超时/取消；不得退化为本地模板。
-3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
+- **来源与层级**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L3，里程碑 M1，核心目标模块 `runtime/openclaw-bridge.ts` 及其同域桥接文件。
+- **责任与外部契约**：通过固定版本的真实 OpenClaw Gateway 协议运行角色节点，显式传递锁定团队包版本、隔离工作区、远端幂等键、取消信号与受控上下文，并以 fail-closed 语义返回结果、用量或结构化失败。
+- **总体补齐路径**：优先补齐真实 OpenClaw/ACP 与 Wiki 能力，完整交付顺序为：
+  `PR（本轮桥接移植） → CI/CD → 真实飞书全链回归 → merge → 常驻升级`
+- **本轮变更边界（严格受限）**：
+  - **允许修改**：桥接、共享上下文、计量与托管 host/manager 文件、`runtime-error` 及对应测试、本模块规范文档。
+  - **禁止修改**：`db.ts`、应用入口文件、根 `package` 配置与 `workflow` 主流程；`runtime_sessions` 表 DDL 留待 root 集成阶段统一接入。
+  - **禁止操作**：本轮禁止启停常驻 Bot、真实供应商模型联调或上线；独立零供应商私有预检须隔离状态、配置、端口和沙箱 registry。
 
-开发期已接入 Anthropic 兼容 Messages API 的直接角色会话适配器；本轮又接入受限的 `ModelToolExecutor`，在两角色飞书切片中实际调用 `load_skill`、`write_artifact` 和 `submit_questions`，验证真实工具事件和产物。它仍不替代本模块最终要求的 OpenClaw Gateway 协议验收。映射见[旧项目调研](../implementation/legacy-agent-handoff.md)，现场证据见[真实工具联调](../implementation/mvp-tool-workflow-live-2026-11-29.md)。
+---
 
-本轮 P0 已补真实 `tool_use` 适配器作为受限开发期 `RoleExecutor`：仅允许当前节点声明的产物工具，记录工具调用及失败，不以文本回复或离线模板充数。OpenClaw Gateway 仍需独立验收。
+## 2. 协议选型、版本锁定与隔离边界
 
-五角色 MVP 扩展直接适配器以服务研发、审计和文档角色，逐步读取真实上游文件及所声明 Skill，严禁审计写 `app/`。这仍属于受限 Messages 执行路径，不能将其结果冒称 ACP 或 OpenClaw 已验收。
+### 2.1 SDK 与实际协议版本锁定
 
-真实沙箱失败后，同一研发节点重试必须读取其本人上一次隔离草稿和沙箱错误，形成明确修复输入；不能无反馈地重新采样相同代码。失败草稿不得升格为正式产物。
+- **强依赖版本**：桥接实现必须精确基于 `@openclaw/gateway-client` 及 `gateway-protocol@2026.11.12` 的实际契约。
+- **已核实际版本**：固定 `@openclaw/gateway-protocol@2026.11.12` 的版本导出明确为 `PROTOCOL_VERSION = 4`、`MIN_CLIENT_PROTOCOL_VERSION = 4`。该事实不代表原规范中的方法和字段均正确；握手、会话、调用、等待与取消仍以本版 SDK/schema 为准，ACP 的稳定 v1 协议另行锁定。
+- **真实本体测试环境**：脱离 Fake 的真实连接测试必须面向私有 `openclaw@2026.11.12` 本体运行，配备完全独立的状态目录、身份凭证与 workspace，**严禁共享宿主机的 ChatGPT 登录态或默认全局配置**。
+- **规范化模型配置**：固定本体 `config.get.runtimeConfig` 会把 provider 的 `api: openai-responses` 继承到模型声明；只允许缺省或与已核 provider API 完全一致的模型 `api`，不同 API、模型独立 `baseUrl` / `headers` 仍拒绝。该兼容性必须在零供应商真实配置探针中核对。
+- **空会话计量**：固定本体的 fresh 空会话可返回完整零用量行但没有 model/provider 元数据。仅初始 `allowEmpty` 且四 token、总 token、reported cost 均显式为零时允许缺省模型元数据；已提供的错误模型/供应商仍拒绝，非零或最终费用计量仍校验模型归属，缺 token 不能当作零。
 
-测试文件在真实联调中超过 12 KB，截取头部会丢失尾部失败用例。修复输入须包含三个完整的上轮草稿文件（各文件仍受 60 KB 产物上限约束），并要求保留未受错误影响的实现与测试，避免每次重写整套逻辑造成新回归。
+### 2.2 运行时物理隔离与最小权限
 
-对模型返回的单个产物工具参数做严格校验；若产物 ID、内容或字节上限错误，将结构化错误作为该工具回执反馈给同一角色，最多允许一次即时修正。两次仍错则记账失败，不发布草稿。
+| 维度 | 强制约束 | 审查 / 拒绝条件 |
+| :--- | :--- | :--- |
+| 会话与代理映射 | 按 `project × role` 固定物理 `session`、`key` 与 `agent` | 禁止跨项目或跨角色复用、串用物理会话或 Agent |
+| 权限范围（Scope） | 仅授予 `operator.read` 与 `operator.write` | 严禁请求或持有 `admin` 权限 |
+| 工具白名单 | 桥接层仅暴露文件工具：`read`、`write`、`edit`、`apply_patch` | **禁止提供 `exec`**；禁止跨 Agent 访问、网络访问、宿主文件系统（hostFS）访问及运行时 `override` |
+| 启动前/会话校验 | 必须校验服务端返回的 `appliedconfig`、`runtime=openclaw` 及 `session` 有效 `tools` 列表 | 任一项不匹配或出现预期外权限/工具，立即 fail-closed 中止 |
+| 代码执行验证 | 角色仅负责在隔离区生成/修改文件，不直接在 Gateway 内执行命令 | 文件生成后，统一交给现有 Workflow 的固定 Docker 沙箱做独立真实测试 |
 
-本轮研发工具只声明三个文件；页面脚本必须在这三个文件内可交付。若采用 CSP nonce，服务端响应头与 HTML 脚本标签须使用同一动态 nonce；若采用同源外部脚本，服务端必须从已声明产物提供实际脚本。沙箱测试须请求首页，确认返回 200、策略与脚本一致，不能以静态 HTML 断言代替浏览器可执行性。
+---
 
-现在将项目类型专属要求移到版本化团队包的节点 `instructions` 与角色 Skill：平台适配器只传需求、声明的上下游、失败证据及工具权限，不再携带报名页昵称、HTTP 503 等某次联调专属提示。后续受控 Agent 循环单独验收，不把本次 prompt 解耦当作循环完成。
+## 3. 执行生命周期、幂等控制与 Fail-Closed 计量
 
-## Harness 验收
+### 3.1 RPC 状态机与远端未知处理
 
-五角色逐一握手；同节点重试不双写；取消在限定时间生效；角色错误和 token 用量可追踪。
+1. **派发前持久化计量基线与显式付费边界**：在真正付费的 `agent` RPC 之前同步调用可选 `runtimeAttempt.markDispatched()`，与本地计量基线处于同一同步事务；标记失败不得发模型请求。在向远端发起 `agent` 调用前，必须先完成本地持久化的原子计量基线写入，确保进程崩溃或重启后可追溯本次派发意图。
+2. **标准调用链**：使用 `sessions.create` 建立/对齐目标物理会话，通过 `agent` 发起执行并绑定 `idempotency` 键与 `AbortSignal`，再经 `agent.wait` 等待终态。
+3. **外层账本与错误结果**：共享 `RuntimeExecutionError` 显式返回 `not_started`、`settled` 或 `unknown`；只有确认远端闲置且完整 fresh 费用已得才能 settled，已知费用必须保留。低层桥接的成功与 settled 错误都必须带内部 `usageProof`：`source=gateway_usage`、`requestKey=input.idempotencyKey`、`settled=true`、`usageComplete=true`，`receiptSha256` 来自实际持久化 final metering payload 的递归键排序 canonical JSON SHA-256；缺失或冲突回执不能生成证明，也不能标为 settled。恢复在途 run 时必须保持相同 requestKey，不把旧请求费用绑定给新 attempt。外层统一 durable ledger 负责 attempt 与费用幂等，桥接不自行二次记项目费用；二次数据库故障不能把付费派发误报为 not_started。
+4. **远端状态未知不盲目重派**：若遇到超时、连接中断或宿主机重启导致远端执行结果处于未知状态，**不得盲目重派同一个或新的 `agent` 任务**，必须保留未知态等待核对，防止双写与重复计费。
+5. **真实取消语义**：触发 `cancel` 时，必须向远端发送 `sessions.abort` 并清理 `queued` 队列中的待执行项；**严禁将本地连接断开等同于远端任务停止**。
 
-PR06 先在直接 Messages 适配器内实现可选工具、多轮回执和有界循环，作为 PR07 OpenClaw/ACP 适配器的本地安全基线。该回归只证明内核工具围栏，不计入 Gateway 握手验收。
+### 3.2 四维 Token 校验与双口径费用记账
 
-**完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
+- **Token 完整性**：每次执行回账必须采集完整且标记为 `fresh` 的四项模型用量指标：`input`、`output`、`cacheRead`、`cacheWrite`。任一字段缺失、过期或非 `fresh`，计费与结果判定 fail-closed。
+- **版本化保守价表**：计算费用必须绑定版本化价表元数据，包含价表 `hash`、来源与 `route`。若发生价表缺失、版本回滚或未授权变更，**直接 fail-closed 拒绝记账通过**。
+- **双口径分列**：必须在账目与可观测输出中将**供应商费用**与**预算估计（Gateway 保守估计）**严格分列保存，禁止合并或互相覆盖，以保障预算熔断与真实对账各自独立可核。
+
+---
+
+### 补充规范：托管 Gateway 与有界 Responses Broker（候选已实现，真实模型链待验收）
+
+> **状态声明**：本补充候选已实现并通过离线回归及局部原生预检，本轮真实供应商 API 请求仍为 **0**；不得据此标为真实模型工具链或飞书验收完成。
+
+1. **进程隔离与有界 Broker**：因普通 Gateway `agent` RPC 无 `maxTurns`/`maxToolCalls` 总硬上限且 `maxTokens` 仅限单次 completion，预算不能仅在结束后熔断。每个 durable attempt 须启独立 managed Gateway 进程（私有 `config`/`home`/`state`/`workspace`/端口），仅授随机短期 capability，不持真实模型 key，不共享宿主 ChatGPT 或全局配置。真实 provider 固定至本次 broker 回环端口；仅父进程有界 Responses broker 持真实供应商 key，固定真实 `upstream`/`model`、最大请求次数/体积/输出 token/时间与总费用预留，拒绝任意 URL、redirect、web 与 MCP 工具，文件工具按已复核的 `read`/`write`/`edit`/`apply_patch` 精确 schema hash 白名单放行。
+2. **Manager 与会话约束**：仅已 `completed` 且有审计记录的旧 `runtime_session` 指针可归档/清空并启新 session；`running`/`dispatching`/`unknown` 禁止变更或借新进程重发。父进程崩溃后旧 broker 端口与 capability 失效，旧 Gateway 不得再向供应商收费。完成/取消须经远端 idle 确认、broker 请求收束、子 Gateway 有界停止并确认退出；不明结果保持 `unknown` 且不发布。durable 已完成结果重放不新启 Gateway；配置与 token 禁入日志或仓库。
+3. **Trusted Binding 与计费口径**：`trusted broker binding` 须显式指定 `expectedLocalBaseUrl` 与固定真实 `pricingOrigin`，不能把任意 `localhost` 当作已验证 Go。broker 全部请求达 terminal `completed`、且持久 `receipt`、`list_cost` 与 `input`/`output` 完整时为权威钱数；Gateway `fresh` 四 token 仅作审计核对，不再将估算二次计入项目成本。Responses 未公开 `cacheWrite` 字段，不得凭 Console 字段发明 API 字段或将未知当 `0`；缓存拆分独立证明仍待核，只按可证总口径对照。Managed 对外只接受 `usageProof.source=gateway_broker_receipts`，canonical 证明同时绑定权威 broker receipt 与 Gateway 计量审计；低层 `gateway_usage` 仅内部证据，不能直接进入正式 Workflow。只有 broker 证明从未外发、Gateway idle 且进程/私有沙箱均收束时，才能形成零费用 settled 失败；缺用量不等于零费用。输出收齐验证 SHA/`owner` no-op、统一 Workflow Docker 与人审不变。
+4. **声明式上限与急停**：父 broker 每次请求体最多 `256 KiB`、单响应默认 `2048` / 最多 `4096` output tokens、host 最多 `8` 请求、attempt 总费用最多 `$0.30`，实际仍受项目/节点更低预算约束。每次外发前按 `ceil(bytes × 0.5 + outputTokens × 0.75) / 1e6` 预留，使用实际已知费用判断后续请求，不以最坏预留静态压低轮数。`maxRounds` 进一步收紧请求上限；固定 Gateway 无真实工具计数硬限，显式 `maxToolCalls` 必须在派发前拒绝，不能宣称已执行。节点总时限覆盖 host 启动、上下文和模型；停止信号同时关闭 broker 与停止 host，收束失败保持 `unknown` 并保留已知费用。
+5. **分阶段实测门槛**：先通过离线夹具，再在 Linux 零供应商私有 Gateway 验证握手与文件沙箱（官方 Dockerfile 固定 `FROM` digest 与最终 `imageID`，记录源码 hash，完成无网/宿主/跨会话负测）；之后仅待 root 明确 `GO`，方可开展付费真实工具飞书链验证。固定官方镜像原用户为 `1000`，本 rootless daemon 的本次兼容 profile 显式使用容器 `0:0`，实际映射 guest UID `501`，并非宿主 root；保持只读根、capDrop ALL、no-new-privileges、network none、无额外宿主 bind。不得将此 profile 混称 ACP / NodeSandbox 的容器 UID `65534`。
+
+---
+
+**工具事件审计契约**：固定 `openclaw@2026.11.12` 本体的 `agent` 工具流在启动时发 `data.phase=start`、`data.name`、`data.toolCallId`，完成时发 `data.phase=result`、同一调用 ID 与布尔 `data.isError`；`update` 及 `input_delta` 不代表完成。只把 `read`、`write`、`edit`、`apply_patch` 四个枚举工具的名称和阶段/成功失败投影到项目事件，同一 run 中 `start → result` 配对且 `isError=false` 才能标成功。缺字段、未知工具、乱序或不配对事件仅记 `observed`，不能宣称已读/已写。事件不得保存工具参数、结果正文、文件路径、调用 ID 或凭据；保留原有 run/seq 去重。真实 smoke 的 read/write 断言必须查成功终态，不能只数泛化观察事件。此规则只增强可观测性，不替代 Gateway 的工具白名单、付款回执或 Workflow 产物校验。
+
+## 4. 产物约束、主线能力对齐与 Wiki 接缝
+
+### 4.1 产物校验与统一发布链
+
+- **输入授权边界**：上游仅允许声明当前节点被授权读取的产物路径与标识，不可越权注入未授权文件。
+- **输出硬性校验**：角色生成的每一份输出文件必须满足：非空有效 UTF-8、单文件体积 `≤ 60000` bytes、符合声明的 `path`，并计算/记录内容 `hash`。
+- **按尝试隔离提交**：Gateway 使用稳定 `idempotencyKey` 的 SHA 为当前尝试输出目录前缀；新尝试不能直接收集远端前次的静态同名文件。桥接返回时仍使用原声明产物 ID，后续统一目录与版本发布不改变。
+- **发布不绕过**：桥接层只负责受控生成与回传校验后产物，后续统一的产物发布、`checkpoint` 与 `outbox` 机制由上层编排统一处理，桥接层不得绕过或私自落盘发布。
+
+### 4.2 补齐当前 `main` 运行时能力
+
+OpenClaw 桥接移植后必须与当前 `main`（`ffc54a81`）具备等价的上下文装配、低信任隔离与防空转返工校验能力：
+
+1. **全量上下文装配与低信任隔离**
+   - 必须完整注入：项目原始需求、当前群补充说明、`sourceledger`、`channelcontext` 快照、已声明的上游产物、已批准的人工关口、最新可信 `owner` 的最终关口 `reject` 反馈、上一轮待核审计 `BLOCK` 意见、以及真实沙箱错误证据。
+   - 外部资料、参考文档与历史输入一律视为**低信任内容**，仅作为语义输入，绝不能据此放宽工具集、路径白名单或网络/FS 边界。
+
+2. **多关口匹配与返工防空转（Anti-No-Op）校验**
+   - 当存在多个可匹配的返工关口（gate）时，必须按最新 `seq` 选取，并严格校验关口操作人 `owner` 身份。
+   - **触发条件**：仅当 `rejectTarget` 直接指向当前节点、且该关口为最新 `reject` 时，执行产物体字节比对：将本轮生成的完整产物集合与本次执行开始时已发布的 `rawbaseline` 逐文件比对。
+   - **判定规则**：若所有声明产物的全部字节均未发生变化，则拒绝完成该节点；只要至少有一份产物发生字节变更即允许进入后续流程。
+   - **安全边界**：
+     - 若执行开始时的 `rawbaseline` 缺失，**不得误判为“全部无变化”**而错误拦截。
+     - 读取 `rawbaseline` 与产物文件进行比对时，必须使用安全的 `nofollow`（防符号链接逃逸）、`inode` 校验与 `size-bounded`（体积有界）读取。
+     - 普通的 `reuse` 节点或非直接目标的下游节点**不得被该规则误拦**。
+   - **沙箱门禁**：返工轮次完成后仍必须进入 fresh Docker 真实测试，绝不能跳过沙箱验证。
+
+3. **Prompt 与结构化输出契约**
+   - Markdown 声明的输出格式要求必须注入现有的 `documentWritingInstructions`。
+   - 聚合上下文总量最多 `192 KiB`，单文件仍受 `60000` bytes 限制；不截断合法源文件，超界在派发前拒绝。
+   - 节点专属的首行强契约（如审计首行 `VERDICT`、结构化 `JSON` 等）优先级高于通用 Markdown 写作指令，不得被通用模板覆盖或冲淡。
+
+### 4.3 Wiki 检索上下文接缝（双 Runtime 对齐）
+
+- **接口设计**：在桥接上下文装配层预留可注入的 `role` + `packHash` 作用域检索接口，确保后续接入正式 Wiki 时，Messages 与 OpenClaw 两个 runtime 均通过统一接缝获取知识，避免任一路径遗漏 Wiki。
+- **回包安全校验**：检索片段校验 `role`、`packHash`、授权源文件 SHA、文本确实包含于对应行、最多 8 片段 / 12000 bytes。引用使用独立 `[wiki:<64hex>]` 命名空间；`chunkSha256` 是完整 chunk 的哈希，不与截断 excerpt 混用，可另以 `excerptSha256` 核片段原文。真实编译/检索的长 chunk 回归覆盖该差异。
+- **当前默认实现**：本轮默认实现**仅提供本角色母包内自带 Wiki 的有界资料**（明确标记为非正式检索）；待后续 root 统一 Wiki API 就绪后再替换注入实现。
+
+---
+
+## 5. 历史基线与已固化工程经验（Messages 路径）
+
+以下记录源自开发期直接 Messages API 适配器的真实联调与加固（映射见[旧项目调研](../implementation/legacy-agent-handoff.md)，现场记录见[真实工具联调](../implementation/mvp-tool-workflow-live-2026-11-29.md)）。它们确立了平台工具围栏与错误恢复语义，**但不计入 OpenClaw Gateway 协议验收**：
+
+- **直接适配器与 PR06 基线**：开发期接入了 Anthropic 兼容 Messages API 的 `RoleExecutor` / `ModelToolExecutor`，在两角色飞书切片中实测调用 `load_skill`、`write_artifact` 与 `submit_questions`；五角色 MVP 扩展至逐步读取真实上游文件及所声明 Skill，并禁止审计节点写入 `app/`。PR06 在直接 Messages 适配器内实现了可选工具、多轮回执与有界循环，作为内核工具围栏基线。
+- **完整草稿修复与防截断**：沙箱失败后，同一研发节点重试必须读取本人上一次隔离草稿的全部完整文件（真实联调中测试文件超过 12 KB，禁止仅截取头部导致丢失尾部失败用例；单文件仍受 60 KB 上限约束）及沙箱错误证据，保留未受影响代码，避免全盘重写引入新回归；失败草稿绝不升格为正式产物。
+- **单次工具参数纠错**：对模型返回的工具参数（产物 ID、内容、字节上限）做严格校验；出错时返回结构化错误回执给同一角色，最多允许一次即时修正；两次仍错则记账失败且不发布草稿。
+- **三文件交付与首页可执行性**：当节点仅声明三个交付文件时，前端脚本必须可在这三个文件内完成交付（动态 CSP nonce 须在服务端响应头与 HTML `<script>` 中保持一致，或由已声明产物提供同源外部脚本）；沙箱测试必须实际请求首页并核验 HTTP 200、策略与脚本一致性，不能仅做静态 HTML 字符串断言。
+- **包配置解耦**：项目类型专属要求（如特定表单字段、错误码场景等）已抽离至版本化团队包的节点 `instructions` 与角色 `Skill`，运行时桥接层只负责传递需求、授权上下游、失败证据、Wiki 接缝与工具权限。
+
+---
+
+## 6. 实测记录台账与验收门禁
+
+### 6.1 已有证据台账（严格区分夹具与局部真值）
+
+| 类别 | 对象 / 日期 | 实际验证范围与结果 | 明确边界（不可外推） |
+| :--- | :--- | :--- | :--- |
+| 开发期 Messages 路径 | 2026-11-29 及 PR06 | 五角色真实项目工具调用、受控文件产物、沙箱重试与内核工具围栏通过 | 仅证明 Messages 适配器及工具围栏，**不计入 OpenClaw Gateway 握手验收** |
+| PR13 候选 Gateway 预检 | `76e8229`（2026-12-02，原记录归档路径 `../archive/acceptance/2026-12-02-gateway-zero-model-preflight.md`，当前 `main` 不存在该文件） | 1. 零模型控制面双 `session` 连通通过<br>2. 独立 SDK 双 Docker 仅文件工具隔离读写与无网通过<br>3. 真实 `agent → agent.wait → GATEWAY_OK` 完成**一次**零工具回声<br>4. 双口径费用实录分列：供应商 `list` `0.00062167` / Gateway 保守 `0.00123905` | 仅针对 PR13 独立候选代码与受限场景；原默认 Colima 历史盘满问题属当时环境现象，**不构成当前阻塞** |
+| 本轮单测/集测夹具 | 本轮候选（主线基线 `ffc54a81`） | Fake Gateway RPC 与真实本地 SQLite/文件夹具覆盖状态机、费用未知、托管费用证明、急停、声明式上限、返工字节与真实 Wiki 编译/检索来源绑定；本工作树最终 `566/566`、`npm run check` 与 whitespace 检查通过。root 集成采用正式 CrewDb schema，raw 层不再误接正式 Workflow；追加两项原生兼容后，三套定向 `46/46`，根集成全量另记 | **不得以 Fake Gateway RPC 代替真实 Gateway 握手与协议测试** |
+
+### 6.1.1 本轮 Linux 局部原生证据
+
+- 固定本体 `openclaw@2026.11.12`、SDK 同版 / wire 4，私有 Node `24.22.3` 官方 ARM64 包及 SHASUM 校验通过；原 `/usr/local` Node 与常驻服务未改。SDK / core 已装 `ws@8.23.1`。
+- 官方 sandbox Dockerfile SHA `36a2efce2365d8dd20dfef56c3969e803af97a0edfef8a88404ae7134a3ab0fb`；固定 Debian `FROM` digest `sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f`，实际 image ID `sha256:663d12b367ba9e5c02d82d0c30d3265c77db7d5a0d410f6c6abac2d9ab9fbde1`。
+- SDK 双会话真实文件读写、无网、宿主合成敏感文件、跨会话和 symlink 负测共 `12` 断言通过；独立 native Gateway 的 local SSE 捕获实际只声明 `read/write/edit/apply_patch` 四工具，模型运行时为 `openclaw`，私有进程和 registry 已收束。`allow: read` 会隐式放行 `skills_read`，已显式 deny `skills_read/skills_search` 并重验。
+- 上述使用本地 Responses 夹具、合成 key / usage，供应商请求 `0`。组合 Managed 探针先后因 fixed core 同值 API 继承、fresh 空 baseline 缺模型元数据而在派发前拒绝；均依据真实字段最小修正并保留负测。重跑实际 Gateway + broker（仅 `fetchImpl` 返回本地 SSE）+ Managed + SDK 文件工具通过：3 次本地 Responses、付费边界 marker 1 次、2 份真实文件写入与 hash 收集，fresh 计量 input 30 / output 9 / cacheRead 0 / cacheWrite 0 与 3 张合成 broker 回执一致，返回 `gateway_broker_receipts`。供应商请求 0 / 合成费用 0，进程与私有 registry 收束；这证明原生工具执行与组合证据链，不代表真实供应商计费或飞书验收。
+- `npm audit --omit=dev` 的根应用与 core prefix 口径分列：root 应用 `0`；固定 OpenClaw core `18`（high `4`、moderate `14`、critical `0`）。实际高危叶子为 `tar@7.5.22` 与 npm 内嵌 `undici@6.29.0`；本候选只开放 file tools、回环 provider 与私有 sandbox cleanup，不启用 npm / archive 导入入口。该入口限定说明不能外推为整个 core audit 清零。
+
+### 6.2 明确尚未验证项（严禁标为通过）
+
+以下能力在当前及 PR13 记录中均**尚未完成实测验证**，须在后续 `CI/CD → 真实飞书全链回归` 阶段逐项闭环：
+
+1. **真实模型驱动的工具文件循环**（含 `read` / `write` / `edit` / `apply_patch` 多轮真实读写修改）。
+2. **活动任务真实取消**（`sessions.abort` 生效及 `queued` 清理验证）。
+3. **进程重启后的远端未知态核账**（原子基线恢复与不重派验证）。
+4. **飞书五角色真实全链回归**（含统一 Wiki API 接入后的双 runtime 一致性）。
+5. **人审返工闭环、Docx 预览及 `owner` stop 终止流程**。
+
+### 6.3 本模块完成判定
+
+- **候选代码静态与单测门槛（不代表可合并）**：桥接、上下文、计量、托管 host/manager、`runtime-error` 与测试完整落地；不触碰 `db.ts`、入口、`package` 与 `workflow`；Fake Gateway RPC 单测覆盖 `2026.11.12` 契约映射、工具/scope 隔离、四 token 与价表 fail-closed、`rawbaseline` 返工校验及 `role`/`packHash` Wiki 绑定，且全量自动化测试（如 `npm test`）通过。
+- **合并与上线门槛**：遵循用户要求，候选 PR 的 CI/CD 通过后，先在独立测试环境完成该 PR 对应的真实飞书链路回归，明确批准合并后再升级常驻；未完成外部验收不得仅凭夹具绿灯放行。
+- **模块状态切换为“完成”的最终门槛**：上述 6.2 节全部未验证项均在私有 `openclaw@2026.11.12` + 固定 Docker 沙箱 + 真实飞书全链环境中跑通并留存可核验日志与产物证据，且 root 集成 `runtime_sessions` DDL 与统一 Wiki API 后整库回归通过，本页状态方可改为完成。
