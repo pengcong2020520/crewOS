@@ -102,6 +102,20 @@ P19 的 ACP 真实重试已完成 4 张完整供应商回执、费用 `0.0057765
 
 可观测性只投影官方 `tool_call_update` 的固定状态枚举及阶段计数、prompt 序号、调用 ID 的 SHA；不保存 title/name/content/locations/rawInput/rawOutput、原生正文或参数；最多 32 个 ID，取消或违反围栏后不再投影新事件。外层 completed 不等于其内部 Node 测试成功。回归须证明同 session 补齐、3 turn 硬限、非法文件不补全、stop 竞态及全部费用／reserve／unknown／terminal 边界零续发；供应商调用与负责人真实链须另行授权。当前候选定向 28/28、全量 `npm test` 676/676、类型与空白检查通过；实际固定 Linux 原生会话在零供应商本地 planner 下完成两 turn、3 产物与 Node 2/2，4 张本地完整回执、拒绝 0／unknown 0，停止后重读与容器／短 socket 清理通过。这不等于供应商模型或正式飞书完整链已验收。
 
+### P-0019 Broker 拒绝诊断与请求大小候选
+
+P-0019 的 `implement_app` 又有两次真实 ACP 尝试以外层 `ACP_BROKER_REJECTED` 失败；分别结算 `$0.00627071`、`$0.00440125`，项目累计已确认费用 `$0.04184042`。完整供应商回执和结算只证明这两次请求的账，app 三文件与独立 fresh Docker 测试仍未完成。该外层错误未保留足够证据判定具体拒绝原因：原生产 ACP 配置的每请求上限为 `128 KiB`，broker 已支持的 native 硬上限为 `256 KiB`；请求超过 `128 KiB` 仍只是待验证假设。
+
+本分支候选已将生产 ACP 的 `maxRequestBytes` 调至既有 `256 KiB` 硬上限，并按新上限在供应商派发前重新核算每请求 reserve。保留 24 次请求、总预算 `$0.30`、4096 output tokens、总期限与单请求期限、未知费用禁重派、无 web／外网、UID 65534 外层隔离和全部工具／目录围栏。broker 拒绝仅投影白名单内稳定拒绝码；若已读取请求体，同时记录实际观察到的字节数，上限截为 `256 KiB + 1`，不信任 `Content-Length` 代替实收字节。与 attempt ID 关联的持久事件记录首次拒绝码和有界实收字节；只有 broker 拒绝本身是主失败时，拒绝码才写入原有 `runtime_attempts.error_code`，不覆盖独立的账本、产物或取消失败。诊断在停止清理前取样，避免后续拒绝或清理阶段覆盖原码。跨重启可核对；不记录正文、提示词、工具参数、请求／响应原文、路径、鉴权头或凭据，也不制造供应商 usage 回执。没有字节证据的拒绝不补猜大小。
+
+本地 harness 已覆盖：`128 KiB < 请求字节数 <= 256 KiB` 且编码后仍在上限内的请求到达固定本地上游并留完整回执；`> 256 KiB` 返回稳定 `ACP_BROKER_BODY_TOO_LARGE`，上游调用、`markDispatched` 与供应商 intent 均为零，持久事件保留拒绝码与有界实收字节数，attempt 错误码与其一致。reserve 随 256 KiB 增加、24 次／`$0.30` 门禁及无 body 证据时不补造字节数亦有回归。独立失败码不会被较早的 broker 拒绝覆盖。定向测试 `38/38`、host 全量 `npm test` `684/684` 已通过；真实 guest 部署、供应商链和 P-0019 重试尚待复验，旧尝试的结算与失败状态保留。
+
+### 零供应商预检与正式 bridge 一致性
+
+旧 G1 脚本直接将源码中的 bridge 只读挂给 UID 65534；正式可信源保持 `0600` 时，容器无法读取，导致预检在 OS probe 退出。预检须在私有 `0700` stage 内调用现有 `stageAcpBridge`，核出独立 `0444`、同 SHA 的副本，并只挂载该副本；源文件的 mode、字节与 inode 不变。G1 的网络、只读目录、宿主边界和资源限制断言保持，native-tools 预检仍先执行 G1。用真实 Linux rootless UID 65534、可信 `0600` 源和零供应商请求复验，检查清理与容器归零。
+
+旧 echo-only `--fixture` 使用的 broker schema 不包含当前 Codex CodeMode 的工具目录，不能作为本次原生工具门禁；当前门禁采用 capture 后人工核对的固定本地 policy，再运行 native-tools 夹具，不自动批准捕获目录。PR82 私有 guest 候选以源 bridge `0600` 实测：G1 UID65534 隔离断言全通过、0 供应商请求且清理确认；fresh capture 的三个 namespace SHA 与生产固定值一致，人工核对后私有 `fixture-only` policy 跑通本地 planner 的 2 次完整 broker 回执、4 条原生命令、Node 2/2、22 项边界负测、unknown 0 和资源清理。这仍不证明正式供应商请求或飞书工作流。
+
 ### 私有 bridge 的跨 UID 只读副本
 
 正式 P19 首次 `implement_app` 在任何供应商请求前失败：attempt 为 `not_started`、无 `dispatched_at` 与回执、费用 0。正式可信 bridge 源文件为 UID501 的 `0600`，而原 launcher 将它直接只读挂载给 UID65534；固定无网、非 root 容器实测读取返回 `EACCES`，该次容器启动后 exit1 并回收。来源权限不能靠宿主可读或只读挂载本身推断为容器可读。
@@ -122,8 +136,9 @@ P19 的 ACP 真实重试已完成 4 张完整供应商回执、费用 `0.0057765
 - **原生角色本体（零供应商已通过）**：父进程从单角色三份源文生成只读 `/work/AGENTS.md`，首个真实 Codex 请求独立 `# AGENTS.md instructions for /work` 片段包含完整生成内容与三项 canary，wire role 为 `user`；来源文件 SHA 一致，原生工具读成功、写／chmod／unlink 均拒绝。原工具夹具 Node `2/2`、22 项边界布尔检查均通过，2 条本地 planner 回执完整、unknown 0、容器清理已核；这不代表供应商角色遵循能力或飞书已验收。
 - **短 UDS（零供应商已通过）**：Linux UID501 固定 `/run/user/501` 私有目录分配的 socket 为43字节，长持久 stage 的原 socket 路径为297字节；实际 bind 和坏cap401／好cap200已通过（上游仅为本地固定响应）。UID65534 容器只读挂载这一文件后实收401，实际 PID128／内存256MiB／CPU1／CapEff0／NNP1已核。单端不确认保留目录、双端确认只删除当前短目录；长stage的claim与完整回执保留。未新增真实供应商请求。
 - **Preflight 复现命令**（于 Linux 私有 candidate 根目录执行）：
-  - G1+G2 全预检：`CREWOS_ACP_NODE_MODULES=<独立runtime>/node_modules node scripts/acp-linux-preflight.mjs --fixture`
-  - 仅 G1 OS 负测：`CREWOS_ACP_NODE_MODULES=<独立runtime>/node_modules node scripts/acp-linux-preflight.mjs --fixture --os-only`
+  - G1 OS 负测：`CREWOS_ACP_NODE_MODULES=<独立runtime>/node_modules node scripts/acp-linux-preflight.mjs --os-only`
+  - 当前原生工具目录捕获：`CREWOS_ACP_NODE_MODULES=<独立runtime>/node_modules node scripts/acp-linux-native-tools-preflight.mjs --capture-policy`。捕获件不自动获得执行权限。
+  - 人工核对并准备本地 `fixture-only` policy 后：`CREWOS_ACP_NODE_MODULES=<独立runtime>/node_modules node scripts/acp-linux-native-tools-preflight.mjs --policy-file=<已核本地policy绝对路径>`。
 
 ---
 

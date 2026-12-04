@@ -3,8 +3,50 @@ import {test} from 'node:test';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {acpSettledUsageProof} from '../apps/server/src/agents/acp-codex-executor.js';
+import {acpRuntimeFailureCode,acpSettledUsageProof,recordAcpBrokerRejection} from '../apps/server/src/agents/acp-codex-executor.js';
 import {acpToolDefinitionHash,type AcpBrokerReceipt} from '../apps/server/src/agents/acp-response-broker.js';
+import {CrewDb} from '../apps/server/src/store/db.js';
+
+test('broker refusal records only bounded diagnostic metadata in a durable project event',async()=>{
+ const root=await mkdtemp(path.join(tmpdir(),'crewos-acp-rejection-'));const file=path.join(root,'state.sqlite');
+ let db:CrewDb|undefined;
+ try{
+  db=new CrewDb(file);
+  const project=db.createProject({title:'broker fixture',demand:'synthetic',chatId:'chat',rootId:'root',ownerId:'owner',
+   packId:'fixture',packVersion:'0.1.0',packHash:'synthetic',entryNodeId:'implement_app',budgetLimitUsd:1,stepLimitUsd:.3});
+  const location={projectId:project.id,attemptId:'attempt-1',nodeId:'implement_app',roleId:'fullstack-builder'};
+  assert.equal(recordAcpBrokerRejection(db,location,{attempted:2,completed:2,unknown:0,costUsd:.01,
+   lastRejection:'ACP_BROKER_BODY_TOO_LARGE',rejectedBodyBytes:256*1024+1}),'ACP_BROKER_BODY_TOO_LARGE');
+  assert.equal(recordAcpBrokerRejection(db,location,{attempted:2,completed:2,unknown:0,costUsd:.01,
+   firstRejection:'ACP_BROKER_BODY_TOO_LARGE',firstRejectedBodyBytes:256*1024+1,
+   lastRejection:'ACP_BROKER_ATTEMPT_BLOCKED'}),'ACP_BROKER_BODY_TOO_LARGE');
+  assert.equal(recordAcpBrokerRejection(db,location,{attempted:2,completed:2,unknown:0,costUsd:.01,
+   lastRejection:'ACP_BROKER_ROUTE_DENIED',rejectedBodyBytes:999}),'ACP_BROKER_ROUTE_DENIED');
+  assert.equal(recordAcpBrokerRejection(db,location,{attempted:2,completed:2,unknown:0,costUsd:.01,
+   lastRejection:'ACP_BROKER_BAD\nprivate text',rejectedBodyBytes:999}),undefined);
+  db.close();db=undefined;
+  const reopened=new CrewDb(file);
+  try{
+   const rows=reopened.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='acp_broker_rejection' ORDER BY seq")
+    .all(project.id) as Array<{payload_json:string}>;
+   const {projectId:_projectId,...payloadLocation}=location;
+   assert.deepEqual(rows.map(row=>JSON.parse(row.payload_json)),[
+    {...payloadLocation,code:'ACP_BROKER_BODY_TOO_LARGE',observedBodyBytes:256*1024+1},
+    {...payloadLocation,code:'ACP_BROKER_BODY_TOO_LARGE',observedBodyBytes:256*1024+1},
+    {...payloadLocation,code:'ACP_BROKER_ROUTE_DENIED'},
+   ]);
+   assert(!JSON.stringify(rows).includes('private text'));
+  }finally{reopened.close();}
+ }finally{db?.close();await rm(root,{recursive:true,force:true});}
+});
+
+test('a secondary broker refusal cannot relabel an independent ACP failure',()=>{
+ const refusal='ACP_BROKER_BODY_TOO_LARGE';
+ assert.equal(acpRuntimeFailureCode(new Error('ACP_BROKER_REJECTED'),'prompt',refusal),refusal);
+ for(const actual of ['ACP_TURN_ACCOUNTING_UNKNOWN','ACP_USAGE_PROOF_REQUIRED','ACP_OUTPUT_REQUIRED']){
+  assert.equal(acpRuntimeFailureCode(new Error(actual),'prompt',refusal),actual);
+ }
+});
 
 test('cancel/local native failure can settle complete durable bills without native end_turn',async()=>{
  const root=await mkdtemp(path.join(tmpdir(),'crewos-acp-settlement-'));

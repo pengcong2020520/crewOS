@@ -11,6 +11,7 @@ import net from 'node:net';
 import { LinuxAcpContainer } from '../dist/apps/server/src/agents/acp-linux-launcher.js';
 import { pinAcpSessionTitle } from '../dist/apps/server/src/agents/acp-completion-turns.js';
 import { startAcpResponseBroker, claimAcpBrokerSession } from '../dist/apps/server/src/agents/acp-response-broker.js';
+import { stageAcpBridge } from '../dist/apps/server/src/agents/acp-bridge-staging.js';
 
 if (process.platform !== 'linux' || process.argv.some(a => a === '--live')) throw new Error('ACP_ZERO_MODEL_LINUX_ONLY');
 const execute = promisify(execFile);
@@ -62,6 +63,7 @@ results.memoryMax=(await fs.readFile('/sys/fs/cgroup/memory.max','utf8')).trim()
 console.log(JSON.stringify(results));process.stdin.resume();
 `;
 await writeFile(probeFile, probe, { mode: 0o644 });
+const bridge = await stageAcpBridge(stage, path.join(root, 'scripts/acp-uds-bridge.mjs'));
 const receipts = [];
 const socketPath = path.join(stage, 'broker.sock');
 const broker = await startAcpResponseBroker({ apiKey: 'not-a-supplier-key', sessionId: path.basename(stage),
@@ -75,7 +77,7 @@ let phase = 'os-isolation';
 let stderr = '';
 let proof;
 const config = { mounts, nodeModulesPath: path.resolve(process.env.CREWOS_ACP_NODE_MODULES ?? path.join(root,'node_modules')),
-  bridgeScript: path.join(root, 'scripts/acp-uds-bridge.mjs'), socketPath, capability: broker.capability };
+  bridgeScript: bridge.file, bridgeSha256: bridge.sha256, socketPath, capability: broker.capability };
 const deadline = AbortSignal.timeout(30_000);
 try {
   container = new LinuxAcpContainer({ ...config, probeScript: probeFile });
