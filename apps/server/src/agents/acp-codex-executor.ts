@@ -14,6 +14,7 @@ import { loadRoleProfile } from './role-profile.js';
 import { RuntimeExecutionError } from './runtime-error.js';
 import { readAcpOutput } from './acp-output-reader.js';
 import { stageAcpRoleBootstrap } from './acp-role-bootstrap.js';
+import { createAcpSocketDirectory, type AcpSocketDirectory } from './acp-socket-directory.js';
 export { readAcpOutput } from './acp-output-reader.js';
 /** Fixed catalog identity, not runtime/model admission. Root must separately admit the proven profile. */
 export const ACP_LUNA_CODE_MODE_TOOL_HASHES = [
@@ -70,6 +71,7 @@ export class AcpCodexExecutor implements RoleExecutor {
     const { project, pack, node, workspace } = input;
     let broker: Awaited<ReturnType<typeof startAcpResponseBroker>> | undefined;
     let container: LinuxAcpContainer | undefined;
+    let socketDirectory: AcpSocketDirectory | undefined;
     let connection: ReturnType<ReturnType<typeof client>['connect']> | undefined;
     let sessionId: string | undefined;
     let draftSource: { root:string; outputs:ArtifactDefinition[]; tools:RoleToolWorkspace } | undefined;
@@ -91,6 +93,10 @@ export class AcpCodexExecutor implements RoleExecutor {
           stopContainer:async()=>{await container?.stop();},
           ...(sessionId&&connection?{notifyCancel:()=>connection!.agent.notify(methods.agent.session.cancel,{sessionId:sessionId!})}:{})});
         brokerClosed=result.brokerClosed;cleanupVerified=result.containerClean;
+        if (socketDirectory) {
+          try { if (!await socketDirectory.cleanup(result)) cleanupVerified = false; }
+          catch { cleanupVerified = false; }
+        }
       })();return stopPromise;
     };
     const usageProof = async (): Promise<AcpUsageProof | undefined> => {
@@ -140,8 +146,14 @@ export class AcpCodexExecutor implements RoleExecutor {
       }
       const budgetUsd = Math.min(.3, project.step_limit_usd, project.budget_limit_usd - project.spent_usd, node.agentLimits?.maxCostUsd ?? Infinity);
       receiptFile = path.join(stage, 'receipts.jsonl');
+      socketDirectory = await createAcpSocketDirectory();
+      const socketRecord = await open(path.join(stage, 'socket-directory.json'), 'wx', 0o600);
+      try {
+        await socketRecord.writeFile(JSON.stringify({ schemaVersion: 1, directory: socketDirectory.directory, socketPath: socketDirectory.socketPath }) + '\n');
+        await socketRecord.sync();
+      } finally { await socketRecord.close(); }
       broker = await startAcpResponseBroker({ apiKey: this.options.apiKey, sessionId: key,
-        policy: this.options.policy, unixSocketPath: path.join(stage, 'broker.sock'), budgetUsd,
+        policy: this.options.policy, unixSocketPath: socketDirectory.socketPath, budgetUsd,
         maxRequests: Math.min(this.options.maxRequests??8,node.agentLimits?.maxRounds??8), maxRequestBytes: this.options.maxRequestBytes,
         maxOutputTokens:this.options.maxOutputTokens,
         requestReserveUsd: this.options.requestReserveUsd, fetchImpl: this.options.fetchImpl,
@@ -155,7 +167,7 @@ export class AcpCodexExecutor implements RoleExecutor {
           await this.options.onReceipt?.(input, receipt);
         } });
       container = new LinuxAcpContainer({ profile:'verified-outer-container-code-mode',mounts, roleBootstrap, nodeModulesPath: this.options.nodeModulesPath,
-        bridgeScript: this.options.bridgeScript, socketPath: path.join(stage, 'broker.sock'), capability: broker.capability });
+        bridgeScript: this.options.bridgeScript, socketPath: socketDirectory.socketPath, capability: broker.capability });
       abortListener=()=>{void stop();};signal.addEventListener('abort',abortListener,{once:true});
       signal.throwIfAborted();const child = await container.start(signal);
       child.stderr.resume(); // Never forward native diagnostics or request material into product logs.

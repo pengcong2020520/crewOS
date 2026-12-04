@@ -9,7 +9,7 @@
 | 维度 | 当前状态与事实边界 | 判定效力 |
 | :--- | :--- | :--- |
 | **候选代码范围** | `apps/server/src/agents/acp-codex-executor.ts`、`apps/server/src/agents/acp-response-broker.ts`、`apps/server/src/agents/acp-linux-launcher.ts`；桥接与预检脚本 `scripts/acp-uds-bridge.mjs`、`scripts/acp-linux-preflight.mjs`、`scripts/acp-linux-native-tools-preflight.mjs`；纯文件回收器 `acp-output-reader.ts` 与原生角色指引生成器 `acp-role-bootstrap.ts`。 | 候选实现；不动共享 `schema`/`router`/`error`（由统一层维护） |
-| **已通过验证** | Guest 私有 candidate + 独立 `runtime-prefix`（26 packages）通过 G1 与 G2 本地夹具；本候选分支全量 `531/531` 通过，原生角色本体针对测试及类型构建通过；根分支共享整合另行验收。 | **仅证明**真实原生代理、工具与 UDS/OS 隔离；planner 为本地夹具，供应商与整模块待验 |
+| **已通过验证** | Guest 私有 candidate + 独立 `runtime-prefix`（26 packages）通过 G1 与 G2 本地夹具；本候选分支全量 `533/533` 通过，原生角色本体针对测试及类型构建通过；根分支共享整合另行验收。 | **仅证明**真实原生代理、工具与 UDS/OS 隔离；planner 为本地夹具，供应商与整模块待验 |
 | **本阶段硬边界** | 无正式 `env`、主库、常驻服务或 Bot 改动；**不提交、不部署、不产生模型费**；不依赖未安装的 `bwrap`，不关闭 AppArmor/userns。 | 真实模型联调、供应商计费与飞书接入均须单独放行 |
 
 ---
@@ -60,6 +60,17 @@
 
 机制依据：[固定 Codex 0.172 配置 schema](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/config.schema.json)、[原生项目指引消息类型](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/context/user_instructions.rs)。
 
+### 1.6 ACP UDS 短路径与清理隔离规范
+
+#### 约束背景与变更边界
+PR68 真 ACP smoke 因 `broker.sock` 置于 257-byte workspace 绝对路径，触发 Linux `AF_UNIX` bind 报 `path too long`，在供应商请求前即以 `not_started` 失败（未创建容器，0 dispatch、0 receipt、0 费用）。本 slice 仅修改 ACP executor 及新增 helper、测试与 module12，不改 broker、factory、bridge、用户 pack 与正式服务。既有契约不变：rootless UID `65534`、`network none`、只读 root、`caps=0`、NNP、UDS exact RO file mount；原生请求 `180s`、echo `30s` 及费用/取消契约不变。
+
+#### 短路径 UDS 分配与目录分工
+禁止将 socket 放入长 workspace，亦禁止直接放置于 world-writable `/tmp`。生产环境仅从固定 `/run/user/${当前非rootUID}` 起步，先校验其为 owner 等于当前 UID、精确 `0700`、canonical 且非 symlink 的目录，再 `mkdtemp` 创建当前 attempt 私有 `0700` 随机目录，其内固定 `broker.sock` 完整路径 UTF-8 长度须 `< 108`。`broker.sock` 的 `0666` 权限仅用于 subuid 访问，安全性由宿主父目录 `0700` 与 capability 鉴权共同保证。`receipts` 与 `session.claim` 继续落盘原持久 attempt 目录；该目录另存仅含当前短路径的私有 `socket-directory.json`，供未确认清理后的只读定位，不用于自动清理或重派。
+
+#### 双确认清理与验收要求
+仅当 `brokerClosed` 与 `containerClean` 双确认时，才删除本次创建的短 socket 目录；任一未确认或清理状态不可信，必须保留该目录并将 outcome 记为 `unknown`，严禁全局扫描或删除其他容器目录，且不得覆盖持久回执。无真实供应商费用的验收须覆盖：长 project 路径下真实 listen、capability 正反校验、完整回执仍写入长 stage 目录，以及双确认清理与不确认保留对照。正式供应商 smoke 须待新版本 CI 全绿后由维护者单独下达 GO，禁止自动重试。
+
 ---
 
 ## 2. 候选实现与真实验证（Guest 私有 Candidate）
@@ -72,6 +83,7 @@
 - **G2 · 本地夹具协议贯通（已通过）**：在 G1 同款隔离容器内真实启动 Codex ACP 完成 `initialize(protocol 1)` → `gateway authenticate` → `session/new` → `prompt/end_turn`（父 broker 上游以本地固定 Responses planner 夹具替代），严格返回 `ACP_OK`、1 次本地 broker 请求、0 真实供应商 / 0 工具 / 0 权限请求，清理核实通过。
 - **原生工具本地 planner（已通过）**：固定已审的 functions/clock/collaboration 目录三 SHA，实际 `functions.exec` 调用4条 native exec，读取只读 Skill/Wiki/input、写40后改42，Node `--test` 实跑2/2，同源SHA核对；18项 host/cross-project/symlink/readonly/网络负测全通过。PID peak76，说明原64不足且128足够本夹具；内存保持256 MiB、1 CPU。所有供应商调用为0，两个本地broker请求完整、unknown0，容器回收已核。目录仍包含协作与问询，不能称仅exec/wait；实际 MCP 资源／模板发现均为空，inner ALL_TOOLS 为11项且无连接专属外链目录。另测最小 fork-none child 的首请求被固定schema前置拒绝，parent3请求完整、child0转发、容器已清理；这只证明该路径 fail-closed，不是子Agent功能验收，本轮不扩大授权。活动取消及供应商仍待独立验收。
 - **原生角色本体（零供应商已通过）**：父进程从单角色三份源文生成只读 `/work/AGENTS.md`，首个真实 Codex 请求独立 `# AGENTS.md instructions for /work` 片段包含完整生成内容与三项 canary，wire role 为 `user`；来源文件 SHA 一致，原生工具读成功、写／chmod／unlink 均拒绝。原工具夹具 Node `2/2`、22 项边界布尔检查均通过，2 条本地 planner 回执完整、unknown 0、容器清理已核；这不代表供应商角色遵循能力或飞书已验收。
+- **短 UDS（零供应商已通过）**：Linux UID501 固定 `/run/user/501` 私有目录分配的 socket 为43字节，长持久 stage 的原 socket 路径为297字节；实际 bind 和坏cap401／好cap200已通过（上游仅为本地固定响应）。UID65534 容器只读挂载这一文件后实收401，实际 PID128／内存256MiB／CPU1／CapEff0／NNP1已核。单端不确认保留目录、双端确认只删除当前短目录；长stage的claim与完整回执保留。未新增真实供应商请求。
 - **Preflight 复现命令**（于 Linux 私有 candidate 根目录执行）：
   - G1+G2 全预检：`CREWOS_ACP_NODE_MODULES=<独立runtime>/node_modules node scripts/acp-linux-preflight.mjs --fixture`
   - 仅 G1 OS 负测：`CREWOS_ACP_NODE_MODULES=<独立runtime>/node_modules node scripts/acp-linux-preflight.mjs --fixture --os-only`
