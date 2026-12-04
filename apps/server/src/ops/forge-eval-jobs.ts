@@ -7,7 +7,8 @@ import type { CrewDb } from '../store/db.js';
 import { CrewForge, type ForgeActor, type ForgeSession, type VerifiedEval } from './crew-forge.js';
 import { priceOpenCodeGoUsage } from '../agents/model-pricing.js';
 import { evalCrewPack, validateEvalConfig, type EvalAttemptLedger } from '../../../../packages/cli/src/eval.js';
-import { doctorCheckEnv, type HostEnvironment } from '../../../../packages/cli/src/doctor.js';
+import { doctorCheckEnv, doctorCheckExecution, type HostEnvironment } from '../../../../packages/cli/src/doctor.js';
+import { serviceRuntimeCapabilities } from '../agents/runtime-admission.js';
 import { collectPackFiles, packContentHash } from '../../../../packages/cli/src/pack.js';
 import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
@@ -124,7 +125,8 @@ export class ForgeEvalJobs {
   private readonly running = new Set<Promise<void>>();
   constructor(private readonly db: CrewDb, private readonly forge: CrewForge, private readonly repoRoot: string,
     private readonly host?: HostEnvironment, private readonly env: NodeJS.ProcessEnv = process.env,
-    private readonly evaluate: typeof evalCrewPack = evalCrewPack) {}
+    private readonly evaluate: typeof evalCrewPack = evalCrewPack,
+    private readonly configuredAdapters?: ReadonlySet<string>) {}
 
   recoverInterrupted(): number {
     const result = this.db.raw.prepare(`UPDATE forge_eval_jobs SET status='interrupted',error_code='FORGE_EVAL_INTERRUPTED',
@@ -275,7 +277,11 @@ export class ForgeEvalJobs {
       if (packContentHash(await collectPackFiles(packDir)) !== session.pack_hash) {
         return { available: false, reason: 'FORGE_PACK_CHANGED', packHash: session.pack_hash };
       }
-      if (!doctorCheckEnv((await loadCrewPack(packDir)).manifest.environmentContract, this.host).ok) {
+      const pack = await loadCrewPack(packDir);
+      if (!doctorCheckExecution(pack, serviceRuntimeCapabilities(this.host, this.configuredAdapters)).ok) {
+        return { available: false, reason: 'FORGE_RUNTIME_UNAVAILABLE', packHash: session.pack_hash };
+      }
+      if (!doctorCheckEnv(pack.manifest.environmentContract, this.host).ok) {
         return { available: false, reason: 'FORGE_HOST_ENVIRONMENT_MISMATCH', packHash: session.pack_hash };
       }
       const raw = YAML.parse(await readFile(path.join(packDir, 'evals', 'promptfooconfig.yaml'), 'utf8')) as unknown;
@@ -353,6 +359,7 @@ export class ForgeEvalJobs {
       if (session.stage !== 'trial' || session.pack_hash !== row.pack_hash || !this.host) throw new Error('FORGE_PACK_CHANGED');
       const result = await this.evaluate(path.join(this.repoRoot, 'crews', session.pack_id), this.host,
         reportPath, diagnosticsPath, { signal: controller.signal, usagePath,
+          availableRuntimes: serviceRuntimeCapabilities(this.host, this.configuredAdapters),
           expected: { packHash: row.pack_hash, providerId: row.provider_id, caseCount: row.case_count,
             maxOutputTokens: row.max_output_tokens, baseUrl: row.pricing_base_url } });
       if (controller.signal.aborted || result.packHash !== row.pack_hash) throw new Error('EVAL_CANCELLED');

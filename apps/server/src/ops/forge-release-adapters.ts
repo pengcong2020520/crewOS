@@ -6,12 +6,15 @@ import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import { evaluationScope, verifyEvalReport, type EvalReport } from '../../../../packages/cli/src/eval.js';
 import { sha256 } from '../../../../packages/cli/src/pack.js';
 import { packRelease } from '../../../../packages/cli/src/release.js';
+import type { HostEnvironment } from '../../../../packages/cli/src/doctor.js';
 import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
 import type { ForgeAdapters, VerifiedEval } from './crew-forge.js';
+import { serviceRuntimeCapabilities } from '../agents/runtime-admission.js';
 
 const maxReportBytes = 1_000_000;
 
-export function createForgeReleaseAdapters(repoRoot: string): Required<ForgeAdapters> {
+export function createForgeReleaseAdapters(repoRoot: string, host?: HostEnvironment,
+  configuredAdapters?: ReadonlySet<string>): Required<ForgeAdapters> {
   const root = path.resolve(repoRoot);
   const reportsRoot = path.join(root, 'data', 'forge-reports');
   const releasesRoot = path.join(root, 'data', 'forge-releases');
@@ -49,7 +52,8 @@ export function createForgeReleaseAdapters(repoRoot: string): Required<ForgeAdap
     await assertSafePath(root, path.relative(root, output));
     await assertSafePath(root, path.relative(root, temporary));
     try {
-      const result = await packRelease(pack.dir, verified.reportPath, temporary, options);
+      const result = await packRelease(pack.dir, verified.reportPath, temporary,
+        { ...options, host, availableRuntimes: serviceRuntimeCapabilities(host, configuredAdapters) });
       if (options?.expectedReportSha256 && result.reportSha256 !== options.expectedReportSha256)
         throw new Error('FORGE_REPORT_CHANGED');
       if ((await lstat(temporary)).size > 10_000_000) throw new Error('FORGE_RELEASE_SIZE_LIMIT');

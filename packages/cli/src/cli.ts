@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { loadCrewPack } from '../../protocol/src/crew.js';
-import { doctorCheckEnv, doctorCheckExecution, validatePackAssets, type HostEnvironment } from './doctor.js';
+import { doctorCheckEnv, doctorCheckExecution, runtimeCapabilities, validatePackAssets, type HostEnvironment } from './doctor.js';
 import { packDraft } from './pack.js';
 import { doctorArchive } from './archive-doctor.js';
 import { doctorCheckEvalDraft, evalCrewPack } from './eval.js';
@@ -44,8 +44,9 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'pack' && packArg && positional.length === 1) {
-    requireFlags(flags, ['--report', '--out'], ['--report', '--out']);
-    console.log(JSON.stringify(await packRelease(path.resolve(packArg), flags.get('--report')!, flags.get('--out')!), null, 2));
+    requireFlags(flags, ['--report', '--out', '--host'], ['--report', '--out']);
+    const host = flags.has('--host') ? await hostEnvironment(flags.get('--host')!) : undefined;
+    console.log(JSON.stringify(await packRelease(path.resolve(packArg), flags.get('--report')!, flags.get('--out')!, { host }), null, 2));
     return;
   }
   if (command === 'install' && packArg && positional.length === 1) {
@@ -70,10 +71,11 @@ async function main(): Promise<void> {
   }
   const pack = await loadCrewPack(path.resolve(packArg));
   const assets = await validatePackAssets(pack);
-  const execution = doctorCheckExecution(pack);
+  const host = hostArg ? await hostEnvironment(hostArg) : undefined;
+  const execution = doctorCheckExecution(pack, runtimeCapabilities(host));
   const evaluation = await doctorCheckEvalDraft(pack);
-  const environment = hostArg
-    ? doctorCheckEnv(pack.manifest.environmentContract, await hostEnvironment(hostArg))
+  const environment = host
+    ? doctorCheckEnv(pack.manifest.environmentContract, host)
     : { ok: false, issues: ['未提供 host-environment.json；环境能力尚未核验'] };
   const result = { pack: `${pack.manifest.id}@${pack.manifest.version}`, assets, execution, evaluation,
     environment, ready: assets.ok && execution.ok && evaluation.ok && environment.ok };

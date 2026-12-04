@@ -8,13 +8,14 @@ import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import { assertOntologyOnlyMutation } from '../../../../packages/core-guard/src/ontology-fence.js';
 import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
-import { doctorCheckExecution, validatePackAssets } from '../../../../packages/cli/src/doctor.js';
+import { doctorCheckExecution, validatePackAssets, type HostEnvironment } from '../../../../packages/cli/src/doctor.js';
 import { doctorCheckEvalDraft, evaluationScope } from '../../../../packages/cli/src/eval.js';
 import { collectPackFiles, packContentHash, type PackFile } from '../../../../packages/cli/src/pack.js';
 import { initCrewPackLocal, starterPackFiles } from '../../../../packages/cli/src/release.js';
 import { runPackHarness } from '../../../../packages/cli/src/pack-harness.js';
 import { candidateEvalConfig, generatedPackFiles, proposalSamples, type ForgeSample } from './forge-generator.js';
 import type { CrewDb } from '../store/db.js';
+import { serviceRuntimeCapabilities } from '../agents/runtime-admission.js';
 
 export type ForgeStage = 'deconstruct' | 'scaffold' | 'trial' | 'review' | 'publishing' | 'published';
 export interface ForgeActor { unionId: string; chatId: string }
@@ -177,7 +178,13 @@ export class CrewForge {
   constructor(private readonly db: CrewDb, private readonly repoRoot: string, private readonly adapters: ForgeAdapters = {},
     private readonly allowedAdminUnionIds: ReadonlySet<string> = new Set(),
     private readonly now: () => Date = () => new Date(),
-    private readonly allowPreexistingPackFixture = false) {}
+    private readonly allowPreexistingPackFixture = false,
+    private readonly host?: HostEnvironment,
+    private readonly configuredAdapters?: ReadonlySet<string>) {}
+
+  private executionCheck(pack: Awaited<ReturnType<typeof loadCrewPack>>) {
+    return doctorCheckExecution(pack, serviceRuntimeCapabilities(this.host, this.configuredAdapters));
+  }
 
   get(id: string, actor: ForgeActor): ForgeSession {
     if (!this.allowedAdminUnionIds.has(actor.unionId)) throw new Error('FORGE_FORBIDDEN');
@@ -223,7 +230,7 @@ export class CrewForge {
     }
     const pack = await loadCrewPack(sourceDir);
     if (pack.manifest.id !== source.packId || pack.manifest.version !== source.version) throw new Error('FORGE_SOURCE_CHANGED');
-    if (!doctorCheckExecution(pack).ok) throw new Error('FORGE_SOURCE_EXECUTION_UNSUPPORTED');
+    if (!this.executionCheck(pack).ok) throw new Error('FORGE_SOURCE_EXECUTION_UNSUPPORTED');
     const files = await collectPackFiles(sourceDir);
     if (await hashPack(sourceDir) !== source.packHash) throw new Error('FORGE_SOURCE_CHANGED');
     const coordinator = pack.workflow.coordinator;
@@ -546,7 +553,7 @@ export class CrewForge {
     if ((payload.variant ?? 'starter') === 'generated') {
       const pack = await loadCrewPack(packDir);
       const assets = await validatePackAssets(pack);
-      const execution = doctorCheckExecution(pack);
+      const execution = this.executionCheck(pack);
       if (!assets.ok || !execution.ok) throw new Error(`FORGE_GENERATOR_STATIC_FAILED: ${[...assets.issues, ...execution.issues].join('; ')}`);
       await runPackHarness(pack);
     }
@@ -821,7 +828,7 @@ export class CrewForge {
         throw new Error('FORGE_PROPOSAL_PACK_MISMATCH');
       }
     }
-    const [assets, execution] = await Promise.all([validatePackAssets(pack), Promise.resolve(doctorCheckExecution(pack))]);
+    const [assets, execution] = await Promise.all([validatePackAssets(pack), Promise.resolve(this.executionCheck(pack))]);
     if (!assets.ok || !execution.ok) throw new Error(`FORGE_STATIC_GATE_FAILED: ${[...assets.issues, ...execution.issues].join('; ')}`);
     if (initialized) {
       const evaluation = await doctorCheckEvalDraft(pack);
@@ -851,6 +858,9 @@ export class CrewForge {
     idempotencyKey?: string): Promise<ForgeSession> {
     const row = this.get(id, actor);
     if (!row.pack_hash) throw new Error('FORGE_STAGE_CONFLICT');
+    if (!this.executionCheck(await loadCrewPack(path.join(this.repoRoot, 'crews', row.pack_id))).ok) {
+      throw new Error('FORGE_RUNTIME_UNAVAILABLE');
+    }
     if (!this.adapters.verifyEval) throw new Error('FORGE_EVAL_ADAPTER_UNAVAILABLE');
     const result = await this.adapters.verifyEval(reportPath);
     if (result.source !== 'crewpack-eval' || result.evaluationScope !== evaluationScope ||
@@ -926,6 +936,9 @@ export class CrewForge {
     const row = this.get(id, actor);
     if (row.stage !== 'review' || !row.eval_json || !row.pack_hash || !cardId) throw new Error('FORGE_STAGE_CONFLICT');
     if (!equalHash(await releaseContentHash(path.join(this.repoRoot, 'crews', row.pack_id)), row.pack_hash)) throw new Error('FORGE_PACK_CHANGED');
+    if (!this.executionCheck(await loadCrewPack(path.join(this.repoRoot, 'crews', row.pack_id))).ok) {
+      throw new Error('FORGE_RUNTIME_UNAVAILABLE');
+    }
     const token = randomBytes(24).toString('base64url');
     const updated = this.db.raw.prepare("UPDATE crewforge_sessions SET approval_token_sha=?,approval_card_id=?,approval_channel='feishu-card',approval_expires_at=NULL,updated_at=? WHERE id=? AND stage='review'")
       .run(hash(token), cardId, this.now().toISOString(), id);
@@ -961,6 +974,7 @@ export class CrewForge {
     }
     await assertPackRoot(packDir);
     const pack = await loadCrewPack(packDir);
+    if (!this.executionCheck(pack).ok) throw new Error('FORGE_RUNTIME_UNAVAILABLE');
     const initialization = this.db.raw.prepare("SELECT result_json FROM admin_action_receipts WHERE idempotency_key=? AND action_kind='forge_init'")
       .get(`forge:init:${id}`) as { result_json: string } | undefined;
     const initialFiles = initialization ? (JSON.parse(initialization.result_json) as { files: string[] }).files : [];
@@ -1014,6 +1028,7 @@ export class CrewForge {
     const packDir = path.join(this.repoRoot, 'crews', row.pack_id);
     const prior = JSON.parse(row.eval_json) as VerifiedEval;
     if (!equalHash(await releaseContentHash(packDir), row.pack_hash)) throw new Error('FORGE_PACK_CHANGED');
+    if (!this.executionCheck(await loadCrewPack(packDir)).ok) throw new Error('FORGE_RUNTIME_UNAVAILABLE');
     const fresh = await this.adapters.verifyEval(prior.reportPath);
     if (!equalHash(fresh.reportSha256, prior.reportSha256) || !equalHash(fresh.packHash, row.pack_hash)
       || fresh.evaluationScope !== evaluationScope) throw new Error('FORGE_EVAL_CHANGED');
@@ -1037,6 +1052,7 @@ export class CrewForge {
     const packDir = path.join(this.repoRoot, 'crews', row.pack_id);
     const prior = JSON.parse(row.eval_json) as VerifiedEval;
     if (!equalHash(await releaseContentHash(packDir), row.pack_hash)) throw new Error('FORGE_PACK_CHANGED');
+    if (!this.executionCheck(await loadCrewPack(packDir)).ok) throw new Error('FORGE_RUNTIME_UNAVAILABLE');
     // The report was checked while fresh before the approval token was spent.
     // A later retry must still authenticate its signature and exact content,
     // but age alone must not strand an already-approved publication forever.

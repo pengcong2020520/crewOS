@@ -17,6 +17,7 @@ import { doctorCheckEvalDraft } from '../../../../packages/cli/src/eval.js';
 import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import { evaluationScope } from '../../../../packages/cli/src/eval.js';
+import { serviceRuntimeCapabilities } from '../agents/runtime-admission.js';
 
 const cookieName = 'crewos_admin_studio_session';
 const requestPattern = /^[A-Za-z0-9:_-]{8,120}$/;
@@ -32,7 +33,7 @@ interface WebRequestRow { request_id: string; actor_union_id: string; chat_id: s
 export interface ForgeStudioOptions {
   db: CrewDb; forge: CrewForge; jobs: ForgeEvalJobs; sessions: ConsoleSessions; repoRoot: string;
   adminUnionIds: ReadonlySet<string>; opsChatIds: ReadonlySet<string>; businessChatIds: ReadonlySet<string>;
-  hostEnvironment?: HostEnvironment; port?: number;
+  hostEnvironment?: HostEnvironment; configuredAdapters?: ReadonlySet<string>; port?: number;
 }
 export interface ForgeStudioHandle { server: Server; address: string; close(): Promise<void> }
 
@@ -148,7 +149,8 @@ async function doctor(options: ForgeStudioOptions, id: string, actor: ForgeActor
     const packHash = await options.forge.scaffoldContentHash(id, actor);
     const pack = await loadCrewPack(path.join(options.repoRoot, 'crews', session.pack_id));
     const assets = await validatePackAssets(pack);
-    const execution = doctorCheckExecution(pack);
+    const execution = doctorCheckExecution(pack,
+      serviceRuntimeCapabilities(options.hostEnvironment, options.configuredAdapters));
     const evaluation = await doctorCheckEvalDraft(pack);
     const environment = options.hostEnvironment
       ? doctorCheckEnv(pack.manifest.environmentContract, options.hostEnvironment)
@@ -177,7 +179,8 @@ async function detail(options: ForgeStudioOptions, id: string, actor: ForgeActor
 }
 
 export async function startForgeStudioServer(options: ForgeStudioOptions): Promise<ForgeStudioHandle> {
-  const runtimes = new PackRuntimeRegistry(options.db, options.repoRoot, (pack) => pack, options.hostEnvironment);
+  const runtimes = new PackRuntimeRegistry(options.db, options.repoRoot, (pack) => pack,
+    options.hostEnvironment, options.configuredAdapters);
   const channelConfig = new ChannelConfiguration(options.db, runtimes,
     { allowedChatIds: options.businessChatIds, adminUnionIds: options.adminUnionIds });
   let port = options.port ?? 4873;

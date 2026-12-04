@@ -4,7 +4,7 @@ import path from 'node:path';
 import { strFromU8, unzipSync } from 'fflate';
 import YAML from 'yaml';
 import { validateCrewDefinition, type CrewManifest, type WorkflowDefinition } from '../../protocol/src/crew.js';
-import { doctorCheckEnv, skillContentIssues, type DoctorResult, type HostEnvironment } from './doctor.js';
+import { doctorCheckEnv, runtimeCapabilities, skillContentIssues, type DoctorResult, type HostEnvironment } from './doctor.js';
 import { evaluationScope, verifyEvalReport, type EvalReport } from './eval.js';
 import { allowedPackFile, packContentHash, sha256 } from './pack.js';
 
@@ -66,12 +66,14 @@ interface LockFile { schemaVersion: number; packId: string; version: string; eva
 export interface ArchiveDoctorResult { ok: boolean; issues: string[]; packId?: string; version?: string; evalPassed: boolean;
   evaluationScope?: typeof evaluationScope; environment?: DoctorResult }
 
-export async function doctorArchive(filePath: string, host?: HostEnvironment): Promise<ArchiveDoctorResult> {
+export async function doctorArchive(filePath: string, host?: HostEnvironment,
+  availableRuntimes?: ReadonlySet<string>): Promise<ArchiveDoctorResult> {
   const bytes = await readFile(filePath);
-  return doctorArchiveBytes(bytes, host);
+  return doctorArchiveBytes(bytes, host, availableRuntimes);
 }
 
-export async function doctorArchiveBytes(bytes: Uint8Array, host?: HostEnvironment): Promise<ArchiveDoctorResult> {
+export async function doctorArchiveBytes(bytes: Uint8Array, host?: HostEnvironment,
+  availableRuntimes: ReadonlySet<string> = runtimeCapabilities(host)): Promise<ArchiveDoctorResult> {
   const names = preflightZip(bytes);
   const files = unzipSync(bytes);
   const issues: string[] = [];
@@ -84,7 +86,7 @@ export async function doctorArchiveBytes(bytes: Uint8Array, host?: HostEnvironme
   catch (error) { issues.push(error instanceof Error ? error.message : String(error)); }
   if (manifest?.executionMode === 'reference-only') issues.push('reference-only 标杆包不可正式安装');
   for (const role of manifest?.roles ?? []) {
-    if (!['harness', 'messages-tool-use'].includes(role.runtime)) issues.push(`${role.id} 运行时 ${role.runtime} 尚未接入当前 CrewOS`);
+    if (!availableRuntimes.has(role.runtime)) issues.push(`${role.id} 运行时 ${role.runtime} 尚未接入当前 CrewOS`);
   }
   if (![1, 2].includes(lock.schemaVersion) || !Array.isArray(lock.files)) issues.push('lock 文件版本或清单无效');
   if (lock.packId !== manifest?.id || lock.version !== manifest?.version) issues.push('团队标识/版本与 lock 不一致');

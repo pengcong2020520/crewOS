@@ -9,6 +9,8 @@ import YAML from 'yaml';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { CrewForge, type ForgeGoalProposal } from '../apps/server/src/ops/crew-forge.js';
 import { ForgeEvalJobs } from '../apps/server/src/ops/forge-eval-jobs.js';
+import { ConsoleSessions } from '../apps/server/src/web/console-sessions.js';
+import { startForgeStudioServer } from '../apps/server/src/web/forge-studio-server.js';
 import { evaluationScope, type evalCrewPack } from '../packages/cli/src/eval.js';
 
 const actor = { unionId: 'admin-union', chatId: 'ops-chat' };
@@ -102,6 +104,71 @@ test('unknown eval model price fails closed before any paid dispatch', async () 
       /FORGE_EVAL_PRICE_UNKNOWN/);
     assert.equal(calls, 0);
   } finally { await jobs.shutdown(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('Forge paid plan needs actual adapter inventory even when host JSON claims OpenClaw', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'crewos-forge-runtime-plan-'));
+  const db = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
+  const externalHost = { ...host, runtimeCapabilities: ['openclaw'] };
+  const forge = new CrewForge(db, root, {}, new Set([actor.unionId]), undefined, false,
+    externalHost, new Set(['openclaw']));
+  let calls = 0;
+  let observedAvailable: ReadonlySet<string> | undefined;
+  const evaluator: typeof evalCrewPack = async (_dir, _host, _report, _diagnostics, options) => {
+    calls++; observedAvailable = options?.availableRuntimes;
+    throw new Error('SYNTHETIC_NO_MODEL');
+  };
+  const denied = new ForgeEvalJobs(db, forge, root, externalHost, env, evaluator);
+  const allowed = new ForgeEvalJobs(db, forge, root, externalHost, env, evaluator, new Set(['openclaw']));
+  try {
+    const session = forge.start(actor, 'runtime-plan-team', '只验证已配置运行时准入', 'runtime-plan-start');
+    forge.recordGoalDeconstruction(session.id, actor, proposal, 'runtime-plan-proposal');
+    await forge.generateScaffold(session.id, actor);
+    const asset = await forge.readScaffoldAssetFull(session.id, actor, 'crew.yaml');
+    const manifest = YAML.parse(asset.content) as { roles: Array<{ runtime: string }> };
+    manifest.roles[0]!.runtime = 'openclaw';
+    const body = YAML.stringify(manifest);
+    await forge.applyAssetChange(session.id, actor, { relativePath: 'crew.yaml', beforeSha256: asset.sha256,
+      afterSha256: createHash('sha256').update(body).digest('hex'), content: body }, 'runtime-plan-edit');
+    const studioDoctor = async (configuredAdapters?: ReadonlySet<string>) => {
+      const sessions = new ConsoleSessions(new Set([actor.chatId]));
+      const studio = await startForgeStudioServer({ db, forge, jobs: denied, sessions, repoRoot: root,
+        adminUnionIds: new Set([actor.unionId]), opsChatIds: new Set([actor.chatId]),
+        businessChatIds: new Set(), hostEnvironment: externalHost, configuredAdapters, port: 0 });
+      try {
+        const origin = studio.address.slice(0, -1);
+        const paired = await (await fetch(`${origin}/api/pairing`, { method: 'POST',
+          headers: { origin, 'content-type': 'application/json' }, body: '{}' })).json() as
+          { code: string; pollToken: string };
+        assert.equal(sessions.authorize(paired.code, { actorUnionId: actor.unionId, chatId: actor.chatId }), true);
+        const exchange = await fetch(`${origin}/api/pairing/exchange`, { method: 'POST',
+          headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ pollToken: paired.pollToken }) });
+        assert.equal(exchange.status, 200);
+        const cookie = exchange.headers.get('set-cookie')!.split(';')[0]!;
+        const detail = await fetch(`${origin}/api/forge/sessions/${session.id}`, { headers: { cookie } });
+        assert.equal(detail.status, 200);
+        return await detail.json() as { doctor: { ok: boolean; issues: string[] }; capabilities: { ready: boolean } };
+      } finally { await studio.close(); }
+    };
+    const staticDenied = await studioDoctor();
+    assert.equal(staticDenied.capabilities.ready, false);
+    assert.ok(staticDenied.doctor.issues.some((issue) => issue.includes('运行时 openclaw 尚未接入')));
+    const staticAllowed = await studioDoctor(new Set(['openclaw']));
+    assert.equal(staticAllowed.doctor.ok, true);
+    assert.equal(staticAllowed.capabilities.ready, true);
+    const trial = await forge.recordScaffold(session.id, actor);
+    assert.equal((await denied.plan(session.id, actor)).reason, 'FORGE_RUNTIME_UNAVAILABLE');
+    await assert.rejects(denied.start(session.id, actor, 'runtime-denied-job', trial.pack_hash!, 1),
+      /FORGE_RUNTIME_UNAVAILABLE/);
+    const plan = await allowed.plan(session.id, actor);
+    assert.equal(plan.available, true);
+    await allowed.start(session.id, actor, 'runtime-allowed-job', trial.pack_hash!,
+      Math.max(.5, plan.estimatedMaxCostUsd!));
+    for (let i = 0; i < 100 && calls === 0; i++) await delay(5);
+    assert.equal(calls, 1);
+    assert.equal(observedAvailable?.has('openclaw'), true);
+    assert.equal(observedAvailable?.has('acp:codex'), false);
+  } finally { await allowed.shutdown(); await denied.shutdown(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 test('late cancel during signed report import leaves one successful review and a terminal job', async () => {

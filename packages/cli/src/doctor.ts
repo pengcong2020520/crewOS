@@ -8,6 +8,8 @@ export interface HostEnvironment {
   modelCapabilities: Record<string, string[]>;
   mcpTools: string[];
   sandboxProfiles: string[];
+  /** Operator inventory for CLI checks; the service supplies its actual configured router inventory. */
+  runtimeCapabilities?: string[];
 }
 export interface DoctorResult { ok: boolean; issues: string[] }
 
@@ -21,17 +23,28 @@ export function skillContentIssues(body: string, rel: string): string[] {
   return issues;
 }
 
-export function doctorCheckExecution(pack: CrewPack): DoctorResult {
+export function runtimeCapabilities(host?: HostEnvironment): ReadonlySet<string> {
+  const declared = Array.isArray(host?.runtimeCapabilities)
+    ? host.runtimeCapabilities.filter(id => typeof id === 'string' && /^(?:openclaw|acp:codex)$/.test(id)) : [];
+  return new Set(['harness', 'messages-tool-use', ...declared]);
+}
+
+export function doctorCheckExecution(pack: CrewPack,
+  available: ReadonlySet<string> = runtimeCapabilities()): DoctorResult {
   const issues: string[] = [];
   if (pack.manifest.executionMode === 'reference-only') issues.push('reference-only 标杆包不可作为运行时或正式安装包');
   for (const role of pack.manifest.roles) {
-    if (!['harness', 'messages-tool-use'].includes(role.runtime)) issues.push(`${role.id} 运行时 ${role.runtime} 尚未接入当前 CrewOS`);
+    if (!available.has(role.runtime)) issues.push(`${role.id} 运行时 ${role.runtime} 尚未接入当前 CrewOS`);
   }
   return { ok: issues.length === 0, issues };
 }
 
 export function doctorCheckEnv(contract: Record<string, unknown>, host: HostEnvironment): DoctorResult {
   const issues: string[] = [];
+  if (host.runtimeCapabilities !== undefined && (!Array.isArray(host.runtimeCapabilities)
+    || host.runtimeCapabilities.some(id => typeof id !== 'string' || !/^(?:openclaw|acp:codex)$/.test(id)))) {
+    issues.push('宿主运行时能力清单无效');
+  }
   const compat = String(contract.crewosCompat ?? '');
   if (!semver.valid(host.crewosVersion) || !semver.validRange(compat) || !semver.satisfies(host.crewosVersion, compat, { includePrerelease: true })) {
     issues.push(`CrewOS ${host.crewosVersion} 不满足 ${compat || '(未声明)'}`);

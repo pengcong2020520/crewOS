@@ -28,10 +28,12 @@ npm run build
 node --env-file=.env.local dist/packages/cli/src/cli.js eval crews/my-team \
   --host ./host-environment.json --report ./my-team.eval.json \
   --diagnostics ./my-team.eval-failure.json
-npm run crewpack -- pack crews/my-team --report ./my-team.eval.json --out ./my-team.crew.zip
+npm run crewpack -- pack crews/my-team --report ./my-team.eval.json --out ./my-team.crew.zip --host ./host-environment.json
 npm run crewpack -- doctor ./my-team.crew.zip ./host-environment.json
 npm run crewpack -- install ./my-team.crew.zip --host ./host-environment.json --into ./crews
 ```
+
+若团队角色声明 OpenClaw 或 ACP，`--host` 的 `runtimeCapabilities` 必须列出对应运行时；`pack` 的 `--host` 可选，未提供时按内置运行时检查。此文件只是 CLI 的离线宿主清单，不能证明常驻服务已配置外部适配器；业务服务还会按实际路由能力重新核验。
 
 `eval` 先离线加载每个角色身份、立场、工作约定、声明技能与 Wiki，遍历工作流可达节点和成功路径；再把每题绑定到对应节点的上下文，使用固定的 `promptfoo@0.126.0` 请求白名单内的真实网络 provider。任一节点缺题、题目失败、跳过或超时都不生成报告。签名报告记录节点上下文摘要、工作流路径、包与配置哈希、逐题类别、结果和模型外发尝试数/上限；外发尝试数不等于供应商账单。`pack` 重新计算这些证据，只接受 24 小时内本机 `eval` 签发的全绿报告；`doctor` 和 `install` 校验压缩包、签名、文件哈希、资产与宿主能力。已存在的 `crews/<packId>` 不会被覆盖。签名密钥保存在本机 `~/.crewos/eval-signing-key`（文件权限 600）；在另一台机器安装时须重新评测和打包。
 

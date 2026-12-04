@@ -34,14 +34,20 @@ async function main(): Promise<void> {
       typeof candidate.modelCapabilities !== 'object' || Array.isArray(candidate.modelCapabilities) ||
       Object.values(candidate.modelCapabilities).some((value) => !Array.isArray(value) || value.some((item) => typeof item !== 'string')) ||
       !Array.isArray(candidate.mcpTools) || candidate.mcpTools.some((item) => typeof item !== 'string') ||
-      !Array.isArray(candidate.sandboxProfiles) || candidate.sandboxProfiles.some((item) => typeof item !== 'string')) {
+      !Array.isArray(candidate.sandboxProfiles) || candidate.sandboxProfiles.some((item) => typeof item !== 'string') ||
+      (candidate.runtimeCapabilities !== undefined && (!Array.isArray(candidate.runtimeCapabilities) ||
+        candidate.runtimeCapabilities.some((id) => typeof id !== 'string' ||
+          !/^(?:openclaw|acp:codex)$/.test(id))))) {
       throw new Error('CREWOS_HOST_ENVIRONMENT_INVALID');
     }
     host = candidate;
   }
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
   startupDb = db;
-  const forge = new CrewForge(db, repoRoot, createForgeReleaseAdapters(repoRoot), unionIds);
+  // The admin process does not itself execute an external runtime. An operator
+  // host JSON alone cannot grant one; the runtime factory supplies inventory later.
+  const forge = new CrewForge(db, repoRoot, createForgeReleaseAdapters(repoRoot, host), unionIds,
+    undefined, false, host);
   const hotfix = new HotfixApproval(db, repoRoot, unionIds);
   const studioSessions = new ConsoleSessions(opsChatIds);
   const jobs = new ForgeEvalJobs(db, forge, repoRoot, host);

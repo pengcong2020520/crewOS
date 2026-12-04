@@ -5,7 +5,7 @@ import { unzipSync } from 'fflate';
 import YAML from 'yaml';
 import { loadCrewPack, type CrewManifest } from '../../protocol/src/crew.js';
 import { doctorArchiveBytes } from './archive-doctor.js';
-import { doctorCheckExecution, validatePackAssets, type HostEnvironment } from './doctor.js';
+import { doctorCheckExecution, runtimeCapabilities, validatePackAssets, type HostEnvironment } from './doctor.js';
 import { evaluationScope, packEvalPrompt, verifyEvalReport, type EvalReport } from './eval.js';
 import { buildPackArchive, collectPackFiles, packContentHash, sha256 } from './pack.js';
 import { runPackHarness } from './pack-harness.js';
@@ -110,10 +110,11 @@ export async function initCrewPackLocal(id: string, crewsRoot: string): Promise<
 }
 
 export async function packRelease(packDir: string, reportPath: string, outputPath: string,
-  options?: { allowExpiredReport?: boolean; expectedReportSha256?: string }): Promise<{ outputPath: string; archiveSha256: string; reportSha256: string; evalPassed: true; evaluationScope: typeof evaluationScope }> {
+  options?: { allowExpiredReport?: boolean; expectedReportSha256?: string; host?: HostEnvironment;
+    availableRuntimes?: ReadonlySet<string> }): Promise<{ outputPath: string; archiveSha256: string; reportSha256: string; evalPassed: true; evaluationScope: typeof evaluationScope }> {
   const pack = await loadCrewPack(path.resolve(packDir));
   const assets = await validatePackAssets(pack);
-  const execution = doctorCheckExecution(pack);
+  const execution = doctorCheckExecution(pack, options?.availableRuntimes ?? runtimeCapabilities(options?.host));
   if (!assets.ok || !execution.ok) throw new Error(`PACK_NOT_READY: ${[...assets.issues, ...execution.issues].join('; ')}`);
   const files = await collectPackFiles(pack.dir);
   const reportBytes = await readFile(path.resolve(reportPath));
@@ -139,16 +140,18 @@ export async function packRelease(packDir: string, reportPath: string, outputPat
   return { outputPath: destination, archiveSha256: sha256(archive), reportSha256, evalPassed: true, evaluationScope };
 }
 
-export async function installCrewPack(archivePath: string, host: HostEnvironment, crewsRoot: string): Promise<{ packDir: string; packId: string; version: string; evaluationScope: typeof evaluationScope }> {
+export async function installCrewPack(archivePath: string, host: HostEnvironment, crewsRoot: string,
+  availableRuntimes?: ReadonlySet<string>): Promise<{ packDir: string; packId: string; version: string; evaluationScope: typeof evaluationScope }> {
   const bytes = await readFile(path.resolve(archivePath));
-  return installCrewPackBytes(bytes, host, crewsRoot);
+  return installCrewPackBytes(bytes, host, crewsRoot, availableRuntimes);
 }
 
 // Runtime activation passes the exact archive bytes whose release SHA it
 // checked, so a file replacement between verification and extraction cannot
 // change the installed team.
-export async function installCrewPackBytes(bytes: Uint8Array, host: HostEnvironment, crewsRoot: string): Promise<{ packDir: string; packId: string; version: string; evaluationScope: typeof evaluationScope }> {
-  const result = await doctorArchiveBytes(bytes, host);
+export async function installCrewPackBytes(bytes: Uint8Array, host: HostEnvironment, crewsRoot: string,
+  availableRuntimes?: ReadonlySet<string>): Promise<{ packDir: string; packId: string; version: string; evaluationScope: typeof evaluationScope }> {
+  const result = await doctorArchiveBytes(bytes, host, availableRuntimes);
   if (!result.ok || !result.packId || !result.version || !result.evalPassed) throw new Error(`CREWPACK_INSTALL_REJECTED: ${result.issues.join('; ')}`);
   const root = await crewsDirectory(crewsRoot);
   const destination = path.join(root, result.packId);

@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import YAML from 'yaml';
 import { loadCrewPack, type CrewPack } from '../../protocol/src/crew.js';
 import { collectPackFiles, packContentHash, sha256 } from './pack.js';
-import { doctorCheckEnv, doctorCheckExecution, validatePackAssets, type DoctorResult, type HostEnvironment } from './doctor.js';
+import { doctorCheckEnv, doctorCheckExecution, runtimeCapabilities, validatePackAssets, type DoctorResult, type HostEnvironment } from './doctor.js';
 import { runPackHarness, type NodeEvidence, type PackHarnessResult } from './pack-harness.js';
 
 const run = promisify(execFile);
@@ -37,6 +37,8 @@ export interface EvalResult { reportPath: string; packHash: string; providerId: 
 export interface EvalAttemptLedger { dispatched: number; usage: Array<{ sequence: number; inputTokens: number;
   outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }>; unknownAttempts: number }
 export interface EvalRunOptions { signal?: AbortSignal; usagePath?: string;
+  /** Resident callers pass only the configured adapter inventory, never the pack's own declaration. */
+  availableRuntimes?: ReadonlySet<string>;
   expected?: { packHash: string; providerId: string; caseCount: number; maxOutputTokens: number; baseUrl: string } }
 
 function object(value: unknown, error: string): Record<string, unknown> {
@@ -452,7 +454,7 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
   const assets = await validatePackAssets(pack);
-  const execution = doctorCheckExecution(pack);
+  const execution = doctorCheckExecution(pack, options.availableRuntimes ?? runtimeCapabilities(host));
   const environment = doctorCheckEnv(pack.manifest.environmentContract, host);
   if (!assets.ok || !execution.ok || !environment.ok) throw new Error(`EVAL_DOCTOR_FAILED: ${[...assets.issues, ...execution.issues, ...environment.issues].join('; ')}`);
   const harness = await runPackHarness(pack);
