@@ -76,6 +76,8 @@
 
 **工具事件审计契约**：固定 `openclaw@2026.11.12` 本体的 `agent` 工具流在启动时发 `data.phase=start`、`data.name`、`data.toolCallId`，完成时发 `data.phase=result`、同一调用 ID 与布尔 `data.isError`；`update` 及 `input_delta` 不代表完成。只把 `read`、`write`、`edit`、`apply_patch` 四个枚举工具的名称和阶段/成功失败投影到项目事件，同一 run 中 `start → result` 配对且 `isError=false` 才能标成功。缺字段、未知工具、乱序或不配对事件仅记 `observed`，不能宣称已读/已写。事件不得保存工具参数、结果正文、文件路径、调用 ID 或凭据；保留原有 run/seq 去重。真实 smoke 的 read/write 断言必须查成功终态，不能只数泛化观察事件。此规则只增强可观测性，不替代 Gateway 的工具白名单、付款回执或 Workflow 产物校验。
 
+固定版 OpenAI Responses 路径可产生单竖线复合调用 ID：`call_` 后 1–59 个 ASCII 字母、数字、下划线或连字符，接 `|fc_` 后 1–61 个同类字符。只允许该精确格式在同一 run 的内存中配对；多竖线、控制字符、超长或错名/错序事件仍为 `observed`。该 ID 不进入项目事件或回执，也不追认旧观察事件。
+
 ## 4. 产物约束、主线能力对齐与 Wiki 接缝
 
 ### 4.1 产物校验与统一发布链

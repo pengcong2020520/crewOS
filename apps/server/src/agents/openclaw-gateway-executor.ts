@@ -37,6 +37,8 @@ function safeTokens(value: unknown): value is number { return Number.isSafeInteg
 function hash(value: string): string { return createHash('sha256').update(value).digest('hex'); }
 
 const fileTools = new Set(['read', 'write', 'edit', 'apply_patch']);
+const simpleToolCallId = /^[a-zA-Z0-9._:-]{1,128}$/;
+const openAiResponsesToolCallId = /^call_[A-Za-z0-9_-]{1,59}\|fc_[A-Za-z0-9_-]{1,61}$/;
 type ToolAudit = { tool: string; status: 'observed' | 'started' | 'succeeded' | 'failed'; phase?: 'start' | 'result' };
 const observedTool: ToolAudit = { tool: 'openclaw_agent_tool', status: 'observed' };
 
@@ -46,7 +48,8 @@ export function projectOpenClawToolAudit(data: unknown, pending: ReadonlyMap<str
   if (!data || typeof data !== 'object' || Array.isArray(data)) return { audit: observedTool, pending };
   const row = data as Record<string, unknown>;
   const id = row.toolCallId;
-  if (typeof id !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(id)) return { audit: observedTool, pending };
+  if (typeof id !== 'string' || ![simpleToolCallId, openAiResponsesToolCallId]
+    .some(pattern => pattern.exec(id)?.[0] === id)) return { audit: observedTool, pending };
   const next = new Map(pending);
   if (row.phase === 'result') next.delete(id);
   if (typeof row.name !== 'string' || !fileTools.has(row.name)) return { audit: observedTool, pending: next };
