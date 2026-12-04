@@ -14,6 +14,7 @@ import {LinuxAcpContainer} from '../dist/apps/server/src/agents/acp-linux-launch
 import {acpToolDefinitionHash,startAcpResponseBroker,claimAcpBrokerSession} from '../dist/apps/server/src/agents/acp-response-broker.js';
 import {readAcpOutput} from '../dist/apps/server/src/agents/acp-output-reader.js';
 import {stageAcpRoleBootstrap} from '../dist/apps/server/src/agents/acp-role-bootstrap.js';
+import {stageAcpBridge} from '../dist/apps/server/src/agents/acp-bridge-staging.js';
 
 const featureList=process.argv[2]==='--feature-list';
 const workspaceProfile=process.argv[2]?.startsWith('--workspace-policy-file=');
@@ -144,8 +145,9 @@ try{
  let probeScript;
  if(featureList){probeScript=path.join(evidence,'features.mjs');await writeFile(probeScript,
   "import {execFileSync} from 'node:child_process';process.stdout.write(execFileSync(process.execPath,['/opt/runtime/node_modules/@openai/codex/bin/codex.js','features','list'],{encoding:'utf8',timeout:10000}));",{mode:0o644});}
+ const bridge=await stageAcpBridge(evidence,path.join(root,'scripts/acp-uds-bridge.mjs'));
  container=new LinuxAcpContainer({profile,mounts,...roleBootstrap?{roleBootstrap}:{},nodeModulesPath:modules,
-  bridgeScript:path.join(root,'scripts/acp-uds-bridge.mjs'),socketPath:socket,capability:effectiveCapability,...probeScript?{probeScript}:{}});
+  bridgeScript:bridge.file,bridgeSha256:bridge.sha256,socketPath:socket,capability:effectiveCapability,...probeScript?{probeScript}:{}});
  const child=await container.start(signal);child.stderr.resume();
  if(featureList){
   const output=await new Promise((resolve,reject)=>{let text='';child.stdout.on('data',b=>{text+=b;if(text.length>65536)reject(new Error('ACP_FEATURE_OUTPUT_LIMIT'));});
