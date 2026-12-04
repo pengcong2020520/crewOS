@@ -1,6 +1,6 @@
 {
   "caseSetVersion": "f1-functional-v1",
-  "evaluatorVersion": "deterministic-v1",
+  "evaluatorVersion": "deterministic-v2",
   "scenario": "complex",
   "targetVersion": {
     "productVersion": null,
@@ -14,11 +14,13 @@
       "kind": "project_sqlite",
       "complete": true,
       "projectRef": "P-0019",
-      "capturedAt": "2026-12-04T15:47:05.585Z"
+      "capturedAt": "2026-12-04T16:00:10.818Z",
+      "completenessReason": "PROJECT_CREATED_ANCHOR_VERIFIED",
+      "creationEventRef": "event:1473"
     },
-    "sha256": "6f92dce5d49de5c98a601f9b9694383a37756771b5d85f6f491cdc87af8c953f",
+    "sha256": "d7ea70e1ebb210f049eefc9c47c4ac13e6719ed1f3232ddc86554ebfeac082e5",
     "eventCount": 677,
-    "projectedEventCount": 278,
+    "projectedEventCount": 279,
     "integrityIssues": []
   },
   "cases": [

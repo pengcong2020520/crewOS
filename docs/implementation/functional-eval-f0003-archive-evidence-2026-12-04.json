@@ -1,10 +1,11 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "source": {
     "kind": "archive_report",
     "complete": false,
     "projectRef": "F-0003",
     "capturedAt": "2026-12-04T15:42:18Z",
+    "completenessReason": "ARCHIVE_REPORT_ONLY",
     "reference": "docs/archive/acceptance/2026-11-30-f0003-crewforge-live.md"
   },
   "project": {

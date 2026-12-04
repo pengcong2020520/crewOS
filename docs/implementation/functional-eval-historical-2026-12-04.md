@@ -1,10 +1,10 @@
 # F1 历史功能基线 · 2026-12-04
 
-标准为 [`f1-functional-v1`](functional-eval-baseline.md)，评测器为 `deterministic-v1`。本轮不启动模型、飞书消息、Docker 或付费工作流。`passed` 只表示该 Case 的可观察确定性标准成立；`unevaluable` 不计通过。离线测试夹具的成绩没有进入下表。
+标准为 [`f1-functional-v1`](functional-eval-baseline.md)，评测器为 `deterministic-v2`。本轮不启动模型、飞书消息、Docker 或付费工作流。`passed` 只表示该 Case 的可观察确定性标准成立；`unevaluable` 不计通过。离线测试夹具的成绩没有进入下表。
 
 ## P-0019 · 个人测试租户原项目
 
-从 Lima `crewos-resident` 的业务 SQLite 活库以 `readOnly` / `query_only` 事务只读提取 P-0019，并只读核对 `workspace` 中 17 个产物修订快照；17/17 SHA 与账本一致。投影包含 677 条原项目事件中的 278 条相关事件、195 条角色工具事件、4 条负责人关口决策和 2 条文档投递记录，不含需求、模型输出、身份、文档正文或绝对路径。可复核的[脱敏证据投影](functional-eval-p0019-evidence-2026-12-04.json)与[逐 Case 运行结果](functional-eval-p0019-run-2026-12-04.json)已保存；投影 SHA-256 见运行结果。
+从 Lima `crewos-resident` 的业务 SQLite 活库以 `readOnly` / `query_only` 事务只读提取 P-0019，并只读核对 `workspace` 中 17 个产物修订快照；17/17 SHA 与账本一致。2026-12-05 复核时，原 677 条项目事件中的 `project_created` 锚点 `event:1473` 仍是首行，且创建去重键与项目匹配，因此没有被当前按序号删除最早事件的维护归档器截断。投影包含 279 条相关事件（含创建锚点）、195 条角色工具事件、4 条负责人关口决策和 2 条文档投递记录，不含需求、模型输出、身份、文档正文或绝对路径。可复核的[脱敏证据投影](functional-eval-p0019-evidence-2026-12-04.json)与[逐 Case 运行结果](functional-eval-p0019-run-2026-12-04.json)已保存；投影 SHA-256 见运行结果。
 
 被测项目锁定 `studio-native-wiki-20261204@0.1.0`、pack hash `d53b0caeeaa0e61f3af962e221c94a04d7c5bbf475fc222b669f5266f245c1a7`。数据库没有单次项目运行代码提交字段，且项目跨数个修复候选恢复，故 `productVersion=null`；不能把之后的主线部署 SHA 反填为当次被测代码版本。项目本身与人工浏览器、费用等外部核查另见[原生链验收记录](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。
 

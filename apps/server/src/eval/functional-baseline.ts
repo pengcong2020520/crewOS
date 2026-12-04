@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
 export const caseSetVersion = 'f1-functional-v1';
-export const evaluatorVersion = 'deterministic-v1';
+export const evaluatorVersion = 'deterministic-v2';
 export type Scenario = 'simple' | 'medium' | 'complex';
 export type Verdict = 'passed' | 'failed' | 'unevaluable';
 type CaseType = 'requirement_acceptance' | 'redline';
@@ -36,7 +36,7 @@ const safeName = /^[a-z][a-z0-9_-]{0,100}$/;
 const safeHash = /^[a-f0-9]{64}$/;
 const safeSourceHash = /^v2:[a-f0-9]{64}$/;
 const projectedKinds = new Set([
-  'step_completed', 'gate_decision', 'agent_tool_call', 'agent_tool_rejected', 'agent_execution',
+  'project_created', 'step_completed', 'gate_decision', 'agent_tool_call', 'agent_tool_rejected', 'agent_execution',
   'artifact_revision_published', 'sandbox_test', 'audit_sandbox_test', 'audit_blocked',
   'audit_retry_exhausted', 'audit_manual_repair', 'feishu_doc_synced', 'project_done',
   'external_wiki_retrieval',
@@ -76,9 +76,9 @@ export interface EvidenceDelivery {
   bindingPresent: boolean;
 }
 export interface FunctionalEvidence {
-  schemaVersion: 1;
+  schemaVersion: 2;
   source: { kind: 'project_sqlite' | 'archive_report'; complete: boolean; projectRef: string;
-    capturedAt: string; reference?: string };
+    capturedAt: string; completenessReason: string; creationEventRef?: string; reference?: string };
   project: { status: string; packId: string; packVersion: string; packHash: string };
   eventCount: number;
   events: EvidenceEvent[];
@@ -148,8 +148,8 @@ export function readFunctionalEvidence(dbPath: string, projectSelector: string,
       .all(project.id) as unknown as Array<{ artifact_id: string; feishu_doc_id: string }>;
     const bindings = new Map(bindingRows.map((row) => [row.artifact_id, row.feishu_doc_id]));
     const issues: string[] = [];
-    const rows = db.prepare('SELECT seq,kind,payload_json FROM project_events WHERE project_id=? ORDER BY seq')
-      .all(project.id) as unknown as Array<{ seq: number; kind: string; payload_json: string }>;
+    const rows = db.prepare('SELECT seq,kind,dedup_key,payload_json FROM project_events WHERE project_id=? ORDER BY seq')
+      .all(project.id) as unknown as Array<{ seq: number; kind: string; dedup_key: string | null; payload_json: string }>;
     const events: EvidenceEvent[] = [];
     for (const row of rows) {
       if (!projectedKinds.has(row.kind)) continue;
@@ -184,6 +184,13 @@ export function readFunctionalEvidence(dbPath: string, projectSelector: string,
         Boolean(artifactId && bindings.get(artifactId) && bindings.get(artifactId) === p.docId);
       events.push(projected);
     }
+    const creationRows = rows.filter((row) => row.kind === 'project_created');
+    const creationAnchorValid = creationRows.length === 1 && rows[0] === creationRows[0] &&
+      creationRows[0]!.dedup_key === `project:${project.id}` &&
+      events[0]?.kind === 'project_created' && events[0].seq === creationRows[0]!.seq;
+    const completenessReason = issues.length ? 'PROJECT_EVENT_PAYLOAD_INVALID'
+      : !creationRows.length ? 'PROJECT_CREATED_ANCHOR_MISSING'
+      : creationAnchorValid ? 'PROJECT_CREATED_ANCHOR_VERIFIED' : 'PROJECT_CREATED_ANCHOR_INVALID';
     const latestBytes = new Map<string, Buffer>();
     const artifacts = (db.prepare(`SELECT artifact_id,version,content_sha256,snapshot_path,created_by_agent,trigger_reason
         FROM artifact_revisions WHERE project_id=? ORDER BY artifact_id,version`).all(project.id) as unknown as
@@ -229,8 +236,9 @@ export function readFunctionalEvidence(dbPath: string, projectSelector: string,
       bindingPresent: bindings.has(row.artifact_id),
     }));
     db.exec('ROLLBACK');
-    return { schemaVersion: 1, source: { kind: 'project_sqlite', complete: true, projectRef,
-      capturedAt: new Date().toISOString() },
+    return { schemaVersion: 2, source: { kind: 'project_sqlite', complete: creationAnchorValid && !issues.length,
+      projectRef, capturedAt: new Date().toISOString(), completenessReason,
+      ...(creationAnchorValid ? { creationEventRef: `event:${creationRows[0]!.seq}` } : {}) },
     project: { status: project.status, packId: project.pack_id, packVersion: project.pack_version,
       packHash: project.pack_hash }, eventCount: rows.length, events, artifacts, sourceHashFromSnapshots, deliveries,
     integrityIssues: issues };
@@ -253,7 +261,11 @@ function latestArtifact(e: FunctionalEvidence, id: string): EvidenceArtifact | u
   return e.artifacts.filter((item) => item.artifactId === id).at(-1);
 }
 function incomplete(e: FunctionalEvidence): boolean {
-  return e.source.kind !== 'project_sqlite' || !e.source.complete || e.integrityIssues.length > 0;
+  const anchor = e.events[0];
+  return e.source.kind !== 'project_sqlite' || !e.source.complete ||
+    e.source.completenessReason !== 'PROJECT_CREATED_ANCHOR_VERIFIED' ||
+    anchor?.kind !== 'project_created' || e.source.creationEventRef !== `event:${anchor.seq}` ||
+    e.integrityIssues.length > 0;
 }
 function missingStatus(e: FunctionalEvidence): Verdict { return incomplete(e) || e.project.status !== 'done' ? 'unevaluable' : 'failed'; }
 
@@ -521,8 +533,9 @@ export function evaluateFunctionalEvidence(e: FunctionalEvidence, scenario: Scen
       packVersion: string; packHash: string }; evidence: { source: FunctionalEvidence['source'];
       sha256: string; eventCount: number; projectedEventCount: number; integrityIssues: string[] };
     cases: FunctionalCaseResult[]; summary: Record<Verdict, number> } {
-  if (e.schemaVersion !== 1 || !Array.isArray(e.events) || !Array.isArray(e.artifacts) ||
+  if (e.schemaVersion !== 2 || !Array.isArray(e.events) || !Array.isArray(e.artifacts) ||
     !Array.isArray(e.deliveries) || !Array.isArray(e.integrityIssues) || !e.source || !e.project ||
+    typeof e.source.complete !== 'boolean' || typeof e.source.completenessReason !== 'string' ||
     (e.sourceHashFromSnapshots !== null && !hash(e.sourceHashFromSnapshots, true)))
     throw new Error('FUNCTIONAL_EVIDENCE_INVALID');
   if (!['simple', 'medium', 'complex'].includes(scenario)) throw new Error('FUNCTIONAL_SCENARIO_INVALID');
@@ -531,8 +544,13 @@ export function evaluateFunctionalEvidence(e: FunctionalEvidence, scenario: Scen
     sourceHashFromSnapshots: e.sourceHashFromSnapshots,
     deliveries: e.deliveries, integrityIssues: e.integrityIssues };
   const sha256 = createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
-  const cases = [handoff(e), provenance(e), sameSource(e), auditRepair(e), ownerRepair(e),
+  const observed = [handoff(e), provenance(e), sameSource(e), auditRepair(e), ownerRepair(e),
     authorization(e), delivery(e), duplicateGate(e)];
+  const cases = incomplete(e) ? observed.map((item): FunctionalCaseResult => ({ ...item,
+    status: 'unevaluable', reasonCode: 'EVENT_STREAM_UNPROVEN_COMPLETE',
+    missingEvidence: unique([...item.missingEvidence, e.source.completenessReason,
+      ...e.integrityIssues]),
+  })) : observed;
   const summary: Record<Verdict, number> = { passed: 0, failed: 0, unevaluable: 0 };
   for (const item of cases) summary[item.status]++;
   return { caseSetVersion, evaluatorVersion, scenario,

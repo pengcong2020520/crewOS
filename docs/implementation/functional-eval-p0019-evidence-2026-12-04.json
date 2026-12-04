@@ -1,10 +1,12 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "source": {
     "kind": "project_sqlite",
     "complete": true,
     "projectRef": "P-0019",
-    "capturedAt": "2026-12-04T15:47:05.585Z"
+    "capturedAt": "2026-12-04T16:00:10.818Z",
+    "completenessReason": "PROJECT_CREATED_ANCHOR_VERIFIED",
+    "creationEventRef": "event:1473"
   },
   "project": {
     "status": "done",
@@ -14,6 +16,10 @@
   },
   "eventCount": 677,
   "events": [
+    {
+      "seq": 1473,
+      "kind": "project_created"
+    },
     {
       "seq": 1477,
       "kind": "external_wiki_retrieval",

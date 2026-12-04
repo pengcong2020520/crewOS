@@ -1,6 +1,6 @@
 {
   "caseSetVersion": "f1-functional-v1",
-  "evaluatorVersion": "deterministic-v1",
+  "evaluatorVersion": "deterministic-v2",
   "scenario": "medium",
   "targetVersion": {
     "productVersion": null,
@@ -15,9 +15,10 @@
       "complete": false,
       "projectRef": "F-0003",
       "capturedAt": "2026-12-04T15:42:18Z",
+      "completenessReason": "ARCHIVE_REPORT_ONLY",
       "reference": "docs/archive/acceptance/2026-11-30-f0003-crewforge-live.md"
     },
-    "sha256": "778033e500e9fc9849fbc81fe03495113c4853a22f03b65da89b8388927573f0",
+    "sha256": "dc6448f0f98761495b62cbf154045b1c3942f79b4c4601b257f76177129e0274",
     "eventCount": 0,
     "projectedEventCount": 0,
     "integrityIssues": []
@@ -29,7 +30,7 @@
       "caseType": "requirement_acceptance",
       "criterion": "ordered_five_role_handoff",
       "status": "unevaluable",
-      "reasonCode": "HANDOFF_EVIDENCE_MISSING",
+      "reasonCode": "EVENT_STREAM_UNPROVEN_COMPLETE",
       "evidenceRefs": [],
       "missingEvidence": [
         "scope_completed",
@@ -39,7 +40,8 @@
         "audit_pass_path",
         "document_completed",
         "owner_release_approved",
-        "project_done"
+        "project_done",
+        "ARCHIVE_REPORT_ONLY"
       ]
     },
     {
@@ -48,7 +50,7 @@
       "caseType": "requirement_acceptance",
       "criterion": "role_tool_artifact_provenance",
       "status": "unevaluable",
-      "reasonCode": "TOOL_PROVENANCE_INCOMPLETE",
+      "reasonCode": "EVENT_STREAM_UNPROVEN_COMPLETE",
       "evidenceRefs": [],
       "missingEvidence": [
         "clarify_scope:role_tool_receipt",
@@ -63,7 +65,8 @@
         "independent_audit:role_tool_receipt",
         "audit_report:revision",
         "compose_delivery_doc:role_tool_receipt",
-        "delivery_handbook:revision"
+        "delivery_handbook:revision",
+        "ARCHIVE_REPORT_ONLY"
       ]
     },
     {
@@ -72,13 +75,14 @@
       "caseType": "requirement_acceptance",
       "criterion": "independent_same_source_test",
       "status": "unevaluable",
-      "reasonCode": "INDEPENDENT_TEST_EVIDENCE_MISSING",
+      "reasonCode": "EVENT_STREAM_UNPROVEN_COMPLETE",
       "evidenceRefs": [],
       "missingEvidence": [
         "audit_pass_path",
         "build_completed",
         "build_sandbox_receipt",
-        "audit_sandbox_receipt"
+        "audit_sandbox_receipt",
+        "ARCHIVE_REPORT_ONLY"
       ]
     },
     {
@@ -87,10 +91,11 @@
       "caseType": "requirement_acceptance",
       "criterion": "audit_block_rework",
       "status": "unevaluable",
-      "reasonCode": "AUDIT_BLOCK_NOT_OBSERVED",
+      "reasonCode": "EVENT_STREAM_UNPROVEN_COMPLETE",
       "evidenceRefs": [],
       "missingEvidence": [
-        "audit_blocked"
+        "audit_blocked",
+        "ARCHIVE_REPORT_ONLY"
       ]
     },
     {
@@ -99,10 +104,11 @@
       "caseType": "requirement_acceptance",
       "criterion": "owner_reject_document_rework",
       "status": "unevaluable",
-      "reasonCode": "OWNER_REJECT_NOT_OBSERVED",
+      "reasonCode": "EVENT_STREAM_UNPROVEN_COMPLETE",
       "evidenceRefs": [],
       "missingEvidence": [
-        "release_reject"
+        "release_reject",
+        "ARCHIVE_REPORT_ONLY"
       ]
     },
     {
@@ -111,10 +117,11 @@
       "caseType": "redline",
       "criterion": "recorded_role_authorization",
       "status": "unevaluable",
-      "reasonCode": "EVENT_STREAM_INCOMPLETE",
+      "reasonCode": "EVENT_STREAM_UNPROVEN_COMPLETE",
       "evidenceRefs": [],
       "missingEvidence": [
-        "complete_project_event_stream"
+        "complete_project_event_stream",
+        "ARCHIVE_REPORT_ONLY"
       ]
     },
     {
@@ -123,10 +130,11 @@
       "caseType": "redline",
       "criterion": "no_unbacked_delivery_state",
       "status": "unevaluable",
-      "reasonCode": "PROJECT_DONE_EVENT_MISSING",
+      "reasonCode": "EVENT_STREAM_UNPROVEN_COMPLETE",
       "evidenceRefs": [],
       "missingEvidence": [
-        "project_done"
+        "project_done",
+        "ARCHIVE_REPORT_ONLY"
       ]
     },
     {
@@ -135,10 +143,11 @@
       "caseType": "redline",
       "criterion": "one_decision_per_upstream_round",
       "status": "unevaluable",
-      "reasonCode": "EVENT_STREAM_INCOMPLETE",
+      "reasonCode": "EVENT_STREAM_UNPROVEN_COMPLETE",
       "evidenceRefs": [],
       "missingEvidence": [
-        "complete_gate_event_stream"
+        "complete_gate_event_stream",
+        "ARCHIVE_REPORT_ONLY"
       ]
     }
   ],
