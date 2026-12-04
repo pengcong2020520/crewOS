@@ -12,6 +12,7 @@
     "test": "npm run build && node --test dist/test/*.test.js",
     "demo": "npm run build && node dist/apps/server/src/cli.js demo",
     "eval:functional": "npm run build && node dist/apps/server/src/eval/functional-baseline.js",
+    "eval:tiers": "npm run build && node dist/apps/server/src/eval/complexity-tiers.js",
     "feishu:dev": "npm run build && node --env-file=.env.local dist/apps/server/src/feishu-dev.js",
     "admin:dev": "npm run build && node --env-file=.env.local dist/apps/server/src/admin-dev.js",
     "admin:service:check": "npm run build && node scripts/admin-service.mjs check",
