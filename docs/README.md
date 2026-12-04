@@ -8,6 +8,7 @@
 | 创建、评测、打包并安装团队 | [CrewPack CLI 指南](reference/crewpack-cli.md) |
 | 在浏览器编辑、评测、发布并启用团队 | [管理员工坊](reference/admin-studio.md) |
 | 查环境变量、文档同步配置 | [运行配置](reference/configuration.md)、[飞书文档配置](reference/feishu-doc-sync-config.md) |
+| 配置 OpenClaw / ACP、核对隔离和恢复边界 | [外部运行时配置](reference/external-runtimes.md) |
 | 理解实施顺序与模块能力 | [施工总计划](implementation/roadmap.md)、[20 个模块规格与验收](modules/README.md) |
 | 查工程差异与原始需求 | [项目分析](implementation/source-analysis.md)、[用户原始规范](source/00-总览导航与阅读索引.md) |
 | 核对历史实测范围 | [验收记录归档](archive/acceptance/) |
