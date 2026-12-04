@@ -35,6 +35,7 @@ async function fixture(t: TestContext, scenario = 'success',
   const brokers: Array<{ options: Parameters<GatewayBrokerFactory>[0]; receipts: GatewayBrokerReceipt[]; closed: boolean }> = [];
   const gateways: FakeGateway[] = [];
   let hosts = 0; let stopped = 0; let marked = 0;
+  const hostDirectories: string[] = [];
   const controller = new AbortController();
   let enteredWait = () => {};
   const waitEntered = new Promise<void>(resolve => { enteredWait = resolve; });
@@ -55,13 +56,18 @@ async function fixture(t: TestContext, scenario = 'success',
     toolDefinitions: ['read', 'write', 'edit', 'apply_patch'].map(name => ({ type: 'function', name, parameters: { type: 'object' } })),
     launchHost: async options => {
       hosts++; assert.equal(JSON.stringify(options).includes('supplier-secret-fixture'), false);
+      hostDirectories.push(options.directory);
       assert.equal(options.capability, 'short-lived-capability');
       if (scenario === 'slow-start') await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(resolve, 350);
         options.signal.addEventListener('abort', () => { clearTimeout(timer); reject(options.signal.reason); }, { once: true });
         if (options.signal.aborted) { clearTimeout(timer); reject(options.signal.reason); }
       });
-      const state = brokers.at(-1)!; const gateway = new FakeGateway(scenario === 'abort-active' ? 'stop' : 'success', 'crewos', options.brokerBaseUrl);
+      const state = brokers.at(-1)!; const gateway = new FakeGateway(
+        scenario === 'abort-active' ? 'stop' : scenario === 'wrong-output-dir' ? 'wrong_output_dir'
+          : scenario === 'historical-session' ? 'session_historical_unknown' : 'success',
+        'crewos', options.brokerBaseUrl,
+        scenario === 'workspace-mismatch' ? '/different/attempt/workspace' : path.join(options.directory, 'workspace'));
       gateways.push(gateway);
       const request = gateway.request.bind(gateway);
       gateway.request = async (method, params, signal) => {
@@ -114,7 +120,8 @@ async function fixture(t: TestContext, scenario = 'success',
   const inputFor = (key = 'attempt-one') => ({ project, node, workspace, pack, idempotencyKey: key, signal: controller.signal });
   const execute = (key = 'attempt-one') => executor.execute({ ...inputFor(key),
     runtimeAttempt: { attemptId: key, markDispatched: () => { marked++; } } });
-  return { root, db, project, node, pack, workspace, execute, executor, inputFor, brokers, gateways, controller, waitEntered, counters: () => ({ hosts, stopped, marked }) };
+  return { root, db, project, node, pack, workspace, execute, executor, inputFor, brokers, gateways,
+    hostDirectories, controller, waitEntered, counters: () => ({ hosts, stopped, marked }) };
 }
 
 test('complete withheld terminal bills settle as failure and audit only the successfully forwarded subtotal', async t => {
@@ -178,9 +185,36 @@ test('managed Gateway binds each attempt to a private cap and bills the durable 
   assert.deepEqual(f.counters(), { hosts: 1, stopped: 1, marked: 1 });
   assert.equal(f.db.getProject(f.project.id)!.spent_usd, 0, 'Only the outer durable workflow may add project cost');
   await f.execute('attempt-two');
+  assert.notEqual(f.hostDirectories[0], f.hostDirectories[1], 'Each short path is rooted in a different private host');
+  assert.deepEqual(f.gateways.map(gateway => gateway.collectedPaths), [
+    ['outputs/current/brief/scope-brief.md', 'outputs/current/brief/questions.json'],
+    ['outputs/current/brief/scope-brief.md', 'outputs/current/brief/questions.json']]);
+  assert.ok(f.gateways.every(gateway => String(gateway.agentParams[0]?.message)
+    .includes('outputs/current/brief/scope-brief.md')));
   assert.equal((f.db.raw.prepare("SELECT count(*) n FROM project_events WHERE kind='gateway_runtime_session_archived'").get() as { n: number }).n, 1);
   await assert.rejects(f.execute('attempt-two'), /EEXIST/);
   assert.equal(f.counters().hosts, 2);
+});
+
+test('managed short paths require the exact fresh host workspace before any model dispatch', async t => {
+  for (const scenario of ['workspace-mismatch', 'historical-session']) {
+    const f = await fixture(t, scenario);
+    await assert.rejects(f.execute(), error => error instanceof RuntimeExecutionError
+      && error.outcome === 'not_started' && error.incurredCostUsd === 0);
+    assert.equal(f.gateways[0]?.agentParams.length, 0);
+    assert.equal(f.counters().marked, 0);
+    assert.equal(f.brokers[0]?.closed, true);
+    assert.equal((f.db.raw.prepare("SELECT count(*) n FROM project_events WHERE kind='gateway_output_collect'").get() as { n: number }).n, 0);
+  }
+});
+
+test('managed collection rejects a file returned from a near-miss output directory', async t => {
+  const f = await fixture(t, 'wrong-output-dir');
+  await assert.rejects(f.execute(), error => error instanceof RuntimeExecutionError
+    && error.outcome === 'settled' && error.incurredCostUsd === .0002);
+  assert.deepEqual(f.gateways[0]?.collectedPaths, ['outputs/current/brief/scope-brief.md']);
+  assert.equal((f.db.raw.prepare("SELECT count(*) n FROM project_events WHERE kind='gateway_output_collect'").get() as { n: number }).n, 0);
+  assert.equal((f.db.raw.prepare('SELECT count(*) n FROM step_checkpoints').get() as { n: number }).n, 0);
 });
 
 test('unknown receipts, mismatched token totals and unconfirmed host exit retain cost and never return accepted output', async t => {

@@ -14,7 +14,9 @@ export class FakeGateway implements GatewayRpc {
   creationCalls = 0;
   creationKeys = new Set<string>();
   waitCalls = 0;
-  constructor(readonly scenario = 'success', readonly agentId = 'coordinator-gateway', readonly baseUrl = 'https://opencode.ai/inference/go/openai/v1') {}
+  constructor(readonly scenario = 'success', readonly agentId = 'coordinator-gateway',
+    readonly baseUrl = 'https://opencode.ai/inference/go/openai/v1',
+    readonly workspace = '/synthetic/agent-workspace') {}
   async connect(): Promise<void> { this.calls.push('connect'); }
   subscribe(listener: (event: GatewayEvent) => void): () => void {
     this.listeners.add(listener);
@@ -29,7 +31,7 @@ export class FakeGateway implements GatewayRpc {
       const hash = this.scenario === 'policy_changed' && ++this.policyCalls > 1 ? 'changed' : 'applied-policy';
       return { valid: true, appliedConfigHash: hash,
         configRevisionHash: this.scenario === 'policy_unapplied' ? 'new-unapplied-policy' : hash, runtimeConfig: {
-        agents: { defaults: { model: { primary: 'go/gpt-6-luna' }, ...(this.scenario === 'native_model_policy' ? { models: { 'provider/model': { agentRuntime: { id: 'codex' } } } } : {}), workspace: '/synthetic/agent-workspace',
+        agents: { defaults: { model: { primary: 'go/gpt-6-luna' }, ...(this.scenario === 'native_model_policy' ? { models: { 'provider/model': { agentRuntime: { id: 'codex' } } } } : {}), workspace: this.workspace,
           sandbox: { mode: this.scenario === 'sandbox_off' ? 'off' : 'all', scope: 'session',
           workspaceAccess: 'none', docker: { network: this.scenario === 'host_network' ? 'bridge' : 'none',
             binds: this.scenario === 'host_bind' ? ['/host:/host'] : [] } } },
@@ -57,7 +59,7 @@ export class FakeGateway implements GatewayRpc {
       assert.match(String(args.key), /^agent:(?:coordinator-gateway|crewos):crewos:/);
       const sessionId = this.scenario === 'wrong_session'
         || (this.scenario === 'session_replaced_on_refresh' && this.creationCalls > 1) ? 'other-session' : 'session-1';
-      const entry: Record<string, unknown> = { sessionId, sessionRoot: '/synthetic/agent-workspace',
+      const entry: Record<string, unknown> = { sessionId, sessionRoot: this.workspace,
         permissionMode: 'guarded', communication: { send: 'never', receive: 'never' }, delivery: { kind: 'none' },
         totalTokens: this.scenario === 'session_historical_unknown' ? 10 : 0, totalTokensFresh: true };
       if (this.scenario === 'session_sandbox_off' || (['session_unsafe_on_refresh', 'cached_stale_session'].includes(this.scenario) && this.creationCalls > 1 && !oldKey)) entry.sandboxMode = 'off';
@@ -109,7 +111,9 @@ export class FakeGateway implements GatewayRpc {
       const filePath = String(args.path);
       this.collectedPaths.push(filePath);
       const content = filePath.endsWith('questions.json') ? '[]' : 'Gateway 范围说明';
-      return { sessionKey: args.sessionKey, file: { path: filePath, workspacePath: filePath,
+      const returnedPath = this.scenario === 'wrong_output_dir'
+        ? filePath.replace('outputs/current/', 'outputs/curent/') : filePath;
+      return { sessionKey: args.sessionKey, file: { path: returnedPath, workspacePath: returnedPath,
         missing: false, contentEncoding: 'utf8', content,
         hash: this.scenario === 'tampered_file' ? '0'.repeat(64) : createHash('sha256').update(content).digest('hex') } } as T;
     }
