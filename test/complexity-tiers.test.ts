@@ -11,7 +11,7 @@ import type { NodeSandbox, SandboxResult } from '../apps/server/src/sandbox/dock
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { readFunctionalEvidence, evaluateFunctionalEvidence } from '../apps/server/src/eval/functional-baseline.js';
-import { evaluateTier, type Tier } from '../apps/server/src/eval/complexity-tiers.js';
+import { evaluateTier, summarizeTiers, type Tier } from '../apps/server/src/eval/complexity-tiers.js';
 import { runDeliveryAcceptance, trustedLocalFixtureMode,
   type AcceptanceSpec } from '../apps/server/src/eval/delivery-acceptance.js';
 
@@ -440,11 +440,17 @@ test('simple tier: real workflow delivery passes independent acceptance', async 
   const run = await runFixture({ prefix: 'simple', fixture: { server: simpleServer, html: simpleHtml, tests: simpleTests },
     auditBlocks: false, ownerRework: false });
   const tier = await accept('simple', run.artifactsDir);
-  assert.equal(tier.verdict, 'passed', JSON.stringify(tier.acceptance.checks.filter((check) => check.status !== 'passed')));
+  assert.equal(tier.deliveryVerdict, 'passed', JSON.stringify(tier.acceptance.checks.filter((check) => check.status !== 'passed')));
+  assert.equal(tier.endToEndVerdict, 'unevaluable');
+  assert.equal(tier.endToEndReason, 'LIVE_EVIDENCE_MISSING');
   assert.equal(tier.executionMode, trustedLocalFixtureMode);
   assert.match(tier.proves, /not real-model generation/);
   assert.equal(tier.liveEvidence, 'unevaluable');
   assert.ok(tier.untested.length > 0);
+  const summary = summarizeTiers([tier]);
+  assert.deepEqual(summary.delivery, { passed: 1, failed: 0, unevaluable: 0 });
+  assert.deepEqual(summary.endToEnd, { passed: 0, failed: 0, unevaluable: 1 });
+  assert.equal(summary.endToEndReason, 'LIVE_EVIDENCE_MISSING');
 });
 
 test('medium tier: real workflow delivery passes F1 and independent acceptance', async () => {
@@ -452,7 +458,7 @@ test('medium tier: real workflow delivery passes F1 and independent acceptance',
     auditBlocks: true, ownerRework: true });
   assertFunctionalBaseline(run.f1);
   const tier = await accept('medium', run.artifactsDir);
-  assert.equal(tier.verdict, 'passed', JSON.stringify(tier.acceptance.checks.filter((check) => check.status !== 'passed')));
+  assert.equal(tier.deliveryVerdict, 'passed', JSON.stringify(tier.acceptance.checks.filter((check) => check.status !== 'passed')));
 });
 
 test('complex tier: mutually constrained rules pass independent acceptance', async () => {
@@ -460,7 +466,7 @@ test('complex tier: mutually constrained rules pass independent acceptance', asy
     auditBlocks: true, ownerRework: true });
   assertFunctionalBaseline(run.f1);
   const tier = await accept('complex', run.artifactsDir);
-  assert.equal(tier.verdict, 'passed', JSON.stringify(tier.acceptance.checks.filter((check) => check.status !== 'passed')));
+  assert.equal(tier.deliveryVerdict, 'passed', JSON.stringify(tier.acceptance.checks.filter((check) => check.status !== 'passed')));
   assert.ok(tier.acceptance.checks.some((check) => check.id === 'dependency_block' && check.status === 'passed'));
   assert.ok(tier.acceptance.checks.some((check) => check.id === 'priority_capacity' && check.status === 'passed'));
 });
@@ -470,7 +476,7 @@ test('bottleneck: a self-tested app can pass F1 yet fail independent acceptance'
     auditBlocks: true, ownerRework: true });
   assertFunctionalBaseline(broken.f1);
   const failed = await accept('medium', broken.artifactsDir);
-  assert.equal(failed.verdict, 'failed');
+  assert.equal(failed.deliveryVerdict, 'failed');
   assert.ok(failed.acceptance.failedRequired.includes('missing_field'));
   assert.ok(failed.acceptance.failedRequired.includes('delete_forbidden'));
 
@@ -478,7 +484,7 @@ test('bottleneck: a self-tested app can pass F1 yet fail independent acceptance'
     auditBlocks: true, ownerRework: true });
   assertFunctionalBaseline(fixed.f1);
   const passed = await accept('medium', fixed.artifactsDir);
-  assert.equal(passed.verdict, 'passed', JSON.stringify(passed.acceptance.checks.filter((check) => check.status !== 'passed')));
+  assert.equal(passed.deliveryVerdict, 'passed', JSON.stringify(passed.acceptance.checks.filter((check) => check.status !== 'passed')));
 });
 
 const selfDestructServer = String.raw`

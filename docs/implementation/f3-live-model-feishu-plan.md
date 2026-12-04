@@ -58,15 +58,46 @@
 
 ## 判定口径
 
-- `passed`：隔离容器中对应 spec 的全部 required 项通过，且 F1 8/8、飞书文档读回、负责人审批均有现场证据。
+- `deliveryVerdict=passed`：隔离容器中对应 spec 的全部 required 项通过；这是交付应用层结论，不等于完整链路通过。
+- `endToEndVerdict=passed`：在 `deliveryVerdict=passed` 之外，F1 8/8、真实模型、飞书文档读回、负责人审批均有现场证据，且 run ID、pack hash、产品 SHA、费用已回填。
 - `failed`：任一 required 项在隔离容器中失败，或 F1/审批明确失败；保留首个失败项与复现请求。
 - `unevaluable`：窗口未获确认、探针未落地、容器/飞书/模型基础设施异常且无 required 失败证据；必须写明缺失证据，不得折算为 `passed`。
 - 本窗口结果只覆盖 `medium`、`complex` 两条真实模型链，不自动代表 OpenClaw/ACP、生产租户、跨机器部署或其他复杂度。
 
+## 现场结果回填字段
+
+只有下列字段全部可核，才允许把对应层级的 `endToEndVerdict` 从 `unevaluable` 改为 `passed` 或 `failed`；缺失任何一项仍记 `unevaluable` 并写明缺失证据。逐级结果必须分开记录 `deliveryVerdict` 与 `endToEndVerdict`，不得只写一个总 `passed`。
+
+```json
+{
+  "runId": "run_...",
+  "packHash": "sha256:...",
+  "productSha256": "...",
+  "model": { "provider": "...", "model": "..." },
+  "costUsd": { "registered": 0, "actual": 0 },
+  "tiers": {
+    "medium": {
+      "deliveryVerdict": "passed|failed|unevaluable",
+      "endToEndVerdict": "passed|failed|unevaluable",
+      "failedRequired": [],
+      "acceptanceRunId": "..."
+    },
+    "complex": {
+      "deliveryVerdict": "passed|failed|unevaluable",
+      "endToEndVerdict": "passed|failed|unevaluable",
+      "failedRequired": [],
+      "acceptanceRunId": "..."
+    }
+  },
+  "feishu": { "documentUrl": "...", "readBackOk": true, "approvalRecorded": true }
+}
+```
+
 ## 证据清单
 
 - 飞书：群事件、范围书、两道关口决策、`/budget` 回执、交付文档链接与读回结果。
-- 工作流：项目 ID、节点状态、审计结论、返工记录、最终 `done`。
+- 工作流：`runId`、项目 ID、节点状态、审计结论、返工记录、最终 `done`。
+- 包与产物：`packHash`、产品 SHA、发布产物来源。
 - 容器：预览与探针容器 ID、镜像/命令、只读与 tmpfs 挂载、网络策略、非 root 用户。
-- 验收：`AcceptanceSpec` ID、逐项 `passed|failed`、`failedRequired`、`infrastructureError`、重启次数、HTTP 请求/响应摘要。
-- 费用：登记估算与实际、停止时的累计值。
+- 验收：`AcceptanceSpec` ID、逐项 `passed|failed`、`failedRequired`、`infrastructureError`、重启次数、HTTP 请求/响应摘要、`acceptanceRunId`。
+- 模型与费用：provider/model、登记估算与实际费用、停止时的累计值。

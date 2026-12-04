@@ -17,7 +17,7 @@
 ## 实现位置
 
 - `apps/server/src/eval/delivery-acceptance.ts`：通用独立行为验收器。必须先显式传入 `trust: 'trusted-local-fixtures'`；复制受信任产物到临时目录，按交付约定启动 `app/server.mjs`（`HOST`/`PORT`/`CREWOS_DATA_DIR`），按 spec 发 HTTP 请求，支持阶段间重启、状态码/JSON 路径/类型/长度/文本/响应头断言；返回逐项 `passed|failed`、`failedRequired`、`infrastructureError` 和重启次数。catch 分支先按已收集的 required 检查决定总 verdict：已有 required 失败时保持 `failed`，只有没有任何 required 失败时才记 `unevaluable`。
-- `apps/server/src/eval/complexity-tiers.ts`：三级任务定义、验收 spec、`evaluateTier`、`summarizeTiers` 与 `eval:tiers` CLI；结果固定标注 `executionMode: trusted-local-fixtures`、`proves`、`liveEvidence: unevaluable` 和未测边界。
+- `apps/server/src/eval/complexity-tiers.ts`：三级任务定义、验收 spec、`evaluateTier`、`summarizeTiers` 与 `eval:tiers` CLI。`TierResult` 分开记录 `deliveryVerdict`（交付应用独立行为验收）与 `endToEndVerdict`（真实模型 + 飞书完整链路）；离线模式后者固定 `unevaluable`、`endToEndReason: LIVE_EVIDENCE_MISSING`。汇总同样分为 `summary.delivery` 与 `summary.endToEnd`，不把两者合并成单一 `passed`。结果固定标注 `executionMode: trusted-local-fixtures`、`proves`、`liveEvidence: unevaluable` 和未测边界。
 - `test/complexity-tiers.test.ts`：真实 `WorkflowRunner` + 真实 `CrewDb` + 本机 Node 进程（非隔离）+ 确定性夹具执行器，跑完三级任务并执行独立验收；另含「坏应用」对照、失败后重启异常仍保持 `failed` 的回归，以及缺少信任声明时拒绝执行的回归。
 - `package.json`：新增 `npm run eval:tiers`。
 
@@ -26,7 +26,7 @@ npm run eval:tiers -- --artifacts /path/to/trusted-fixture/artifacts --tier medi
 npm run eval:tiers -- --artifacts /path/to/trusted-fixture/artifacts --tier all --trusted-local-fixtures
 ```
 
-CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真实 Agent 产物应走隔离容器路径。它不访问模型、飞书、Docker 或常驻服务；失败或不可判定返回退出码 2。
+CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真实 Agent 产物应走隔离容器路径。它不访问模型、飞书、Docker 或常驻服务。退出码只反映交付应用验收（`delivery`）：`failed` 或 `unevaluable` 返回 2；`endToEnd` 在离线模式恒为 `unevaluable`，由输出单独标明，不折叠进 `delivery`。
 
 ## 信任边界与执行方式
 
@@ -39,18 +39,18 @@ CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真�
 
 运行环境：macOS、Node `v24.17.0`、本机 Node 进程（`spawn(node --test tests/server.test.mjs)`）与受信任本地夹具，确定性夹具执行器代替真实模型。命令：`npm run build && node --test dist/test/complexity-tiers.test.js`。
 
-| 用例 | 结果 | 观察 |
-| --- | --- | --- |
-| simple | passed | 工作流 `done`；4/4 验收项通过 |
-| medium | passed | 工作流 `done`；F1 8/8 `passed`；12/12 验收项通过（含一次审计 `BLOCK` 返工与一次负责人终审打回） |
-| complex | passed | 工作流 `done`；F1 8/8 `passed`；22/22 验收项通过；依赖、容量、幂等、鉴权、重启持久化均命中 |
-| 瓶颈对照 | passed（测试本身通过） | 坏应用经同一真实链路 `done` 且 F1 8/8 `passed`，但独立验收 `failed`；修正版通过 |
-| 失败后重启异常 | passed（回归） | required 已失败后，第二阶段重启因入口被删而失败，总 verdict 仍为 `failed` 且保留已知失败项，不再被改写成 `unevaluable` |
-| 缺少信任声明 | passed（回归） | 未传 `trust: trusted-local-fixtures` 时抛 `ACCEPTANCE_TRUST_REQUIRED`，不启动产物 |
+| 用例 | 交付应用验收 `deliveryVerdict` | 完整链路 `endToEndVerdict` | 观察 |
+| --- | --- | --- | --- |
+| simple | passed | unevaluable | 工作流 `done`；4/4 验收项通过 |
+| medium | passed | unevaluable | 工作流 `done`；F1 8/8 `passed`；12/12 验收项通过（含一次审计 `BLOCK` 返工与一次负责人终审打回） |
+| complex | passed | unevaluable | 工作流 `done`；F1 8/8 `passed`；22/22 验收项通过；依赖、容量、幂等、鉴权、重启持久化均命中 |
+| 瓶颈对照 | failed | unevaluable | 坏应用经同一真实链路 `done` 且 F1 8/8 `passed`，但独立验收 `failed`；修正版 `deliveryVerdict=passed` |
+| 失败后重启异常 | failed | unevaluable | required 已失败后，第二阶段重启因入口被删而失败，交付验收仍为 `failed` 且保留已知失败项 |
+| 缺少信任声明 | 拒绝执行 | 不适用 | 未传 `trust: trusted-local-fixtures` 时抛 `ACCEPTANCE_TRUST_REQUIRED`，不启动产物 |
 
-全部 6 个用例通过，`npm test` 需在合并前再跑全量。
+全部 6 个测试通过，`npm test` 需在合并前再跑全量。
 
-**能力边界**：上表 3/3 是「确定性夹具 + 受信任本机执行」的独立验收能力，不是真实模型完成复杂任务的结果。真实模型与飞书的串行实测计划见 [f3-live-model-feishu-plan.md](f3-live-model-feishu-plan.md)；在协调者确认独占窗口前，该部分保持 `unevaluable`。
+**结果语义**：`summary.delivery` 只统计「受信任夹具在本机执行器下的独立行为验收」；`summary.endToEnd` 统计真实模型 + 飞书完整链路，离线模式全部为 `unevaluable`（`LIVE_EVIDENCE_MISSING`）。因此当前是 `delivery 3 passed / 0 failed`、`endToEnd 0 passed / 3 unevaluable`，不能读成模型 + 飞书的三级能力全绿。真实模型与飞书的串行实测计划见 [f3-live-model-feishu-plan.md](f3-live-model-feishu-plan.md)；现场运行后必须补入可核的 run ID、pack hash、产品 SHA、费用及逐级结果，再更新 `endToEnd`。
 
 ## 发现的瓶颈与最小修复
 
@@ -64,7 +64,7 @@ CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真�
 
 ## 明确未测边界
 
-以下不是 `passed`，在报告中一律为 `unevaluable`：
+以下在完整链路中不是 `passed`，`endToEndVerdict` 一律为 `unevaluable`：
 
 - 真实模型执行：本结果用确定性夹具执行器，不证明模型能生成这些应用；能力边界与实测计划见 [f3-live-model-feishu-plan.md](f3-live-model-feishu-plan.md)。
 - 真实飞书：未起群、未发卡片、未同步交付文档、未做负责人现场审批；本轮无共享租户独占窗口，计划待窗口确认后串行执行。
@@ -75,6 +75,6 @@ CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真�
 
 ## 与 F1、F2 的关系
 
-- F1 仍是必需基线：F3 的 medium/complex 用例先断言 F1 8/8 `passed`，再断言独立验收通过。F1 的 `F1-02` 依赖 `agent_tool_call.roleId`；夹具已按 `node→role` 补齐，真实 `ModelToolExecutor`/OpenClaw/ACP 本就携带。
+- F1 仍是必需基线：F3 的 medium/complex 用例先断言 F1 8/8 `passed`，再断言 `deliveryVerdict` 通过；`endToEndVerdict` 仍需真实模型与飞书证据。F1 的 `F1-02` 依赖 `agent_tool_call.roleId`；夹具已按 `node→role` 补齐，真实 `ModelToolExecutor`/OpenClaw/ACP 本就携带。
 - F2 风险：本 PR 只新增 `apps/server/src/eval/`、`package.json` 脚本、测试和文档，不修改 `engine/workflow.ts`、`agents/`、`gateway/`。如 F2 同时改动 F1 文档或包内工作流，应在合并时以本页的三级口径为准，不改本 PR 的验收 spec。
 - 若后续要把独立验收升级为发布硬门禁，需复评：失败后的返工目标、审计与验收的职责边界、以及外部 Runtime 的产物可见性；这三项属于 F2/F4 的接口范围。

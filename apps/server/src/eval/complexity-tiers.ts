@@ -219,12 +219,16 @@ export interface TierResult {
   requirement: string;
   complexityMarkers: string[];
   acceptance: AcceptanceRunResult;
-  verdict: TierVerdict;
+  deliveryVerdict: TierVerdict;
+  endToEndVerdict: TierVerdict;
+  endToEndReason: TierEndToEndReason | null;
   executionMode: AcceptanceExecutionMode;
   proves: string;
   liveEvidence: 'unevaluable';
   untested: string[];
 }
+
+export type TierEndToEndReason = 'LIVE_EVIDENCE_MISSING';
 
 export interface TierRunOptions {
   trust: AcceptanceExecutionMode;
@@ -248,20 +252,33 @@ export async function evaluateTier(tier: Tier, artifactsDir: string, options: Ti
     ...(options.requestTimeoutMs ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
     ...(options.bootTimeoutMs ? { bootTimeoutMs: options.bootTimeoutMs } : {}) });
   return { tier, title: definition.title, requirement: definition.requirement,
-    complexityMarkers: [...definition.complexityMarkers], acceptance, verdict: acceptance.verdict,
+    complexityMarkers: [...definition.complexityMarkers], acceptance,
+    deliveryVerdict: acceptance.verdict, endToEndVerdict: 'unevaluable',
+    endToEndReason: 'LIVE_EVIDENCE_MISSING',
     executionMode: trustedLocalFixtureMode, proves: provesFixtures,
     liveEvidence: 'unevaluable', untested: [...definition.liveChecks] };
 }
 
 export interface TierSummary { caseSetVersion: string; acceptanceVersion: string;
-  executionMode: AcceptanceExecutionMode; proves: string; results: TierResult[];
-  summary: Record<TierVerdict, number> }
+  executionMode: AcceptanceExecutionMode; proves: string;
+  delivery: Record<TierVerdict, number>;
+  endToEnd: Record<TierVerdict, number>;
+  endToEndReason: TierEndToEndReason;
+  results: TierResult[];
+}
+
+function countVerdicts(verdicts: TierVerdict[]): Record<TierVerdict, number> {
+  const counts: Record<TierVerdict, number> = { passed: 0, failed: 0, unevaluable: 0 };
+  for (const verdict of verdicts) counts[verdict]++;
+  return counts;
+}
 
 export function summarizeTiers(results: TierResult[]): TierSummary {
-  const summary: Record<TierVerdict, number> = { passed: 0, failed: 0, unevaluable: 0 };
-  for (const result of results) summary[result.verdict]++;
   return { caseSetVersion: tierCaseSetVersion, acceptanceVersion: tierAcceptanceVersion,
-    executionMode: trustedLocalFixtureMode, proves: provesFixtures, results, summary };
+    executionMode: trustedLocalFixtureMode, proves: provesFixtures,
+    delivery: countVerdicts(results.map((result) => result.deliveryVerdict)),
+    endToEnd: countVerdicts(results.map((result) => result.endToEndVerdict)),
+    endToEndReason: 'LIVE_EVIDENCE_MISSING', results };
 }
 
 function main(argv: string[]): void {
@@ -300,7 +317,7 @@ function main(argv: string[]): void {
     }
     const summary = summarizeTiers(results);
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
-    if (summary.summary.failed || summary.summary.unevaluable) process.exitCode = 2;
+    if (summary.delivery.failed || summary.delivery.unevaluable) process.exitCode = 2;
   })().catch((error: unknown) => {
     process.stderr.write(`${error instanceof Error && /^(?:TIER|ACCEPTANCE)_[A-Z_]+$/.test(error.message)
       ? error.message : 'TIER_EVALUATION_ERROR'}\n`);
