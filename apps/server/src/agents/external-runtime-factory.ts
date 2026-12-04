@@ -48,7 +48,7 @@ export async function createExternalRuntimeAdapters(db: CrewDb, options: {repoRo
     }
     const inner = new ManagedOpenClawGatewayExecutor(db, { privateRoot,apiKey:env.MODEL_API_KEY!,nodePath:node,
       openclawEntry:entry,dockerHost,sandboxImage:OPENCLAW_SANDBOX_IMAGE,
-      limits:{maxRequests:8,budgetUsd:.3,maxRequestBytes:256*1024,maxOutputTokens:2048},wikiContext,
+      limits:{maxRequests:8,budgetUsd:.3,maxRequestBytes:256*1024,maxOutputTokens:4096},wikiContext,
       startBroker: async brokerOptions => startAcpResponseBroker({...brokerOptions,
         recordReceipt:receipt => brokerOptions.recordReceipt({...receipt,
           usageComplete:receipt.usageComplete === true ? true : undefined})}) });

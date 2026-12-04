@@ -15,6 +15,7 @@ export interface GatewayBrokerReceipt {
   requestId: string; ordinal: number; status: 'started' | 'completed' | 'unknown'; costUsd?: number;
   inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; usageComplete?: true;
   provider?: 'opencode-go'; model?: 'gpt-6-luna'; inputTokenSemantics?: 'provider-inclusive-input'; usageSource?: 'vendor_list_cost';
+  errorCode?: string;
 }
 export interface GatewayBroker {
   baseUrl: string; capability: string;
@@ -30,6 +31,7 @@ export type GatewayBrokerFactory = (options: {
 interface Session { session_key: string; session_id: string; state: string; [key: string]: unknown }
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
 const money = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const withheldResponses = new Set(['ACP_BROKER_VENDOR_INCOMPLETE', 'ACP_BROKER_VENDOR_LIMIT_BREACH']);
 /** Fixed 2026.11.12 Linux Responses capture; installed skill aliases are explicitly denied. */
 export const OPENCLAW_NATIVE_FILE_TOOL_HASHES: readonly string[] = Object.freeze([
   'dec7b5d0ca93b6238fa276bcde0bfb6d65117b045670d20ac061f226d857f2cd',
@@ -126,6 +128,7 @@ export class ManagedOpenClawGatewayExecutor implements RoleExecutor {
       });
       const executor = new OpenClawGatewayExecutor(this.db, host.gateway,
         { [`${input.pack.manifest.id}:${roleId}`]: 'crewos' }, { wikiContext: this.options.wikiContext,
+          maxResponseTokens: maxOutputTokens,
           brokerBinding: { expectedLocalBaseUrl: broker.baseUrl, pricingOrigin: 'https://opencode.ai/inference/go/openai/v1' } });
       try { result = await executor.execute({ ...input, runtimeAttempt: { ...input.runtimeAttempt, markDispatched } }); }
       catch (error) { failure = error; }
@@ -158,8 +161,16 @@ export class ManagedOpenClawGatewayExecutor implements RoleExecutor {
     const knownCost = Math.max([...costs.values()].reduce((a, b) => a + b, 0), money(reportedCost) ? reportedCost : 0);
     const errorCode = deadline.aborted && !ownerSignal.aborted ? 'GATEWAY_TIME_LIMIT'
       : failure instanceof Error ? failure.message.match(/^[A-Z][A-Z0-9_]+/)?.[0] : undefined;
+    const tokenRows = [...new Map(receipts.filter(receipt => receipt.status !== 'started')
+      .map(receipt => [receipt.requestId, receipt])).values()].filter(receipt =>
+      count(receipt.inputTokens) && count(receipt.outputTokens) && count(receipt.cacheReadTokens)
+      && receipt.cacheReadTokens <= receipt.inputTokens);
+    const reportedTokens = (key: 'inputTokens' | 'outputTokens' | 'cacheReadTokens') =>
+      tokenRows.reduce((sum, receipt) => sum + receipt[key]!, 0);
     const fail = (code: string, outcome: 'not_started' | 'settled' | 'unknown', proof?: RuntimeUsageProof) =>
-      new RuntimeExecutionError(code, knownCost, 'gpt-6-luna', 0, 0, 0,
+      new RuntimeExecutionError(code, knownCost, 'gpt-6-luna',
+        Math.max(0, reportedTokens('inputTokens') - reportedTokens('cacheReadTokens')),
+        reportedTokens('outputTokens'), reportedTokens('cacheReadTokens'),
         { attemptId: input.runtimeAttempt?.attemptId, outcome, ...(proof ? { usageProof: proof } : {}) });
     if (!dispatched) throw failure instanceof RuntimeExecutionError ? failure : fail(errorCode ?? 'GATEWAY_MANAGED_NOT_STARTED', 'not_started');
     try {
@@ -170,25 +181,41 @@ export class ManagedOpenClawGatewayExecutor implements RoleExecutor {
         && snapshot.unknown === 0 && snapshot.costUsd === 0 && receipts.length === 0;
       if (!closed || !idle || (!started.length && !neverForwarded) || snapshot.unknown || snapshot.attempted !== snapshot.completed
         || receipts.some(receipt => receipt.status === 'unknown')
+        || receipts.length !== started.length + completed.length
         || started.length !== snapshot.attempted || completed.length !== started.length
         || new Set(started.map(item => item.requestId)).size !== started.length
+        || new Set(started.map(item => item.ordinal)).size !== started.length
+        || started.some(item => !count(item.ordinal) || item.ordinal < 1 || item.ordinal > started.length)
         || new Set(completed.map(item => item.requestId)).size !== completed.length
         || completed.some(item => item.usageComplete !== true || item.provider !== 'opencode-go' || item.model !== 'gpt-6-luna'
           || item.inputTokenSemantics !== 'provider-inclusive-input' || item.usageSource !== 'vendor_list_cost'
           || !money(item.costUsd) || !count(item.inputTokens) || !count(item.outputTokens) || !count(item.cacheReadTokens)
+          || item.cacheReadTokens > item.inputTokens
+          || (item.errorCode !== undefined && !withheldResponses.has(item.errorCode))
           || !started.some(start => start.requestId === item.requestId && start.ordinal === item.ordinal))
         || Math.abs(knownCost - snapshot.costUsd) > 1e-10) throw new Error('GATEWAY_BROKER_RECEIPTS_INCOMPLETE');
+      const withheld = completed.filter(item => item.errorCode !== undefined);
+      const forwarded = completed.filter(item => item.errorCode === undefined);
+      if (withheld.length > 1 || (withheld.length && withheld[0]!.ordinal !== Math.max(...started.map(item => item.ordinal)))) {
+        throw new Error('GATEWAY_BROKER_RECEIPTS_INCOMPLETE');
+      }
       const event = this.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='gateway_metering_final' AND json_extract(payload_json,'$.requestKey')=? ORDER BY seq DESC LIMIT 1")
         .get(input.project.id, input.idempotencyKey) as { payload_json: string } | undefined;
       const measured = event && (JSON.parse(event.payload_json) as { budget?: Record<string, unknown> }).budget;
-      const totals = (key: 'inputTokens' | 'outputTokens' | 'cacheReadTokens') => completed.reduce((sum, item) => sum + item[key]!, 0);
-      if (!neverForwarded && (!measured || !['inputTokens', 'cacheWriteTokens', 'cacheReadTokens', 'outputTokens'].every(key => count(measured[key]))
+      const totals = (key: 'inputTokens' | 'outputTokens' | 'cacheReadTokens') => forwarded.reduce((sum, item) => sum + item[key]!, 0);
+      const noForwardedResponse = withheld.length === 1 && forwarded.length === 0;
+      if (!neverForwarded && (!noForwardedResponse || event) && (!measured || !['inputTokens', 'cacheWriteTokens', 'cacheReadTokens', 'outputTokens'].every(key => count(measured[key]))
         || Number(measured.inputTokens) + Number(measured.cacheReadTokens) + Number(measured.cacheWriteTokens) !== totals('inputTokens')
         || measured.outputTokens !== totals('outputTokens') || measured.cacheReadTokens !== totals('cacheReadTokens'))) throw new Error('GATEWAY_BROKER_USAGE_MISMATCH');
       const payload = { requestKey: input.idempotencyKey, attemptId: input.runtimeAttempt!.attemptId,
         receipts, snapshot, brokerReceiptsSha256: gatewayReceiptSha256(receipts),
         gatewayMeteringSha256: event ? gatewayReceiptSha256(JSON.parse(event.payload_json)) : null,
-        gatewayBudgetAudit: measured, vendorNeverDispatched: neverForwarded,
+        gatewayBudgetAudit: measured ?? null, vendorNeverDispatched: neverForwarded,
+        gatewayMetering: event ? JSON.parse(event.payload_json) : null,
+        nativeAudit: neverForwarded ? 'vendor_never_dispatched'
+          : noForwardedResponse && !event ? 'unavailable_no_forwarded_response' : 'matched_forwarded_subtotal',
+        forwardedRequestOrdinals: forwarded.map(item => item.ordinal),
+        withheldRequestOrdinals: withheld.map(item => item.ordinal),
         costUsd: knownCost, gatewayIdle: true, brokerClosed: true, hostExited: true };
       const key = `gateway-broker:${input.idempotencyKey}`;
       this.db.emitEvent(input.project.id, 'gateway_broker_receipts', payload, key);
@@ -206,6 +233,8 @@ export class ManagedOpenClawGatewayExecutor implements RoleExecutor {
           vendorNeverDispatched: neverForwarded, usageProof: proof });
       });
       if (neverForwarded) throw fail(errorCode ?? 'GATEWAY_ZERO_VENDOR_REQUESTS', 'settled', proof);
+      if (withheld.length) throw fail(withheld[0]!.errorCode === 'ACP_BROKER_VENDOR_INCOMPLETE'
+        ? 'GATEWAY_VENDOR_RESPONSE_INCOMPLETE' : 'GATEWAY_VENDOR_LIMIT_BREACH', 'settled', proof);
       if (failure || !result) throw fail(errorCode ?? 'GATEWAY_MANAGED_NO_RESULT', 'settled', proof);
       return { ...result, costUsd: knownCost, usageProof: proof };
     } catch (error) {
