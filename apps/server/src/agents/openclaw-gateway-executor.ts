@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import path from 'node:path';
 import type { RoleExecutor, ExecutionResult } from '../engine/workflow.js';
 import type { CrewDb, ProjectRow } from '../store/db.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
@@ -66,7 +67,8 @@ export function projectOpenClawToolAudit(data: unknown, pending: ReadonlyMap<str
 export class OpenClawGatewayExecutor implements RoleExecutor {
   constructor(readonly db: CrewDb, readonly gateway: GatewayRpc,
     readonly agentMap: Readonly<Record<string, string>>,
-    readonly options: { wikiContext?: GatewayWikiContextProvider; brokerBinding?: TrustedGatewayBrokerBinding; maxResponseTokens?: number } = {}) {}
+    readonly options: { wikiContext?: GatewayWikiContextProvider; brokerBinding?: TrustedGatewayBrokerBinding;
+      maxResponseTokens?: number; managedExpectedWorkspace?: string } = {}) {}
 
   private row(project: ProjectRow, roleId: string): SessionRow | undefined {
     return this.db.raw.prepare('SELECT * FROM runtime_sessions WHERE project_id=? AND role_id=? AND runtime_kind=?')
@@ -190,7 +192,13 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
     }
     const toolWorkspace = new RoleToolWorkspace(workspace, pack, node);
     await toolWorkspace.prepare();
-    const outputPrefix = `outputs/${hash(`attempt:${input.idempotencyKey}`)}`;
+    // Only a newly created, attempt-private Managed host may use the short model-facing path.
+    const managedWorkspace = this.options.managedExpectedWorkspace;
+    if (managedWorkspace !== undefined && (!this.options.brokerBinding || !path.isAbsolute(managedWorkspace)
+      || path.resolve(managedWorkspace) !== managedWorkspace || path.basename(managedWorkspace) !== 'workspace'
+      || prior)) throw new Error('GATEWAY_MANAGED_WORKSPACE_UNVERIFIED');
+    const outputPrefix = managedWorkspace === undefined
+      ? `outputs/${hash(`attempt:${input.idempotencyKey}`)}` : 'outputs/current';
     const context = await buildExternalRoleContext(this.db, input, { wikiContext: this.options.wikiContext,
       ...(this.options.maxResponseTokens ? { runtimeInstructions:
         `只使用私有会话实际提供的 read/write/edit/apply_patch 文件工具，不调用 shell 或网络。每次模型响应上限 ${this.options.maxResponseTokens} output tokens；长文档按本节点声明路径分块 write/edit，每次工具参数保持在单响应额度内，先短写再分段补全，不在一次调用中塞入超限全文。请求次数与总预算仍受原门禁约束，未完整写入或失败时不得虚构成功。` } : {}),
@@ -257,6 +265,8 @@ export class OpenClawGatewayExecutor implements RoleExecutor {
     };
     try {
       const hostPolicyHash = await verifyGatewayHostPolicy(this.gateway, agentId, runSignal);
+      if (managedWorkspace !== undefined && hostPolicyHash.workspace !== managedWorkspace)
+        throw new Error('GATEWAY_MANAGED_WORKSPACE_UNVERIFIED');
       pricing = await readGatewayPricingPolicy(this.gateway, agentId, hostPolicyHash.hash, runSignal, this.options.brokerBinding);
       const creationParams = {
         key: sessionKey, agentId, idempotencyKey: hash(`session:${sessionKey}`), permissionMode: 'guarded',

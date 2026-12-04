@@ -434,6 +434,26 @@ test('Gateway uses the durable attempt key and a fresh stable output namespace, 
   } finally { state.db.close(); }
 });
 
+test('a generic Gateway cannot enable managed short paths without a broker or a canonical trusted workspace', async () => {
+  const state = await setup();
+  try {
+    const brokerBinding = { expectedLocalBaseUrl: 'http://127.0.0.1:23123/v1',
+      pricingOrigin: 'https://opencode.ai/inference/go/openai/v1' as const };
+    for (const options of [
+      { managedExpectedWorkspace: '/synthetic/workspace' },
+      { managedExpectedWorkspace: '/synthetic/../synthetic/workspace', brokerBinding },
+      { managedExpectedWorkspace: '/synthetic/agent-workspace', brokerBinding },
+    ]) {
+      const executor = new OpenClawGatewayExecutor(state.db, state.gateway,
+        { [`${state.pack.manifest.id}:${state.node.role}`]: 'coordinator-gateway' }, options);
+      await assert.rejects(executor.execute({ project: state.project, node: state.node, workspace: state.workspace,
+        pack: state.pack, idempotencyKey: 'short-path-unauthorized', signal: state.controller.signal }),
+      /GATEWAY_MANAGED_WORKSPACE_UNVERIFIED/);
+    }
+    assert.equal(state.gateway.agentParams.length, 0);
+  } finally { state.db.close(); }
+});
+
 test('Gateway classifies preflight, confirmed cancellation and incomplete cancellation distinctly', async () => {
   for (const [scenario, expected] of [['policy_missing', 'not_started'], ['stop', 'settled'],
     ['stop_not_idle', 'unknown'], ['stop_missing_usage', 'unknown'], ['ack_lost', 'unknown']] as const) {

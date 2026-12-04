@@ -132,6 +132,7 @@ export class ManagedOpenClawGatewayExecutor implements RoleExecutor {
       const executor = new OpenClawGatewayExecutor(this.db, host.gateway,
         { [`${input.pack.manifest.id}:${roleId}`]: 'crewos' }, { wikiContext: this.options.wikiContext,
           maxResponseTokens: maxOutputTokens,
+          managedExpectedWorkspace: path.join(directory, 'workspace'),
           brokerBinding: { expectedLocalBaseUrl: broker.baseUrl, pricingOrigin: 'https://opencode.ai/inference/go/openai/v1' } });
       try { result = await executor.execute({ ...input, runtimeAttempt: { ...input.runtimeAttempt, markDispatched } }); }
       catch (error) { failure = error; }
