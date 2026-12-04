@@ -9,6 +9,7 @@ import type { CardActionEvent } from '@larksuiteoapi/node-sdk';
 import { BusinessActions } from '../apps/server/src/gateway/business-actions.js';
 import { BusinessExperience } from '../apps/server/src/gateway/business-experience.js';
 import { ChannelConfiguration } from '../apps/server/src/gateway/channel-configuration.js';
+import { handleSlash } from '../apps/server/src/gateway/slash.js';
 import type { InboundGroupMessage } from '../apps/server/src/gateway/feishu-ingress.js';
 import { PackRuntimeRegistry } from '../apps/server/src/engine/pack-runtime-registry.js';
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
@@ -162,6 +163,76 @@ test('unchanged summary queries remain repeatable under the pinned SDK action de
   assert.equal(db.getProject(project.id)?.status, 'queued');
   assert.equal(db.getProject(project.id)?.spent_usd, 0);
 });
+
+for (const unsettledState of ['running', 'unknown'] as const) {
+  test(`${unsettledState} runtime cost blocks old retry controls without changing state, epoch or fees`, async t => {
+    const f = await setup(t);
+    const project = await f.makeProject();
+    f.db.setProjectState(project.id, project.current_node_id, 'failed', 'SYNTHETIC_FAILURE');
+    f.db.addCost(project.id, .02);
+    await f.experience.sync(project.id, f.remote.channel);
+    const original = f.summary(project.id);
+    const oldRetry = callbackValue(f.remote.cards.get(original.message_id!), 'crewos_project_control', 'retry');
+    f.db.raw.prepare(`INSERT INTO runtime_attempts(attempt_id,project_id,node_id,role_id,runtime_kind,pack_hash,
+      request_key,intent_epoch,owner_instance_id,owner_pid,state,cost_usd,charged_usd,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(`pending-${unsettledState}`, project.id, project.current_node_id,
+      'coordinator', 'openclaw', project.pack_hash, `private-${unsettledState}`, 0, 'private-owner', 123,
+      unsettledState, .03, .02, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');
+    const beforeProject = f.db.getProject(project.id)!;
+    const beforeAttempt = f.db.raw.prepare('SELECT * FROM runtime_attempts WHERE project_id=?').get(project.id);
+    const beforeEvents = f.db.raw.prepare('SELECT seq,kind,payload_json FROM project_events WHERE project_id=? ORDER BY seq').all(project.id);
+    const oldResult = await f.experience.callback(action(original.message_id!, oldRetry), 'project-owner', f.remote.channel);
+    assert.equal(oldResult?.ok, false);
+    assert.match(oldResult?.message ?? '', /费用待核对，暂不能重试/);
+    assert.deepEqual(f.db.getProject(project.id), beforeProject);
+    assert.deepEqual(f.db.raw.prepare('SELECT * FROM runtime_attempts WHERE project_id=?').get(project.id), beforeAttempt);
+    const cardEvents = f.db.raw.prepare('SELECT seq,kind,payload_json FROM project_events WHERE project_id=? ORDER BY seq').all(project.id) as
+      Array<{ seq: number; kind: string; payload_json: string }>;
+    assert.deepEqual(cardEvents.filter(row => row.kind !== 'retry_command_rejected'), beforeEvents);
+    assert.equal(cardEvents.filter(row => row.kind === 'retry_command_rejected').length, 1);
+    assert.equal(f.summary(project.id).message_id, original.message_id, 'The original card is updated in place');
+    const pendingCard = f.remote.cards.get(original.message_id!);
+    assert.match(visible(pendingCard), /费用待核对，暂不能重试/);
+    assert.match(visible(pendingCard), /已知部分 \$0\.0300，其中已入账 \$0\.0200/);
+    assert.doesNotMatch(visible(pendingCard), /处理阻塞原因后重试|重试这一步/);
+    assert.ok(!descendants(pendingCard).some(node => node.operation === 'retry'));
+    const { runner } = await f.runtimes.forProject(project.id);
+    const command = handleSlash(f.db, new Lanes(), { text: '/retry', chatId: 'chat-a', rootId: 'root-test',
+      messageId: `retry-${unsettledState}`, actorId: 'project-owner', runner });
+    assert.match(command.text ?? '', /费用待核对，暂不能重试/);
+    assert.equal(command.resumeProjectId, undefined);
+    assert.deepEqual(f.db.getProject(project.id), beforeProject);
+    const afterRefusal = f.db.raw.prepare('SELECT seq,kind,payload_json FROM project_events WHERE project_id=? ORDER BY seq').all(project.id) as
+      Array<{ seq: number; kind: string; payload_json: string }>;
+    assert.deepEqual(afterRefusal.filter(row => row.kind !== 'retry_command_rejected'), beforeEvents);
+    assert.equal(afterRefusal.filter(row => row.kind === 'retry_command_rejected').length, 2);
+    assert.equal(f.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='project_retry_requested'")
+      .get(project.id)!.n, 0);
+    const rejectedReplay = handleSlash(f.db, new Lanes(), { text: '/retry', chatId: 'chat-a', rootId: 'root-test',
+      messageId: `retry-${unsettledState}`, actorId: 'project-owner', runner });
+    assert.match(rejectedReplay.text ?? '', /已被拒绝.*发送一条新的 \/retry/);
+    assert.deepEqual(f.db.raw.prepare('SELECT seq,kind,payload_json FROM project_events WHERE project_id=? ORDER BY seq').all(project.id), afterRefusal);
+    f.db.raw.prepare("UPDATE runtime_attempts SET state='settled',cost_known=1 WHERE project_id=?").run(project.id);
+    const settledReplay = handleSlash(f.db, new Lanes(), { text: '/retry', chatId: 'chat-a', rootId: 'root-test',
+      messageId: `retry-${unsettledState}`, actorId: 'project-owner', runner });
+    assert.match(settledReplay.text ?? '', /已被拒绝.*发送一条新的 \/retry/);
+    assert.deepEqual(f.db.getProject(project.id), beforeProject);
+    const oldCardReplay = await f.experience.callback(action(original.message_id!, oldRetry), 'project-owner', f.remote.channel);
+    assert.equal(oldCardReplay?.ok, false);
+    assert.deepEqual(f.db.getProject(project.id), beforeProject);
+    await f.experience.sync(project.id, f.remote.channel);
+    const restoredCard = f.remote.cards.get(original.message_id!);
+    assert.ok(descendants(restoredCard).some(node => node.operation === 'retry'));
+    const restoredRetry = callbackValue(restoredCard, 'crewos_project_control', 'retry');
+    const result = await f.experience.callback(action(original.message_id!, restoredRetry), 'project-owner', f.remote.channel);
+    assert.equal(result?.ok, true);
+    assert.equal(f.db.getProject(project.id)?.status, 'queued');
+    assert.equal(f.db.getProject(project.id)?.spent_usd, .02);
+    assert.equal(f.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='project_retry_requested'")
+      .get(project.id)!.n, 1);
+    assert.equal(f.remote.replyAttempts.length, 1, 'Retry must not create a second summary card');
+  });
+}
 
 test('/bind requires a configuration administrator and callback authority binds actor, chat, message, token, version and age', async t => {
   const f = await setup(t);

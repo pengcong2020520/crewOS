@@ -20,6 +20,7 @@ export interface ProjectSummaryCardInput {
   roleName?: string;
   spentUsd: number;
   budgetUsd: number;
+  runtimeUnsettled?: { attempts: number; knownPartialUsd: number; chargedPartialUsd: number };
   threadUrl?: string;
   documents?: Array<{ label: string; url: string }>;
   token?: string;
@@ -129,19 +130,33 @@ export function renderProjectSummaryCard(input: ProjectSummaryCardInput): Busine
   if (!/^P-\d{4,12}$/.test(input.code)) throw new Error('BUSINESS_CARD_PROJECT_CODE_INVALID');
   validAmount(input.spentUsd);
   validAmount(input.budgetUsd, true);
+  const pending = input.runtimeUnsettled;
+  if (pending && (!Number.isSafeInteger(pending.attempts) || pending.attempts < 0)) {
+    throw new Error('BUSINESS_CARD_BUDGET_INVALID');
+  }
+  if (pending) {
+    validAmount(pending.knownPartialUsd);
+    validAmount(pending.chargedPartialUsd);
+    if (pending.chargedPartialUsd > pending.knownPartialUsd + 1e-9) throw new Error('BUSINESS_CARD_BUDGET_INVALID');
+  }
   if (input.token !== undefined && input.token !== '') validToken(input.token);
   const state = (Object.hasOwn(statuses, input.status) ? statuses[input.status] : undefined)
     ?? { label: '状态待确认', next: '请先查看项目状态，确认后再继续。' };
   const role = input.roleName ? `｜${display(input.roleName, 28, '负责同事')}` : '';
+  const pendingAmount = (value: number) => `$${value > 0 && value < .00005 ? value.toPrecision(3) : value.toFixed(4)}`;
+  const unsettled = Boolean(pending?.attempts);
+  const next = input.status === 'failed' && unsettled
+    ? `费用待核对，暂不能重试。${pending!.attempts} 次运行时尝试未结算；已知部分 ${pendingAmount(pending!.knownPartialUsd)}，其中已入账 ${pendingAmount(pending!.chargedPartialUsd)}；未决金额不重复加入项目累计。`
+    : state.next;
   const elements: BusinessCardElement[] = [
     paragraph(`**${state.label}** · ${markdown(display(input.stageLabel, 44, '项目协作') + role)}`),
-    paragraph(`下一步：${state.next}\n预算占用：$${input.spentUsd.toFixed(4)} / $${input.budgetUsd.toFixed(2)}`),
+    paragraph(`下一步：${next}\n预算占用：$${input.spentUsd.toFixed(4)} / $${input.budgetUsd.toFixed(2)}`),
   ];
   if (input.token) {
     const operations: Array<{ operation: 'status' | 'budget' | 'stop' | 'retry'; label: string }> = [
       { operation: 'status', label: '查看状态' }, { operation: 'budget', label: '查看预算' },
       ...(state.active ? [{ operation: 'stop' as const, label: '停止项目' }] : []),
-      ...(input.status === 'failed' ? [{ operation: 'retry' as const, label: '重试这一步' }] : []),
+      ...(input.status === 'failed' && !unsettled ? [{ operation: 'retry' as const, label: '重试这一步' }] : []),
     ];
     elements.push({ tag: 'hr' }, paragraph('**项目操作**'), ...operations.map(({ operation, label }) => ({
       tag: 'button', text: text(label), type: operation === 'stop' ? 'danger' : operation === 'retry' ? 'primary' : 'default',

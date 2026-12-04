@@ -176,20 +176,22 @@ test('unsettled runtime charges stay project-scoped, do not double count and rem
       request_key,intent_epoch,owner_instance_id,owner_pid,state,cost_usd,charged_usd,created_at,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, projectId, 'build', 'builder', 'openclaw', 'a'.repeat(64),
       `PRIVATE_REQUEST_${id}`, 0, 'PRIVATE_OWNER', 123, state, cost, charged, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');
-  charge('agent_execution_failed', .03);
-  insert('unknown-partial', project.id, 'unknown', .03, .03);
+  charge('agent_execution_failed', .02);
+  insert('unknown-partial', project.id, 'unknown', .03, .02);
   insert('running-zero', project.id, 'running', 0, 0);
   insert('other-project', other.id, 'unknown', .9, 0);
   const snapshot = readProjectBillingSnapshot(db, project.id)!;
-  assert.deepEqual(snapshot.billing.unsettledRuntime, { attempts: 2, knownPartialUsd: .03, chargedPartialUsd: .03 });
-  assert.equal(snapshot.project.spent_usd, .03);
-  assert.equal(snapshot.billing.explainedUsd, .03);
+  assert.deepEqual(snapshot.billing.unsettledRuntime, { attempts: 2, knownPartialUsd: .03, chargedPartialUsd: .02 });
+  assert.equal(snapshot.project.spent_usd, .02);
+  assert.equal(snapshot.billing.explainedUsd, .02);
   assert.equal(snapshot.billing.differenceUsd, 0);
   assert.doesNotMatch(JSON.stringify(snapshot.billing), /PRIVATE_REQUEST|PRIVATE_OWNER|other-project|"knownPartialUsd":0\.9/);
   assert.deepEqual(readProjectBillingSnapshot(db, other.id)!.billing.unsettledRuntime,
     { attempts: 1, knownPartialUsd: .9, chargedPartialUsd: 0 });
   const budget = handleSlash(db, new Lanes(), { text: '/budget', chatId: 'chat', rootId: 'root', actorId: 'owner' }).text!;
-  assert.match(budget, /已确认部分，仍待核账：2 次运行时尝试未结算；已知部分 \$0\.0300，其中已入账 \$0\.0300/);
+  assert.match(budget, /已确认部分，仍待核账：2 次运行时尝试未结算；已知部分 \$0\.0300，其中已入账 \$0\.0200/);
+  assert.match(budget, /输入／输出 token 尚未完整核定/);
+  assert.doesNotMatch(budget, /输入 0、输出 0 token/);
   assert.doesNotMatch(budget, /PRIVATE_|0\.9000/);
   const clean = handleSlash(db, new Lanes(), { text: '/budget', chatId: 'other-chat', rootId: 'other-root', actorId: 'other-owner' }).text!;
   assert.match(clean, /1 次运行时尝试未结算/);
@@ -198,10 +200,15 @@ test('unsettled runtime charges stay project-scoped, do not double count and rem
     const response = await fetch(`${server.address}/api/projects/${project.id}`);
     assert.equal(response.status, 200);
     const body = await response.text();
-    assert.match(body, /"unsettledRuntime":\{"attempts":2,"knownPartialUsd":0\.03,"chargedPartialUsd":0\.03\}/);
+    assert.match(body, /"unsettledRuntime":\{"attempts":2,"knownPartialUsd":0\.03,"chargedPartialUsd":0\.02\}/);
     assert.doesNotMatch(body, /PRIVATE_REQUEST|PRIVATE_OWNER|other-project|"knownPartialUsd":0\.9/);
     assert.equal((await fetch(`${server.address}/api/projects/${other.id}`)).status, 404);
   } finally { await server.close(); }
+  db.raw.prepare("UPDATE runtime_attempts SET state='settled' WHERE project_id=?").run(project.id);
+  db.emitEvent(project.id, 'agent_reply', { inputTokens: 11, outputTokens: 7, costUsd: 0 });
+  const settledBudget = handleSlash(db, new Lanes(), { text: '/budget', chatId: 'chat', rootId: 'root', actorId: 'owner' }).text!;
+  assert.match(settledBudget, /输入 11、输出 7 token/);
+  assert.doesNotMatch(settledBudget, /仍待核账|尚未完整核定/);
 });
 
 test('tiny confirmed partial usage is not rendered as zero in the Feishu budget reply', async t => {

@@ -50,6 +50,8 @@ function confirmationTarget(action) {
   const project = state.snapshot.projects.find(item => item.id === state.projectId && item.chatId === state.chatId);
   const detail = state.detail;
   if (!project || detail?.project.id !== project.id || detail.project.chatId !== state.chatId) return null;
+  if (action === 'retry' && (project.status !== 'failed' || detail.project.status !== 'failed'
+    || detail.billing?.unsettledRuntime?.attempts)) return null;
   const fields = item => [item.id, item.chatId, item.title, item.code, item.status, item.nodeId, item.packId,
     item.packVersion, item.budgetUsd, item.spentUsd, item.updatedAt];
   const target = [fields(project), fields(detail.project), detail.stepBudgetUsd, detail.controls];
@@ -670,7 +672,8 @@ function renderControls() {
   const detail = state.detail;
   const key = JSON.stringify([detail?.project.id, detail?.project.status, detail?.project.budgetUsd, detail?.stepBudgetUsd,
     detail?.preview?.leaseId, detail?.preview?.url, detail?.preview?.expiresAt,
-    detail?.controls, state.auth?.paired, state.auth?.chatId, state.auth?.identityDigest, state.auth?.controlsAvailable, state.controlling,
+    detail?.controls, detail?.billing?.unsettledRuntime?.attempts, state.auth?.paired, state.auth?.chatId,
+    state.auth?.identityDigest, state.auth?.controlsAvailable, state.controlling,
     state.pendingCommand?.requestId, state.confirmation?.command.requestId]);
   if (key === state.controlsKey) return;
   state.controlsKey = key;
@@ -695,9 +698,12 @@ function renderControls() {
     if (!['done', 'stopped'].includes(project.status)) box.append(button('停止项目', event => {
       prepareControl({ action: 'stop', projectId: project.id }, event.currentTarget);
     }, busy, 'stop-control'));
-    if (project.status === 'failed') box.append(button('从失败步骤重试', event => {
-      prepareControl({ action: 'retry', projectId: project.id }, event.currentTarget);
-    }, busy, 'retry-control'));
+    if (project.status === 'failed') {
+      if (detail.billing?.unsettledRuntime?.attempts) box.append(element('span', 'muted', '费用待核对，暂不能重试。'));
+      else box.append(button('从失败步骤重试', event => {
+        prepareControl({ action: 'retry', projectId: project.id }, event.currentTarget);
+      }, busy, 'retry-control'));
+    }
     if (project.status === 'budget_paused') {
       const form = element('form', 'inline-form');
       const step = input('单步额度（USD）', Math.min(2, (detail.stepBudgetUsd || .4) + .1).toFixed(2), 'number');

@@ -19,8 +19,7 @@ const roleAliases: Record<string, string> = {
 const projectRef = /^(?:[a-f0-9-]{36}|P-\d{1,12})$/i;
 const statusLabel: Record<string, string> = { queued: '执行中', waiting_gate: '待确认', failed: '失败',
   budget_paused: '预算暂停', stopped: '已停止', done: '已完成' };
-function unsettledBudgetNote(db: CrewDb, projectId: string): string {
-  const pending = readUnsettledRuntimeBilling(db, projectId);
+function unsettledBudgetNote(pending: ReturnType<typeof readUnsettledRuntimeBilling>): string {
   const amount = (value: number) => `$${value > 0 && value < .00005 ? value.toPrecision(3) : value.toFixed(4)}`;
   return pending.attempts
     ? `\n已确认部分，仍待核账：${pending.attempts} 次运行时尝试未结算；已知部分 ${amount(pending.knownPartialUsd)}，其中已入账 ${amount(pending.chargedPartialUsd)}。未决金额不重复加入项目累计。`
@@ -63,7 +62,7 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
         const updated = input.runner.restartBudgetPaused(target.id, input.actorId, stepCents, totalCents, input.messageId);
         if (updated.duplicate) return { handled: true, text: '这条预算指令已处理；不会再次提高额度或重新执行。' };
         return { handled: true,
-          text: `${db.projectLabel(updated.project)}：单步上限 $${previousStep.toFixed(2)} → $${updated.project.step_limit_usd.toFixed(2)}；项目总额 $${previousTotal.toFixed(2)} → $${updated.project.budget_limit_usd.toFixed(2)}。上一轮已计费 $${updated.priorAttemptCostUsd.toFixed(4)}，项目累计 $${updated.project.spent_usd.toFixed(4)} 均保留。正在重新执行 ${updated.project.current_node_id}，这是一轮新的尝试，可能再次计费。${unsettledBudgetNote(db, updated.project.id)}`,
+          text: `${db.projectLabel(updated.project)}：单步上限 $${previousStep.toFixed(2)} → $${updated.project.step_limit_usd.toFixed(2)}；项目总额 $${previousTotal.toFixed(2)} → $${updated.project.budget_limit_usd.toFixed(2)}。上一轮已计费 $${updated.priorAttemptCostUsd.toFixed(4)}，项目累计 $${updated.project.spent_usd.toFixed(4)} 均保留。正在重新执行 ${updated.project.current_node_id}，这是一轮新的尝试，可能再次计费。${unsettledBudgetNote(readUnsettledRuntimeBilling(db, updated.project.id))}`,
           resumeProjectId: updated.project.id };
       } catch (error) {
         const code = error instanceof Error ? error.message : String(error);
@@ -91,7 +90,11 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
         : '当前群没有活动项目。' };
     }
     const usage = db.modelUsage(target.id);
-    return { handled: true, text: `${db.projectLabel(target)}：模型估算费用 $${target.spent_usd.toFixed(4)} / $${target.budget_limit_usd.toFixed(2)}；单步上限 $${target.step_limit_usd.toFixed(2)}；${usage.replies} 次执行/回复，输入 ${usage.inputTokens}、输出 ${usage.outputTokens} token。实际费用以服务商账单为准。${unsettledBudgetNote(db, target.id)}` };
+    const pending = readUnsettledRuntimeBilling(db, target.id);
+    const tokenUsage = pending.attempts
+      ? '输入／输出 token 尚未完整核定'
+      : `输入 ${usage.inputTokens}、输出 ${usage.outputTokens} token`;
+    return { handled: true, text: `${db.projectLabel(target)}：模型估算费用 $${target.spent_usd.toFixed(4)} / $${target.budget_limit_usd.toFixed(2)}；单步上限 $${target.step_limit_usd.toFixed(2)}；${usage.replies} 次已登记执行/回复，${tokenUsage}。实际费用以服务商账单为准。${unsettledBudgetNote(pending)}` };
   }
   if (cmd === 'approve' || cmd === 'reject') {
     const arg = match[2]?.trim() ?? '';
@@ -137,9 +140,21 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
           { messageId: input.messageId, actorId: input.actorId }, `retry-command:${input.messageId}`)) return undefined;
         return input.runner!.retryFailed(target.id, input.actorId);
       });
-      if (!updated) return { handled: true, text: '这条重试指令已处理；不会再次执行或计费。' };
+      if (!updated) {
+        const prior = db.raw.prepare('SELECT kind FROM project_events WHERE project_id=? AND dedup_key=?')
+          .get(target.id, `retry-command:${input.messageId}`) as { kind: string } | undefined;
+        return { handled: true, text: prior?.kind === 'retry_command_rejected'
+          ? '此前这条指令因费用待核对已被拒绝；结清后请发送一条新的 /retry。'
+          : '这条重试指令已处理；不会再次执行或计费。' };
+      }
       return { handled: true, text: `${db.projectLabel(updated)}：从失败节点 ${updated.current_node_id} 重试，费用记录保留。`, resumeProjectId: updated.id };
     } catch (error) {
+      const code = error instanceof Error ? error.message : String(error);
+      if (code === 'RETRY_RUNTIME_UNSETTLED') {
+        db.emitEvent(target.id, 'retry_command_rejected',
+          { messageId: input.messageId, reason: 'runtime_unsettled' }, `retry-command:${input.messageId}`);
+        return { handled: true, text: '费用待核对，暂不能重试；已入账费用保留。' };
+      }
       return { handled: true, text: `重试未执行：${publicFailureSummary(error)}。请联系管理员排查。` };
     }
   }

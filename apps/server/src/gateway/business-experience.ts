@@ -6,6 +6,7 @@ import type { WorkflowRunner } from '../engine/workflow.js';
 import type { InboundGroupMessage } from './feishu-ingress.js';
 import { BusinessActions, type BusinessControlResult } from './business-actions.js';
 import { renderBusinessHelpCard, renderChannelConfigCard, renderProjectSummaryCard } from './business-cards.js';
+import { readUnsettledRuntimeBilling } from '../web/project-billing.js';
 import { loadRoleVisual } from './feishu-gate-cards.js';
 import type { ConsoleActor, ConsoleCommand, ConsoleSessions } from '../web/console-sessions.js';
 
@@ -241,6 +242,7 @@ export class BusinessExperience {
     const input = { code: this.db.projectCode(project.id), title: project.title, status: project.status,
       stageLabel: node?.label ?? (node?.type === 'human_gate' ? '等待负责人确认' : roleName ? `${roleName}的当前任务` : labels[project.status] ?? '状态待核对'),
       roleName, spentUsd: project.spent_usd, budgetUsd: project.budget_limit_usd,
+      runtimeUnsettled: readUnsettledRuntimeBilling(this.db, project.id),
       documents: documents.map(doc => ({ label: pack.manifest.artifacts.find(item => item.id === doc.artifact_id)?.path.split('/').at(-1) ?? '项目文档',
         url: `https://${project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn'}/docx/${doc.feishu_doc_id}` })), token: row.token };
     let card = renderProjectSummaryCard(input);
