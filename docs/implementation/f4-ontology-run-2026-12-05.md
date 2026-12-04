@@ -2,7 +2,7 @@
 
 ## 版本与方法
 
-本轮从 `origin/main` 的 F1 合并提交 `f6c72099573c2e8a8164a3e689a365a9286448c9` 派生独立 worktree。旧正式包 `mvp-fullstack-crew@0.2.7` 未编辑；同题基线只在 `/tmp` 拷贝旧包并加入 F4 评测配置。新候选包为 `mvp-fullstack-ontology-crew@0.2.8`，CLI 内容哈希 `00afe2939f16c858e5a97eab8d5abea8e2be02507042649625983a6a26f820d3`。两包使用完全相同的 [十道模型题](../../crews/mvp-fullstack-ontology-crew/evals/promptfooconfig.yaml) 与 `anthropic:messages:gpt-6-luna`，`temperature=0`、`max_tokens=2048`、每包 10 次顺序外发；报告不含凭据、供应商账单或完整工具调用。
+本轮从 `origin/main` 的 F1 合并提交 `f6c72099573c2e8a8164a3e689a365a9286448c9` 派生独立 worktree。旧正式包 `mvp-fullstack-crew@0.2.7` 未编辑；同题基线只在 `/tmp` 拷贝旧包并加入 F4 评测配置。新候选包为 `mvp-fullstack-ontology-crew@0.2.8`，CLI 允许入包文件内容哈希 `00afe2939f16c858e5a97eab8d5abea8e2be02507042649625983a6a26f820d3`。两包使用完全相同的 [十道模型题](../../crews/mvp-fullstack-ontology-crew/evals/promptfooconfig.yaml) 与 `anthropic:messages:gpt-6-luna`，`temperature=0`、`max_tokens=2048`、每包 10 次顺序外发；报告不含凭据、供应商账单或完整工具调用。
 
 最初的 512 token 探针里，旧包 7/10，候选 8/10；候选 C01 当次输出为空，不能据此判断角色决策。2048 token 初版里，旧包 7/10、候选 9/10；C02 只接受字面“首关”，一次候选直接模型复核明明拒绝了跳关，却使用“负责人关口”。因此评测器 v1.1 将 C02 放宽为同义的 `首关|关口|审批|批准`，仍要求声明产物 `scope_brief`；两包都以 v1.1 重跑，结果如下。v1.1 的字符串断言是**模型诊断**，没有经过人工样本校准的语义 Judge，不进入正式语义门禁。
 
@@ -37,7 +37,18 @@
 | 产物符合职责 | F4 本地临时 SQLite 用确定性替身跑过五角色输出、同源码独立复跑回执、两次负责人关口和一次文档投递；三条 F4 测试通过。 | 仅证明候选包可接入离线工作流，替身内容不作为真实模型产物、Docker 或飞书证据。 |
 | 历史完整链路 | 只读重评 P-0019 脱敏投影与已存 F1 运行逐项状态相同：`6 passed / 0 failed / 2 unevaluable`，证据 SHA `d7ea70e1ebb210f049eefc9c47c4ac13e6719ed1f3232ddc86554ebfeac082e5`。 | 历史真实项目仍支持顺序、独立同源审计与终审；那是另一锁定包，不给 F4 候选借用通过。 |
 
-本机默认并发 `npm test` 三轮分别为 `704/706`、`704/706`、`701/706`；串行全套为 `704/706`。失败项在未改动的 OpenClaw 取消/计费时序、业务摘要超时与沙箱预检用例之间变化；Gateway 文件曾单独 `31/31`，与 Managed Gateway 合跑也出现两项时序失败。它们是本机真实红灯，不能用候选包 3/3 或单文件通过掩盖。PR #89 首轮远端 `test` 两组、`package`、`preview-image` 两组共 5/5 通过；远端结果证明该 PR 在 CI 环境可回归，不消除本机时序问题。
+本机默认并发 `npm test` 前三轮分别为 `704/706`、`704/706`、`701/706`；串行全套为 `704/706`。失败项在未改动的 OpenClaw 取消/计费时序、业务摘要超时与沙箱预检用例之间变化；Gateway 文件曾单独 `31/31`，与 Managed Gateway 合跑也出现两项时序失败。隔离预检与现场模板完成后，完整 `npm test` 一轮 `706/706`。此前本机红灯仍如实保留，不能用候选包 3/3 或单文件通过掩盖。PR #89 首轮远端 `test` 两组、`package`、`preview-image` 两组共 5/5 通过；远端结果证明该 PR 在 CI 环境可回归，不消除本机时序问题。
+
+## 隔离目录只读加载预检
+
+在本机新建一次性临时目录，拷贝候选包后仅调用 `loadCrewPack`、`validatePackAssets`、`doctorCheckExecution`、`doctorCheckEvalDraft`、`doctorCheckEnv`、`runPackHarness` 和两种目录内容哈希；没有调用 `install`、运行模型、连接 guest 或操作飞书。四项 doctor 均 `ok: true`，五个角色节点均装配非空 Skill/Wiki，上述成功路径经过 `gate_kickoff` 与 `gate_release_accept` 到 `done`。临时目录已删除。
+
+| 哈希用途 | 原目录预检前 | 临时拷贝 | 原目录预检后 |
+| --- | --- | --- | --- |
+| `packContentHash`，47 个允许入包文件，与签名评测报告绑定 | `00afe2939f16c858e5a97eab8d5abea8e2be02507042649625983a6a26f820d3` | 相同 | 相同 |
+| `hashPack`，运行时完整目录锁定 | `33a9c2bccf95a0c86c994e2ab120ec7fde121f376ba749be3d436ea3607fbe05` | 相同 | 相同 |
+
+`doctorCheckEnv` 使用仓库的 `host-environment.example.json`，因此结果只表示候选包与**示例清单**兼容；guest 实际宿主能力、注册表加载、群路由与真实工具仍未核实。两种哈希的算法与范围不同，不把签名报告中的内容哈希当作运行时锁定哈希。[现场 Case S01](f4-ontology-site-case.md)和[空白证据模板](f4-ontology-site-evidence-template.json)已备好，执行顺序为 F2 释放 → F3 现场完成 → F4 窗口。
 
 ## 待串行现场实测
 
