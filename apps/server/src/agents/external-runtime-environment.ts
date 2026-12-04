@@ -7,6 +7,8 @@ import { promisify } from 'node:util';
 export const OPENCLAW_VERSION = '2026.11.12';
 export const OPENCLAW_SANDBOX_IMAGE = 'sha256:663d12b367ba9e5c02d82d0c30d3265c77db7d5a0d410f6c6abac2d9ab9fbde1';
 const run = promisify(execFile);
+// The fixed OpenClaw package exports manifest is 161 KB; metadata remains bounded.
+const maxMetadataBytes = 256 * 1024;
 
 export function externalRuntimeSelection(env: NodeJS.ProcessEnv): ReadonlySet<string> {
   const ids = (env.CREWOS_EXTERNAL_RUNTIMES ?? '').split(',').map(v => v.trim()).filter(Boolean);
@@ -34,7 +36,7 @@ export async function externalRuntimePath(file: string | undefined, kind: 'file'
 export async function assertRuntimePackage(root: string, name: string, version: string): Promise<void> {
   const file = await externalRuntimePath(path.join(root, name, 'package.json'), 'file');
   const info = await lstat(file);
-  if (info.size > 64_000 || JSON.parse(await readFile(file, 'utf8')).version !== version) {
+  if (info.size > maxMetadataBytes || JSON.parse(await readFile(file, 'utf8')).version !== version) {
     throw new Error('EXTERNAL_RUNTIME_VERSION_UNVERIFIED');
   }
 }
@@ -44,7 +46,7 @@ export async function assertRuntimeDependency(root: string, from: string, depend
   const relative = path.relative(root,file);
   if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('EXTERNAL_RUNTIME_DEPENDENCY_UNVERIFIED');
   await externalRuntimePath(file,'file');
-  if ((await lstat(file)).size > 64_000 || JSON.parse(await readFile(file,'utf8')).version !== version) {
+  if ((await lstat(file)).size > maxMetadataBytes || JSON.parse(await readFile(file,'utf8')).version !== version) {
     throw new Error('EXTERNAL_RUNTIME_DEPENDENCY_UNVERIFIED');
   }
 }

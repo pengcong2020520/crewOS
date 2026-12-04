@@ -31,6 +31,10 @@ test('external runtime files reject links, unsafe permissions and drifted packag
   const canonical = await realpath(root);
   await assertRuntimePackage(canonical,'.','2.12.0');
   await assert.rejects(assertRuntimePackage(canonical,'.','2.13.0'), /VERSION_UNVERIFIED/);
+  await writeFile(file,JSON.stringify({version:'2.12.0',exportsPadding:'x'.repeat(161_283)}),{mode:0o600});
+  await assertRuntimePackage(canonical,'.','2.12.0');
+  await writeFile(file,JSON.stringify({version:'2.12.0',exportsPadding:'x'.repeat(256*1024)}),{mode:0o600});
+  await assert.rejects(assertRuntimePackage(canonical,'.','2.12.0'), /VERSION_UNVERIFIED/);
   const linked = path.join(root,'link.json'); await symlink(file,linked);
   await assert.rejects(externalRuntimePath(linked,'file'), /PATH_UNSAFE/);
   await chmod(file,0o666);
@@ -46,11 +50,11 @@ test('dependency preflight resolves the client actual nested package instead of 
   const hoisted = path.join(modules,'ws');
   const nested = path.join(stale,'node_modules','ws');
   await mkdir(client,{recursive:true}); await mkdir(hoisted);
-  await writeFile(path.join(client,'package.json'),JSON.stringify({name:'client',version:'1.0.0'}));
-  await writeFile(path.join(hoisted,'package.json'),JSON.stringify({name:'ws',version:'8.23.1'}));
+  await writeFile(path.join(client,'package.json'),JSON.stringify({name:'client',version:'1.0.0'}),{mode:0o600});
+  await writeFile(path.join(hoisted,'package.json'),JSON.stringify({name:'ws',version:'8.23.1'}),{mode:0o600});
   await mkdir(nested,{recursive:true});
-  await writeFile(path.join(stale,'package.json'),JSON.stringify({name:'client-stale',version:'1.0.0'}));
-  await writeFile(path.join(nested,'package.json'),JSON.stringify({name:'ws',version:'8.22.0'}));
+  await writeFile(path.join(stale,'package.json'),JSON.stringify({name:'client-stale',version:'1.0.0'}),{mode:0o600});
+  await writeFile(path.join(nested,'package.json'),JSON.stringify({name:'ws',version:'8.22.0'}),{mode:0o600});
   await assertRuntimeDependency(modules,'client','ws','8.23.1');
   await assert.rejects(assertRuntimeDependency(modules,'client-stale','ws','8.23.1'),/DEPENDENCY_UNVERIFIED/);
 });
