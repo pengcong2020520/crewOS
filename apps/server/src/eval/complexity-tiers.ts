@@ -1,5 +1,6 @@
 import { pathToFileURL } from 'node:url';
-import { runDeliveryAcceptance, type AcceptanceRunResult, type AcceptanceSpec } from './delivery-acceptance.js';
+import { runDeliveryAcceptance, trustedLocalFixtureMode,
+  type AcceptanceExecutionMode, type AcceptanceRunResult, type AcceptanceSpec } from './delivery-acceptance.js';
 
 export const tierCaseSetVersion = 'f3-complexity-v1';
 export const tierAcceptanceVersion = 'deterministic-v1';
@@ -219,39 +220,62 @@ export interface TierResult {
   complexityMarkers: string[];
   acceptance: AcceptanceRunResult;
   verdict: TierVerdict;
+  executionMode: AcceptanceExecutionMode;
+  proves: string;
   liveEvidence: 'unevaluable';
   untested: string[];
 }
+
+export interface TierRunOptions {
+  trust: AcceptanceExecutionMode;
+  entry?: string;
+  requestTimeoutMs?: number;
+  bootTimeoutMs?: number;
+}
+
+const provesFixtures = 'trusted local fixture acceptance only; not real-model generation, not an isolation '
+  + 'boundary, and not evidence that a model completed the complex task';
 
 export function tierAcceptance(tier: Tier): AcceptanceSpec {
   return tierDefinitions[tier].acceptance;
 }
 
-export async function evaluateTier(tier: Tier, artifactsDir: string, options: {
-  entry?: string; requestTimeoutMs?: number; bootTimeoutMs?: number;
-} = {}): Promise<TierResult> {
+export async function evaluateTier(tier: Tier, artifactsDir: string, options: TierRunOptions): Promise<TierResult> {
+  if (options.trust !== trustedLocalFixtureMode) throw new Error('ACCEPTANCE_TRUST_REQUIRED');
   const definition = tierDefinitions[tier];
-  const acceptance = await runDeliveryAcceptance({ artifactsDir, spec: definition.acceptance, ...options });
+  const acceptance = await runDeliveryAcceptance({ artifactsDir, spec: definition.acceptance,
+    trust: options.trust, ...(options.entry ? { entry: options.entry } : {}),
+    ...(options.requestTimeoutMs ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
+    ...(options.bootTimeoutMs ? { bootTimeoutMs: options.bootTimeoutMs } : {}) });
   return { tier, title: definition.title, requirement: definition.requirement,
     complexityMarkers: [...definition.complexityMarkers], acceptance, verdict: acceptance.verdict,
+    executionMode: trustedLocalFixtureMode, proves: provesFixtures,
     liveEvidence: 'unevaluable', untested: [...definition.liveChecks] };
 }
 
-export interface TierSummary { caseSetVersion: string; acceptanceVersion: string; results: TierResult[];
+export interface TierSummary { caseSetVersion: string; acceptanceVersion: string;
+  executionMode: AcceptanceExecutionMode; proves: string; results: TierResult[];
   summary: Record<TierVerdict, number> }
 
 export function summarizeTiers(results: TierResult[]): TierSummary {
   const summary: Record<TierVerdict, number> = { passed: 0, failed: 0, unevaluable: 0 };
   for (const result of results) summary[result.verdict]++;
-  return { caseSetVersion: tierCaseSetVersion, acceptanceVersion: tierAcceptanceVersion, results, summary };
+  return { caseSetVersion: tierCaseSetVersion, acceptanceVersion: tierAcceptanceVersion,
+    executionMode: trustedLocalFixtureMode, proves: provesFixtures, results, summary };
 }
 
 function main(argv: string[]): void {
   const options = new Map<string, string>();
-  const allowed = new Set(['--artifacts', '--tier', '--entry']);
+  const valueFlags = new Set(['--artifacts', '--tier', '--entry']);
+  const booleanFlags = new Set(['--trusted-local-fixtures']);
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i]!;
-    if (!allowed.has(key) || options.has(key)) throw new Error('TIER_ARGUMENT_INVALID');
+    if (booleanFlags.has(key)) {
+      if (options.has(key)) throw new Error('TIER_ARGUMENT_INVALID');
+      options.set(key, 'true');
+      continue;
+    }
+    if (!valueFlags.has(key) || options.has(key)) throw new Error('TIER_ARGUMENT_INVALID');
     const value = argv[++i];
     if (!value || value.startsWith('--')) throw new Error('TIER_ARGUMENT_INVALID');
     options.set(key, value);
@@ -260,11 +284,19 @@ function main(argv: string[]): void {
   const requested = options.get('--tier') ?? 'all';
   if (!artifacts) throw new Error('TIER_ARGUMENT_INVALID');
   if (requested !== 'all' && !(requested in tierDefinitions)) throw new Error('TIER_ARGUMENT_INVALID');
+  if (!options.has('--trusted-local-fixtures')) {
+    process.stderr.write('TIER_TRUST_REQUIRED: eval:tiers runs published server code with the local Node runtime '
+      + 'and only accepts trusted local fixtures. Review the artifacts, then pass --trusted-local-fixtures. '
+      + 'For real Agent artifacts use the isolated container acceptance path instead.\n');
+    process.exitCode = 1;
+    return;
+  }
   const tiers: Tier[] = requested === 'all' ? ['simple', 'medium', 'complex'] : [requested as Tier];
   void (async () => {
     const results: TierResult[] = [];
     for (const tier of tiers) {
-      results.push(await evaluateTier(tier, artifacts, options.has('--entry') ? { entry: options.get('--entry')! } : {}));
+      results.push(await evaluateTier(tier, artifacts, { trust: trustedLocalFixtureMode,
+        ...(options.has('--entry') ? { entry: options.get('--entry')! } : {}) }));
     }
     const summary = summarizeTiers(results);
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);

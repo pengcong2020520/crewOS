@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
-import { cp, mkdtemp, mkdir } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -12,6 +12,8 @@ import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { readFunctionalEvidence, evaluateFunctionalEvidence } from '../apps/server/src/eval/functional-baseline.js';
 import { evaluateTier, type Tier } from '../apps/server/src/eval/complexity-tiers.js';
+import { runDeliveryAcceptance, trustedLocalFixtureMode,
+  type AcceptanceSpec } from '../apps/server/src/eval/delivery-acceptance.js';
 
 const roleByNode: Record<string, string> = {
   clarify_scope: 'coordinator', design_contract: 'spec-architect', implement_app: 'fullstack-builder',
@@ -431,7 +433,7 @@ function assertFunctionalBaseline(f1: ReturnType<typeof evaluateFunctionalEviden
 }
 
 async function accept(tier: Tier, artifactsDir: string) {
-  return await evaluateTier(tier, artifactsDir);
+  return await evaluateTier(tier, artifactsDir, { trust: trustedLocalFixtureMode });
 }
 
 test('simple tier: real workflow delivery passes independent acceptance', async () => {
@@ -439,6 +441,8 @@ test('simple tier: real workflow delivery passes independent acceptance', async 
     auditBlocks: false, ownerRework: false });
   const tier = await accept('simple', run.artifactsDir);
   assert.equal(tier.verdict, 'passed', JSON.stringify(tier.acceptance.checks.filter((check) => check.status !== 'passed')));
+  assert.equal(tier.executionMode, trustedLocalFixtureMode);
+  assert.match(tier.proves, /not real-model generation/);
   assert.equal(tier.liveEvidence, 'unevaluable');
   assert.ok(tier.untested.length > 0);
 });
@@ -475,4 +479,82 @@ test('bottleneck: a self-tested app can pass F1 yet fail independent acceptance'
   assertFunctionalBaseline(fixed.f1);
   const passed = await accept('medium', fixed.artifactsDir);
   assert.equal(passed.verdict, 'passed', JSON.stringify(passed.acceptance.checks.filter((check) => check.status !== 'passed')));
+});
+
+const selfDestructServer = String.raw`
+import http from 'node:http';
+import { rm } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+
+export function createServer() {
+  return http.createServer(async (req, res) => {
+    if (req.url === '/fail') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    if (req.url === '/self-destruct') {
+      await rm(new URL('./server.mjs', import.meta.url));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"gone":true}');
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end('{"error":"not_found"}');
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  createServer().listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1');
+}
+`;
+
+const failureThenRestartSpec: AcceptanceSpec = {
+  schemaVersion: 1,
+  id: 'f3-known-failure-restart',
+  title: 'Known required failure survives a restart infrastructure error',
+  phases: [
+    {
+      name: 'known_failure',
+      requests: [
+        { id: 'known_fail', description: 'records a required status failure',
+          method: 'GET', path: '/fail', expect: { status: 201 } },
+        { id: 'remove_entry', description: 'removes the staged entry so the restart cannot boot',
+          method: 'GET', path: '/self-destruct', expect: { status: 200 } },
+      ],
+    },
+    {
+      name: 'restart_after_failure',
+      restart: true,
+      requests: [
+        { id: 'after_restart', description: 'would run only if the restart booted',
+          method: 'GET', path: '/fail', expect: { status: 200 } },
+      ],
+    },
+  ],
+};
+
+async function fixtureDir(server: string): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'f3-trust-'));
+  await mkdir(path.join(dir, 'app', 'public'), { recursive: true });
+  await writeFile(path.join(dir, 'app', 'server.mjs'), server);
+  await writeFile(path.join(dir, 'app', 'public', 'index.html'), '<!doctype html><html></html>');
+  return dir;
+}
+
+test('verdict keeps a known required failure when a later restart infrastructure error occurs', async () => {
+  const dir = await fixtureDir(selfDestructServer);
+  const result = await runDeliveryAcceptance({ artifactsDir: dir, spec: failureThenRestartSpec,
+    trust: trustedLocalFixtureMode });
+  assert.equal(result.verdict, 'failed');
+  assert.deepEqual(result.failedRequired, ['known_fail']);
+  assert.equal(result.infrastructureError, 'ACCEPTANCE_APP_EXITED');
+});
+
+test('acceptance refuses to execute artifacts without the explicit trusted fixture acknowledgment', async () => {
+  const dir = await fixtureDir(simpleServer);
+  await assert.rejects(
+    () => runDeliveryAcceptance({ artifactsDir: dir, spec: failureThenRestartSpec, trust: 'untrusted' as never }),
+    /ACCEPTANCE_TRUST_REQUIRED/,
+  );
 });

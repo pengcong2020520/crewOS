@@ -16,21 +16,28 @@
 
 ## 实现位置
 
-- `apps/server/src/eval/delivery-acceptance.ts`：通用独立行为验收器。复制已发布产物到临时目录，按交付约定启动 `app/server.mjs`（`HOST`/`PORT`/`CREWOS_DATA_DIR`），按 spec 发 HTTP 请求，支持阶段间重启、状态码/JSON 路径/类型/长度/文本/响应头断言；返回逐项 `passed|failed`、`failedRequired`、`infrastructureError` 和重启次数。
-- `apps/server/src/eval/complexity-tiers.ts`：三级任务定义、验收 spec、`evaluateTier`、`summarizeTiers` 与 `eval:tiers` CLI；固定标注 `liveEvidence: unevaluable` 和未测边界。
-- `test/complexity-tiers.test.ts`：真实 `WorkflowRunner` + 真实 `CrewDb` + 真实本地 Node 沙箱 + 确定性夹具执行器，跑完三级任务并执行独立验收；另含「坏应用」对照。
+- `apps/server/src/eval/delivery-acceptance.ts`：通用独立行为验收器。必须先显式传入 `trust: 'trusted-local-fixtures'`；复制受信任产物到临时目录，按交付约定启动 `app/server.mjs`（`HOST`/`PORT`/`CREWOS_DATA_DIR`），按 spec 发 HTTP 请求，支持阶段间重启、状态码/JSON 路径/类型/长度/文本/响应头断言；返回逐项 `passed|failed`、`failedRequired`、`infrastructureError` 和重启次数。catch 分支先按已收集的 required 检查决定总 verdict：已有 required 失败时保持 `failed`，只有没有任何 required 失败时才记 `unevaluable`。
+- `apps/server/src/eval/complexity-tiers.ts`：三级任务定义、验收 spec、`evaluateTier`、`summarizeTiers` 与 `eval:tiers` CLI；结果固定标注 `executionMode: trusted-local-fixtures`、`proves`、`liveEvidence: unevaluable` 和未测边界。
+- `test/complexity-tiers.test.ts`：真实 `WorkflowRunner` + 真实 `CrewDb` + 本机 Node 进程（非隔离）+ 确定性夹具执行器，跑完三级任务并执行独立验收；另含「坏应用」对照、失败后重启异常仍保持 `failed` 的回归，以及缺少信任声明时拒绝执行的回归。
 - `package.json`：新增 `npm run eval:tiers`。
 
 ```bash
-npm run eval:tiers -- --artifacts /path/to/workspace/<project>/artifacts --tier medium
-npm run eval:tiers -- --artifacts /path/to/workspace/<project>/artifacts --tier all
+npm run eval:tiers -- --artifacts /path/to/trusted-fixture/artifacts --tier medium --trusted-local-fixtures
+npm run eval:tiers -- --artifacts /path/to/trusted-fixture/artifacts --tier all --trusted-local-fixtures
 ```
 
-CLI 对已发布产物运行，不访问模型、飞书、Docker 或常驻服务；失败或不可判定返回退出码 2。
+CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真实 Agent 产物应走隔离容器路径。它不访问模型、飞书、Docker 或常驻服务；失败或不可判定返回退出码 2。
+
+## 信任边界与执行方式
+
+- `eval:tiers` 及 `runDeliveryAcceptance` 会在本机以当前用户身份执行传入的 `app/server.mjs`。这是**受信任本地夹具的执行器，不是沙箱，也不是隔离边界**。
+- 因此执行前必须显式声明 `trust: 'trusted-local-fixtures'`，CLI 必须传 `--trusted-local-fixtures`。缺少声明时直接拒绝，不读取或启动产物。
+- 不要把真实模型/Agent 生成且未经审查的产物指向该 CLI。真实产物应在既有的 Docker 无网、只读、非 root 沙箱或预览容器中运行，并用与 `AcceptanceSpec` 等价的 HTTP 探针从隔离网络内验收；该适配器尚未在本 PR 实现，属于真实实测前需评审的改动。
+- 本页所有 `passed` 都只表示「受信任夹具在该本机执行器下通过独立行为验收」，不表示模型能力、飞书链路或 Docker 隔离已验收。
 
 ## 本次离线结果
 
-运行环境：macOS、Node `v24.17.0`、本地真实 Node 沙箱（`spawn(node --test tests/server.test.mjs)`），确定性夹具执行器代替真实模型。命令：`npm run build && node --test dist/test/complexity-tiers.test.js`。
+运行环境：macOS、Node `v24.17.0`、本机 Node 进程（`spawn(node --test tests/server.test.mjs)`）与受信任本地夹具，确定性夹具执行器代替真实模型。命令：`npm run build && node --test dist/test/complexity-tiers.test.js`。
 
 | 用例 | 结果 | 观察 |
 | --- | --- | --- |
@@ -38,8 +45,12 @@ CLI 对已发布产物运行，不访问模型、飞书、Docker 或常驻服务
 | medium | passed | 工作流 `done`；F1 8/8 `passed`；12/12 验收项通过（含一次审计 `BLOCK` 返工与一次负责人终审打回） |
 | complex | passed | 工作流 `done`；F1 8/8 `passed`；22/22 验收项通过；依赖、容量、幂等、鉴权、重启持久化均命中 |
 | 瓶颈对照 | passed（测试本身通过） | 坏应用经同一真实链路 `done` 且 F1 8/8 `passed`，但独立验收 `failed`；修正版通过 |
+| 失败后重启异常 | passed（回归） | required 已失败后，第二阶段重启因入口被删而失败，总 verdict 仍为 `failed` 且保留已知失败项，不再被改写成 `unevaluable` |
+| 缺少信任声明 | passed（回归） | 未传 `trust: trusted-local-fixtures` 时抛 `ACCEPTANCE_TRUST_REQUIRED`，不启动产物 |
 
-全部 4 个用例通过，`npm test` 需在合并前再跑全量。
+全部 6 个用例通过，`npm test` 需在合并前再跑全量。
+
+**能力边界**：上表 3/3 是「确定性夹具 + 受信任本机执行」的独立验收能力，不是真实模型完成复杂任务的结果。真实模型与飞书的串行实测计划见 [f3-live-model-feishu-plan.md](f3-live-model-feishu-plan.md)；在协调者确认独占窗口前，该部分保持 `unevaluable`。
 
 ## 发现的瓶颈与最小修复
 
@@ -55,12 +66,12 @@ CLI 对已发布产物运行，不访问模型、飞书、Docker 或常驻服务
 
 以下不是 `passed`，在报告中一律为 `unevaluable`：
 
-- 真实模型执行：本结果用确定性夹具执行器，不证明模型能生成这些应用。
-- 真实飞书：未起群、未发卡片、未同步交付文档、未做负责人现场审批；本轮无共享租户独占窗口。
+- 真实模型执行：本结果用确定性夹具执行器，不证明模型能生成这些应用；能力边界与实测计划见 [f3-live-model-feishu-plan.md](f3-live-model-feishu-plan.md)。
+- 真实飞书：未起群、未发卡片、未同步交付文档、未做负责人现场审批；本轮无共享租户独占窗口，计划待窗口确认后串行执行。
 - 真实 Docker 预览：未用 `DockerPreviewManager` 启动交付应用，未验证只读挂载、tmpfs、健康探针和网关路由。
 - 浏览器与前端交互：只检查服务端返回的 HTML 标记与 API，未执行浏览器脚本或视觉验收。
 - 重启持久化只在同一临时数据目录内验证应用层「重启后读回」；Docker 预览的 `/tmp/crewos-data` 为 tmpfs，跨容器重建的持久性未验证。
-- 安全验收器本身不是安全边界：它在临时副本中以当前用户身份运行交付代码，仅用于离线评测；真实不可信代码仍须进入 Docker 沙箱。
+- 安全验收器本身不是安全边界：它在临时副本中以当前用户身份运行受信任夹具，仅用于离线评测；真实不可信代码仍须进入 Docker 沙箱。真实 Agent 产物的验收需先实现并评审容器内探针，见下节与实测计划。
 
 ## 与 F1、F2 的关系
 

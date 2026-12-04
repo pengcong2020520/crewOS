@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 export const acceptanceSchemaVersion = 1;
+export const trustedLocalFixtureMode = 'trusted-local-fixtures';
+export type AcceptanceExecutionMode = typeof trustedLocalFixtureMode;
 export type AcceptanceVerdict = 'passed' | 'failed' | 'unevaluable';
 export type JsonExpectationType = 'array' | 'object' | 'string' | 'number' | 'boolean';
 
@@ -71,6 +73,7 @@ export interface AcceptanceRunResult {
 export interface AcceptanceRunInput {
   artifactsDir: string;
   spec: AcceptanceSpec;
+  trust: AcceptanceExecutionMode;
   entry?: string;
   requestTimeoutMs?: number;
   bootTimeoutMs?: number;
@@ -242,7 +245,12 @@ function inside(root: string, candidate: string): boolean {
   return candidate === root || candidate.startsWith(`${root}${path.sep}`);
 }
 
+function failedCheckIds(checks: AcceptanceCheckResult[]): string[] {
+  return checks.filter((check) => check.required && check.status === 'failed').map((check) => check.id);
+}
+
 export async function runDeliveryAcceptance(input: AcceptanceRunInput): Promise<AcceptanceRunResult> {
+  if (input.trust !== trustedLocalFixtureMode) throw new Error('ACCEPTANCE_TRUST_REQUIRED');
   validateAcceptanceSpec(input.spec);
   const entry = input.entry ?? 'app/server.mjs';
   if (path.isAbsolute(entry) || entry.split('/').some((part) => !part || part === '.' || part === '..')) {
@@ -298,8 +306,9 @@ export async function runDeliveryAcceptance(input: AcceptanceRunInput): Promise<
       }
     }
   } catch (error) {
+    const failedRequired = failedCheckIds(checks);
     return { schemaVersion: acceptanceSchemaVersion, specId: input.spec.id, title: input.spec.title,
-      verdict: 'unevaluable', checks, failedRequired: checks.filter((c) => c.required && c.status === 'failed').map((c) => c.id),
+      verdict: failedRequired.length ? 'failed' : 'unevaluable', checks, failedRequired,
       app: { entry, restarts, stdoutTail: app?.tail() ?? '' },
       infrastructureError: error instanceof Error && /^ACCEPTANCE_[A-Z_]+/.test(error.message)
         ? error.message.split(':', 1)[0]! : 'ACCEPTANCE_RUN_FAILED' };
@@ -307,7 +316,7 @@ export async function runDeliveryAcceptance(input: AcceptanceRunInput): Promise<
     await app?.stop();
     await rm(stage, { recursive: true, force: true });
   }
-  const failedRequired = checks.filter((check) => check.required && check.status === 'failed').map((check) => check.id);
+  const failedRequired = failedCheckIds(checks);
   return { schemaVersion: acceptanceSchemaVersion, specId: input.spec.id, title: input.spec.title,
     verdict: failedRequired.length ? 'failed' : 'passed', checks, failedRequired,
     app: { entry, restarts, stdoutTail: app?.tail() ?? '' } };
