@@ -17,11 +17,15 @@ import { inspectBudgetRestartDraft } from '../agents/budget-restart-draft.js';
 import { commitArtifactRevisions, discardOrphanRevisionSnapshots, discardUncommittedSnapshots, prepareArtifactRevisions,
   type PreparedArtifactRevision } from './artifact-revisions.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
+import { runtimeChargeDelta } from '../agents/durable-runtime-executor.js';
+import type { RuntimeUsageProof } from '../agents/runtime-error.js';
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
-  inputTokens?: number; outputTokens?: number; cacheReadTokens?: number }
+  inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; attemptId?: string; replayed?: boolean;
+  usageProof?: RuntimeUsageProof }
 export interface RoleExecutor {
-  execute(input: { project: ProjectRow; node: WorkflowNode; workspace: RoleWorkspace; pack: CrewPack; idempotencyKey: string; signal: AbortSignal }): Promise<ExecutionResult>;
+  execute(input: { project: ProjectRow; node: WorkflowNode; workspace: RoleWorkspace; pack: CrewPack; idempotencyKey: string;
+    signal: AbortSignal; runtimeAttempt?: { attemptId: string; markDispatched(): void } }): Promise<ExecutionResult>;
   readonly budgetRestartMode?: 'new-attempt-with-draft';
 }
 export interface DeliveryDocSink {
@@ -182,10 +186,16 @@ export class WorkflowRunner {
         project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`, signal,
       }), signal);
       if (!Number.isFinite(result.costUsd) || result.costUsd < 0) throw new Error('INVALID_COST');
+      if (['openclaw', 'acp:codex'].includes(role.runtime) && !result.attemptId) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
     } catch (error) {
       const budgetCircuit = String(error).includes('BUDGET_CIRCUIT_OPEN');
       this.db.transaction(() => {
-        const billed = error && typeof error === 'object' && 'incurredCostUsd' in error ? Number(error.incurredCostUsd) : 0;
+        const known = error && typeof error === 'object' && 'incurredCostUsd' in error ? Number(error.incurredCostUsd) : 0;
+        const attemptId = error && typeof error === 'object' && 'attemptId' in error && typeof error.attemptId === 'string'
+          ? error.attemptId : undefined;
+        const billed = runtimeChargeDelta(this.db, { projectId: project.id, nodeId: node.id, roleId: role.id,
+          runtime: role.runtime, packHash: project.pack_hash, attemptId,
+          costUsd: Number.isFinite(known) && known >= 0 ? known : 0 });
         if (Number.isFinite(billed) && billed > 0) this.db.addCost(project.id, billed);
         const cancelled = signal.aborted || this.db.getProject(project.id)?.status === 'stopped';
         if (error && typeof error === 'object' && 'inputTokens' in error && 'outputTokens' in error) {
@@ -193,7 +203,8 @@ export class WorkflowRunner {
             : budgetCircuit ? 'agent_execution_budget_paused' : 'agent_execution_failed', { nodeId: node.id, roleId: role.id,
             inputTokens: Number(error.inputTokens) || 0, outputTokens: Number(error.outputTokens) || 0,
             cacheReadTokens: 'cacheReadTokens' in error ? Number(error.cacheReadTokens) || 0 : 0,
-            model: 'modelUsed' in error ? error.modelUsed : undefined, costUsd: billed });
+            model: 'modelUsed' in error ? error.modelUsed : undefined, costUsd: billed, attemptId,
+            costKnown: !('outcome' in error && error.outcome === 'unknown') });
         }
         if (cancelled) {
           this.db.emitEvent(project.id, 'step_cancelled', { nodeId: node.id, incurredCostUsd: billed });
@@ -211,10 +222,13 @@ export class WorkflowRunner {
       throw error;
     }
     const paused = this.db.transaction(() => {
-      const updated = this.db.addCost(project.id, result.costUsd);
+      const charged = runtimeChargeDelta(this.db, { projectId: project.id, nodeId: node.id, roleId: role.id,
+        runtime: role.runtime, packHash: project.pack_hash, attemptId: result.attemptId, costUsd: result.costUsd });
+      const updated = this.db.addCost(project.id, charged);
       this.db.emitEvent(project.id, 'telemetry_span', { nodeId: node.id, durationMs: Math.round(performance.now() - started),
         model: result.modelUsed, inputTokens: result.inputTokens ?? 0, outputTokens: result.outputTokens ?? 0,
-        cacheReadTokens: result.cacheReadTokens ?? 0, costUsd: result.costUsd, totalUsd: updated.spent_usd });
+        cacheReadTokens: result.cacheReadTokens ?? 0, costUsd: charged, totalUsd: updated.spent_usd,
+        ...(result.attemptId ? { attemptId: result.attemptId, replayed: result.replayed === true } : {}) });
       if (updated.status === 'stopped') return true;
       if (result.costUsd > updated.step_limit_usd || updated.spent_usd >= updated.budget_limit_usd) {
         this.db.setProjectState(project.id, node.id, 'budget_paused', 'BUDGET_CIRCUIT_OPEN');
@@ -479,13 +493,26 @@ export class WorkflowRunner {
       if (decision === 'approve' && predecessor) {
         const checkpoint = this.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'").get(projectId, predecessor.id);
         if (!checkpoint) throw new Error('GATE_UPSTREAM_NOT_COMPLETE');
-        if (this.pack.manifest.roles.find((role) => role.id === predecessor.role)?.runtime === 'messages-tool-use') {
+        const predecessorRuntime = this.pack.manifest.roles.find((role) => role.id === predecessor.role)?.runtime;
+        if (predecessorRuntime === 'messages-tool-use') {
           for (const id of predecessor.outputs ?? []) {
             const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
             const evidence = this.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
               .get(projectId, predecessor.id, id) as { sha: string } | undefined;
             const actual = createHash('sha256').update(readFileSync(safePublished(declaration.path))).digest('hex');
             if (!evidence?.sha || evidence.sha !== actual) throw new Error(`GATE_ARTIFACT_TAMPERED: ${id}`);
+          }
+        } else if (predecessorRuntime === 'openclaw' || predecessorRuntime?.startsWith('acp:')) {
+          // Revisions commit atomically with the successful checkpoint. SDK
+          // progress events alone are not proof of published output bytes.
+          for (const id of predecessor.outputs ?? []) {
+            const declaration = this.artifact(id);
+            const receipt = this.db.raw.prepare(`SELECT content_sha256,rel_path,created_by_agent FROM artifact_revisions
+              WHERE project_id=? AND artifact_id=? ORDER BY version DESC LIMIT 1`)
+              .get(projectId, id) as { content_sha256: string; rel_path: string; created_by_agent: string } | undefined;
+            const actual = createHash('sha256').update(readFileSync(safePublished(declaration.path))).digest('hex');
+            if (!receipt || receipt.rel_path !== declaration.path || receipt.created_by_agent !== predecessor.role
+              || receipt.content_sha256 !== actual) throw new Error(`GATE_ARTIFACT_TAMPERED: ${id}`);
           }
         }
         const questionId = predecessor.validatorConfig?.max_three_clarify_questions?.artifactId;
