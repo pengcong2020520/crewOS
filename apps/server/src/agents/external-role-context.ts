@@ -124,8 +124,12 @@ async function wikiContext(input: Input, profile: RoleProfile, provider?: Gatewa
       if (!/^wiki:[a-f0-9]{64}$/.test(item.refId ?? '') || !Number.isSafeInteger(item.lineStart)
         || !Number.isSafeInteger(item.lineEnd) || item.lineStart! < 1 || item.lineEnd! < item.lineStart!
         || item.lineEnd! > lines.length || !/^[a-f0-9]{64}$/.test(item.chunkSha256 ?? '')
-        || item.excerptSha256 !== undefined && item.excerptSha256 !== sha256(item.text)
-        || !lines.slice(item.lineStart! - 1, item.lineEnd).join('\n').includes(item.text.replaceAll('\r\n', '\n'))) {
+        || item.excerptSha256 !== undefined && item.excerptSha256 !== sha256(item.text)) {
+        throw new Error('GATEWAY_WIKI_REFERENCE_INVALID');
+      }
+      const coveredLines = lines.slice(item.lineStart! - 1, item.lineEnd).join('\n')
+        + (item.lineEnd! < lines.length ? '\n' : '');
+      if (!coveredLines.includes(item.text.replaceAll('\r\n', '\n'))) {
         throw new Error('GATEWAY_WIKI_REFERENCE_INVALID');
       }
     }
