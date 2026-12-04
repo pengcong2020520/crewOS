@@ -1,26 +1,26 @@
 # 20 个模块的独立规格与验收
 
-原始模块表见[第 02 册 §2.2](../source/02-CrewOS-技术架构与施工图深度拆解.md)。每个模块有独立 Spec、Plan/Tasks 和 Harness；状态按实际证据更新。本轮 PR41–55 已合入主分支，代码回归为 515/515；表中仍按各自真实证据区分部分完成与未验收，不能由测试总数推定全部能力完成。
+原始模块表见[第 02 册 §2.2](../source/02-CrewOS-技术架构与施工图深度拆解.md)。每个模块有独立 Spec、Plan/Tasks 和 Harness；状态按实际证据更新。PR57–85 已合入主分支，主线回归为 `692/692`；表中仍按各自真实证据区分部分完成与未验收，不能由测试总数推定全部能力完成。
 
 | 模块 | 层级 | 批次 | 状态 |
 | --- | --- | --- | --- |
 | [01-sqlite-store · SQLite WAL 与持久账本](01-sqlite-store.md) | L5 | M1 | 部分：事务、复合唯一键、事件归档、WAL 回收及工作流、工坊、预览账本已测；文档投递 outbox 已离线测，迁移版本和多实例维护锁未做。 |
 | [02-graceful-lifecycle · 优雅启停](02-graceful-lifecycle.md) | L5 | M1 | 部分：停收、排空与刷盘已测；Linux 常驻两个 Bot 的故障重启和受控 VM 冷启自启已实测。整机重启、活动预览租约中的故障恢复未验。 |
 | [03-ontology-fence · 只改团队本体围栏](03-ontology-fence.md) | L5 | M1 | 部分：已实现本体文件路径白名单与符号链接、越界拦截，并有单元验收；补丁事务、审计和回滚未做。 |
-| [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | OpenClaw 未开始；开发期直接 Messages 工具适配器完成五角色真实项目，不等于 OpenClaw 验收。 |
+| [04-openclaw-bridge · OpenClaw 角色调度](04-openclaw-bridge.md) | L3 | M1 | 部分：固定 Gateway 已在个人测试租户的原生混合团队链运行；P-0021 的在途停止与已知部分费用已证实，原次未核费用保留。原生 ACP plugin、其它供应商/模型及完整原方案未验。 |
 | [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、符号链接祖先检查、目录准备和声明产物读写校验已测；OS 级隔离未做。 |
 | [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 部分：真实工具调用、角色模型覆盖、用量费用入账与预算熔断已测；网关级多提供商治理未做。 |
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，压力及取消未测。 |
-| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：五角色与生成三角色包均完成真实飞书项目；生成包两道人审、终审打回、失败后 `/retry`、三文档原位修订与最终完成已测。等待关口和文档 outbox 的重启恢复已在本轮验；执行中断电及重叠进程修复仍待现场复测；pi-durable、完整多实例和其他外部 outbox 未验收。 |
+| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：既有五角色与生成包的真实飞书项目已验。P-0019 的 unknown 人工补记后由负责人另行 /retry、waiting_gate 双 Bot 重启、终审与自动预览已实测；执行中断电、完整多实例、pi-durable 和其它外部 outbox 未验。 |
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型费用入账、群内 `/budget`、发布前熔断及负责人预算重启后的五角色交付已在测试群实测；服务商账单对账未做。 |
 | [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：既有五角色交付与独立管理员造队已实测。新增群聊/显式立项分离、管理员群设置、独立讨论账本及原位摘要，通过自动化和真实卡片 API；新路由/卡片与常驻升级已在登录飞书网页版连续操作；本轮普通群聊引用的无 @ 投递和独立角色账号未验。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 部分：PDF/Word/Excel/图片在真实飞书原话题完成下载、账本及角色引用验收；图片无视觉 provider 时只入 `needs_vision`。现场故障恢复与生产无网隔离待验。 |
-| [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 未开始。 |
-| [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 部分：本机 Linux 原生文件系统、双 UID 与双 rootless daemon 常驻隔离已实测；当前项目终审后自动启动预览、原话题回帖、同租约网关重建、W-07 交互及负责人停止后的实际资源释放已验。daemon 故障、自然到期、独立物理主机及跨主机恢复未测。 |
+| [12-acp-adapters · ACP 特种角色插槽](12-acp-adapters.md) | L3 | M2 | 部分：固定 Codex ACP 在 P-0019 发布三文件，builder/audit 同源码各 20/20 fresh Docker；P-0022 真实在途 /stop 的中断、已知费用一次结算与资源清理已验。原生 child、多模型与跨机恢复未验。 |
+| [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 部分：本机 Linux 原生文件系统、双 UID 与双 rootless daemon 常驻隔离已实测；上一轮 P-0017 终审后自动启动预览、原话题回帖、同租约网关重建、W-07 交互及负责人停止后的实际资源释放已验。daemon 故障、自然到期、独立物理主机及跨主机恢复未测。 |
 | [14-safe-fetch · 公网抓取防 SSRF](14-safe-fetch.md) | L4 | M2 | 部分：公网 IP 分类、DNS 答案验证、固定 IP 建连、逐跳重定向核验及大小/超时限制已实现；Fake-IP DoH 与真实网络对抗测试未做。 |
 | [15-feishu-doc-sync · 唯一文档乐观锁同步](15-feishu-doc-sync.md) | L1 | M2 | 部分：局部修订、revision 冲突、Mermaid PNG 已在测试租户实测；生成团队的新项目完成三份 Docx 创建、同话题展示、打回后各按原 ID 更新。旧稿迁移与批注锚点仍待验收。 |
 | [16-board-and-surgery · 公共事实黑板与局部修订](16-board-and-surgery.md) | L4 | M2 | 未开始。 |
 | [17-incident-healer · 线上故障聚合与热修](17-incident-healer.md) | L2 | M2 | 部分：故障聚合、去敏黑匣子、通知幂等与管理员热修“批准待发布”入口已测，隔离群实证告警卡、审阅和一次性批准；自动补丁评测、版本发布和续跑未完成。 |
-| [18-agent-wiki · 角色专属知识库](18-agent-wiki.md) | L4 | M3 | 部分：五角色分别加载声明的 Skill 与私有 Wiki；编译、检索和引用证据未做。 |
-| [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 施工中：业务指挥台的飞书配对、页内控制、群配置与完整账单已实测；独立管理员工坊完成编辑、评测、发布及群激活。当前项目的 W-07 同租约交互、负责人停止及 W-06 同版三份纯正文 SHA 核验均已实测；生产 SSO 未做。 |
+| [18-agent-wiki · 角色专属知识库](18-agent-wiki.md) | L4 | M3 | 部分：P-0019 五角色各有本角色 external_wiki_retrieval 事件，docs 文末 Wiki refId 与自身命中一致；静态索引/锁定包隔离已测。逐个 Skill 文件读取、模型主动 wiki_search、群讨论路径、Vault/向量/热写未整体实测。 |
+| [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 施工中：业务指挥台的飞书配对、页内控制、群配置与完整账单已实测；独立管理员工坊完成编辑、评测、发布及群激活。上一轮 P-0017 的 W-07 同租约交互、负责人停止及 W-06 同版三份纯正文 SHA 核验均已实测；生产 SSO 未做。 |
 | [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：CLI 与隔离管理员四步造队已验；独立 Web 工坊真实走通精确版本克隆、CAS 编辑、doctor、8/8 签名模型评测、固定 ZIP 发布下载及准入群独立激活。自动语义造队、完整热修发布、异机信任与卸载未完成。 |

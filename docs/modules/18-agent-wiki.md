@@ -1,14 +1,14 @@
 # 18-agent-wiki · 角色专属知识库
 
-状态：第一阶段本地候选已实现，真实飞书验收待完成。截至 `origin/main`（`ffc54a81`），角色私有 Wiki 已按角色加载并在模型工具中提供精确路径只读，但尚未实现编译索引、受控检索、锁定块校验、冲突/过期诊断与命中溯源审计；第一阶段 PR 仅交付本地、只读、确定性的单角色 Wiki 编译与检索内核及提示词低信任切片接入。
+状态：部分。角色私有 Wiki 的确定性编译/受限检索已入主线；P-0019 五角色各有本角色 `external_wiki_retrieval` 事件，docs 文末五个 refId 与自身命中一致。实际事件没有逐个 Skill 读取路径；模型主动 `wiki_search`、群讨论路径、向量/Vault/热写/整篇引用校验仍需单独验收。见[原生链验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。
 
 ## Spec
 
-### 现状基线与兼容约束
+### `ffc54a81` 时点的历史基线与兼容约束
 
-- **已确认现状（`origin/main` `ffc54a81`）**：
+- **当时已确认现状（`origin/main` `ffc54a81`）**：
   - `loadRoleProfile` 仅读取所请求角色自身的 Markdown Wiki 页面；`ModelToolExecutor` 已提供 `read_file`（`scope="wiki"`），按 `loadRoleProfile` 枚举出的相对路径精确只读，但尚无检索工具。
-  - `roleTaskPrompt` 与 `roleSystemPrompt` 当前将角色全部 Wiki 原文直接拼接进系统提示词；`ChannelDiscussion` 也将受限长度的 Wiki 文本直接放入系统提示词。
+  - `roleTaskPrompt` 与 `roleSystemPrompt` 当时将角色全部 Wiki 原文直接拼接进系统提示词；`ChannelDiscussion` 也将受限长度的 Wiki 文本直接放入系统提示词。
   - 尚未建立编译索引、来源/行号/哈希命中引用、冲突或过期诊断。
   - `PackRuntimeRegistry` 负责校验每个项目锁定的 `(pack_id, version, pack_hash)` 不可变快照。
   - `source_ledger` 仅记录项目附件（不存放静态 Wiki）；`valid_source_ledger_refs` 仅校验已存在的 `ready` 状态项目附件引用（`[ref:src_...]`）。
@@ -79,7 +79,7 @@
 
 ## Harness 验收
 
-以下将**离线自动化 Harness（第一阶段 PR 必须通过）**与**真实环境联调验收（尚未执行，待安排）**严格分开核算。
+以下将**离线自动化 Harness（第一阶段 PR 必须通过）**与**真实环境联调验收（当时待安排，现行结果见下）**严格分开核算。
 
 ### 离线自动化 Harness（本 PR 必过断言）
 
@@ -92,9 +92,9 @@
 7. **低信任防注入与路径守卫**：恶意 Wiki 文本（试图伪造指令授予工具或覆盖角色身份）无法提升工具权限、绕过 `SKILL.md` 门禁或覆盖角色约束；结合 PR08 断言，证明 `scratch/wiki/WIKI.md` 不存在、允许的 `wiki_path` 可只读加载、跨角色/任意路径被拒、缺失 `scratch` 路径返回可修正报错。
 8. **来源账本分离与命中审计**：`source_ledger`（`[ref:src_...]`）与 Wiki 引用保持分离，不产生伪造的 `source_ledger` 行；检索返回与日志包含可审计的命中标识与工具级溯源字段。
 
-### 真实飞书 / 模型联调验收（待验证，尚未执行）
+### 真实飞书 / 模型联调验收（第一阶段计划与现行结果）
 
-- 在受控测试群中实测至少一个正式任务节点主动调用 `wiki_search`，以及一次角色/群组轻量讨论（`ChannelDiscussion`）通过统一检索命中相关 Wiki 片段。
-- 逐项核验实测日志与事件流：角色归属、锁定包元组、页面/分块哈希、命中引用与审计事件一致；确认无跨角色信息泄漏、无虚假联网声明，并记录实际模型调用成本。
+- **已验证**：P-0019 的五角色分别出现本角色 `external_wiki_retrieval` 事件，docs 成品末尾五个 Wiki refId 与自身命中相符；锁定团队包、角色归属和检索来源见[原生链验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。这证明本轮自动检索链，不证明逐个 Skill 文件实际读取。
+- **仍待验**：模型主动调用 `wiki_search`、`ChannelDiscussion` 的同等真实路径、长期 Vault、在线热写、向量检索及整篇文档 Wiki 引用校验，均不得由自动检索事件推定。
 
-**完成判定**：上述离线自动化 Harness 全部通过并给出真实命令与结果证据、真实飞书/模型测试群联调证据补齐且后续模块回归通过后，本片方可标为已验收；模块整体仍保留长期 Vault、在线热写与其余明确排除项。
+**完成判定**：本轮已完成固定团队包的五角色静态检索现场验收；模块整体仍为部分完成，未测项保持独立门禁。

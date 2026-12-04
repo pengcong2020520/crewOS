@@ -1,10 +1,10 @@
 # 04-openclaw-bridge · OpenClaw 角色调度
 
-状态：部分。以主线 `ffc54a81` 为基线的独立候选已实现固定 Gateway 桥接、每次尝试独立托管进程、父进程有界 broker 与共享上下文；移植冻结基线在独立工作树全量 `566/566`、类型和空白检查通过；根集成追加两项实际协议兼容与正式 schema 测试校准后，三套定向 `46/46` 通过，全量由 root 另记。Linux 私有本体的零供应商握手、SDK 文件隔离正反探针、四文件工具 schema 捕获及 Managed 组合真实写文件均通过。尚未完成供应商模型驱动工具循环或真实飞书全链验收，Messages 五角色结果不能替代本模块验收。
+状态：部分。固定 Gateway/父 broker 已入主线，并在 P-0019 原生混合团队链与 P-0021 OpenClaw 在途停止产生真实飞书、供应商、费用及取消证据；P-0018/P-0021 未核费用原样保留。实现未覆盖原始方案的原生 ACP plugin、Claude/Hermes 与多供应商治理。现场见[原生链验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。
 
-> **三态边界声明（实现、审查与验收必须严格区分）**
-> 1. **主线现状（`main` / `ffc54a81`）**：仅包含直接 Messages API 执行路径及其上下文注入、沙箱修复、产物约束与返工校验逻辑，不存在 Gateway 适配器。
-> 2. **候选代码与本轮移植范围**：原 PR13（`76e8229`）包含独立 Gateway RPC 候选实现，尚未合入主线。本轮按固定 SDK `2026.11.12` 契约移植并补齐当前 `main` 能力、Wiki 接缝及托管预算围栏。仅启动独立私有预检进程，不启停常驻 Bot、不调用真实供应商模型、不上生产；根集成文件由 root 单独接线。
+> **`ffc54a81` 时点的三态边界（历史施工记录）**
+> 1. **当时主线（`main` / `ffc54a81`）**：仅包含直接 Messages API 执行路径及其上下文注入、沙箱修复、产物约束与返工校验逻辑，不存在 Gateway 适配器。
+> 2. **当时候选代码与移植范围**：原 PR13（`76e8229`）包含独立 Gateway RPC 候选实现，尚未合入主线。本轮按固定 SDK `2026.11.12` 契约移植并补齐当前 `main` 能力、Wiki 接缝及托管预算围栏。仅启动独立私有预检进程，不启停常驻 Bot、不调用真实供应商模型、不上生产；根集成文件由 root 单独接线。
 > 3. **测试夹具 vs 真实结果**：单测与集测中的 Fake Gateway RPC 仅用于验证协议状态机与安全/计量逻辑，严禁充当真实 Gateway 握手或端到端验收证据；过往 Messages 路径及 PR13 局部预检记录均按实际范围如实记账，未实测项一律保持未验证状态。
 
 ---
@@ -62,9 +62,9 @@
 
 ---
 
-### 补充规范：托管 Gateway 与有界 Responses Broker（候选实现，离线回归已通过；正式新链待验）
+### 补充规范：托管 Gateway 与有界 Responses Broker（当时候选阶段的实现及验收记录）
 
-> **状态声明**：既有基线候选已实现并通过离线回归与局部原生预检（当时真实供应商 API 请求为 `0`）；随后正式 `P18`（`clarify_scope` / `coordinator` / `OpenClaw`）实跑产生 2 张真实供应商回执并暴露出 withheld 账单对账缺陷。原 `P18` 账本与 `unknown` 状态原样冻结保留（不 SQL 解锁、不重试旧付费）。本小节中“withheld 结算失败语义与生产 factory `4096` 输出调整”为**候选已实现的结算契约**，对应定向 `26/26`、零供应商本地 HTTP broker `incomplete`／limit-breach 夹具及全量 `npm test 655/655` 已通过，CI/CD 与正式新链**待验收**；不得据此标为新目标已实现、或真实模型工具链/飞书验收完成。
+> **当时状态声明**：既有基线候选已实现并通过离线回归与局部原生预检（当时真实供应商 API 请求为 `0`）；随后正式 `P18`（`clarify_scope` / `coordinator` / `OpenClaw`）实跑产生 2 张真实供应商回执并暴露出 withheld 账单对账缺陷。原 `P18` 账本与 `unknown` 状态原样冻结保留（不 SQL 解锁、不重试旧付费）。本小节中“withheld 结算失败语义与生产 factory `4096` 输出调整”为**候选已实现的结算契约**，对应定向 `26/26`、零供应商本地 HTTP broker `incomplete`／limit-breach 夹具及全量 `npm test 655/655` 已通过，当时 CI/CD 与正式新链**待验收**；不得据此标为新目标已实现、或真实模型工具链/飞书验收完成。
 
 1. **进程隔离与有界 Broker**：因普通 Gateway `agent` RPC 无 `maxTurns`/`maxToolCalls` 总硬上限且 `maxTokens` 仅限单次 completion，预算不能仅在结束后熔断。每个 durable attempt 须启独立 managed Gateway 进程（私有 `config`/`home`/`state`/`workspace`/端口），仅授随机短期 capability，不持真实模型 key，不共享宿主 ChatGPT 或全局配置。真实 provider 固定至本次 broker 回环端口；仅父进程有界 Responses broker 持真实供应商 key，固定真实 `upstream`/`model`、最大请求次数/体积/输出 token/时间与总费用预留，拒绝任意 URL、redirect、web 与 MCP 工具，文件工具按已复核的 `read`/`write`/`edit`/`apply_patch` 精确 schema hash 白名单放行。任何情况下均不会自动放宽工具、网络、OS 沙箱或人审要求。
 2. **Manager 与会话约束**：仅已 `completed` 且有审计记录的旧 `runtime_session` 指针可归档/清空并启新 session；`running`/`dispatching`/`unknown` 禁止变更或借新进程重发。父进程崩溃后旧 broker 端口与 capability 失效，旧 Gateway 不得再向供应商收费。完成/取消须经远端 idle 确认、broker 请求收束、子 Gateway 有界停止并确认退出；不明结果保持 `unknown` 且不发布。durable 已完成结果重放不新启 Gateway；配置与 token 禁入日志或仓库。原 `P18` 账本与 `unknown` 状态必须保留，禁止 SQL 解锁、禁止重试旧付费或自动重付费；正式下一 project 须由 `root` 另起，不解锁 `P18`。
@@ -100,7 +100,7 @@
 
 ### 4.2 补齐当前 `main` 运行时能力
 
-OpenClaw 桥接移植后必须与当前 `main`（`ffc54a81`）具备等价的上下文装配、低信任隔离与防空转返工校验能力：
+OpenClaw 桥接移植后必须与当时 `main`（`ffc54a81`）具备等价的上下文装配、低信任隔离与防空转返工校验能力：
 
 1. **全量上下文装配与低信任隔离**
    - 必须完整注入：项目原始需求、当前群补充说明、`sourceledger`、`channelcontext` 快照、已声明的上游产物、已批准的人工关口、最新可信 `owner` 的最终关口 `reject` 反馈、上一轮待核审计 `BLOCK` 意见、以及真实沙箱错误证据。
@@ -132,7 +132,7 @@ OpenClaw 桥接移植后必须与当前 `main`（`ffc54a81`）具备等价的上
 
 ## 4.4 OpenClaw 本体身份与受限 Skill 装配
 
-> 状态：候选已实现，定向与零供应商原生验证通过；真实供应商模型与飞书全链仍待验。
+> 当时状态：候选已实现，定向与零供应商原生验证通过；真实供应商模型与飞书全链仍待验。现行结果见页首验收记录。
 
 ### 现状根因与既有边界
 修复前 Managed 模式每 attempt 私有 workspace 为空，角色的 `IDENTITY`/`SOUL`/`AGENTS` 仅进入 `agent` RPC 用户消息；而固定 `OpenClaw 2026.11.12` 本体按配置的 agent workspace 装配 bootstrap 至系统上下文，缺文件时会自动种入默认 `AGENTS`/`SOUL`/`IDENTITY`/`USER` 与 onboarding `BOOTSTRAP`（私有零供应商旧夹具已证实生成上述默认文件；core 默认上限单文件 20000 chars、总 60000 chars）。本修复保留现有可信 parent broker 费用/急停、4 工具、禁用 `skills_read` 别名、未知结果守卫，以及 4.2 角色 `context`/低信任/返工和 4.3 Wiki 的用户态隔离。
@@ -169,15 +169,15 @@ OpenClaw 桥接移植后必须与当前 `main`（`ffc54a81`）具备等价的上
 
 ## 6. 实测记录台账与验收门禁
 
-### 6.1 已有证据台账（严格区分夹具与局部真值）
+### 6.1 候选阶段证据台账（严格区分夹具与局部真值）
 
 | 类别 | 对象 / 日期 | 实际验证范围与结果 | 明确边界（不可外推） |
 | :--- | :--- | :--- | :--- |
 | 开发期 Messages 路径 | 2026-11-29 及 PR06 | 五角色真实项目工具调用、受控文件产物、沙箱重试与内核工具围栏通过 | 仅证明 Messages 适配器及工具围栏，**不计入 OpenClaw Gateway 握手验收** |
 | PR13 候选 Gateway 预检 | `76e8229`（2026-12-02，原记录归档路径 `../archive/acceptance/2026-12-02-gateway-zero-model-preflight.md`，当前 `main` 不存在该文件） | 1. 零模型控制面双 `session` 连通通过<br>2. 独立 SDK 双 Docker 仅文件工具隔离读写与无网通过<br>3. 真实 `agent → agent.wait → GATEWAY_OK` 完成**一次**零工具回声<br>4. 双口径费用实录分列：供应商 `list` `0.00062167` / Gateway 保守 `0.00123905` | 仅针对 PR13 独立候选代码与受限场景；原默认 Colima 历史盘满问题属当时环境现象，**不构成当前阻塞** |
-| 本轮单测/集测夹具 | 本轮候选（主线基线 `ffc54a81`） | Fake Gateway RPC 与真实本地 SQLite/文件夹具覆盖状态机、费用未知、托管费用证明、急停、声明式上限、返工字节与真实 Wiki 编译/检索来源绑定；本工作树最终 `566/566`、`npm run check` 与 whitespace 检查通过。root 集成采用正式 CrewDb schema，raw 层不再误接正式 Workflow；追加两项原生兼容后，三套定向 `46/46`，根集成全量另记 | **不得以 Fake Gateway RPC 代替真实 Gateway 握手与协议测试** |
+| 本轮单测/集测夹具 | 当时候选（主线基线 `ffc54a81`） | Fake Gateway RPC 与真实本地 SQLite/文件夹具覆盖状态机、费用未知、托管费用证明、急停、声明式上限、返工字节与真实 Wiki 编译/检索来源绑定；本工作树最终 `566/566`、`npm run check` 与 whitespace 检查通过。root 集成采用正式 CrewDb schema，raw 层不再误接正式 Workflow；追加两项原生兼容后，三套定向 `46/46`，根集成全量另记 | **不得以 Fake Gateway RPC 代替真实 Gateway 握手与协议测试** |
 
-### 6.1.1 本轮 Linux 局部原生证据
+### 6.1.1 候选阶段 Linux 局部原生证据
 
 - 固定本体 `openclaw@2026.11.12`、SDK 同版 / wire 4，私有 Node `24.22.3` 官方 ARM64 包及 SHASUM 校验通过；原 `/usr/local` Node 与常驻服务未改。SDK / core 已装 `ws@8.23.1`。
 - 官方 sandbox Dockerfile SHA `36a2efce2365d8dd20dfef56c3969e803af97a0edfef8a88404ae7134a3ab0fb`；固定 Debian `FROM` digest `sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f`，实际 image ID `sha256:663d12b367ba9e5c02d82d0c30d3265c77db7d5a0d410f6c6abac2d9ab9fbde1`。
