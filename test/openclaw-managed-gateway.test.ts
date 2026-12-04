@@ -45,6 +45,7 @@ async function fixture(t: TestContext, scenario = 'success',
       snapshot: () => ({ attempted: state.receipts.filter(r => r.status === 'started').length,
         completed: state.receipts.filter(r => r.status === 'completed').length,
         unknown: state.receipts.filter(r => r.status === 'unknown').length,
+        ...(scenario.startsWith('round-limit') ? {lastRejection:scenario==='round-limit-busy'?'ACP_BROKER_ATTEMPT_BLOCKED':'ACP_BROKER_REQUEST_LIMIT'} : {}),
         costUsd: state.receipts.filter(r => r.status !== 'started').reduce((sum,r) => sum + (r.costUsd ?? 0),0) }),
       close: async () => { if (scenario.includes('broker-close-fails')) throw new Error('BROKER_CLOSE_UNCONFIRMED'); state.closed = true; } };
   };
@@ -65,6 +66,11 @@ async function fixture(t: TestContext, scenario = 'success',
       const request = gateway.request.bind(gateway);
       gateway.request = async (method, params, signal) => {
         if (method === 'agent.wait') enteredWait();
+        if(method==='agent.wait' && scenario.startsWith('round-limit')) {
+          if(scenario==='round-limit-abort') controller.abort();
+          if(scenario==='round-limit-timeout') await new Promise(resolve=>setTimeout(resolve,150));
+          throw new Error('GATEWAY_RUN_FAILED');
+        }
         if (method === 'sessions.usage' && gateway.agentParams.length > 0
           && ['withheld-only', 'no-meter-success'].includes(scenario)) throw new Error('GATEWAY_USAGE_UNAVAILABLE');
         if (method === 'agent') {
@@ -288,6 +294,32 @@ test('declarative request rounds tighten the host cap while unsupported native t
   unsupported.node.agentLimits = { maxToolCalls: 24 };
   await assert.rejects(unsupported.execute(), /GATEWAY_MAX_TOOL_CALLS_UNSUPPORTED/);
   assert.equal(unsupported.brokers.length, 0);
+});
+
+test('managed host accepts 24 rounds, rejects 25 before claiming a broker, and nodes can only tighten the cap',async t=>{
+  for(const nodeRounds of [undefined,5]) {
+    const f=await fixture(t,'success',{maxRequests:24,budgetUsd:.3,maxRequestBytes:256*1024,maxOutputTokens:4096});
+    if(nodeRounds!==undefined) f.node.agentLimits={maxRounds:nodeRounds};
+    await f.execute();assert.equal(f.brokers[0]!.options.maxRequests,nodeRounds??24);
+    assert.equal(f.brokers[0]!.options.budgetUsd,.3);assert.equal(f.brokers[0]!.options.timeoutMs,180_000);
+  }
+  const denied=await fixture(t,'success',{maxRequests:25,budgetUsd:.3,maxRequestBytes:256*1024,maxOutputTokens:4096});
+  denied.node.agentLimits={maxRounds:1};
+  await assert.rejects(denied.execute(),/GATEWAY_MANAGED_BUDGET_INVALID/);assert.equal(denied.brokers.length,0);
+});
+
+test('round-limit failure keeps complete settled bills, while owner stop, total timeout and other denials retain priority',async t=>{
+  for(const [scenario,expected] of [['round-limit','GATEWAY_REQUEST_LIMIT'],['round-limit-abort','GATEWAY_ABORTED'],
+    ['round-limit-timeout','GATEWAY_TIME_LIMIT'],['round-limit-busy','GATEWAY_RUN_FAILED'],['round-limit-below','GATEWAY_RUN_FAILED']]) {
+    const f=await fixture(t,scenario!,{maxRequests:scenario==='round-limit-below'?3:1,budgetUsd:.09,maxRequestBytes:57*1024});
+    if(scenario==='round-limit-timeout')f.node.agentLimits={maxDurationMs:100};
+    await assert.rejects(f.execute(),error=>{
+      assert(error instanceof RuntimeExecutionError);assert.equal(error.message,expected);
+      assert.equal(error.outcome,'settled');assert.equal(error.incurredCostUsd,.0002);assert(error.usageProof);return true;
+    });
+    assert.equal(f.brokers[0]!.closed,true);assert.equal(f.counters().stopped,1);
+    assert.equal((f.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get() as {n:number}).n,0);
+  }
 });
 
 test('the node total deadline covers host startup before any supplier request, not only the later model turn', async t => {

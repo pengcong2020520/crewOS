@@ -8,7 +8,7 @@ import type { ArtifactDefinition } from '../../../../packages/protocol/src/crew.
 import type { RoleExecutor, ExecutionResult } from '../engine/workflow.js';
 import type { CrewDb } from '../store/db.js';
 import { LinuxAcpContainer, stopAcpResources } from './acp-linux-launcher.js';
-import { acpBrokerUsageTotals, acpToolDefinitionHash, claimAcpBrokerSession, startAcpResponseBroker, type AcpBrokerReceipt, type AcpBrokerPolicy, type AcpResponseBroker } from './acp-response-broker.js';
+import { acpBrokerUsageTotals, acpToolDefinitionHash, claimAcpBrokerSession, nativeRequestLimitReached, resolveNativeRequestLimit, startAcpResponseBroker, type AcpBrokerReceipt, type AcpBrokerPolicy, type AcpResponseBroker } from './acp-response-broker.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { loadRoleProfile } from './role-profile.js';
 import { RuntimeExecutionError } from './runtime-error.js';
@@ -79,6 +79,7 @@ export class AcpCodexExecutor implements RoleExecutor {
     let cleanupVerified = true;
     let brokerClosed = true, stopPromise:Promise<void>|undefined, abortListener:(()=>void)|undefined;
     let violation: string | undefined;
+    let effectiveMaxRequests: number | undefined;
     const toolLimit = new AbortController();
     const toolIds = new Set<string>();
     const receipts: AcpBrokerReceipt[] = [];
@@ -112,6 +113,7 @@ export class AcpCodexExecutor implements RoleExecutor {
       if (process.platform !== 'linux' || role?.runtime !== 'acp:codex' || !node.outputs?.length) throw new Error('ACP_NODE_UNSUPPORTED');
       if(node.agentLimits?.maxToolCalls!==undefined)throw new Error('ACP_TOOL_CALL_LIMIT_UNSUPPORTED');
       if (this.options.policy.mode !== 'native-tools') throw new Error('ACP_NATIVE_POLICY_REQUIRED');
+      effectiveMaxRequests = resolveNativeRequestLimit(this.options.maxRequests, node.agentLimits?.maxRounds);
       const context = await this.options.contextBuilder(input);
       if (!context.prompt.trim() || Buffer.byteLength(context.prompt) > 256*1024
         || context.outputs.length !== node.outputs.length || new Set(context.outputs.map(o => o.id)).size !== context.outputs.length
@@ -155,7 +157,7 @@ export class AcpCodexExecutor implements RoleExecutor {
       } finally { await socketRecord.close(); }
       broker = await startAcpResponseBroker({ apiKey: this.options.apiKey, sessionId: key,
         policy: this.options.policy, unixSocketPath: socketDirectory.socketPath, budgetUsd,
-        maxRequests: Math.min(this.options.maxRequests??8,node.agentLimits?.maxRounds??8), maxRequestBytes: this.options.maxRequestBytes,
+        maxRequests: effectiveMaxRequests, maxRequestBytes: this.options.maxRequestBytes,
         maxOutputTokens:this.options.maxOutputTokens,
         requestReserveUsd: this.options.requestReserveUsd, fetchImpl: this.options.fetchImpl,
         markDispatched: () => runtimeAttempt.markDispatched(),
@@ -230,7 +232,7 @@ export class AcpCodexExecutor implements RoleExecutor {
       const outcome = !cleanupVerified || !brokerClosed ? 'unknown' : !snapshot?.attempted ? 'not_started' : proof ? 'settled' : 'unknown';
       const cost = totals();
       const code = input.signal.aborted ? 'ACP_ABORTED' : duration.aborted ? 'ACP_TIME_LIMIT'
-        : violation ??
+        : violation ?? (nativeRequestLimitReached(snapshot, effectiveMaxRequests) ? 'ACP_REQUEST_LIMIT' : undefined) ??
         (error instanceof Error ? error.message.match(/^([A-Z][A-Z0-9_]+)(?::|$)/)?.[1] ?? 'ACP_RUNTIME_FAILED' : 'ACP_RUNTIME_FAILED');
       const attempt:{outcome:'not_started'|'settled'|'unknown';usageProof?:AcpUsageProof}={outcome,...proof?{usageProof:proof}:{}};
       const failure = new RuntimeExecutionError(code, cost.costUsd,'gpt-6-luna',cost.inputTokens,cost.outputTokens,cost.cacheReadTokens,attempt);
