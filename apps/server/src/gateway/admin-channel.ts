@@ -329,7 +329,8 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
     catch { return false; }
   });
   const closePublishedCard = async (session: ForgeSession): Promise<void> => {
-    if (session.stage !== 'published' || !session.approval_card_id || !session.pack_hash) return;
+    if (session.stage !== 'published' || !session.approval_card_id || !session.pack_hash ||
+      (session.approval_channel !== null && session.approval_channel !== 'feishu-card')) return;
     const key = `forge:published-card:${session.id}`;
     if (options.db.raw.prepare('SELECT 1 FROM admin_action_receipts WHERE idempotency_key=?').get(key)) return;
     // Card edits are idempotent. Persist the receipt only after Feishu confirms
@@ -344,6 +345,7 @@ export async function connectAdminChannel(options: AdminChannelOptions): Promise
   const reconcilePublishedCards = async (): Promise<void> => {
     const rows = options.db.raw.prepare(`SELECT * FROM crewforge_sessions AS s
       WHERE s.stage='published' AND s.approval_card_id IS NOT NULL
+        AND (s.approval_channel IS NULL OR s.approval_channel='feishu-card')
         AND NOT EXISTS (SELECT 1 FROM admin_action_receipts AS r
           WHERE r.idempotency_key='forge:published-card:' || s.id)
       ORDER BY s.updated_at LIMIT 100`).all() as unknown as ForgeSession[];
