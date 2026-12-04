@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { renderAcpRoleBootstrap, stageAcpRoleBootstrap } from '../apps/server/src/agents/acp-role-bootstrap.js';
+import { stageAcpBridge } from '../apps/server/src/agents/acp-bridge-staging.js';
 import { linuxAcpArguments } from '../apps/server/src/agents/acp-linux-launcher.js';
 import type { RoleProfile } from '../apps/server/src/agents/role-profile.js';
 
@@ -61,20 +62,28 @@ test('production mount requires the exact readonly regular bootstrap; a pure OS 
       const p = path.join(root, k); await mkdir(p); return [k, p];
     }))) as Parameters<typeof linuxAcpArguments>[0]['mounts'];
     const modules = path.join(root, 'node_modules'); await mkdir(modules);
-    const bridge = path.join(root, 'bridge.mjs'); await writeFile(bridge, '');
+    const bridge = path.join(root, 'bridge.mjs'); await writeFile(bridge, 'export {};\n', {mode:0o600});
     const config = { profile: 'verified-outer-container-code-mode' as const, mounts, nodeModulesPath: modules,
       bridgeScript: bridge, socketPath: socket, capability: 'a'.repeat(64) };
     const name = 'crewos-acp-00000000-0000-0000-0000-000000000000';
     await assert.rejects(linuxAcpArguments(config, name), /ROLE_BOOTSTRAP_REQUIRED/);
     const roleBootstrap = await stageAcpRoleBootstrap(root, profile, pin);
-    const args = await linuxAcpArguments({ ...config, roleBootstrap }, name);
+    await assert.rejects(linuxAcpArguments({ ...config, roleBootstrap }, name), /BRIDGE_COPY_REQUIRED/);
+    const staged = await stageAcpBridge(root, bridge);
+    const production = {...config, bridgeScript:staged.file, bridgeSha256:staged.sha256, roleBootstrap};
+    const args = await linuxAcpArguments(production, name);
+    assert(args.includes(`type=bind,source=${staged.file},target=/opt/crewos/acp-bridge.mjs,readonly`));
+    assert.equal(args.filter(a=>a.includes('target=/opt/crewos/acp-bridge.mjs')).length,1);
+    await assert.rejects(linuxAcpArguments({...production,bridgeSha256:'0'.repeat(64)},name),/BRIDGE_COPY_UNVERIFIED/);
+    await chmod(staged.file,0o644);
+    await assert.rejects(linuxAcpArguments(production,name),/BRIDGE_COPY_UNVERIFIED/);await chmod(staged.file,0o444);
     assert(args.includes(`type=bind,source=${roleBootstrap.file},target=/work/AGENTS.md,readonly`));
     assert.equal(args.filter(a => a.includes('target=/work/AGENTS.md')).length, 1);
     const probe = await linuxAcpArguments({ ...config, probeScript: bridge }, name);
     assert(!probe.some(a => a.includes('/work/AGENTS.md')));
     const linked = path.join(root, 'role-link'); await symlink(roleBootstrap.file, linked);
-    await assert.rejects(linuxAcpArguments({ ...config, roleBootstrap: { ...roleBootstrap, file: linked } }, name), /PATH_UNSAFE/);
+    await assert.rejects(linuxAcpArguments({ ...production, roleBootstrap: { ...roleBootstrap, file: linked } }, name), /PATH_UNSAFE/);
     await chmod(roleBootstrap.file, 0o644); await writeFile(roleBootstrap.file, 'changed');
-    await assert.rejects(linuxAcpArguments({ ...config, roleBootstrap }, name), /BOOTSTRAP_UNVERIFIED/);
+    await assert.rejects(linuxAcpArguments(production, name), /BOOTSTRAP_UNVERIFIED/);
   } finally { await new Promise<void>(resolve => server.close(() => resolve())); await rm(root, { recursive: true, force: true }); }
 });

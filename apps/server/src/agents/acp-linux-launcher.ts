@@ -27,6 +27,7 @@ export interface LinuxAcpOptions {
   mounts: LinuxAcpMounts;
   nodeModulesPath: string;
   bridgeScript: string;
+  bridgeSha256?: string;
   socketPath: string;
   capability: string;
   /** Parent-owned pinned role rules; mandatory for the production native profile. */
@@ -50,6 +51,16 @@ export async function linuxAcpArguments(options: LinuxAcpOptions, name: string):
   }
   if (options.profile === 'verified-outer-container-code-mode' && !options.probeScript && !options.roleBootstrap) {
     throw new Error('ACP_ROLE_BOOTSTRAP_REQUIRED');
+  }
+  if (options.profile === 'verified-outer-container-code-mode' && !options.probeScript && !options.bridgeSha256) {
+    throw new Error('ACP_BRIDGE_COPY_REQUIRED');
+  }
+  if (options.bridgeSha256) {
+    const file = await safeExisting(options.bridgeScript, 'file'); const info = await lstat(file);
+    const bytes = await readFile(file);
+    if (info.nlink !== 1 || (info.mode & 0o7777) !== 0o444 || !bytes.length || bytes.length > 64 * 1024
+      || !/^[a-f0-9]{64}$/.test(options.bridgeSha256)
+      || createHash('sha256').update(bytes).digest('hex') !== options.bridgeSha256) throw new Error('ACP_BRIDGE_COPY_UNVERIFIED');
   }
   if (options.roleBootstrap) {
     const file = await safeExisting(options.roleBootstrap.file, 'file');
@@ -142,6 +153,7 @@ export class LinuxAcpContainer {
       }
       if (!verified) throw new Error('ACP_LINUX_OUTER_PROFILE_UNVERIFIED');
     }
+    if (this.child.exitCode !== null || this.child.signalCode !== null) throw new Error('ACP_LINUX_CONTAINER_EXITED');
     return this.child;
   }
   async stop(): Promise<void> {

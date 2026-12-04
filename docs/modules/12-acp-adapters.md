@@ -82,6 +82,14 @@ PR68 真 ACP smoke 因 `broker.sock` 置于 257-byte workspace 绝对路径，�
 
 ---
 
+### 私有 bridge 的跨 UID 只读副本
+
+正式 P19 首次 `implement_app` 在任何供应商请求前失败：attempt 为 `not_started`、无 `dispatched_at` 与回执、费用 0。正式可信 bridge 源文件为 UID501 的 `0600`，而原 launcher 将它直接只读挂载给 UID65534；固定无网、非 root 容器实测读取返回 `EACCES`，该次容器启动后 exit1 并回收。来源权限不能靠宿主可读或只读挂载本身推断为容器可读。
+
+父进程须在每次 `0700` 私有 attempt 内，按安全文件句柄读取可信 bridge（拒 symlink、非普通文件、多硬链接、可写不可信权限、路径替换与超限），以 `O_EXCL | O_NOFOLLOW` 新建独立副本，显式 `fchmod(0444)`、fsync 并核 inode/nlink/字节 SHA。生产 launcher 只把该已核 SHA 的副本作为单文件 RO bind；源文件保持原 `0600`，不 chmod 正式源、inputs/skills/wiki 或宿主父目录，不复制 `.env`、API key、DB/HMAC。容器 UID、无网、只读 root、工具与预算均不改变。
+
+回归需覆盖 `umask 022/077`、源 `0600` 不变、副本精确 `0444` 与同 SHA、重复目标/链接/替换/超限拒绝；再用真实 UID65534 固定容器对照旧源 `EACCES` 与新副本可读及 bridge 零供应商启动，核 RO 写/删/chmod 拒绝、输入与宿主边界、清理。启动阶段只能记录稳定枚举诊断，不输出原始 stderr/stdout、提示词或凭据；保留 P19 的原零费用失败记录，真实模型须另经负责人明确重试。候选已通过本地定向 22/22、全量 `npm test` 666/666 与类型检查；真实 UID65534 在 umask022/077 下均完成旧源 EACCES 对照、新副本 initialize／authenticate／session.new（未发 prompt、0 供应商）、只读／宿主／网络负测和容器／短 socket 目录回收。CI/CD 与正式负责人重试仍待验。
+
 ## 2. 候选实现与真实验证（Guest 私有 Candidate）
 
 - **G0 · 依赖与宿主环境**：锁定 `@agentclientprotocol/sdk` `2.12.0`、`codex-acp` `2.12.1`、`@openai/codex` `0.172.0`（Linux arm64 native `0.172.0-linux-arm64`）；最小独立 `runtime-prefix`（26 packages）已解决依赖就绪。宿主为 Node `24.17`、UID 501 rootless Docker `29.10.1`、`cgroup2`/`systemd`（Landlock ABI 8 不等于 Codex 已施加隔离）。

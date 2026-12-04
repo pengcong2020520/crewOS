@@ -16,6 +16,7 @@ import { readAcpOutput } from './acp-output-reader.js';
 import { stageAcpRoleBootstrap } from './acp-role-bootstrap.js';
 import { createAcpSocketDirectory, type AcpSocketDirectory } from './acp-socket-directory.js';
 import { stageAcpOutput } from './acp-output-staging.js';
+import { stageAcpBridge } from './acp-bridge-staging.js';
 export { readAcpOutput } from './acp-output-reader.js';
 /** Fixed catalog identity, not runtime/model admission. Root must separately admit the proven profile. */
 export const ACP_LUNA_CODE_MODE_TOOL_HASHES = [
@@ -27,6 +28,11 @@ export const ACP_LUNA_CODE_MODE_TOOL_HASHES = [
 type ExecuteInput = Parameters<RoleExecutor['execute']>[0];
 interface AcpUsageProof { source: 'broker_receipts'; requestKey: string; receiptSha256: string; settled: true; usageComplete: true }
 type AcpResult = ExecutionResult & { usageProof: AcpUsageProof };
+export function acpRuntimeFailureCode(error: unknown, phase: string): string {
+  const phaseCode = ({container_start:'ACP_CONTAINER_START_FAILED',initialize:'ACP_INITIALIZE_FAILED',
+    authenticate:'ACP_AUTHENTICATE_FAILED',session_new:'ACP_SESSION_NEW_FAILED'} as Record<string,string>)[phase] ?? 'ACP_RUNTIME_FAILED';
+  return error instanceof Error ? error.message.match(/^([A-Z][A-Z0-9_]+)(?::|$)/)?.[1] ?? phaseCode : phaseCode;
+}
 /** Fee settlement is independent of native turn/artifact success. Both resource
  * sides must be quiescent and every dispatched request durably accounted for. */
 export async function acpSettledUsageProof(state:{requestKey:string;brokerClosed:boolean;containerClean:boolean;
@@ -79,6 +85,7 @@ export class AcpCodexExecutor implements RoleExecutor {
     let cleanupVerified = true;
     let brokerClosed = true, stopPromise:Promise<void>|undefined, abortListener:(()=>void)|undefined;
     let violation: string | undefined;
+    let phase = 'prepare';
     let effectiveMaxRequests: number | undefined;
     const toolLimit = new AbortController();
     const toolIds = new Set<string>();
@@ -169,10 +176,11 @@ export class AcpCodexExecutor implements RoleExecutor {
           const file = await open(receiptFile!, 'r'); try { await file.sync(); } finally { await file.close(); }
           await this.options.onReceipt?.(input, receipt);
         } });
+      const bridge = await stageAcpBridge(stage, this.options.bridgeScript);
       container = new LinuxAcpContainer({ profile:'verified-outer-container-code-mode',mounts, roleBootstrap, nodeModulesPath: this.options.nodeModulesPath,
-        bridgeScript: this.options.bridgeScript, socketPath: socketDirectory.socketPath, capability: broker.capability });
+        bridgeScript: bridge.file, bridgeSha256: bridge.sha256, socketPath: socketDirectory.socketPath, capability: broker.capability });
       abortListener=()=>{void stop();};signal.addEventListener('abort',abortListener,{once:true});
-      signal.throwIfAborted();const child = await container.start(signal);
+      signal.throwIfAborted(); phase = 'container_start'; const child = await container.start(signal);
       child.stderr.resume(); // Never forward native diagnostics or request material into product logs.
       const acp = client({ name: 'CrewOS Linux ACP' });
       acp.onRequest(methods.client.session.requestPermission, () => { violation = 'ACP_PERMISSION_REQUESTED'; return { outcome: { outcome: 'cancelled' } }; });
@@ -196,20 +204,20 @@ export class AcpCodexExecutor implements RoleExecutor {
       connection = acp.connect(ndJsonStream(Writable.toWeb(child.stdin),
         Readable.toWeb(child.stdout) as Parameters<typeof ndJsonStream>[1]));
       const request = { cancellationSignal: signal, stopWaitingOnCancel: true };
-      const initialized = await connection.agent.request(methods.agent.initialize,
+      phase = 'initialize'; const initialized = await connection.agent.request(methods.agent.initialize,
         { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { auth: { _meta: { gateway: true } } }, clientInfo: { name:'CrewOS',version:'0.2.0' } }, request);
       if (initialized.protocolVersion !== PROTOCOL_VERSION || !initialized.authMethods?.some(m => m.id === 'gateway')) throw new Error('ACP_PROTOCOL_UNVERIFIED');
-      await connection.agent.request(methods.agent.authenticate, { methodId:'gateway', _meta: { gateway: {
+      phase = 'authenticate'; await connection.agent.request(methods.agent.authenticate, { methodId:'gateway', _meta: { gateway: {
         baseUrl: broker.baseUrl, headers: { authorization: `Bearer ${broker.capability}` }, providerName:'CrewOS bounded broker' } } }, request);
-      const session = await connection.agent.request(methods.agent.session.new, { cwd:'/work',mcpServers:[],additionalDirectories:[] }, request);
+      phase = 'session_new'; const session = await connection.agent.request(methods.agent.session.new, { cwd:'/work',mcpServers:[],additionalDirectories:[] }, request);
       sessionId = session.sessionId; if (!sessionId || session.modes?.currentModeId !== 'agent-full-access') throw new Error('ACP_MODE_UNVERIFIED');
-      const result = await connection.agent.request(methods.agent.session.prompt,
+      phase = 'prompt'; const result = await connection.agent.request(methods.agent.session.prompt,
         { sessionId, prompt:[{type:'text',text:context.prompt}] }, request);
       if (result.stopReason !== 'end_turn' || violation) throw new Error(violation ?? 'ACP_TURN_INCOMPLETE');
       await stop(); container = undefined;
       const snapshot = broker.snapshot();
       if (!cleanupVerified || snapshot.unknown || snapshot.attempted !== snapshot.completed || !snapshot.attempted) throw new Error('ACP_ACCOUNTING_UNKNOWN');
-      const artifacts: Record<string,string> = {};
+      phase = 'collect'; const artifacts: Record<string,string> = {};
       for (const a of context.outputs) artifacts[a.id] = await readAcpOutput(mounts.outputs, a.path);
       context.assertChanged(artifacts);
       signal.throwIfAborted();
@@ -233,7 +241,7 @@ export class AcpCodexExecutor implements RoleExecutor {
       const cost = totals();
       const code = input.signal.aborted ? 'ACP_ABORTED' : duration.aborted ? 'ACP_TIME_LIMIT'
         : violation ?? (nativeRequestLimitReached(snapshot, effectiveMaxRequests) ? 'ACP_REQUEST_LIMIT' : undefined) ??
-        (error instanceof Error ? error.message.match(/^([A-Z][A-Z0-9_]+)(?::|$)/)?.[1] ?? 'ACP_RUNTIME_FAILED' : 'ACP_RUNTIME_FAILED');
+        acpRuntimeFailureCode(error, phase);
       const attempt:{outcome:'not_started'|'settled'|'unknown';usageProof?:AcpUsageProof}={outcome,...proof?{usageProof:proof}:{}};
       const failure = new RuntimeExecutionError(code, cost.costUsd,'gpt-6-luna',cost.inputTokens,cost.outputTokens,cost.cacheReadTokens,attempt);
       throw failure;
