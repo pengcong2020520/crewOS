@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { open } from 'node:fs/promises';
-import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
+import { roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import type { ArtifactDefinition } from '../../../../packages/protocol/src/crew.js';
 import type { RoleProfile } from './role-profile.js';
+import { stageAcpReadonlyText } from './acp-readonly-staging.js';
 
 export const ACP_ROLE_BOOTSTRAP_MAX_BYTES = 32768;
 export interface AcpRoleBootstrapFile { file: string; sha256: string }
@@ -44,9 +44,5 @@ export function renderAcpRoleBootstrap(profile: RoleProfile, pin: AcpRoleBootstr
 /** The private attempt directory is parent-owned and never mounted as a whole. */
 export async function stageAcpRoleBootstrap(stage: string, profile: RoleProfile, pin: AcpRoleBootstrapPin): Promise<AcpRoleBootstrapFile> {
   const rendered = renderAcpRoleBootstrap(profile, pin);
-  const file = await assertSafePath(stage, 'AGENTS.md');
-  const handle = await open(file, 'wx', 0o444);
-  try { await handle.writeFile(rendered.content, 'utf8'); await handle.sync(); }
-  finally { await handle.close(); }
-  return { file, sha256: rendered.sha256 };
+  return stageAcpReadonlyText(stage, 'AGENTS.md', rendered.content, 0o444);
 }

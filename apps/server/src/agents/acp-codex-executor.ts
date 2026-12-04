@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { appendFile, chmod, mkdir, open, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, open, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
@@ -17,6 +17,7 @@ import { stageAcpRoleBootstrap } from './acp-role-bootstrap.js';
 import { createAcpSocketDirectory, type AcpSocketDirectory } from './acp-socket-directory.js';
 import { stageAcpOutput } from './acp-output-staging.js';
 import { stageAcpBridge } from './acp-bridge-staging.js';
+import { stageAcpReadonlyText } from './acp-readonly-staging.js';
 import { AcpToolStatusAudit, assertAcpTurnAccounting, canContinueAcpTurn, completeAcpTurns, pinAcpSessionTitle } from './acp-completion-turns.js';
 export { readAcpOutput } from './acp-output-reader.js';
 /** Fixed catalog identity, not runtime/model admission. Root must separately admit the proven profile. */
@@ -136,7 +137,7 @@ export class AcpCodexExecutor implements RoleExecutor {
       for (const [scope,dir] of Object.entries(mounts)) { await mkdir(dir); await chmod(dir, ['outputs','scratch'].includes(scope) ? 0o777 : 0o755); }
       const tools = new RoleToolWorkspace(workspace, pack, node); await tools.prepare();
       draftSource = {root:mounts.outputs,outputs:context.outputs,tools};
-      for (const id of node.dependsOnArtifacts ?? []) await writeFile(await assertSafePath(mounts.inputs, `${id}.txt`), await tools.readInput(id), { mode: 0o644 });
+      for (const id of node.dependsOnArtifacts ?? []) await stageAcpReadonlyText(stage, `inputs/${id}.txt`, await tools.readInput(id), 0o644);
       const profile = await loadRoleProfile(pack, role.id);
       const roleBootstrap = await stageAcpRoleBootstrap(stage, profile, {
         packId: pack.manifest.id, packHash: project.pack_hash, outputs: context.outputs,
@@ -144,7 +145,7 @@ export class AcpCodexExecutor implements RoleExecutor {
       for (const id of node.skills ?? []) {
         const skill = profile.skills.find(s => s.id === id); if (!skill) throw new Error('ACP_SKILL_UNDECLARED');
         if (Buffer.byteLength(skill.content) > 60_000) throw new Error('ACP_SKILL_TOO_LARGE');
-        await writeFile(await assertSafePath(mounts.skills, `${id}.md`), skill.content, { mode: 0o644 });
+        await stageAcpReadonlyText(stage, `skills/${id}.md`, skill.content, 0o644);
       }
       // Role-scoped Wiki hits come only from the shared context builder. Do not
       // stage every page or recursively load another role's knowledge.
