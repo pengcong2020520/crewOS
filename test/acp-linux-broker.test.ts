@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { acpBrokerUsageTotals, acpToolDefinitionHash, startAcpResponseBroker, type AcpBrokerReceipt, type AcpBrokerPolicy } from '../apps/server/src/agents/acp-response-broker.js';
+import { acpBrokerUsageTotals, acpToolDefinitionHash, nativeRequestLimitReached, resolveNativeRequestLimit, startAcpResponseBroker, type AcpBrokerReceipt, type AcpBrokerPolicy } from '../apps/server/src/agents/acp-response-broker.js';
+import { publicFailureSummary } from '../apps/server/src/gateway/public-error.js';
 import { linuxAcpArguments, stopAcpResources } from '../apps/server/src/agents/acp-linux-launcher.js';
 
 const tool = { type: 'function', name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } };
@@ -28,12 +29,65 @@ test('echo remains one request/tool_choice none; native reviewed schema enables 
   try { assert.equal((await a.request(body())).status, 200); assert.equal(a.forwarded[0]!.tool_choice, 'none');
     assert.equal((await a.request(body())).status, 409); assert.equal(a.broker.snapshot().costUsd, .00001); }
   finally { await a.broker.close(); }
-  const b = await setup({ mode: 'native-tools', toolDefinitionHashes: [acpToolDefinitionHash(tool)] });
+  const b = await setup({ mode: 'native-tools', toolDefinitionHashes: [acpToolDefinitionHash(tool)] }, {maxRequests:3});
   try { for (let i = 0; i < 3; i++) assert.equal((await b.request(body())).status, 200);
     assert.equal((await b.request(body())).status, 409); assert.equal(b.forwarded[0]!.tool_choice, 'auto');
     assert.equal(b.receipts.filter(r => r.status === 'completed').length, 3); assert.equal(b.broker.snapshot().unknown, 0); }
   finally { await b.broker.close(); }
 
+});
+
+test('native default admits 24 accounted requests, blocks the 25th and rejects a host cap above the protocol ceiling', async () => {
+  const policy = { mode:'native-tools' as const, toolDefinitionHashes:[acpToolDefinitionHash(tool)] };
+  const a = await setup(policy);
+  try {
+    for(let i=0;i<24;i++) assert.equal((await a.request(body())).status,200);
+    const rejected = await a.request(body()); assert.equal(rejected.status,409);
+    assert.equal((await rejected.json()).error.code,'ACP_BROKER_REQUEST_LIMIT');
+    assert.equal(a.forwarded.length,24); assert.equal(a.receipts.filter(r=>r.status==='completed').length,24);
+    assert.equal(a.broker.snapshot().unknown,0); assert(Math.abs(a.broker.snapshot().costUsd-24*.00001)<1e-12);
+    assert(nativeRequestLimitReached(a.broker.snapshot(),resolveNativeRequestLimit()));
+  } finally { await a.broker.close(); }
+  let claimed=false;
+  await assert.rejects(setup(policy,{maxRequests:25,claimSession:async()=>{claimed=true;}}),/CONFIG_INVALID/);
+  assert.equal(claimed,false,'Invalid host limits cannot claim an attempt or call the supplier');
+  await assert.rejects(setup({mode:'echo'},{maxRequests:2}),/CONFIG_INVALID/);
+});
+
+test('node rounds only tighten the host and request-limit diagnostics require the exact broker reason and reached count', async () => {
+  assert.equal(resolveNativeRequestLimit(),24);
+  assert.equal(resolveNativeRequestLimit(24,5),5);
+  assert.equal(resolveNativeRequestLimit(3,24),3);
+  for(const n of [0,-1,25,1.5,NaN,Infinity]) {
+    assert.throws(()=>resolveNativeRequestLimit(n,1),/CONFIG_INVALID/);
+    assert.throws(()=>resolveNativeRequestLimit(24,n),/CONFIG_INVALID/);
+  }
+  const policy={mode:'native-tools' as const,toolDefinitionHashes:[acpToolDefinitionHash(tool)]};
+  const a=await setup(policy,{maxRequests:resolveNativeRequestLimit(24,1)});
+  try { assert.equal((await a.request(body())).status,200);assert.equal((await a.request(body())).status,409);
+    assert(nativeRequestLimitReached(a.broker.snapshot(),1));assert.equal(a.forwarded.length,1); }
+  finally {await a.broker.close();}
+  for(const snapshot of [{attempted:24},{attempted:24,lastRejection:'ACP_BROKER_ATTEMPT_BLOCKED'},
+    {attempted:23,lastRejection:'ACP_BROKER_REQUEST_LIMIT'}]) assert.equal(nativeRequestLimitReached(snapshot,24),false);
+  for(const code of ['ACP_REQUEST_LIMIT','GATEWAY_REQUEST_LIMIT']) {
+    assert.equal(publicFailureSummary(code),`${code}: 已达本次执行轮数上限，费用记录保留`);
+  }
+  assert.equal(publicFailureSummary('ACP_BROKER_ATTEMPT_BLOCKED'),'WORKFLOW_FAILED: 处理未完成');
+});
+
+test('a reached request count does not relabel a simultaneous budget or unknown-bill seal as a round limit',async()=>{
+  const policy={mode:'native-tools' as const,toolDefinitionHashes:[acpToolDefinitionHash(tool)]};
+  for(const unknown of [false,true]) {
+    const a=await setup(policy,{maxRequests:1,budgetUsd:.04,fetchImpl:async()=>unknown?new Response('{}'):
+      new Response(JSON.stringify({status:'completed',usage:{input_tokens:10,output_tokens:2,
+        input_tokens_details:{cached_tokens:0},opencode:{list_cost:.01}}}))});
+    try {assert.equal((await a.request(body())).status,unknown?502:200);
+      assert.equal((await a.request(body())).status,409);assert.equal(a.broker.snapshot().attempted,1);
+      assert.equal(a.broker.snapshot().lastRejection,'ACP_BROKER_ATTEMPT_BLOCKED');
+      assert.equal(nativeRequestLimitReached(a.broker.snapshot(),1),false);
+      assert.equal(a.broker.snapshot().unknown,unknown?1:0);
+    } finally {await a.broker.close();}
+  }
 });
 
 test('native policy rejects tool schema drift/provider tools/remote input/foreign fields before supplier', async () => {

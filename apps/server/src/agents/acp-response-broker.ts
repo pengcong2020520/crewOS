@@ -20,6 +20,19 @@ const model = 'gpt-6-luna';
 const echoMaxBodyBytes = 57 * 1024;
 const nativeMaxBodyBytes = 256 * 1024;
 const maxResponseBytes = 1024 * 1024;
+/** Matches the protocol's existing maxRounds ceiling. Nodes may only tighten it. */
+export const NATIVE_MAX_REQUESTS = 24;
+export function resolveNativeRequestLimit(hostLimit = NATIVE_MAX_REQUESTS, nodeLimit = hostLimit): number {
+  if (![hostLimit, nodeLimit].every(value => Number.isSafeInteger(value) && value >= 1 && value <= NATIVE_MAX_REQUESTS)) {
+    throw new Error('ACP_BROKER_CONFIG_INVALID');
+  }
+  return Math.min(hostLimit, nodeLimit);
+}
+export function nativeRequestLimitReached(snapshot: { attempted: number; lastRejection?: string } | undefined,
+  effectiveLimit: number | undefined): boolean {
+  return snapshot?.lastRejection === 'ACP_BROKER_REQUEST_LIMIT' && effectiveLimit !== undefined
+    && Number.isSafeInteger(snapshot.attempted) && snapshot.attempted >= effectiveLimit;
+}
 
 export interface AcpBrokerReceipt {
   requestId: string;
@@ -192,7 +205,7 @@ export async function startAcpResponseBroker(options: {
   const policy = options.policy ?? { mode: 'echo' };
   if (!['echo','native-tools'].includes(policy.mode) || policy.mode==='native-tools'
     && policy.protocol!==undefined && !['responses','codex-responses-lite'].includes(policy.protocol)) throw new Error('ACP_BROKER_POLICY_INVALID');
-  const maxRequests = options.maxRequests ?? (policy.mode === 'echo' ? 1 : 3);
+  const maxRequests = options.maxRequests ?? (policy.mode === 'echo' ? 1 : NATIVE_MAX_REQUESTS);
   const budgetUsd = options.budgetUsd ?? (policy.mode === 'echo' ? .03 : .3);
   const timeoutMs = options.timeoutMs ?? (policy.mode === 'echo' ? 30_000 : 180_000);
   const maxBodyBytes = options.maxRequestBytes ?? (policy.mode === 'echo' ? 16 * 1024 : 64 * 1024);
@@ -200,7 +213,7 @@ export async function startAcpResponseBroker(options: {
   const reserveFloor = maxBodyBytes * .5 / 1_000_000 + maxOutputTokens * .75 / 1_000_000;
   const requestReserveUsd = options.requestReserveUsd ?? (policy.mode === 'echo' ? .01 : Math.ceil(reserveFloor * 1e9) / 1e9);
   if (!options.apiKey.trim() || !/^[A-Za-z0-9_-]{1,120}$/.test(options.sessionId)
-    || !Number.isSafeInteger(maxRequests) || maxRequests < 1 || maxRequests > (policy.mode === 'echo' ? 1 : 8)
+    || !Number.isSafeInteger(maxRequests) || maxRequests < 1 || maxRequests > (policy.mode === 'echo' ? 1 : NATIVE_MAX_REQUESTS)
     || !amount(budgetUsd) || budgetUsd <= 0 || budgetUsd > (policy.mode === 'echo' ? .03 : .3)
     || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > (policy.mode === 'echo' ? 30_000 : 180_000)
     || !Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1 || maxBodyBytes > (policy.mode === 'echo' ? echoMaxBodyBytes : nativeMaxBodyBytes)
@@ -258,10 +271,10 @@ export async function startAcpResponseBroker(options: {
       || req.headers.origin || req.headers['content-type']?.split(';')[0] !== 'application/json') {
       deny(res, 403, 'ACP_BROKER_ROUTE_DENIED'); return;
     }
-    if (closing || busy || unknown || terminalFailure || attempted >= maxRequests
-      || costUsd + requestReserveUsd > budgetUsd + 1e-12) {
+    if (closing || busy || unknown || terminalFailure || costUsd + requestReserveUsd > budgetUsd + 1e-12) {
       deny(res, 409, 'ACP_BROKER_ATTEMPT_BLOCKED'); return;
     }
+    if (attempted >= maxRequests) { deny(res, 409, 'ACP_BROKER_REQUEST_LIMIT'); return; }
     busy = true;
     let intent: AcpBrokerReceipt | undefined;
     let sent = false;

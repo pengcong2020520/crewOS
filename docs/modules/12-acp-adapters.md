@@ -45,7 +45,8 @@
 ### 1.4 双模式 Broker 与容器隔离基线
 
 - **`echo` 策略（基线）**：保持单请求且 `tool_choice: "none"`。
-- **`native-tools` 策略（受控候选，非真实模型验收）**：单次上限 `8` 请求 / `$0.30` USD / `256 KiB` 每请求 / `8192` output（native 默认 64 KiB / 4096；echo 仍 57 KiB / 512），每次 reserve 按保守上界预留；仅允许 exact `function`/`custom` schema canonical SHA 白名单；显式拒绝 provider `web`、MCP、`remoteinput`、`redirect` 及任何未知字段。
+- **`native-tools` 策略（受控候选，非真实模型验收）**：默认及允许上限 `24` 请求（对齐协议既有 `maxRounds` 上限，节点声明只能收紧） / `$0.30` USD / `256 KiB` 每请求 / `8192` output（native 默认 64 KiB / 4096；echo 仍 57 KiB / 512），每次 reserve 按保守上界预留；仅允许 exact `function`/`custom` schema canonical SHA 白名单；显式拒绝 provider `web`、MCP、`remoteinput`、`redirect` 及任何未知字段。
+- **请求数对齐与失败回执**：生产 ACP host 与 native broker 默认／允许上限均为 24；25 或非法值在外发前拒绝。请求数不等于精确工具调用数，原 32 条展示事件保护不变。echo 仍为 1 请求，私有 smoke 显式 5 轮与小额度 fixture 不变。仅 broker 明确因请求数拒绝且实际外发数已达到有效上限时返回 `ACP_REQUEST_LIMIT`，提示执行轮数已达上限、费用保留；用户停止与总超时优先，预算／忙碌／未知／供应商终止不得误判。预算 `$0.30`、输出 token、180 秒单次等待与既有节点总期限、文件／网络／工具权限、结算和清理门禁均不随轮数变化。24 轮候选的本地 HTTP 夹具实际完成 24 张回执，第 25 次零转发；定向 33/33、全量 `npm test` 663/663 与类型检查已通过，均未新增供应商费用。CI/CD 及真实完整链须后续负责人触发验证。
 - **本轮补强契约**：请求大小、输出 token 与 reserve 只由可信构造项决定；reserve 至少覆盖声明上界的 `bytes × 0.5 / 1e6 + outputTokens × 0.75 / 1e6`，模型不能升限。UDS 与回环 HTTP 两种 listener 均保留相同固定路由与回执规则。
 - **CodeMode 审批**：固定 0.172 首次请求可以在零供应商 capture-only 模式保存工具定义；捕获不等于授权。宿主审读后才把完整 canonical hash 与版本写入 agent 未挂载的私有策略文件。`input.additional_tools` 的 namespace 目录仅限显式 `codex-responses-lite` 协议，默认 Responses 模式拒绝该目录；不得从任意请求自动生成允许列表。原生 read/write/edit/Node test 夹具与供应商模型分列，外层 Linux 容器隔离不得退化为宿主无围栏执行。
 - **回收读取补强**：在容器已停止后，按声明路径以 nofollow/nonblock 打开，执行有界循环读取，并核对 fd/path 前后 inode、大小与时间；替换、截断、部分读取及无效 UTF-8 均拒绝。

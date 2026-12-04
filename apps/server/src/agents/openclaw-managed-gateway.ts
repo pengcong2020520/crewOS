@@ -9,6 +9,7 @@ import { verifyGatewaySessionIdle } from './openclaw-host-policy.js';
 import { boundGatewayOperation, launchManagedGateway, type ManagedGatewayHost, type ManagedGatewayHostOptions } from './openclaw-managed-host.js';
 import type { GatewayWikiContextProvider } from './external-role-context.js';
 import { loadGatewayRoleBootstrap } from './openclaw-role-bootstrap.js';
+import { NATIVE_MAX_REQUESTS, nativeRequestLimitReached } from './acp-response-broker.js';
 
 type Input = Parameters<RoleExecutor['execute']>[0] & { runtimeAttempt?: { attemptId: string; markDispatched(): void } };
 export interface GatewayBrokerReceipt {
@@ -19,7 +20,7 @@ export interface GatewayBrokerReceipt {
 }
 export interface GatewayBroker {
   baseUrl: string; capability: string;
-  snapshot(): { attempted: number; completed: number; unknown: number; costUsd: number };
+  snapshot(): { attempted: number; completed: number; unknown: number; costUsd: number; lastRejection?: string };
   close(): Promise<void>;
 }
 export type GatewayBrokerFactory = (options: {
@@ -57,6 +58,7 @@ export class ManagedOpenClawGatewayExecutor implements RoleExecutor {
     let dispatched = false; let idle = false; let closed = false; let broker: GatewayBroker | undefined;
     let host: ManagedGatewayHost | undefined; let result: ExecutionResult | undefined; let failure: unknown;
     let receipts: readonly GatewayBrokerReceipt[] = []; let directory: string | undefined;
+    let effectiveMaxRequests: number | undefined;
     let closingBroker: Promise<void> | undefined; let stoppingHost: Promise<void> | undefined;
     const closeBroker = () => closingBroker ??= broker ? boundGatewayOperation(broker.close(), 35_000, 'GATEWAY_BROKER_STOP_UNCONFIRMED') : Promise.resolve();
     const stopHost = () => stoppingHost ??= host ? boundGatewayOperation(host.stop(), 45_000, 'GATEWAY_HOST_STOP_UNCONFIRMED') : Promise.resolve();
@@ -82,9 +84,10 @@ export class ManagedOpenClawGatewayExecutor implements RoleExecutor {
       const budgetUsd = Math.min(limits.budgetUsd, input.project.step_limit_usd,
         input.project.budget_limit_usd - input.project.spent_usd, input.node.agentLimits?.maxCostUsd ?? Infinity);
       if (!money(budgetUsd) || budgetUsd < requestReserveUsd || budgetUsd > .3 || !count(limits.maxRequests)
-        || limits.maxRequests < 1 || limits.maxRequests > 8 || !count(maxRequests) || maxRequests < 1 || !count(limits.maxRequestBytes)
+        || limits.maxRequests < 1 || limits.maxRequests > NATIVE_MAX_REQUESTS || !count(maxRequests) || maxRequests < 1 || !count(limits.maxRequestBytes)
         || limits.maxRequestBytes < 1 || limits.maxRequestBytes > 256 * 1024
         || !count(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > 4096) throw new Error('GATEWAY_MANAGED_BUDGET_INVALID');
+      effectiveMaxRequests = maxRequests;
       const names = new Set<string>();
       const hashes = this.options.toolDefinitions?.map(value => {
         const tool = value as { type?: string; name?: string } | null;
@@ -156,10 +159,11 @@ export class ManagedOpenClawGatewayExecutor implements RoleExecutor {
     for (const receipt of receipts) if (money(receipt.costUsd)) costs.set(receipt.requestId, Math.max(costs.get(receipt.requestId) ?? 0, receipt.costUsd));
     // A failed fsync may leave only the intent on disk after a real paid reply.
     // Keep the broker's trusted in-memory list cost; missing durable proof still blocks settlement.
-    let reportedCost: unknown;
-    try { reportedCost = broker?.snapshot().costUsd; } catch { /* Durable known costs below remain intact. */ }
+    let reportedCost: unknown; let reportedSnapshot: ReturnType<GatewayBroker['snapshot']> | undefined;
+    try { reportedSnapshot = broker?.snapshot(); reportedCost = reportedSnapshot?.costUsd; } catch { /* Durable known costs below remain intact. */ }
     const knownCost = Math.max([...costs.values()].reduce((a, b) => a + b, 0), money(reportedCost) ? reportedCost : 0);
-    const errorCode = deadline.aborted && !ownerSignal.aborted ? 'GATEWAY_TIME_LIMIT'
+    const errorCode = ownerSignal.aborted ? 'GATEWAY_ABORTED' : deadline.aborted ? 'GATEWAY_TIME_LIMIT'
+      : nativeRequestLimitReached(reportedSnapshot, effectiveMaxRequests) ? 'GATEWAY_REQUEST_LIMIT'
       : failure instanceof Error ? failure.message.match(/^[A-Z][A-Z0-9_]+/)?.[0] : undefined;
     const tokenRows = [...new Map(receipts.filter(receipt => receipt.status !== 'started')
       .map(receipt => [receipt.requestId, receipt])).values()].filter(receipt =>

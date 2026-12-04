@@ -11,6 +11,7 @@ const publicCodes = new Set([
   'SCHEMA_REQUIRED', 'MERMAID_REQUIRED', 'SANDBOX_TEST_FAILED', 'SANDBOX_COVERAGE_INSUFFICIENT',
   'AUDIT_RETRY_EXHAUSTED', 'BUDGET_CIRCUIT_OPEN', 'PACK_PIN_MISMATCH',
   'SOURCE_PARSE_CACHE_UNAVAILABLE',
+  'GATEWAY_REQUEST_LIMIT', 'ACP_REQUEST_LIMIT',
   ...sandboxInfrastructureCodes,
 ]);
 
@@ -19,7 +20,8 @@ export function publicFailureSummary(error: unknown): string {
   const candidate = raw.replace(/^(?:(?:Error|SandboxInfrastructureError):\s*)+/, '').match(/^([A-Z][A-Z0-9_]{2,63})(?=[:\s]|$)/)?.[1];
   const code = candidate && (publicCodes.has(candidate) || /^MODEL_HTTP_[1-5]\d\d$/.test(candidate))
     ? candidate : 'WORKFLOW_FAILED';
-  const hint = sandboxInfrastructureCodes.has(code) ? '沙箱环境不可用，请管理员检查 Docker 和工作区挂载'
+  const hint = ['GATEWAY_REQUEST_LIMIT', 'ACP_REQUEST_LIMIT'].includes(code) ? '已达本次执行轮数上限，费用记录保留'
+    : sandboxInfrastructureCodes.has(code) ? '沙箱环境不可用，请管理员检查 Docker 和工作区挂载'
     : code.startsWith('MODEL_') ? '模型调用未完成'
     : code.startsWith('AGENT_') || code.startsWith('TOOL_') || code.startsWith('SKILL_') ? '角色工具执行未完成'
       : code.startsWith('SOURCE_') ? '附件解析结果不可用'
