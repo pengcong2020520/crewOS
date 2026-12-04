@@ -183,13 +183,18 @@ test('new defaults affect only new roots; existing project pack, hash and limits
 });
 
 test('selectable teams exclude harness and failed harness/missing selections leave the binding unchanged', async t => {
-  const { configuration, input, db } = await fixture(t);
+  const { configuration, input, db, runtimes } = await fixture(t);
   const choices = await configuration.packs();
   assert.deepEqual(choices.map(pack => pack.id).sort(), [briefId, fullId].sort());
   const before = configuration.snapshot('chat-a');
-  await assert.rejects(configuration.update(input('harness', { defaultPackId: 'harness-crew' })), /CHANNEL_CONFIG_PACK_UNAVAILABLE/);
+  const registeredBefore = (db.raw.prepare("SELECT count(*) AS n FROM crew_packs WHERE pack_id='harness-crew'")
+    .get() as { n: number }).n;
+  await assert.rejects(runtimes.forPackId('harness-crew'), /PACK_NOT_EXECUTABLE.*harness/);
+  await assert.rejects(configuration.update(input('harness', { defaultPackId: 'harness-crew' })), /PACK_NOT_EXECUTABLE.*harness/);
   await assert.rejects(configuration.update(input('missing', { defaultPackId: 'missing-crew' })));
   assert.deepEqual(configuration.snapshot('chat-a'), before);
+  assert.equal((db.raw.prepare("SELECT count(*) AS n FROM crew_packs WHERE pack_id='harness-crew'")
+    .get() as { n: number }).n, registeredBefore);
   assert.equal(db.raw.prepare('SELECT count(*) AS n FROM channel_config_changes').get()!.n, 0);
 });
 

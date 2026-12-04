@@ -28,7 +28,9 @@ Harness：非管理员、错群、缺 `union_id`、跨会话与旧配对均不�
 
 ### 运行时准入与发布一致性
 
-**Spec**：待实现的运行时准入契约要求所有包校验、评测与发布链路遵循统一的最小承认边界：在未显式配置真实外部适配器时，系统默认仅承认 `harness` 与 `messages-tool-use`，其余任何未知 runtime 标识必须直接拒绝；OpenClaw 与 ACP 仅在对应已配置适配器真实存在时方可准入。CLI 读取的 host JSON 仅视为操作者提供的离线环境清单，不得单凭该声明宣称服务端已接通对应能力或放宽服务端准入。静态 `doctor` 校验仅证明包内声明与当前可见能力集匹配，不代表真实外部网关联调成功；同一份包在本地校验、离线打包、工坊流转与运行时注册环节的准入判定必须保持前后一致。
+**Spec**：正式服务的包注册、Web 工坊 doctor/评测/发布及业务群激活只承认实际装配的执行器：内置 `messages-tool-use` 和与真实适配器清单、宿主声明同时匹配的 OpenClaw/ACP；`harness` 只供 CLI 本地离线演练，不能被正式服务注册或选作群默认团队。未知 runtime 直接拒绝。CLI 读取的 host JSON 仅视为操作者提供的离线环境清单，不能据此宣称服务端已接通对应能力；CLI 可独立诊断 `harness`，正式准入仍以服务端执行器集合为准。静态 `doctor` 只证明包声明与当前可见能力集匹配，不代表外部网关联调成功。Harness 须用结构完整、仅把角色 runtime 改为 `harness` 的团队包，验证正式 Registry 和 Web 工坊拒绝，且不登记正式包、不改变业务群配置；CLI 离线演练继续可运行。
+
+OpenClaw 受管 Gateway 当前不能对原生文件工具提供精确的 `maxToolCalls` 计数；ACP 容器也不能证明所有内层工具调用的精确总数。因此这两种运行时的 task/review 节点若显式声明 `agentLimits.maxToolCalls`，须在目录 doctor、评测、打包、ZIP doctor/安装和工坊静态检查时一致拒绝，不能把受控模型请求数当作工具调用上限。协议保留该通用字段供 Messages 和离线 harness 使用。运行时兜底分别以 `GATEWAY_MAX_TOOL_CALLS_UNSUPPORTED`、`ACP_TOOL_CALL_LIMIT_UNSUPPORTED` 在任何外部模型派发前拒绝；静态诊断须呈现对应原因。
 
 **Plan**：以 `doctor.ts` 的 `HostEnvironment.runtimeCapabilities` 与 `runtimeCapabilities(host)` 解析离线宿主清单；业务服务以 `RuntimeExecutorRouter.availableRuntimeIds()` 取得真实已接通运行时，并与宿主清单取交集后准入。判定须贯穿目录与 ZIP `doctor`、CLI `eval`/`pack`/`install`、CrewForge `clone`/`ready`/`review`/`release`、Web 工坊评测/发布及 `PackRuntimeRegistry`。纯离线操作沿用同一默认边界和未知拒绝规则。
 
