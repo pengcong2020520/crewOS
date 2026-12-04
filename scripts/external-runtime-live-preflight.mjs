@@ -128,9 +128,11 @@ async function projectInputs(root, project, pack, runtime, markers, RoleToolWork
   }
 }
 
-const rows = (db, projectId) => db.raw.prepare('SELECT kind,payload_json FROM project_events WHERE project_id=? ORDER BY seq')
-  .all(projectId).map(row => ({ kind: row.kind, payload: JSON.parse(row.payload_json) }));
-const countKind = (events, kind) => events.filter(event => event.kind === kind).length;
+function rows(db, projectId) {
+  return db.raw.prepare('SELECT kind,payload_json FROM project_events WHERE project_id=? ORDER BY seq')
+    .all(projectId).map(row => ({ kind: row.kind, payload: JSON.parse(row.payload_json) }));
+}
+function countKind(events, kind) { return events.filter(event => event.kind === kind).length; }
 
 async function run(runtime) {
   let root, db, project;
