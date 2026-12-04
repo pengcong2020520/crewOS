@@ -28,6 +28,7 @@ test('both installation and delegation reject public or symlinked migration mark
     const body = JSON.stringify({ version: 1, instance: 'crewos-resident', runtimeRoot: root, limactl: executable });
     assert.equal(readLinuxRuntimeManifest(root), undefined);
     await fs.writeFile(marker, body, { mode: 0o644 });
+    await fs.chmod(marker, 0o644);
     assert.throws(() => readLinuxRuntimeManifest(root), /NOT_PRIVATE/);
     await fs.chmod(marker, 0o600);
     assert.equal(readLinuxRuntimeManifest(root).instance, 'crewos-resident');
