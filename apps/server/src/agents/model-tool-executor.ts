@@ -14,6 +14,8 @@ import { priceOpenCodeGoUsage, type TokenUsage } from './model-pricing.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { inspectBudgetRestartDraft } from './budget-restart-draft.js';
 import { documentWritingInstructions } from './document-writing.js';
+import { hashPack } from '../../../../packages/protocol/src/hash.js';
+import { compileRoleWiki, searchRoleWiki } from '../memory/agent-wiki.js';
 
 interface ToolBlock { type: 'tool_use'; id: string; name: string; input: unknown }
 interface ModelBody {
@@ -135,6 +137,8 @@ export class ModelToolExecutor implements RoleExecutor {
     const { project, node, workspace, pack } = input;
     if (!node.role || !node.outputs?.length || !node.skills?.length) throw new Error(`REAL_TOOL_NODE_UNSUPPORTED: ${node.id}`);
     const profile = await loadRoleProfile(pack, node.role);
+    if (await hashPack(pack.dir) !== project.pack_hash) throw new Error('WIKI_PACK_PIN_MISMATCH');
+    const wiki = compileRoleWiki(profile, { packId: pack.manifest.id, version: pack.manifest.version, packHash: project.pack_hash });
     const outputs = node.outputs.map((id) => {
       const artifact = pack.manifest.artifacts.find((item) => item.id === id);
       if (!artifact || !roleAllowsArtifact(profile.role.writeDirs, artifact.path)) throw new Error(`ROLE_WRITE_DENIED: ${node.role}:${id}`);
@@ -284,6 +288,10 @@ export class ModelToolExecutor implements RoleExecutor {
     const tools = [
       tool('load_skill', '加载当前节点声明的技能原文', { type: 'object', additionalProperties: false,
         properties: { skill: { type: 'string', enum: node.skills } }, required: ['skill'] }),
+      tool('wiki_search', '只在本角色锁定包的静态 Wiki 内做本地字面检索；返回未核实参考片段及路径、行号、SHA 与引用 ID，不联网。没有命中时明确返回 found=false。', {
+        type: 'object', additionalProperties: false,
+        properties: { query: { type: 'string', minLength: 1, maxLength: 256 } }, required: ['query'],
+      }),
       tool('read_file', '只读角色 Wiki 使用 scope=wiki 与列出的 wiki_path；scratch 使用相对路径 path；input 只接受 dependsOnArtifacts 的上游 artifact_id；output 可读取当前节点隔离 stage 中本轮或先前留下的声明输出，回执含原文 SHA，读取本身不算提交。', {
         type: 'object', additionalProperties: false, properties: {
           scope: { type: 'string', enum: node.dependsOnArtifacts?.length ? ['wiki', 'scratch', 'input', 'output'] : ['wiki', 'scratch', 'output'] },
@@ -386,7 +394,7 @@ export class ModelToolExecutor implements RoleExecutor {
     const runTool = async (call: ToolBlock): Promise<string> => {
       if (!isRecord(call.input)) throw new Error('TOOL_INPUT_INVALID');
       const args = call.input;
-      const target = args.artifact_id ?? args.path ?? args.skill ?? null;
+      const target = args.artifact_id ?? args.path ?? args.wiki_path ?? args.skill ?? null;
       const inputHash = createHash('sha256').update(JSON.stringify(args)).digest('hex');
       const success = (result: string, meta: Record<string, unknown> = {}) => {
         this.db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, roleId: node.role, tool: call.name,
@@ -403,6 +411,15 @@ export class ModelToolExecutor implements RoleExecutor {
         loadedSkills.add(id);
         return success(skill.content, { sha256: createHash('sha256').update(skill.content).digest('hex') });
       }
+      if (call.name === 'wiki_search') {
+        const query = stringField(args, 'query');
+        const result = searchRoleWiki(wiki, query);
+        assertActive();
+        return success(JSON.stringify(result), { querySha256: createHash('sha256').update(query).digest('hex'),
+          wikiIndexDigest: wiki.indexDigest, wikiHits: result.hits.map(({ refId, path, lineStart, lineEnd,
+            pageSha256, chunkSha256 }) => ({ refId, path, lineStart, lineEnd, pageSha256, chunkSha256 })),
+          packHash: wiki.packHash });
+      }
       if (call.name === 'read_file') {
         const scope = stringField(args, 'scope');
         const artifactId = scope === 'input' || scope === 'output'
@@ -413,7 +430,7 @@ export class ModelToolExecutor implements RoleExecutor {
         const outputSnapshot = scope === 'output' ? await toolWorkspace.inspectOutput(artifactId!) : undefined;
         const content = scope === 'scratch' ? await toolWorkspace.readScratch(stringField(args, 'path'))
           : scope === 'wiki' ? (() => {
-            const page = profile.wiki.find((item) => item.path === stringField(args, 'wiki_path'));
+            const page = wiki.pages.find((item) => item.path === stringField(args, 'wiki_path'));
             if (!page) throw new Error('TOOL_WIKI_PATH_DENIED');
             return page.content;
           })()
@@ -424,7 +441,9 @@ export class ModelToolExecutor implements RoleExecutor {
         return success(outputSnapshot
           ? `sha256=${outputSnapshot.sha256}; bytes=${outputSnapshot.bytes}\n原文（不含本行回执）：\n${content}` : content,
         { sha256: outputSnapshot?.sha256 ?? createHash('sha256').update(content).digest('hex'),
-          bytes: outputSnapshot?.bytes ?? Buffer.byteLength(content, 'utf8') });
+          bytes: outputSnapshot?.bytes ?? Buffer.byteLength(content, 'utf8'),
+          ...(scope === 'wiki' ? { wikiIndexDigest: wiki.indexDigest, packHash: wiki.packHash,
+            wikiPath: args.wiki_path } : {}) });
       }
       if (call.name === 'adopt_output') {
         const id = stringField(args, 'artifact_id', node.outputs);
@@ -553,7 +572,8 @@ export class ModelToolExecutor implements RoleExecutor {
           const reason = infrastructure ? error.message : String(error).slice(0, 8_500);
           const denied = !infrastructure && (hardToolError(error) || /(?:SKILL_NOT_DECLARED|TOOL_SCOPE_DENIED|TOOL_COMMAND_DENIED|TOOL_TEST_NOT_DECLARED|TOOL_QUESTIONS_NOT_DECLARED)/.test(reason));
           // Record the input shape, never its values, so malformed calls can be diagnosed after the fact.
-          const target = isRecord(call.input) ? [call.input.artifact_id, call.input.path, call.input.skill].find((item) => typeof item === 'string') : undefined;
+          const target = isRecord(call.input) ? [call.input.artifact_id, call.input.path, call.input.wiki_path,
+            call.input.skill].find((item) => typeof item === 'string') : undefined;
           const inputShape = isRecord(call.input)
             ? Object.fromEntries(Object.entries(call.input).slice(0, 12).map(([key, item]) => [key.slice(0, 40), inputKind(item)])) : undefined;
           this.db.emitEvent(project.id, 'agent_tool_rejected', { nodeId: node.id, roleId: node.role, tool: call.name, target,

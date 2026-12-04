@@ -319,6 +319,31 @@ test('role discussion routes explicit role and records priced read-only reply', 
   } finally { db.close(); }
 });
 
+test('role discussion adds only its own Wiki search hit as low-trust user context with an audit receipt', async () => {
+  const { db, pack, project } = await fixture();
+  const discussion = new RoleDiscussion(db, { baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'test', model: 'gpt-6-luna',
+    execute: async (profile, turns) => {
+      assert.equal(profile.role.id, 'coordinator');
+      const joined = turns.map(turn => turn.content).join('\n');
+      assert.match(joined, /wiki:[a-f0-9]{64} wiki\/WIKI.md:/);
+      assert.match(joined, /范围防膨胀/);
+      assert.doesNotMatch(joined, /spec-architect\/wiki/);
+      return { text: '先明确边界。', inputTokens: 40, outputTokens: 20, cacheReadTokens: 0,
+        model: 'gpt-6-luna', estimatedCostUsd: .0001 };
+    } });
+  try {
+    await discussion.ask({ project, pack, roleId: 'coordinator', question: '范围防膨胀怎么做？',
+      messageId: 'om_wiki_ask', actorUnionId: 'on_owner' });
+    const row = db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='role_chat_wiki_lookup'")
+      .get(project.id) as { payload_json: string };
+    const audit = JSON.parse(row.payload_json);
+    assert.equal(audit.roleId, 'coordinator');
+    assert.equal(audit.packHash, project.pack_hash);
+    assert.match(audit.hits[0].refId, /^wiki:[a-f0-9]{64}$/);
+    assert.equal(db.raw.prepare('SELECT count(*) AS n FROM source_ledger WHERE project_id=?').get(project.id)!.n, 0);
+  } finally { db.close(); }
+});
+
 test('completed role discussion sees approved B and published authorized artifacts without private scratch', async () => {
   const { db, root, pack, project } = await fixture();
   const artifactRoot = path.join(root, 'workspace', project.id, 'artifacts');
