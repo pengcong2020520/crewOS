@@ -385,3 +385,42 @@ CREATE TABLE IF NOT EXISTS preview_leases (
 CREATE INDEX IF NOT EXISTS idx_preview_lease_project ON preview_leases(project_id, state, expires_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_preview_one_active_per_project ON preview_leases(project_id)
   WHERE state IN ('booting','healthy');
+
+-- External generation survives a service restart independently of publication.
+CREATE TABLE IF NOT EXISTS runtime_attempts (
+  attempt_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  node_id TEXT NOT NULL,
+  role_id TEXT NOT NULL,
+  runtime_kind TEXT NOT NULL,
+  pack_hash TEXT NOT NULL,
+  request_key TEXT NOT NULL,
+  intent_epoch INTEGER NOT NULL,
+  owner_instance_id TEXT NOT NULL,
+  owner_pid INTEGER,
+  state TEXT NOT NULL CHECK(state IN ('not_started','running','settled','unknown')),
+  dispatched_at TEXT,
+  result_json TEXT,
+  result_sha256 TEXT,
+  usage_proof_json TEXT,
+  error_code TEXT,
+  cost_usd REAL NOT NULL DEFAULT 0 CHECK(cost_usd>=0),
+  charged_usd REAL NOT NULL DEFAULT 0 CHECK(charged_usd>=0),
+  cost_known INTEGER NOT NULL DEFAULT 0 CHECK(cost_known IN (0,1)),
+  input_tokens INTEGER NOT NULL DEFAULT 0 CHECK(input_tokens>=0),
+  output_tokens INTEGER NOT NULL DEFAULT 0 CHECK(output_tokens>=0),
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cache_read_tokens>=0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(project_id,node_id,runtime_kind,request_key)
+);
+CREATE INDEX IF NOT EXISTS idx_runtime_attempt_unsettled ON runtime_attempts(project_id,node_id,state);
+
+CREATE TABLE IF NOT EXISTS runtime_sessions (
+  project_id TEXT NOT NULL REFERENCES projects(id), role_id TEXT NOT NULL, runtime_kind TEXT NOT NULL,
+  session_key TEXT NOT NULL, session_id TEXT, agent_id TEXT, request_key TEXT, active_run_id TEXT,
+  state TEXT NOT NULL DEFAULT 'idle', baseline_cost_usd REAL NOT NULL DEFAULT 0,
+  baseline_input_tokens INTEGER NOT NULL DEFAULT 0, baseline_output_tokens INTEGER NOT NULL DEFAULT 0,
+  baseline_cache_read_tokens INTEGER NOT NULL DEFAULT 0, last_cost_usd REAL NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL, PRIMARY KEY(project_id,role_id,runtime_kind)
+);
