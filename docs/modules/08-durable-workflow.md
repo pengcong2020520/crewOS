@@ -1,6 +1,6 @@
 # 08-durable-workflow · 持久化工作流
 
-状态：部分：五角色真实飞书链、SQLite 书签、失败重试与两道负责人关口已通过；PR19 范围关口打回后的同话题自动续跑已实测。飞书文档投递 outbox 已通过离线和单项目租户测试，重叠进程修复仍待现场复测；pi-durable、完整多实例及其他外部副作用 outbox 未做。
+状态：部分。既有五角色真实飞书链、SQLite 书签、失败重试与两道人审已验；新增持久外部调用的 P-0019 人工补记、负责人独立重试、等待终审态双 Bot 重启及最终交付已在个人测试租户实测。重叠进程修复、执行中断电、pi-durable、完整多实例及其它外部 outbox 仍待现场验证。
 
 ## Spec
 
@@ -12,11 +12,11 @@
 
 ## 运行时持久调用契约（OpenClaw / ACP 桥接）
 
-状态：**持久调用账本本地候选已实现，外部适配与真实飞书验收待完成**。离线结果和真实运行证据分别核算。
+状态：持久调用账本及外部 Runtime 装配已入主线；P-0019 的计费、负责人重试与等待关口重启，以及 P-0022 的在途停止见[真实记录](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。下述离线夹具与旧基线保留当时证据边界。
 
 ### 1. 基线边界与适应范围
 
-- **代码基线与既有语义隔离**：当前 `main`（`ffc54a81`）正式路径仅包含直接 `ModelToolExecutor`；旧 PR13 属于包含独立 Gateway/ACP 与未完成硬门禁的未合并候选，不得视为已合入或已验收基线。本契约**仅为新外部运行时提供统一的 durable executor 包装**，不改变直接 Messages（`ModelToolExecutor`）的功能语义。
+- **代码基线与既有语义隔离**：扩展前 `main`（`ffc54a81`）正式路径仅包含直接 `ModelToolExecutor`；旧 PR13 属于包含独立 Gateway/ACP 与未完成硬门禁的未合并候选，不得视为已合入或已验收基线。本契约**仅为新外部运行时提供统一的 durable executor 包装**，不改变直接 Messages（`ModelToolExecutor`）的功能语义。
 - **声明式路由显式拒绝**：当工作流或节点声明的运行时路由缺少对应适配器时，必须在调度前明确拒绝并报错，严禁静默降级或用直接 Messages 冒充外部运行时执行。
 - **需求与版本锁定**：原始 `source` 需求保持不改；所有引入的外部运行时、Gateway 与 ACP 依赖必须在配置与锁文件中精确锁定真实版本，不得使用浮动版本。
 - **宿主机与环境边界**：真实运行与容器沙箱宿主为原生 Linux（双 UID / rootless Docker），Mac 仅作控制端使用；严禁沿用 Mac sandbox 的测试或运行证据冒充 Linux 宿主验收。
@@ -44,7 +44,7 @@
 | **已结算费用（Settled Cost）** | 外部调用已收束，返回真实可核费用、用量与明确 `outcome`（完成 / 失败 / 取消），且记账事务已提交。 | 保留真实费用并推进结果交接或既定失败/停止分支。 | 同一 attempt 二次 `charge`；将未确认费用当成已结算。 |
 | **未知结果（Unknown）** | 外发后处于 `running` 失联、结果缺失、取消未确认收束，或缺乏完整费用/用量证据。 | **立即停止推进**，保留已知部分费用与可追溯 `receipt` 供人工核账。 | **禁止将缺费用当成已知 `0`**；禁止自动重新调用或跳过核账继续节点。 |
 
-### 未知费用的人工核账契约（P-0019 候选，未实装）
+### 未知费用的人工核账契约（已实现；P-0019 已一次性补记）
 
 仅当供应商提供精确的请求级终账，且能与本地唯一未闭合请求建立可复核的对应关系，运营人员才可从专用 CLI 提交人工核账。该操作不把原 `unknown` 伪装成 broker `settled`，也不修改原 attempt 或私有回执；它另存一条不可重复的 reconciliation 记录，包含本地 attempt、回执 SHA、供应商原始 JSON SHA、供应商请求 ID、会话 ID、精确新增费用及 token、操作者和时间。原 JSON 只存于私有证据目录，不进入项目事件、Web 响应或仓库。
 
@@ -62,7 +62,7 @@
 - **用量证明**：结算声明必须附带与本次具体请求键一致、来源匹配运行时且带收束状态的 `RuntimeUsageProof`（OpenClaw 经受管付款 broker 的完整持久回执为 `gateway_broker_receipts`；ACP 为 `broker_receipts`），以及完整的输入、输出和缓存读取 token 计数。低层 `gateway_usage` 只代表原始用量观察，不能单独证明货币费用可结算；证明的哈希只确认适配器引用了具体回执，实际 SDK 回执核验仍由各适配器及真实联调负责。缺证据的结果不能因 `costUsd=0` 被标为已结算，已知部分费用仍单独保留。
 - **恢复与扣费绑定**：恢复缓存只取白名单中的声明产物、用量与回执字段；不保存 SDK 原始响应或调试字段。扣费前核对 attempt 与项目、节点、角色、运行时、包哈希及 `settled`/`unknown` 状态，并与项目费用写入共用事务。确未派发且零费用的 `not_started` 失败允许再次预检，但不能借其他 attempt 的收费标记。
 - **活动所有者保守判定**：同一项目节点的 `running` attempt 只有确认原进程 PID 不存在（`ESRCH`）才降为 `unknown`；PID 复用或权限导致无法证明死亡时只阻止第二派发。此处不声称具备跨主机租约或远端主动查询能力。
-- **负责人重试的未决边界**：`/retry` 与旧摘要卡回调共用的 `retryFailed`，须在同一 SQLite 事务内先检查本项目是否仍有 `running` 或 `unknown` 的 `runtime_attempts`。存在未决尝试时返回可读的费用待核对原因，不改变项目状态、`intent epoch`、`project_retry_requested` 事件或已入账费用；同一已拒绝飞书消息重投也不得在结清后变成新的付费意图，仅允许另发新消息。可保存受限拒绝收据，但它不属于执行意图。结清后仍按原负责人、失败状态与预算门禁处理。此检查不能替代外部回执核账。
+- **负责人重试的未决边界**：`/retry` 与旧摘要卡回调共用的 `retryFailed`，须在同一 SQLite 事务内先检查本项目是否仍有 `running` 或无可复核 reconciliation 的 `unknown` `runtime_attempts`。存在未决尝试时返回可读的费用待核对原因，不改变项目状态、`intent epoch`、`project_retry_requested` 事件或已入账费用；同一已拒绝飞书消息重投也不得在结清后变成新的付费意图，仅允许另发新消息。可保存受限拒绝收据，但它不属于执行意图。结清后仍按原负责人、失败状态与预算门禁处理。此检查不能替代外部回执核账。
 - **显式 `outcome` 与取消收束条件**：所有完成、失败与取消结果都必须明确标注 `outcome`。其中，取消（含 `/stop`）只有在**远端请求或运行容器已确认收束**且**费用与用量账本完整**时，才允许标记为 `settled`；凡缺乏远端收束确认或完整账本证据的，一律保留为 `unknown` 并阻断自动续跑，等待按 `receipt` 核账。
 
 ### 4. 既有硬门禁保持（不因桥接或缓存放宽）
@@ -173,10 +173,10 @@ PR04 另验：两个群选择不同默认包；改默认后旧项目续跑仍命
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
 
-## 外部运行时服务装配契约（实现前规范）
+## 外部运行时服务装配契约（已实现，仍按场景验收）
 
 ### 1. 基线与正式链保留
-主分支 `ffc54a81` 仍直接服务 `ModelToolExecutor`；本地候选 PR57（Wiki）、58（持久调用）、59（待核账展示）、60（准入）尚未合并，也未经过真实供应商验收。外部适配器统一走 `DurableRuntimeExecutor`，服务装配须完整保留现有 `ModelToolExecutor` 正式链、独立 Docker 测试及审批守卫，且不修改 `docs/source`。
+扩展前主线 `ffc54a81` 仅直接服务 `ModelToolExecutor`；现行主线在保留 Messages 路径、独立 Docker 测试和人工关口的同时，按已配置库存启用 `DurableRuntimeExecutor` 与外部适配器。旧 PR13 仍为冻结 Draft，不能整包采纳。
 
 ### 2. 准入配置与拒绝规则
 运行拓扑限定为 Linux 常驻双 UID / rootless Docker，Mac 仅作控制端，不在 Mac 宿主运行原生 ACP。新 factory 仅声明已配置且通过路径、版本与无模型预检的运行时：OpenClaw `2026.11.12` + 同版 Gateway SDK（wire 4），以及 ACP SDK `2.12.0` / `codex-acp` `2.12.1` / Codex `0.172.0`（stable 1）。实际 factory inventory 与 `HostEnvironment.runtimeCapabilities` 取交集，共用于业务 Registry 与管理工坊/发布评测。仅核准固定 OpenCodeGo HTTPS origin 与 `gpt-6-luna`，禁止将任意 `MODEL_BASE_URL` 密钥发往固定别站。未知运行时、缺配置或版本不符一律拒绝，不降级。
@@ -188,4 +188,4 @@ PR04 另验：两个群选择不同默认包；改默认后旧项目续跑仍命
 - **Shared external context**：按项目锁定 `packHash` 读取身份/`skills`、最新需求、负责人关口、上游产物与返工；Wiki 仅角色静态检索命中并保留 path/source SHA，属低信任参考，不全文塞库，不当附件 `source_ledger`。
 
 ### 4. 验收边界与方案差异
-零供应商 planner 仅能证明协议与隔离。真正验收须完成低成本真实模型文件工具循环 + Wiki 引用、主动停止/重启/费用核验及飞书审批/打回/文档/预览。本方案采用独立 Gateway + Codex ACP 桥，与原始 source 要求的 OpenClaw 原生 ACP 挂载/Claude/Hermes 存在差异，故本轮不宣称原始方案全部完成。
+零供应商 planner 仅证明协议与隔离；P-0019/P-0022 已补齐本轮固定路线的真实模型工具、Wiki 来源、飞书关口、打回、文档、预览、停止、重启与费用证据，见[原生链验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。本方案采用独立 Gateway + Codex ACP 桥，与原始 source 要求的 OpenClaw 原生 ACP 挂载、Claude/Hermes 存在差异，不能宣称原始方案全部完成。

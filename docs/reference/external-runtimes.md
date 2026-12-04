@@ -1,6 +1,6 @@
 # 外部 Runtime 选择与配置参考
 
-> 当前常驻 `main`（`ffc54a81`）仍运行 `Messages`；`openclaw` 与 `acp:codex` 处于**候选待真实验收**状态。
+> 本轮运行代码收束于 `main` 合并提交 `bc21fa347bf40be7e661bc93c4b3102180eed3ee`；相同代码树已在 Linux guest `bc21fa347bf40be7e661bc93c4b3102180eed3ee` 常驻，业务与管理员库存包含 Messages、`openclaw`、`acp:codex`。后续文档提交不改变这次运行代码；P-0019 混合团队链及 P-0022 ACP 在途停止的真实范围见[现场记录](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。
 
 部署拓扑为 Mac 控制端 + Linux 原生常驻单实例（共享 SQLite）。业务进程与 admin 进程共用同一份 `.env.local` 与依赖目录，供应商密钥仅驻留父进程；CI/CD candidate 仅构建产物，不会自动升级本机常驻服务。
 
@@ -49,8 +49,8 @@ factory 启动只做**无模型预检**：检查版本号、路径、Docker root
 ### 2. 隔离模型对照（勿混淆两者证明）
 
 - **OpenClaw Gateway**：每 attempt 启动独立私有进程与沙箱，仅开放 4 个文件工具、无 `exec`，供应商 key 留父 broker。rootless 兼容下 user `0` 映射 guest `501`，并非宿主 root。
-- **ACP（Codex）**：实际运行 UID `65534`。实测内层 `workspace-write` 受 `bwrap` namespace 限制不可用；候选 `outer-container CodeMode` 使用内层 `fullaccess`，但外层保持无网、RO root、UID `65534`、`ALL` cap drop、`NNP`、精确 mount 与本次 UDS，每次经 `inspect` 确认后才交任务。原生工具目录固定 schema，不提供外网、MCP 或宿主凭据。
-- **待复测项**：新资源限额（`pids 128` / `256MB` / `1 CPU`）已通过 0 供应商原生工具 fixture，仍须完成真实供应商与飞书整链回归。
+- **ACP（Codex）**：实际运行 UID `65534`。实测内层 `workspace-write` 受 `bwrap` namespace 限制不可用；已准入的 `outer-container CodeMode` 使用内层 `fullaccess`，但外层保持无网、RO root、UID `65534`、`ALL` cap drop、`NNP`、精确 mount 与本次 UDS，每次经 `inspect` 确认后才交任务。原生工具目录固定 schema，不提供外网、MCP 或宿主凭据。
+- **验收范围**：新资源限额（`pids 128` / `256MB` / `1 CPU`）已通过零供应商原生夹具；P-0019 与 P-0022 已覆盖固定供应商路线的真实任务与在途停止，见[现场记录](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。物理主机故障、跨机恢复及其它供应商另验。
 
 ## 故障处置、恢复与发布门禁
 
@@ -83,10 +83,10 @@ npm run runtime:reconcile -- apply \
 
 `apply` 在同一事务里重新核证据、原 attempt、费用与 plan hash，另记供应商补充费用；原 `unknown` 和回执保持原样。同一计划重复执行返回 `applied: false`。核账不会发起模型或改变项目关口；只有核账记录仍可复核时，负责人新的飞书 `/retry` 才能续跑。P-0019 的实际证据与限制见[ACP 现场记录](../archive/acceptance/2026-12-04-acp-live-stop.md)及[当前交接](../implementation/current-handoff.md)。
 
-### 3. 未完成边界与 merge 前置条件
+### 3. 本轮发布门禁与剩余边界
 
 - **能力边界**：Wiki 当前是锁定角色静态 Markdown 的本地字面检索，不是联网、向量库或可写知识库；原方案的 OpenClaw 原生 ACP plugin、Claude 与 Hermes 与当前独立桥实现不同，不能宣称全部完成。
-- **真实发布（merge）门禁**：要求业务与 admin 两服务库存一致且不会产生重复消费者，采用正式已签名评测团队包新版本，并完成真实模型工具 + Wiki 来源 + 飞书审批打回/文档/预览/`stop`/`restart` 验证之后才可 merge。
+- **本轮发布验收**：业务与 admin 库存一致、无重复消费者；正式签名评测团队包已在 P-0019 完成真实模型工具、Wiki 来源、飞书审批/打回、文档、预览、停止、重启及费用核验后按 PR 顺序合并，并以主线部署复核。测试租户范围见[原生链验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)，其它环境仍按各模块门禁单独验证。
 
 ## 关联模块文档
 

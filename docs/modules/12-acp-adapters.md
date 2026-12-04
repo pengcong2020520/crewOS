@@ -1,12 +1,12 @@
 # 12-acp-adapters · ACP 特种角色插槽
 
-状态：**候选验证中（G1 OS 隔离、原生协议与本地 planner 读写测试已通过；共享集成、供应商、活动取消与飞书待验）**
+状态：部分。固定 Codex ACP 已在 P-0019 真实任务生成并发布三文件，builder/audit 对同一源码各完成 `20/20` fresh Docker；P-0022 活动 builder 尝试由负责人真实 `/stop` 后 `ACP_ABORTED`，已知费用只结算一次且资源清理。外层 UID65534、无网、只读围栏保持；原生 child、跨机恢复和其它 ACP 宿主未验。见[原生链验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。
 
 ---
 
-## 0. 状态边界与实现范围
+## 0. 私有预检阶段记录（历史）
 
-| 维度 | 当前状态与事实边界 | 判定效力 |
+| 维度 | 当时状态与事实边界 | 判定效力 |
 | :--- | :--- | :--- |
 | **候选代码范围** | `apps/server/src/agents/acp-codex-executor.ts`、`apps/server/src/agents/acp-response-broker.ts`、`apps/server/src/agents/acp-linux-launcher.ts`；桥接与预检脚本 `scripts/acp-uds-bridge.mjs`、`scripts/acp-linux-preflight.mjs`、`scripts/acp-linux-native-tools-preflight.mjs`；纯文件回收器 `acp-output-reader.ts` 与原生角色指引生成器 `acp-role-bootstrap.ts`。 | 候选实现；不动共享 `schema`/`router`/`error`（由统一层维护） |
 | **已通过验证** | Guest 私有 candidate + 独立 `runtime-prefix`（26 packages）通过 G1 与 G2 本地夹具；本候选分支全量 `533/533` 通过，原生角色本体针对测试及类型构建通过；根分支共享整合另行验收。 | **仅证明**真实原生代理、工具与 UDS/OS 隔离；planner 为本地夹具，供应商与整模块待验 |
@@ -114,7 +114,7 @@ P-0019 的 `implement_app` 又有两次真实 ACP 尝试以外层 `ACP_BROKER_RE
 
 17:32 的真实 `/retry` 已让 ACP 使用三文件工具并完成 17 条供应商请求；第 18 条在 300 秒本地期限后留下 `started/unknown`，原 attempt 和本地回执须原样保留。官方 OpenCode 控制台同会话筛选显示恰好 18 条请求；第 17 条原始 JSON 的精确费用 `$0.00050667`、输出 107 token、缓存读取 36,924 token 与本地完整回执一致。第 18 条是最后一条，官方原始 JSON 记录 `cancelled/inference_failed`、精确费用 `$0.00047561`，在本地终止后结束；该供应商日志没有本地 request ID，因此以会话推导、唯一缺口、时间顺序和第 17 条锚点组成可审计对应关系，不能称逐请求 ID 直接匹配。
 
-该证据只可用于 [持久工作流的人工核账契约](08-durable-workflow.md#未知费用的人工核账契约p-0019-候选未实装)：另记供应商终账和费用，不把原 `unknown` 或私有回执改成 broker `settled`。核账 CLI、真实库变更、后续飞书 `/retry` 与五角色全链尚未实施；不得把供应商 JSON 放入公开事件、仓库或 Web 展示。
+该证据只可用于 [持久工作流的人工核账契约](08-durable-workflow.md#未知费用的人工核账契约已实现p-0019-已一次性补记)：另记供应商终账和费用，不把原 `unknown` 或私有回执改成 broker `settled`。以上为当时待办；随后核账 CLI、一次性真实补记、负责人飞书 `/retry` 与五角色链均已完成，见[原生链验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)和[ACP 急停/核账](../archive/acceptance/2026-12-04-acp-live-stop.md)。供应商 JSON 仍不得放入公开事件、仓库或 Web 展示。
 
 ### 零供应商预检与正式 bridge 一致性
 
