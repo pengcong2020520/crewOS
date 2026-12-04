@@ -122,7 +122,11 @@ test('five roles carry a scope rejection through repair, BLOCK, document return 
     ['scope_brief', 'clarify_questions']);
 
   assert.equal((await runner.resume(project.id)).current_node_id, 'gate_kickoff');
-  assert.match(contexts.filter(item => item.nodeId === 'clarify_scope').at(-1)!.prompt, /CSV 导出边界/);
+  const returnedScopePrompt = contexts.filter(item => item.nodeId === 'clarify_scope').at(-1)!.prompt;
+  assert.match(returnedScopePrompt, /CSV 导出边界/);
+  assert.match(returnedScopePrompt, /声明产物 clarify_questions 的现有固定校验要求/);
+  assert.match(returnedScopePrompt, /题目字段是 id，选项字段是 key，不可互换/);
+  assert.match(returnedScopePrompt, /"default_option":"A"/);
   assert.match(ingest('om-scope-reject', `/reject ${feedback}`).text, /已处理/);
   assert.equal(calls.length, 2);
   const scopePath = path.join(root, 'workspace', project.id, 'artifacts/brief/scope-brief.md');
