@@ -216,6 +216,13 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
        state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,1,'owner','unknown',?,?)`)
       .run(randomUUID(), project.id, obsoleteWorkflow.entry, obsoleteWorkflow.coordinator, 'openclaw',
         'c'.repeat(64), 'request', at, at);
+    db.raw.exec(`CREATE TABLE runtime_sessions (
+      project_id TEXT NOT NULL REFERENCES projects(id), role_id TEXT NOT NULL,
+      runtime_kind TEXT NOT NULL, session_key TEXT NOT NULL, updated_at TEXT NOT NULL,
+      PRIMARY KEY(project_id,role_id,runtime_kind)
+    )`);
+    db.raw.prepare('INSERT INTO runtime_sessions VALUES (?,?,?,?,?)')
+      .run(project.id, obsoleteWorkflow.coordinator, 'openclaw', 'legacy', at);
     db.raw.prepare(`INSERT INTO source_ledger
       (source_id,project_id,kind,locator,content_sha256,snapshot_path,fetched_at)
       VALUES (?,?,?,?,?,?,?)`).run('source-old', project.id, 'file', 'old', 'd'.repeat(64),
@@ -230,6 +237,7 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
     const dry = run(root, backup);
     assert.equal(dry.status, 0, dry.stderr);
     const preview = JSON.parse(dry.stdout) as { mode: string; coldBackup: string; migrated: Record<string, number>;
+      skipped: Record<string, number>;
       defaultPackFallbacks: Array<{ chatId: string; from: string; to: string }>;
       skippedPacks: Array<{ id: string; version: string; reason: string }>;
       retiredRuntimeMentions: Array<{ id: string; version: string;
@@ -237,6 +245,7 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
     assert.equal(preview.mode, 'dry-run');
     assert.equal(preview.coldBackup, backup);
     assert.equal(preview.migrated.crew_packs, 1);
+    assert.equal(preview.skipped.runtime_sessions, 1);
     assert.ok(preview.skippedPacks.some((row) => row.id === 'mvp-brief-spec-crew'
       && row.version === '0.0.1' && row.reason === 'historical_version'));
     assert.ok(preview.skippedPacks.some((row) => row.id === 'mvp-brief-spec-crew'
@@ -264,6 +273,7 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
     assert.equal(report.migrated.crewforge_sessions, 0);
     assert.equal(report.skipped.projects, 1);
     assert.deepEqual(report.retiredRuntimeMentions, preview.retiredRuntimeMentions);
+    assert.equal(report.skipped.runtime_sessions, 1);
     assert.ok(report.moved.includes('workspace'));
     assert.deepEqual(await readFile(path.join(backup, 'old', 'data', 'crewos.sqlite')), beforeDb);
     assert.equal((await readFile(path.join(backup, 'old', 'workspace', project.id, 'source'), 'utf8')),
@@ -276,9 +286,10 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
 
     fresh = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
     for (const table of ['projects', 'project_events', 'runtime_attempts', 'runtime_attempt_reconciliations',
-      'runtime_sessions', 'source_ledger', 'step_checkpoints', 'forge_eval_jobs']) {
+      'source_ledger', 'step_checkpoints', 'forge_eval_jobs']) {
       assert.equal(Number(fresh.raw.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n), 0, table);
     }
+    assert.equal(fresh.raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='runtime_sessions'").get(), undefined);
     assert.deepEqual(fresh.raw.prepare('PRAGMA foreign_key_check').all(), []);
     assert.equal(fresh.raw.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
     assert.equal(fresh.raw.prepare('SELECT channel_context FROM channels WHERE chat_id=?').get('chat-live')!.channel_context,

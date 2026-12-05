@@ -21,10 +21,27 @@ const retiredRuntimes = [{
     /OPENCLAW_SANDBOX_IMAGE/i, /GATEWAY_MAX_TOOL_CALLS_UNSUPPORTED/i,
     /GATEWAY_REQUEST_LIMIT/i, /GATEWAY_MANAGED_/i,
   ],
-  // Only the exact startup migration statement may name the retired table.
-  // Keep this exception tied to one file and one line, never to the whole file.
+  // The startup migration and cold-reset evidence must name retired data.
+  // Match only these complete lines; scripts/resident-db-reset.mjs itself uses
+  // generic old-table discovery, so it remains fully scanned with no waiver.
   allowedLines: new Map([
-    ['apps/server/src/store/db.ts', "    this.raw.exec('DROP TABLE IF EXISTS runtime_sessions');"],
+    ['apps/server/src/store/db.ts', [
+      "    this.raw.exec('DROP TABLE IF EXISTS runtime_sessions');",
+    ]],
+    ['test/resident-db-reset.test.ts', [
+      "    for (const role of obsoleteManifest.roles) role.runtime = 'openclaw';",
+      "    const project = db.createProject({ title: 'Old OpenClaw project', demand: 'old work', chatId: 'chat-old',",
+      "      .run(randomUUID(), project.id, obsoleteWorkflow.entry, obsoleteWorkflow.coordinator, 'openclaw',",
+      "    db.raw.exec(`CREATE TABLE runtime_sessions (",
+      "    db.raw.prepare('INSERT INTO runtime_sessions VALUES (?,?,?,?,?)')",
+      "      .run(project.id, obsoleteWorkflow.coordinator, 'openclaw', 'legacy', at);",
+      "    assert.equal(preview.skipped.runtime_sessions, 1);",
+      "    assert.equal(report.skipped.runtime_sessions, 1);",
+      `    assert.equal(fresh.raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='runtime_sessions'").get(), undefined);`,
+    ]],
+    ['docs/implementation/resident-db-reset-plan.md', [
+      "| `preview_leases`、`runtime_attempts`、`runtime_attempt_reconciliations`、旧库的 `runtime_sessions` | 项目运行与账本历史：不迁 | 预览租约、运行尝试及费用补记强依赖旧项目；退役会话表只计入跳过统计，新库不建此表。 |",
+    ]],
   ]),
   absent: ['scripts/extract-source.mjs'],
 }];
@@ -62,12 +79,21 @@ for (const rel of allFiles) {
     if (!content) continue;
     for (const [index, line] of content.split('\n').entries()) {
       if (runtime.text.some(pattern => pattern.test(line))) {
-        const allowanceKey = `${runtime.name}:${rel}`;
-        if (runtime.allowedLines?.get(rel) === line && !usedAllowedLines.has(allowanceKey)) {
+        const allowanceKey = `${runtime.name}:${rel}:${line}`;
+        if (runtime.allowedLines?.get(rel)?.includes(line) && !usedAllowedLines.has(allowanceKey)) {
           usedAllowedLines.add(allowanceKey);
           continue;
         }
         failures.push(`${runtime.name}: forbidden text: ${rel}:${index + 1}`);
+      }
+    }
+  }
+}
+for (const runtime of retiredRuntimes) {
+  for (const [rel, lines] of runtime.allowedLines ?? []) {
+    for (const line of lines) {
+      if (!usedAllowedLines.has(`${runtime.name}:${rel}:${line}`)) {
+        failures.push(`${runtime.name}: stale allowed line: ${rel}`);
       }
     }
   }
