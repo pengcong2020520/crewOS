@@ -1,5 +1,13 @@
 # 09-budget-telemetry · 双维预算与追踪
 
+## Pi PR2 · 可结算费用凭证（2026-12-05）
+
+Pi 1.7.0 的 `message_end` 给出 token 用量，但当前 OpenCode Go 模型的 `usage.cost.totalFromProvider` 不是供应商终账；按内置单价估算也不能充当持久 attempt 的可信 `RuntimeUsageProof`。因此正式 Pi attempt 的 Responses 请求经父进程通用 `model-response-broker.ts` 发往固定 OpenCode Go 模型。中转逐请求保存先行 intent 和含 `usage.opencode.list_cost`、完整 token 的供应商回执，核对无缺口后生成 `broker_receipts` 证明；Pi SDK 的 `message_end` 只用于交互轮数和运行控制，不作为最终扣费来源。
+
+已完成回执的费用及 token 求和与 attempt 绑定；没有供应商 `list_cost` 或完整 token 时结果为 `unknown`，保留已知部分，禁止自动重派。预算不足单次中转预留额时在外发前暂停；供应商单次终账超过预算时仍按完整回执结算并暂停，不能把超额收费误作零或普通失败。预算与工具上限触发时中止在途请求，最终以中转已持久的费用结算。重放已结算 attempt 不再收费，`runtimeChargeDelta` 对 Pi 正费用要求 attempt ID，SQLite 中的 `charged_usd` 条件更新确保至多一次。离线测试只证明这些协议与事务语义，不证明真实供应商账单、飞书或 Docker 现场。
+
+真实 Pi 1.7.0 SDK 离线回归中，同一供应商响应的 `message_end` 费用为估算值，假供应商 `usage.opencode.list_cost` 才进入结算；连续两轮供应商回执分别入账。强杀后私有回执保留已知费用，但结果与未闭合请求仍为 `unknown`，禁止自动新派发；本 PR 未提供 Pi 专用核账 CLI。这不宣称实际供应商账单已对账。在最新 main 基线清理 `dist/` 后全量 `npm test` 为 772/772。
+
 状态：部分：发布前熔断、失败计费和预算查询有回归；负责人预算重启后的五角色交付已在测试群实测。供应商账单核对与更多异常路径仍待验收。
 
 ## Spec

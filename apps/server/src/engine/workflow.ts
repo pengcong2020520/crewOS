@@ -187,7 +187,7 @@ export class WorkflowRunner {
         project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`, signal,
       }), signal);
       if (!Number.isFinite(result.costUsd) || result.costUsd < 0) throw new Error('INVALID_COST');
-      if (['openclaw', 'acp:codex'].includes(role.runtime) && !result.attemptId) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
+      if (['openclaw', 'acp:codex', 'pi'].includes(role.runtime) && !result.attemptId) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
     } catch (error) {
       const budgetCircuit = String(error).includes('BUDGET_CIRCUIT_OPEN');
       this.db.transaction(() => {
@@ -682,7 +682,7 @@ export class WorkflowRunner {
       || project.spent_usd + stepCents / 100 >= totalCents / 100) throw new Error('BUDGET_RESTART_LIMIT_INVALID');
     const node = nodeById(this.pack, project.current_node_id);
     const role = this.pack.manifest.roles.find((item) => item.id === node.role);
-    if ((node.type !== 'task' && node.type !== 'review') || role?.runtime !== 'messages-tool-use') {
+    if ((node.type !== 'task' && node.type !== 'review') || !['messages-tool-use', 'pi'].includes(role?.runtime ?? '')) {
       throw new Error('BUDGET_RESTART_RUNTIME_UNSUPPORTED');
     }
     const paused = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?

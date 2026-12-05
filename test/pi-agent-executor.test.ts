@@ -13,6 +13,7 @@ import type { NodeSandbox, SandboxResult } from '../apps/server/src/sandbox/dock
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
+import { hashSourceArtifacts } from '../packages/protocol/src/source-hash.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 
 type Step = (session: FakeSession, prompt: string) => Promise<void>;
@@ -167,7 +168,7 @@ test('Pi uses a private directory and declared read, write, edit, and question t
     assert.equal(result.costUsd, .002);
     assert.equal(await readFile(path.join(state.workspace.scratchDir, 'notes.txt'), 'utf8'), '终稿');
     assert.deepEqual(state.factoryInputs[0]!.tools.map((tool) => tool.name),
-      ['load_skill', 'read_file', 'write_file', 'edit_file', 'submit_questions']);
+      ['load_skill', 'read_file', 'write_file', 'edit_file', 'adopt_output', 'submit_questions']);
     assert.ok(state.factoryInputs[0]!.tools.every((tool) => tool.executionMode === 'sequential'));
     assert.ok(state.factoryInputs[0]!.cwd.startsWith(state.workspace.scratchDir + path.sep));
     assert.notEqual(state.factoryInputs[0]!.agentDir, state.workspace.homeDir);
@@ -613,15 +614,39 @@ test('Pi rejects stale independent sandbox evidence before an audit model sessio
   } finally { await state.close(); }
 });
 
+test('Pi audit review receives the evidence and report correction protocol', async () => {
+  const state = await fixture(async session => { session.charge(); },
+    { pack: 'mvp-fullstack-crew', nodeId: 'independent_audit' });
+  try {
+    const ids = state.node.validatorConfig!.auditor_verified_real_files!.sourceArtifacts!;
+    const sourceHash = hashSourceArtifacts(await Promise.all(ids.map(async id => {
+      const artifact = state.pack.manifest.artifacts.find(item => item.id === id)!;
+      return { id, bytes: await readFile(path.join(state.workspace.artifactsDir, artifact.path)) };
+    })));
+    state.db.emitEvent(state.project.id, 'audit_sandbox_test', { nodeId: state.node.id,
+      exitCode: 0, timedOut: false, sourceHash, output: 'ℹ tests 8\nℹ pass 8\nℹ fail 0\n' });
+    assert.equal((await failed(state.execute)).message, 'PI_REQUIRED_WORK_MISSING');
+    const system = state.factoryInputs[0]!.systemPrompt;
+    assert.match(system, /独立审阅写 BLOCK 时，须引用被违反的明确需求或契约/);
+    assert.match(system, /前后意见冲突时纠正原判断/);
+  } finally { await state.close(); }
+});
+
 test('Pi carries project chat, parsed attachment and same-source sandbox diagnostics as bounded task data', async () => {
   const sandbox: NodeSandbox = { runTests: async () => { assert.fail('test must not run'); } };
   const state = await fixture(async (session, prompt) => {
     for (const marker of ['group-background-sentinel', 'chat-followup-sentinel',
       '[ref:fixture-source]', 'parsed-attachment-sentinel', 'ERR_ASSERTION']) assert.match(prompt, new RegExp(marker));
     assert.doesNotMatch(prompt, /secret=private|\/Users\/alice/);
+    assert.match(prompt, /上一轮沙箱失败时留下的隔离草稿尚未发布/);
+    assert.match(prompt, /app_server（/);
     session.charge();
   }, { pack: 'mvp-fullstack-crew', nodeId: 'implement_app', sandbox });
   try {
+    const oldDraft = state.pack.manifest.artifacts.find(item => item.id === 'app_server')!;
+    const draftFile = path.join(state.workspace.scratchDir, '.agent-tools', state.node.id, oldDraft.path);
+    await mkdir(path.dirname(draftFile), { recursive: true });
+    await writeFile(draftFile, 'export const previous = true;');
     const now = new Date().toISOString();
     state.db.emitEvent(state.project.id, 'channel_context_snapshot', { context: 'group-background-sentinel' });
     state.db.emitEvent(state.project.id, 'group_message', { text: 'chat-followup-sentinel' });

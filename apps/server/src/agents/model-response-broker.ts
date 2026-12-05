@@ -8,7 +8,7 @@ import path from 'node:path';
  * compatibility with durable attempts and the current OpenClaw/ACP clients. */
 export type ModelBrokerPolicy = { mode: 'echo' } | {
   mode: 'native-tools';
-  protocol?: 'responses' | 'codex-responses-lite';
+  protocol?: 'responses' | 'codex-responses-lite' | 'pi-responses';
   /** SHA-256 of canonical exact tool definitions, reviewed for the pinned agent. */
   toolDefinitionHashes: readonly string[];
 };
@@ -92,7 +92,7 @@ function hasRemoteInput(value: unknown): boolean {
   return Object.entries(value).some(([key, child]) =>
     ['url', 'image_url', 'file_url', 'file_id'].includes(key) || hasRemoteInput(child));
 }
-export function modelRequestToolDefinitions(value: Record<string,unknown>, protocol: 'responses'|'codex-responses-lite'): unknown[] {
+export function modelRequestToolDefinitions(value: Record<string,unknown>, protocol: 'responses'|'codex-responses-lite'|'pi-responses'): unknown[] {
   const extras: Record<string,unknown>[] = [];
   const scan = (entry:unknown):void => {
     if (Array.isArray(entry)) { for(const child of entry) scan(child); }
@@ -105,6 +105,17 @@ export function modelRequestToolDefinitions(value: Record<string,unknown>, proto
     if (!Array.isArray(value.tools) || value.tools.length > 32 || value.tools.some(tool =>
       !record(tool) || !['function','custom'].includes(String(tool.type)))) throw new Error('ACP_BROKER_TOOLS_DENIED');
     return value.tools;
+  }
+  if (protocol === 'pi-responses') {
+    if (value.tools !== undefined || extras.length !== 1 || !Array.isArray(value.input)
+      || value.input[0] !== extras[0] || !record(extras[0]) || !Array.isArray(extras[0].tools)
+      || Object.keys(extras[0]).some(k => !['type', 'role', 'tools'].includes(k))
+      || extras[0].role !== 'developer' || extras[0].tools.length > 32
+      || extras[0].tools.some(tool => !record(tool) || tool.type !== 'function'
+        || !/^[a-zA-Z0-9_-]{1,128}$/.test(String(tool.name)))) {
+      throw new Error('ACP_BROKER_ADDITIONAL_TOOLS_DENIED');
+    }
+    return extras[0].tools;
   }
   if (value.tools !== undefined || extras.length !== 1 || !Array.isArray(value.input)
     || value.input[0] !== extras[0] || !record(extras[0]) || !Array.isArray(extras[0].tools)
@@ -210,7 +221,7 @@ export async function startModelResponseBroker(options: {
 }): Promise<ModelResponseBroker> {
   const policy = options.policy ?? { mode: 'echo' };
   if (!['echo','native-tools'].includes(policy.mode) || policy.mode==='native-tools'
-    && policy.protocol!==undefined && !['responses','codex-responses-lite'].includes(policy.protocol)) throw new Error('ACP_BROKER_POLICY_INVALID');
+    && policy.protocol!==undefined && !['responses','codex-responses-lite','pi-responses'].includes(policy.protocol)) throw new Error('ACP_BROKER_POLICY_INVALID');
   const maxRequests = options.maxRequests ?? (policy.mode === 'echo' ? 1 : NATIVE_MAX_REQUESTS);
   const budgetUsd = options.budgetUsd ?? (policy.mode === 'echo' ? .03 : .3);
   const timeoutMs = options.timeoutMs ?? (policy.mode === 'echo' ? 30_000 : 180_000);

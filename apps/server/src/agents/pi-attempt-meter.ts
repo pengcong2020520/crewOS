@@ -1,0 +1,206 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, readdir } from 'node:fs/promises';
+import path from 'node:path';
+import { convertResponsesTools } from '@earendil-works/pi-ai/api/openai-responses-shared';
+import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
+import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
+import { claimModelBrokerSession, modelBrokerUsageTotals, modelToolDefinitionHash,
+  resolveNativeRequestLimit, startModelResponseBroker, type ModelBrokerReceipt,
+  type ModelResponseBroker } from './model-response-broker.js';
+import type { RuntimeUsageProof } from './runtime-error.js';
+
+const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+const count = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
+const money = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const receiptMaxBytes = 256_000;
+/** Broker's reviewed 64 KiB body and 8192 output-token reserve. */
+export const piBrokerRequestReserveUsd = (64 * 1024 * .5 + 8192 * .75) / 1_000_000;
+
+async function privateDirectory(dir: string): Promise<void> {
+  const info = await lstat(dir);
+  if (!info.isDirectory() || (info.mode & 0o077) !== 0 || (process.getuid && info.uid !== process.getuid())) {
+    throw new Error('PI_RECEIPT_DIRECTORY_UNSAFE');
+  }
+}
+
+async function privateReceiptText(file: string): Promise<string> {
+  if (typeof constants.O_NOFOLLOW !== 'number' || typeof constants.O_NONBLOCK !== 'number') {
+    throw new Error('PI_RECEIPT_NOFOLLOW_UNAVAILABLE');
+  }
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = await handle.stat();
+    if (!before.isFile() || before.size > receiptMaxBytes || (before.mode & 0o077) !== 0
+      || (process.getuid && before.uid !== process.getuid())) throw new Error('PI_RECEIPT_FILE_UNSAFE');
+    const buffer = Buffer.alloc(before.size + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const result = await handle.read(buffer, size, buffer.length - size, size);
+      if (!result.bytesRead) break;
+      size += result.bytesRead;
+    }
+    const after = await handle.stat();
+    const current = await lstat(file);
+    if (size !== before.size || !current.isFile() || after.dev !== before.dev || after.ino !== before.ino
+      || current.dev !== before.dev || current.ino !== before.ino || after.size !== before.size
+      || current.size !== before.size || after.mtimeMs !== before.mtimeMs || current.mtimeMs !== before.mtimeMs) {
+      throw new Error('PI_RECEIPT_FILE_CHANGED');
+    }
+    return new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, size));
+  } finally { await handle.close(); }
+}
+
+/** Pi's own message_end cost is an estimate for this model. The parent-owned
+ * broker captures the supplier's list_cost before a durable attempt settles. */
+export class PiAttemptMeter {
+  private closed = false;
+  private closing?: Promise<void>;
+
+  private constructor(readonly broker: ModelResponseBroker, readonly receiptFile: string,
+    readonly requestKey: string, readonly receipts: ModelBrokerReceipt[]) {}
+
+  static async start(options: {
+    scratchDir: string; attemptId: string; requestKey: string; tools: readonly ToolDefinition[];
+    apiKey: string; markDispatched(): void; budgetUsd: number; maxRounds: number;
+    fetchImpl?: typeof fetch;
+  }): Promise<PiAttemptMeter> {
+    if (!/^[a-f0-9-]{36}$/.test(options.attemptId) || !/^[a-f0-9]{64}$/.test(options.requestKey)) {
+      throw new Error('PI_ATTEMPT_ID_INVALID');
+    }
+    const parent = await assertSafePath(options.scratchDir, '.pi-attempts');
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    await privateDirectory(parent);
+    const attemptParent = await assertSafePath(options.scratchDir, path.join('.pi-attempts', options.attemptId));
+    await mkdir(attemptParent, { recursive: true, mode: 0o700 });
+    await privateDirectory(attemptParent);
+    const relative = path.join('.pi-attempts', options.attemptId, randomUUID());
+    const stage = await assertSafePath(options.scratchDir, relative);
+    await mkdir(stage, { mode: 0o700 });
+    await privateDirectory(stage);
+    const receiptFile = path.join(stage, 'receipts.jsonl');
+    const receipts: ModelBrokerReceipt[] = [];
+    const definitions = convertResponsesTools(options.tools, {
+      supportsStrictMode: false, supportsOpenAIGrammarTools: false,
+    });
+    const broker = await startModelResponseBroker({
+      apiKey: options.apiKey, sessionId: digest(options.requestKey).slice(0, 48),
+      policy: { mode: 'native-tools', protocol: 'pi-responses',
+        toolDefinitionHashes: definitions.map(modelToolDefinitionHash) },
+      maxRequests: resolveNativeRequestLimit(undefined, options.maxRounds),
+      maxOutputTokens: 8192, budgetUsd: options.budgetUsd,
+      fetchImpl: options.fetchImpl, markDispatched: options.markDispatched,
+      claimSession: () => claimModelBrokerSession(path.join(stage, 'session.claim')),
+      readReceipts: async () => receipts,
+      recordReceipt: async receipt => {
+        const file = await open(receiptFile, 'a', 0o600);
+        try { await file.writeFile(`${JSON.stringify(receipt)}\n`); await file.sync(); }
+        finally { await file.close(); }
+        receipts.push(receipt);
+      },
+    });
+    return new PiAttemptMeter(broker, receiptFile, options.requestKey, receipts);
+  }
+
+  totals() { return modelBrokerUsageTotals(this.receipts); }
+
+  async close(): Promise<void> {
+    this.closing ??= this.broker.close().then(() => { this.closed = true; });
+    await this.closing;
+  }
+
+  async settledProof(): Promise<RuntimeUsageProof | undefined> {
+    const snapshot = this.broker.snapshot();
+    if (!this.closed || !snapshot.attempted || snapshot.unknown || snapshot.attempted !== snapshot.completed) return undefined;
+    let durable: ModelBrokerReceipt[];
+    try { durable = (await privateReceiptText(this.receiptFile)).trim().split('\n').map(line => JSON.parse(line) as ModelBrokerReceipt); }
+    catch { return undefined; }
+    if (modelToolDefinitionHash(durable) !== modelToolDefinitionHash(this.receipts)) return undefined;
+    const starts = new Map<string, ModelBrokerReceipt>();
+    const finals = new Map<string, ModelBrokerReceipt>();
+    for (const row of durable) {
+      if (row.status === 'started') {
+        if (starts.has(row.requestId)) return undefined;
+        starts.set(row.requestId, row);
+      } else {
+        if (finals.has(row.requestId)) return undefined;
+        finals.set(row.requestId, row);
+      }
+    }
+    if (starts.size !== snapshot.attempted || finals.size !== snapshot.attempted
+      || new Set([...starts.values()].map(row => row.ordinal)).size !== starts.size) return undefined;
+    for (const [id, start] of starts) {
+      const row = finals.get(id);
+      if (!row || row.ordinal !== start.ordinal || !count(row.ordinal) || row.ordinal < 1
+        || row.ordinal > snapshot.attempted || row.status !== 'completed' || row.usageComplete !== true
+        || row.usageSource !== 'vendor_list_cost' || row.provider !== 'opencode-go' || row.model !== 'gpt-6-luna'
+        || !money(row.costUsd) || !count(row.inputTokens) || !count(row.outputTokens)
+        || !count(row.cacheReadTokens) || row.cacheReadTokens > row.inputTokens) return undefined;
+    }
+    if (Math.abs([...finals.values()].reduce((sum, row) => sum + row.costUsd!, 0) - snapshot.costUsd) > 1e-12) {
+      return undefined;
+    }
+    return { source: 'broker_receipts', requestKey: this.requestKey,
+      receiptSha256: modelToolDefinitionHash(durable), settled: true, usageComplete: true };
+  }
+}
+
+/** A dead process cannot settle its result. It can still recover supplier fees
+ * already fsynced by the parent before the kill, while the attempt stays unknown. */
+export async function readPiAttemptKnownUsage(scratchDir: string, attemptId: string): Promise<{
+  costUsd: number; inputTokens: number; outputTokens: number; cacheReadTokens: number;
+} | undefined> {
+  if (!/^[a-f0-9-]{36}$/.test(attemptId)) return undefined;
+  let attemptDir: string;
+  try {
+    attemptDir = await assertSafePath(scratchDir, path.join('.pi-attempts', attemptId));
+    await privateDirectory(await assertSafePath(scratchDir, '.pi-attempts'));
+    await privateDirectory(attemptDir);
+  } catch { return undefined; }
+  const final: ModelBrokerReceipt[] = [];
+  try {
+    const runs = await readdir(attemptDir, { withFileTypes: true });
+    if (runs.length > 32) return undefined;
+    for (const run of runs) {
+      if (!run.isDirectory() || !/^[a-f0-9-]{36}$/.test(run.name)) return undefined;
+      const dir = await assertSafePath(attemptDir, run.name);
+      await privateDirectory(dir);
+      const file = await assertSafePath(dir, 'receipts.jsonl');
+      let contents: string;
+      try {
+        contents = await privateReceiptText(file);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        return undefined;
+      }
+      if (!contents.endsWith('\n')) return undefined;
+      const starts = new Set<string>();
+      const settled = new Set<string>();
+      for (const line of contents.trimEnd().split('\n')) {
+        const row = JSON.parse(line) as ModelBrokerReceipt;
+        if (!row || !/^[a-f0-9-]{36}$/.test(row.requestId) || !count(row.ordinal)
+          || row.ordinal < 1 || row.ordinal > 24 || row.provider !== 'opencode-go' || row.model !== 'gpt-6-luna') {
+          return undefined;
+        }
+        if (row.status === 'started') {
+          if (starts.has(row.requestId)) return undefined;
+          starts.add(row.requestId);
+        } else if (row.status === 'completed' || row.status === 'unknown') {
+          if (!starts.has(row.requestId) || settled.has(row.requestId)) return undefined;
+          settled.add(row.requestId);
+          if (row.costUsd !== undefined && (!money(row.costUsd) || row.usageSource !== 'vendor_list_cost')) return undefined;
+          for (const value of [row.inputTokens, row.outputTokens, row.cacheReadTokens]) {
+            if (value !== undefined && !count(value)) return undefined;
+          }
+          if (row.status === 'completed' && (row.usageComplete !== true || row.usageSource !== 'vendor_list_cost'
+            || !money(row.costUsd) || !count(row.inputTokens) || !count(row.outputTokens)
+            || !count(row.cacheReadTokens) || row.cacheReadTokens > row.inputTokens)) return undefined;
+          final.push(row);
+        } else return undefined;
+      }
+    }
+  } catch { return undefined; }
+  const totals = modelBrokerUsageTotals(final);
+  return { costUsd: totals.costUsd, inputTokens: totals.inputTokens,
+    outputTokens: totals.outputTokens, cacheReadTokens: totals.cacheReadTokens };
+}
