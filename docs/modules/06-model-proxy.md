@@ -6,7 +6,7 @@
 
 Bifrost v2.4.0 仅接 `model-internal` 网络，用内部令牌向 `model-ledger-egress:8081` 发送请求；出口记账件独占真实 OpenCode Go 密钥，接内部网络与 `model-egress`，并用私有持久 SQLite WAL 账本保存 lease 与逐请求回执。控制面以后在每次 attempt、群聊回合或评测 job 前签发随机 lease；lease 绑定调用方、项目、节点、attempt、有效预算、请求数与模型。Bifrost 的 `x-bf-eh-x-crewos-lease` 透传必须由锁定镜像在 CI 中验证非流式与流式 Responses，未通过不得接入运行时。
 
-账本按「预算预留 → FULL 同步事务写 `started` → 持久标记 dispatched → 唯一外发 → 完整读取原始 JSON/SSE 终态 → FULL 同步事务写回执 → 返回 Bifrost」执行。断连、缺费用、非完成、超时及取消都锁定 lease 为 `unknown`；Bifrost 收到完整 502，同 lease 后续请求被 409 拒绝。原始上游回包只在有界内存中解析并返回，不持久保存正文；账本只保存用量、成本、状态和摘要。预算候选取项目单步上限、剩余项目预算、节点上限与全局护栏的最小值，团队包单步默认值为 $0.45；本轮不改变现有执行器内的 $0.30 限制或其调用路径。
+账本按「预算预留 → FULL 同步事务写 `started` → 持久标记 dispatched → 唯一外发 → 完整读取原始 JSON/SSE 终态 → FULL 同步事务写回执 → 返回 Bifrost」执行。外发前填充并限制 `max_output_tokens`，拒绝可引用远程图片或文件的输入，保持基于请求字节数的预留口径有效。断连、缺费用、非完成、超时及取消都锁定 lease 为 `unknown`；Bifrost 收到完整 502，同 lease 后续请求被 409 拒绝。原始上游回包只在有界内存中解析并返回，不持久保存正文；账本只保存用量、成本、状态和摘要。预算候选取项目单步上限、剩余项目预算、节点上限与全局护栏的最小值，团队包单步默认值为 $0.45；本轮不改变现有执行器内的 $0.30 限制或其调用路径。
 
 证据分层：离线单测验证状态机与解析；CI 使用锁定 Bifrost 容器和本地假上游验证网络、头透传与七项账本断言；本轮不在 guest 安装服务，也不进行飞书或付费上游现场验收。部署和复现入口见[模型网关部署模板](../reference/model-gateway-deployment.md)。
 

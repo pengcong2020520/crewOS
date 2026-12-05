@@ -82,7 +82,11 @@ test('proxy persists completed receipt before response and closes EOF as unknown
   const store = new EgressLeaseStore(path.join(dir, 'ledger.sqlite'));
   let hits = 0;
   const supplier = http.createServer(async (req, res) => {
-    for await (const _ of req) { /* drain */ }
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk as Uint8Array));
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { max_output_tokens: number; store: boolean };
+    assert.equal(body.max_output_tokens, 1024);
+    assert.equal(body.store, false);
     hits++;
     if (req.headers['x-synthetic-mode'] === 'eof') { req.socket.destroy(); return; }
     if (['cancel', 'timeout'].includes(String(req.headers['x-synthetic-mode']))) return;
@@ -120,6 +124,12 @@ test('proxy persists completed receipt before response and closes EOF as unknown
       .012345);
     assert.equal(store.receipts(one.id)[0]?.status, 'completed');
     assert.equal(store.getLease(one.id)?.spentUsd, .012345);
+    const remote = await fetch(`${proxy.baseUrl}/v1/responses`, { method: 'POST',
+      headers: { authorization: `Bearer ${internal}`, 'content-type': 'application/json',
+        'x-crewos-lease': one.token },
+      body: JSON.stringify({ model: 'gpt-6-luna', input: [{ type: 'input_image', image_url: 'https://example.invalid/x' }] }) });
+    assert.equal(remote.status, 400); await remote.body?.cancel();
+    assert.equal(store.receipts(one.id).length, 1);
     const two = await register('eof');
     const failure = await send(two.token, 'eof');
     assert.equal(failure.status, 502);

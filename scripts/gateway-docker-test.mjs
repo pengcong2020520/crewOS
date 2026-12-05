@@ -65,6 +65,8 @@ const fake = http.createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    assert.equal(body.max_output_tokens, 1024, 'ledger did not enforce the reserved output cap');
+    assert.equal(body.store, false, 'ledger allowed provider-side response storage');
     const mode = Object.keys(hits).find(name => JSON.stringify(body.input).includes(`synthetic-${name}`));
     assert.ok(mode, `unknown fake upstream mode ${JSON.stringify(body.input)}`);
     hits[mode]++;

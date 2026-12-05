@@ -10,6 +10,16 @@ const object = (value: unknown): value is Record<string, unknown> =>
 const amount = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const count = (value: unknown): value is number => amount(value) && Number.isSafeInteger(value);
 const sha = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
+function hasRemoteInput(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasRemoteInput);
+  if (!object(value)) return false;
+  if (['input_image', 'input_file', 'input_audio', 'input_video', 'image', 'audio', 'video',
+    'file', 'tool_search_call', 'tool_search_output', 'mcp_list_tools', 'mcp_call',
+    'web_search_call', 'computer_call', 'computer_call_output'].includes(String(value.type))) return true;
+  return Object.entries(value).some(([key, child]) =>
+    ['url', 'image_url', 'file_url', 'audio_url', 'video_url', 'file_id', 'input_audio'].includes(key)
+      || hasRemoteInput(child));
+}
 function sameSecret(received: string | undefined, expected: string): boolean {
   if (!received) return false;
   const actual = Buffer.from(received);
@@ -136,6 +146,14 @@ export async function startEgressLedgerProxy(options: EgressProxyOptions): Promi
         || request.max_output_tokens !== undefined && (!count(request.max_output_tokens)
           || request.max_output_tokens < 1 || request.max_output_tokens > lease.maxOutputTokens))
         throw new Error('EGRESS_MODEL_OR_OUTPUT_DENIED');
+      if (hasRemoteInput(request.input)) throw new Error('EGRESS_REMOTE_INPUT_DENIED');
+      if (request.tools !== undefined && (!Array.isArray(request.tools)
+        || request.tools.some(tool => !object(tool) || !['function', 'custom'].includes(String(tool.type)))))
+        throw new Error('EGRESS_PROVIDER_TOOL_DENIED');
+      request.max_output_tokens ??= lease.maxOutputTokens;
+      request.store = false;
+      requestBody = Buffer.from(JSON.stringify(request));
+      if (requestBody.length > lease.maxRequestBytes) throw new Error('EGRESS_BODY_TOO_LARGE');
     } catch (error) {
       reply(res, 400, error instanceof Error && error.message.startsWith('EGRESS_')
         ? error.message : 'EGRESS_REQUEST_INVALID'); return;
