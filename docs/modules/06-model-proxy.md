@@ -1,22 +1,32 @@
 # 06-model-proxy · 模型路由与熔断
 
-状态：部分：开发期直接 Messages 适配器支持角色模型覆盖和实际模型/费用记账；Pi 执行器作为独立候选实现，尚未接入路由或服务准入；供应商 failover 与管理员热调未做。
+状态：部分：开发期直接 Messages 适配器支持角色模型覆盖和实际模型/费用记账；Pi 的持久 attempt 已实现但未接服务准入；统一网关仍未部署、未接任何运行时。本轮先加入不接流量的模型清单及离线路由，供应商 failover 与管理员热调未做。
+
+## 2026-12-05 统一网关决定与本轮范围
+
+后续统一网关选 Bifrost。第一版仅登记 OpenCode Go 的 `gpt-6-luna`，不配置备用模型；新增服务商必须有可核对的供应商费用凭证，不能仅凭本地价格估算通过准入。Bifrost 负责协议转换和网关访问控制，CrewOS 根据角色与场景从版本化清单选模型。具体选择、合成验证和账本门禁见[决策记录](../implementation/model-gateway-bifrost.md)。
+
+本轮只引入 `config/models.json`、静态校验和纯函数选模：`routes` 给用途默认模型，显式 `scene` 优先于角色覆盖，角色覆盖再优先于用途默认。现有 `MODEL_BUILDER_NAME` 仅覆盖 `fullstack-builder` 的做法，映射为清单中的 `roleModels.fullstack-builder`；当前服务仍读旧环境变量，直到后续运行时 PR 才切换。清单中的密钥字段只登记环境变量名，不存凭证；新增配置不启动 Bifrost，也不改变正式 Messages、群聊、评测、OpenClaw、Pi 或 ACP 的调用地址、模型和计费。
+
+付费流量切换前，账本门禁必须证明每次物理外发前持久 intent、逐次 `fsync` 回执、断连不多发、`usage.opencode.list_cost` 可核对；仅靠 Bifrost 的虚拟密钥限额和异步日志不能替代这些保障。网关配置与日志库后续持久化，原始回包只为提取费用凭证而受控留存。本轮的清单单测与 `npm test` 只算离线证据，不等于沙箱、飞书、Docker 或 guest 现场验收。
 
 ## Spec
 
 项目文档写作采用单一维护的[交付规范](../reference/project-document-standard.md)。正式 Messages 节点只针对本节点声明的 `.md` 产物注入有版本的写作摘要，JSON、源码及机器首行契约保持各自格式。摘要随构建复制，缺失或标记不合法时在模型请求前失败；不额外调用模型，不以提示词注入宣称内容或视觉已验收。旧项目产物不自动重写；Pi 等后续执行器接入时需保留同一规范来源。
 
 - **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L3，里程碑 M1，目标源码 `runtime/model-proxy.ts`。
-- **责任与外部契约**：根据角色能力档选择供应商；429/超时指数退避与有上限的 failover；运行时热调留审计。
+- **责任与外部契约**：根据角色/场景选择已登记模型；以后如启用有上限的重试、failover 或运行时热调，须先通过逐次记账门禁并留审计；首版无备用。
 - **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
 
 当前受管 OpenClaw 与 ACP 共用父进程的 `apps/server/src/agents/model-response-broker.ts`。这层只接受本次 attempt 的 capability 和受控 Responses 请求，固定转发至 OpenCode Go 的 `gpt-6-luna`；供应商密钥只留在父进程。每次外发先持久化 intent，再由运行时适配器持久化供应商回执并核验费用，缺 `usage.opencode.list_cost` 或完整用量时保持 `unknown`，不得自动重派。本次仅将既有中转移到通用位置，ACP/OpenClaw 的拒绝码、证明来源、限制和调用行为不变；它不代表 failover 或新运行时已接入。原规范偏离见[迁移决定](../implementation/generic-model-broker.md)。
 
 ## Plan / Tasks
 
-1. 固定输入输出类型、失败语义和持久化字段，并补对应测试夹具。
-2. 核实 CC Switch 可嵌入接口或明确 HTTP 边界；不嵌入凭证。
-3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
+1. 本 PR 校验模型清单、费用凭证声明、用途/备用链一致性及角色/场景解析；不接运行时。
+2. 后续独立 PR 部署锁版本 Bifrost 与持久配置/日志库，再独立证明逐次账本门禁；达标前不切付费流量。
+3. 各运行时逐个迁移并分别做离线和现场验收，最后删除 ACP、旧中转与套接字桥。
+
+### 既有 Pi 与 Messages 实施记录
 
 ### Pi PR1 · 独立执行器
 
@@ -48,11 +58,13 @@ PR06 开发期 Messages 适配器遵循 [Claude 官方工具往返协议](https:
 
 ## Harness 验收
 
+2026-12-05 模型清单 PR：`npm run build && node --test dist/test/model-manifest.test.js` 6/6，通过合法清单、缺/假费用凭证服务商、跨用途及循环 fallback、五个既有角色和场景解析；清空 `dist/` 后 `npm test` 781/781。`verified` 是清单条目的人工核对日期，不代表本 PR 请求过真实模型；这些均为离线证据，不构成沙箱或现场验收。
+
 2026-12-05 Pi PR1 初版：`npm ci`、清空 `dist/` 后运行 `npm test`，728/728 通过；`npm run build && node --test dist/test/pi-agent-executor.test.js`，13/13 通过。审核修订后清空 `dist/` 再运行 `npm test`，742/742 通过；`npm run build && node --test dist/test/pi-agent-executor.test.js`，27/27 通过。复核又补强单个超长工具 ID、可控取消后用量和裸 API key 脱敏用例，定向 28/28、清空 `dist/` 后完整 `npm test` 743/743 通过；对构建产物临时移除各自守卫时三项定向测试分别失败，随后重新构建恢复。这些是离线协议证据；Pi 仍未装配进路由，也没有真实模型、飞书或 Docker 现场回执。
 
 写作规范接入的自动化覆盖唯一标记、版本与 UTF-8 上限、独立编译目录和 cwd、丢失／损坏标准零模型拒绝及混合 JSON/Markdown 契约；完整回归 373/373。该结果证明提示接线与资产打包，不证明模型内容或视觉已达标，见[本轮证据](../archive/acceptance/2026-12-03-project-document-quality.md)。
 
-主端点 429 时切备用且请求幂等；双端都失败时明确阻断；管理员切换后新任务生效，旧任务版本可追踪。
+原始规范的“429 切备用、双端失败及管理员热调”仍是未来验收目标；首版只有一条模型路由，不启用上述行为。
 
 **完成判定**：以上断言有自动化测试或真实环境日志/产物证据；后续模块回归通过；本页状态才可改为完成。
 

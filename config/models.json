@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "routes": {
+    "chat": ["opencode-go/gpt-6-luna"]
+  },
+  "scenes": {
+    "standard": ["opencode-go/gpt-6-luna"]
+  },
+  "roleModels": {
+    "fullstack-builder": "opencode-go/gpt-6-luna"
+  },
+  "providers": {
+    "opencode-go": {
+      "type": "openai",
+      "baseUrl": "https://opencode.ai/inference/go/openai/v1",
+      "keyEnv": "OPENCODE_GO_API_KEY",
+      "costReceipt": {
+        "source": "provider_response",
+        "path": "usage.opencode.list_cost",
+        "currency": "USD"
+      }
+    }
+  },
+  "models": {
+    "opencode-go/gpt-6-luna": {
+      "purposes": ["chat"],
+      "displayName": "GPT-6 Luna (OpenCode Go)",
+      "fallbacks": [],
+      "verified": "2026-12-05"
+    }
+  }
+}
