@@ -40,11 +40,13 @@ export class ManagedOpenClawGatewayExecutor implements RoleExecutor {
     /** Trusted reviewed fixture injection; the service uses the fixed native hashes above. */
     toolDefinitions?: readonly unknown[]; startBroker: GatewayBrokerFactory; wikiContext?: GatewayWikiContextProvider;
     launchHost?: (options: ManagedGatewayHostOptions) => Promise<ManagedGatewayHost>;
+    /** Protocol harness only. Production uses AbortSignal.timeout. */
+    deadlineSignal?: AbortSignal;
   }) {}
 
   async execute(input: Input): Promise<ExecutionResult & { usageProof: RuntimeUsageProof }> {
     const ownerSignal = input.signal;
-    const deadline = AbortSignal.timeout(input.node.agentLimits?.maxDurationMs ?? 600_000);
+    const deadline = this.options.deadlineSignal ?? AbortSignal.timeout(input.node.agentLimits?.maxDurationMs ?? 600_000);
     input = { ...input, signal: AbortSignal.any([ownerSignal, deadline]) };
     let dispatched = false; let idle = false; let closed = false; let broker: GatewayBroker | undefined;
     let host: ManagedGatewayHost | undefined; let result: ExecutionResult | undefined; let failure: unknown;
