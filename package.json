@@ -41,7 +41,8 @@
     "gateway:check": "npm run build && node scripts/gateway-check.mjs",
     "gateway:compose": "node scripts/gateway-compose.mjs",
     "extract:source": "node scripts/extract-source.mjs",
-    "runtime:reconcile": "node dist/apps/server/src/ops/acp-unknown-reconciliation-cli.js"
+    "runtime:reconcile": "node dist/apps/server/src/ops/acp-unknown-reconciliation-cli.js",
+    "db:reset": "npm run build && node scripts/resident-db-reset.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/codex-acp": "2.12.1",

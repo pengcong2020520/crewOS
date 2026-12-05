@@ -1,0 +1,33 @@
+# 测试常驻库换库：数据归类与执行契约
+
+本清单按 `apps/server/src/store/schema.sql`、`db.ts` 及各运行时构造函数盘点。目标是把旧测试环境的业务运行历史留在可回滚的冷备中，新库仅承接仍有用的团队配置。`schema.sql` 的 29 张表和运行时动态创建的 8 张表全部列于下表；旧版本可能出现的 `media_parse_cache_legacy` 与未来未知表按缓存或未知历史跳过，并在 dry-run 中列出实际行数。
+
+| 表 | 归类与处理 | 理由 |
+| --- | --- | --- |
+| `channels` | 团队配置：迁 | 群绑定、名称、域、默认团队、两级预算、业务背景及创建时间是继续运营的入口。失效默认包改为内置默认包。 |
+| `channel_config_versions`、`channel_config_changes`（动态） | 团队配置：迁 | 群配置版本与变更记录属于设置审计；默认包回退时追加一条本地变更。 |
+| `feishu_user_identities`、`feishu_role_images` | 团队配置：迁 | 应用内 `open_id` 到 `union_id` 的身份映射及角色形象键仍供群与角色展示使用。 |
+| `crew_packs` | 团队配置：条件迁 | 只保留当前服务准入、清单与快照一致的登记版本；路径仍指向新根下恢复的不可变快照。 |
+| `crewforge_sessions` | 团队配置：条件迁 | 仅 `published` 会话构成已发布团队包的运行时入口；必须连同哈希一致的正式 ZIP 保留。草稿和未完成发布不迁。 |
+| `projects`、`project_refs`、`step_checkpoints`、`project_events` | 项目运行与账本历史：不迁 | 项目身份、短号、检查点、费用事件与原团队锁定版本共同构成旧项目历史。 |
+| `idempotent_hooks`、`feishu_gate_cards`、`artifact_revisions`、`feishu_doc_bindings`、`doc_delivery_outbox`、`project_execution_leases` | 项目运行与账本历史：不迁 | 旧项目的远端副作用、审批卡、产物、文档同步和执行租约不能在空项目库中重放。 |
+| `source_ledger`、`eval_candidates`、`incident_alerts`、`ontology_tuning_commits` | 项目运行与账本历史：不迁 | 来源账本、打回考题、故障及热调审计反映旧项目或旧包的历史，不是当前群配置。 |
+| `forge_eval_jobs`、`forge_web_requests`、`admin_action_receipts`、`forge_mutation_intents`、`incident_hotfix_approvals` | 项目运行与账本历史：不迁 | 付费评测、管理员请求回执、未完成写入意图和热修审批属于旧操作；不能在新库续跑。 |
+| `preview_leases`、`runtime_attempts`、`runtime_attempt_reconciliations`、`runtime_sessions` | 项目运行与账本历史：不迁 | 预览租约、运行尝试及费用补记强依赖旧项目；新库必须为空。 |
+| `business_action_receipts`、`business_config_cards`、`business_project_summaries`、`business_group_reply_links`（动态） | 项目运行与账本历史：不迁 | 旧群消息和远端卡片的幂等回执、项目摘要不应在换库后触发恢复或占用请求号。群设置本身由 `channels` 保存。 |
+| `preview_stop_requests`、`channel_discussion_turns`（动态） | 项目运行与账本历史：不迁 | 旧预览停止意图、日常群聊正文和费用属于旧执行历史。 |
+| `media_parse_cache`、旧版可能存在的 `media_parse_cache_legacy` | 可重建缓存：不迁 | 解析结果由来源文件、解析器与版本生成；旧项目来源也已留在冷备。 |
+
+## 文件归类
+
+| 路径 | 处理 | 理由 |
+| --- | --- | --- |
+| `data/crewos.sqlite`、`-wal`、`-shm` | 整组移入冷备 | WAL 中可能仍有未 checkpoint 的已提交数据；文件组必须在停服后一起移动。 |
+| `data/pack-snapshots/` | 整目录冷备，再按准入包复制哈希一致的快照 | 登记版本的不可变本体属于团队配置；不准入版本只能在冷备中保留。 |
+| `data/forge-releases/` | 整目录冷备，再复制保留的已发布 ZIP | `installPublished()` 依赖固定 ZIP、报告与锁的完整字节。 |
+| `workspace/`、`data/external-runtimes/`、`data/agent-homes/`、`data/intake/`、`data/archives/`、`data/incidents/` | 整目录冷备，不回填 | 项目草稿、外部运行时状态、素材和诊断都对应旧项目。 |
+| `data/forge-reports/`、`data/forge-eval-usage/`、`data/forge-eval-diagnostics/` | 整目录冷备，不回填 | 旧付费评测报告与用量历史不作为新库中的待续任务；正式 ZIP 自带发布所需报告。 |
+| `crews/` | 保留仓库目录 | 内置包仍由当前代码提供；工坊发布包从固定 ZIP 和不可变快照恢复。 |
+| `data/model-gateway/` 与 `.env*` | 不触碰 | 模型网关和私密配置不属于本次 CrewOS 业务库换库。 |
+
+工具只读核查旧库并逐项打印迁移和跳过行数。它按当前代码的 `serviceRuntimeCapabilities()` 与 `doctorCheckExecution()` 判断包是否可执行，不写死旧 runtime 名单；执行时的代码版本决定保留集合。`--apply` 前确认业务、管理员、预览服务已停止，且旧库没有进程持有者。冷备目录与业务根须在同一文件系统，失败时停止并保留/恢复旧数据，不能直接重启服务。离线合成库与 CI 仅证明脚本行为；guest 操作和真实飞书链由升级负责人另行执行。
