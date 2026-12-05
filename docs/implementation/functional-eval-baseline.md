@@ -44,3 +44,5 @@ npm run eval:functional -- --db /path/to/crewos.sqlite --workspace /path/to/work
 ## 历史基线
 
 P-0019 与 F-0003 的逐 Case 运行和证据限制见[2026-12-04 历史基线](functional-eval-historical-2026-12-04.md)。F-0003 管家会话与其三角色业务项目属于旧隔离数据库和不同工作流，不按五角色包补造事件。后续功能 PR 应保留新的脱敏投影、运行结果与被测包/代码版本，再比较新增验收、历史已通过项和红线；`unevaluable` 不能算门禁通过。
+
+F1 只判账本关系；三级合成任务与交付应用的独立行为验收见 [F3 · 复杂任务分级验收](complexity-tier-acceptance.md)。二者互补，均不把离线或夹具结果当作真实飞书、Docker 或模型验收。
