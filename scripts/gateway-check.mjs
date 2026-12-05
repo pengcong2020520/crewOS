@@ -1,0 +1,93 @@
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import YAML from 'yaml';
+import { BIFROST_IMAGE, MODEL_GATEWAY_FILES } from '../dist/packages/protocol/src/model-gateway-config.js';
+import { defaultGatewayConfigDir, expectedGatewayFiles } from './gateway-config.mjs';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const composeFile = path.join(root, 'deploy/model-gateway.compose.yaml');
+function required(condition, code) { if (!condition) throw new Error(code); }
+function sha(bytes) { return createHash('sha256').update(bytes).digest('hex'); }
+
+export async function checkGatewayFiles(projectRoot = root, configDir = defaultGatewayConfigDir) {
+  const expected = await expectedGatewayFiles(projectRoot);
+  for (const name of MODEL_GATEWAY_FILES) {
+    let actual;
+    try { actual = await readFile(path.join(configDir, name), 'utf8'); }
+    catch { throw new Error(`GATEWAY_CONFIG_MISSING_${name}`); }
+    required(actual === expected[name], `GATEWAY_CONFIG_STALE_${name}`);
+  }
+  return expected;
+}
+
+export async function checkGatewayCompose(file = composeFile) {
+  const compose = YAML.parse(await readFile(file, 'utf8'));
+  required(compose?.services?.gateway?.image === BIFROST_IMAGE, 'GATEWAY_IMAGE_DRIFT');
+  required(Object.keys(compose.services).length === 1, 'GATEWAY_EXTRA_SERVICE');
+  required(compose.services.gateway.ports === undefined, 'GATEWAY_HOST_PORT_FORBIDDEN');
+  required(JSON.stringify(compose.services.gateway.networks) === JSON.stringify(['model-internal', 'model-egress'])
+    && compose.networks?.['model-internal']?.internal === true
+    && compose.networks?.['model-egress']?.internal !== true, 'GATEWAY_NETWORK_DRIFT');
+  const volumes = compose.services.gateway.volumes;
+  required(Array.isArray(volumes) && volumes.length === 2
+    && volumes.some(volume => volume.type === 'volume' && volume.target === '/app/data')
+    && volumes.some(volume => volume.type === 'bind' && volume.target === '/gateway-config' && volume.read_only === true),
+  'GATEWAY_PERSISTENCE_DRIFT');
+  required(Object.keys(compose.services.gateway.environment).sort().join(',') === 'BIFROST_SETUP_TOKEN,OPENCODE_GO_API_KEY',
+    'GATEWAY_SECRET_SCOPE_DRIFT');
+}
+
+function docker(args) {
+  try { return execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 2_000_000 }); }
+  catch { throw new Error('GATEWAY_DOCKER_CHECK_FAILED'); }
+}
+
+export async function checkLiveGateway(expected, project = 'crewos-model-gateway', runDocker = docker) {
+  required(/^[a-z][a-z0-9-]{0,62}$/.test(project), 'GATEWAY_PROJECT_INVALID');
+  const ids = runDocker(['ps', '--filter', `label=com.docker.compose.project=${project}`,
+    '--filter', 'label=com.docker.compose.service=gateway', '--format', '{{.ID}}']).trim().split('\n').filter(Boolean);
+  required(ids.length === 1, 'GATEWAY_CONTAINER_NOT_UNIQUE');
+  const id = ids[0];
+  required(runDocker(['inspect', '--format', '{{.Config.Image}}', id]).trim() === BIFROST_IMAGE, 'GATEWAY_RUNNING_IMAGE_DRIFT');
+  required(runDocker(['inspect', '--format', '{{.State.Health.Status}}', id]).trim() === 'healthy', 'GATEWAY_UNHEALTHY');
+  runDocker(['exec', id, 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:8080/health']);
+  const mounts = JSON.parse(runDocker(['inspect', '--format', '{{json .Mounts}}', id]));
+  required(mounts.some(mount => mount.Destination === '/app/data' && mount.Type === 'volume')
+    && mounts.some(mount => mount.Destination === '/gateway-config' && mount.Type === 'bind' && mount.RW === false),
+  'GATEWAY_RUNNING_PERSISTENCE_DRIFT');
+  const networks = Object.keys(JSON.parse(runDocker(['inspect', '--format', '{{json .NetworkSettings.Networks}}', id])));
+  required(networks.length === 2 && networks.includes(`${project}_model-internal`)
+    && networks.includes(`${project}_model-egress`), 'GATEWAY_RUNNING_NETWORK_DRIFT');
+  required(runDocker(['network', 'inspect', '--format', '{{.Internal}}', `${project}_model-internal`]).trim() === 'true',
+    'GATEWAY_INTERNAL_NETWORK_DRIFT');
+  for (const name of MODEL_GATEWAY_FILES) {
+    const deployed = runDocker(['exec', id, 'cat', `/app/data/${name}`]);
+    required(sha(deployed) === sha(expected[name]),
+      `GATEWAY_RUNNING_CONFIG_DRIFT_${name}`);
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  try {
+    const args = process.argv.slice(2);
+    let offline = false, configDir = defaultGatewayConfigDir, project = 'crewos-model-gateway';
+    while (args.length) {
+      const flag = args.shift();
+      if (flag === '--offline') offline = true;
+      else if (flag === '--config-dir' && args[0] && path.isAbsolute(args[0])) configDir = args.shift();
+      else if (flag === '--project' && args[0]) project = args.shift();
+      else throw new Error('GATEWAY_CHECK_ARGUMENTS_INVALID');
+    }
+    await checkGatewayCompose();
+    const expected = await checkGatewayFiles(root, configDir);
+    if (!offline) await checkLiveGateway(expected, project);
+    console.log(`GATEWAY_CHECK_OK ${offline ? 'offline' : 'live'} opencode-go/gpt-6-luna`);
+  } catch (error) {
+    console.error(error.message?.startsWith('GATEWAY_') || error.message?.startsWith('INVALID_')
+      ? error.message : 'GATEWAY_CHECK_FAILED');
+    process.exitCode = 1;
+  }
+}

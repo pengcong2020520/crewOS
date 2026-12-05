@@ -1,0 +1,18 @@
+[Unit]
+Description=CrewOS rootless Bifrost model gateway
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=%h/crewos
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.config/crewos/model-gateway.env
+ExecStart=/usr/local/bin/node scripts/gateway-compose.mjs up
+ExecStop=/usr/local/bin/node scripts/gateway-compose.mjs down
+TimeoutStartSec=600
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
