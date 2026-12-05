@@ -8,7 +8,7 @@ import type { ArtifactDefinition } from '../../../../packages/protocol/src/crew.
 import type { RoleExecutor, ExecutionResult } from '../engine/workflow.js';
 import type { CrewDb } from '../store/db.js';
 import { LinuxAcpContainer, stopAcpResources } from './acp-linux-launcher.js';
-import { acpBrokerUsageTotals, acpToolDefinitionHash, claimAcpBrokerSession, nativeRequestLimitReached, resolveNativeRequestLimit, startAcpResponseBroker, type AcpBrokerReceipt, type AcpBrokerPolicy, type AcpResponseBroker } from './acp-response-broker.js';
+import { modelBrokerUsageTotals, modelToolDefinitionHash, claimModelBrokerSession, nativeRequestLimitReached, resolveNativeRequestLimit, startModelResponseBroker, type ModelBrokerReceipt, type ModelBrokerPolicy, type ModelResponseBroker } from './model-response-broker.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { loadRoleProfile } from './role-profile.js';
 import { RuntimeExecutionError } from './runtime-error.js';
@@ -39,7 +39,7 @@ export function acpRuntimeFailureCode(error: unknown, phase: string, brokerRejec
 /** Keep the exact broker refusal without persisting any request material. */
 export function recordAcpBrokerRejection(db: Pick<CrewDb,'emitEvent'>,
   location:{projectId:string;attemptId?:string;nodeId:string;roleId:string},
-  snapshot:ReturnType<AcpResponseBroker['snapshot']>|undefined):string|undefined {
+  snapshot:ReturnType<ModelResponseBroker['snapshot']>|undefined):string|undefined {
   const code=snapshot?.firstRejection ?? snapshot?.lastRejection;
   if(!code || !/^ACP_BROKER_[A-Z_]{1,64}$/.test(code))return undefined;
   const bytes=snapshot?.firstRejection ? snapshot.firstRejectedBodyBytes : snapshot?.rejectedBodyBytes;
@@ -54,12 +54,12 @@ export function recordAcpBrokerRejection(db: Pick<CrewDb,'emitEvent'>,
 /** Fee settlement is independent of native turn/artifact success. Both resource
  * sides must be quiescent and every dispatched request durably accounted for. */
 export async function acpSettledUsageProof(state:{requestKey:string;brokerClosed:boolean;containerClean:boolean;
-  receiptFile:string|undefined;receipts:readonly AcpBrokerReceipt[];snapshot:ReturnType<AcpResponseBroker['snapshot']>|undefined}):Promise<AcpUsageProof|undefined>{
+  receiptFile:string|undefined;receipts:readonly ModelBrokerReceipt[];snapshot:ReturnType<ModelResponseBroker['snapshot']>|undefined}):Promise<AcpUsageProof|undefined>{
   const snapshot=state.snapshot;
   if(!state.brokerClosed||!state.containerClean||!state.receiptFile||!snapshot?.attempted
     ||snapshot.unknown||snapshot.attempted!==snapshot.completed)return undefined;
-  const durable=(await readFile(state.receiptFile,'utf8')).trim().split('\n').map(line=>JSON.parse(line) as AcpBrokerReceipt);
-  if(acpToolDefinitionHash(durable)!==acpToolDefinitionHash(state.receipts))return undefined;
+  const durable=(await readFile(state.receiptFile,'utf8')).trim().split('\n').map(line=>JSON.parse(line) as ModelBrokerReceipt);
+  if(modelToolDefinitionHash(durable)!==modelToolDefinitionHash(state.receipts))return undefined;
   const final=[...new Map(durable.map(r=>[r.requestId,r])).values()];
   const integer=(v:unknown):v is number=>Number.isSafeInteger(v)&&Number(v)>=0;
   if(final.length!==snapshot.attempted||new Set(final.map(r=>r.ordinal)).size!==final.length
@@ -68,7 +68,7 @@ export async function acpSettledUsageProof(state:{requestKey:string;brokerClosed
       ||typeof r.costUsd!=='number'||!Number.isFinite(r.costUsd)||r.costUsd<0
       ||!integer(r.inputTokens)||!integer(r.outputTokens)||!integer(r.cacheReadTokens)||r.cacheReadTokens>r.inputTokens))return undefined;
   if(Math.abs(final.reduce((n,r)=>n+r.costUsd!,0)-snapshot.costUsd)>1e-12)return undefined;
-  return {source:'broker_receipts',requestKey:state.requestKey,receiptSha256:acpToolDefinitionHash(durable),settled:true,usageComplete:true};
+  return {source:'broker_receipts',requestKey:state.requestKey,receiptSha256:modelToolDefinitionHash(durable),settled:true,usageComplete:true};
 }
 export interface AcpExternalContext {
   prompt: string; outputs: ArtifactDefinition[];
@@ -79,9 +79,9 @@ export interface AcpCodexOptions {
   apiKey: string;
   nodeModulesPath: string;
   bridgeScript: string;
-  policy: Extract<AcpBrokerPolicy, { mode: 'native-tools' }>;
+  policy: Extract<ModelBrokerPolicy, { mode: 'native-tools' }>;
   contextBuilder(input: ExecuteInput): Promise<AcpExternalContext>;
-  onReceipt?(input: ExecuteInput, receipt: AcpBrokerReceipt): Promise<void>;
+  onReceipt?(input: ExecuteInput, receipt: ModelBrokerReceipt): Promise<void>;
   maxRequests?: number;
   maxRequestBytes?: number;
   maxOutputTokens?: number;
@@ -94,7 +94,7 @@ export class AcpCodexExecutor implements RoleExecutor {
   constructor(readonly db: CrewDb, readonly options: AcpCodexOptions) {}
   async execute(input: ExecuteInput): Promise<AcpResult> {
     const { project, pack, node, workspace } = input;
-    let broker: Awaited<ReturnType<typeof startAcpResponseBroker>> | undefined;
+    let broker: Awaited<ReturnType<typeof startModelResponseBroker>> | undefined;
     let container: LinuxAcpContainer | undefined;
     let socketDirectory: AcpSocketDirectory | undefined;
     let connection: ReturnType<ReturnType<typeof client>['connect']> | undefined;
@@ -108,12 +108,12 @@ export class AcpCodexExecutor implements RoleExecutor {
     const toolLimit = new AbortController();
     const toolIds = new Set<string>();
     const toolAudit = new AcpToolStatusAudit(); let promptOrdinal = 0;
-    const receipts: AcpBrokerReceipt[] = [];
+    const receipts: ModelBrokerReceipt[] = [];
     let receiptFile: string | undefined;
     const duration = AbortSignal.timeout(node.agentLimits?.maxDurationMs ?? 300_000);
     const signal = AbortSignal.any([input.signal, duration, toolLimit.signal]);
     const totals = () => {
-      const {providerInputTokens:_raw,...workflow}=acpBrokerUsageTotals(receipts);return workflow;
+      const {providerInputTokens:_raw,...workflow}=modelBrokerUsageTotals(receipts);return workflow;
     };
     const stop = ():Promise<void> => {
       stopPromise??=(async()=>{
@@ -181,13 +181,13 @@ export class AcpCodexExecutor implements RoleExecutor {
         await socketRecord.writeFile(JSON.stringify({ schemaVersion: 1, directory: socketDirectory.directory, socketPath: socketDirectory.socketPath }) + '\n');
         await socketRecord.sync();
       } finally { await socketRecord.close(); }
-      broker = await startAcpResponseBroker({ apiKey: this.options.apiKey, sessionId: key,
+      broker = await startModelResponseBroker({ apiKey: this.options.apiKey, sessionId: key,
         policy: this.options.policy, unixSocketPath: socketDirectory.socketPath, budgetUsd,
         maxRequests: effectiveMaxRequests, maxRequestBytes: this.options.maxRequestBytes,
         maxOutputTokens:this.options.maxOutputTokens,
         requestReserveUsd: this.options.requestReserveUsd, fetchImpl: this.options.fetchImpl,
         markDispatched: () => runtimeAttempt.markDispatched(),
-        claimSession: () => claimAcpBrokerSession(path.join(stage, 'session.claim')),
+        claimSession: () => claimModelBrokerSession(path.join(stage, 'session.claim')),
         readReceipts: async () => receipts,
         recordReceipt: async receipt => {
           receipts.push(receipt);

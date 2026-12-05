@@ -3,7 +3,7 @@ import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync, rea
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { CrewDb } from '../store/db.js';
-import type { AcpBrokerReceipt } from '../agents/acp-response-broker.js';
+import type { ModelBrokerReceipt } from '../agents/model-response-broker.js';
 
 type ReadDb = { raw: DatabaseSync };
 type Attempt = {
@@ -124,13 +124,13 @@ function supplierEvent(file: PrivateFile, expectedOutcome: 'succeeded' | 'cancel
   return e as SupplierEvent;
 }
 
-function localReceipts(file: PrivateFile): { terminal: AcpBrokerReceipt[]; lastComplete: AcpBrokerReceipt;
+function localReceipts(file: PrivateFile): { terminal: ModelBrokerReceipt[]; lastComplete: ModelBrokerReceipt;
   knownCost: number; inputTokens: number; outputTokens: number; cacheReadTokens: number } {
-  let receipts: AcpBrokerReceipt[] = [];
-  try { receipts = file.bytes.toString('utf8').trim().split('\n').map(line => JSON.parse(line) as AcpBrokerReceipt); }
+  let receipts: ModelBrokerReceipt[] = [];
+  try { receipts = file.bytes.toString('utf8').trim().split('\n').map(line => JSON.parse(line) as ModelBrokerReceipt); }
   catch { fail('RECONCILE_RECEIPTS_INVALID'); }
   if (receipts.length < 4 || receipts.length > 48 || receipts.length % 2 !== 0) fail('RECONCILE_RECEIPTS_INVALID');
-  const terminal: AcpBrokerReceipt[] = [];
+  const terminal: ModelBrokerReceipt[] = [];
   for (let i = 0; i < receipts.length; i += 2) {
     const started = receipts[i]!, ended = receipts[i + 1]!, ordinal = i / 2 + 1;
     if (started.status !== 'started' || ended.status !== (i === receipts.length - 2 ? 'unknown' : 'completed')

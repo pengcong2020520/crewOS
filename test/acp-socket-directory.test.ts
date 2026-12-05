@@ -4,7 +4,7 @@ import http from 'node:http';
 import { test } from 'node:test';
 import path from 'node:path';
 import { createPrivateAcpSocketDirectory } from '../apps/server/src/agents/acp-socket-directory.js';
-import { claimAcpBrokerSession, startAcpResponseBroker, type AcpBrokerReceipt } from '../apps/server/src/agents/acp-response-broker.js';
+import { claimModelBrokerSession, startModelResponseBroker, type ModelBrokerReceipt } from '../apps/server/src/agents/model-response-broker.js';
 
 async function parent() { return realpath(await mkdtemp('/tmp/crewos-uds-unit-')); }
 const uid = process.getuid!();
@@ -15,10 +15,10 @@ test('long durable attempt keeps claims/receipts while a short private UDS authe
   await mkdir(stage, { recursive: true, mode: 0o700 });
   assert(Buffer.byteLength(path.join(stage, 'broker.sock')) > 108, 'the old workspace socket would fail');
   const sockets = await createPrivateAcpSocketDirectory(root, uid);
-  const receiptFile = path.join(stage, 'receipts.jsonl'); const receipts: AcpBrokerReceipt[] = [];
+  const receiptFile = path.join(stage, 'receipts.jsonl'); const receipts: ModelBrokerReceipt[] = [];
   let localReplies = 0;
-  const broker = await startAcpResponseBroker({ apiKey: 'fixture-parent-only', sessionId: 'long-stage', unixSocketPath: sockets.socketPath,
-    claimSession: () => claimAcpBrokerSession(path.join(stage, 'session.claim')), readReceipts: async () => receipts,
+  const broker = await startModelResponseBroker({ apiKey: 'fixture-parent-only', sessionId: 'long-stage', unixSocketPath: sockets.socketPath,
+    claimSession: () => claimModelBrokerSession(path.join(stage, 'session.claim')), readReceipts: async () => receipts,
     recordReceipt: async r => { receipts.push(r); await appendFile(receiptFile, JSON.stringify(r) + '\n', { mode: 0o600 }); },
     fetchImpl: async () => { localReplies++; return new Response(JSON.stringify({ status: 'completed', usage: {
       input_tokens: 1, output_tokens: 1, input_tokens_details: { cached_tokens: 0 }, opencode: { list_cost: 0 },
