@@ -56,8 +56,6 @@
 
 ### 1.5 原生 Codex 角色本体注入与硬边界
 
-角色 bootstrap 须同时说明当前 ACP 写入根和后续固定测试根；两种目录的现行映射统一见[计算沙箱路径契约](13-docker-manager.md#acp-交付与固定测试的路径契约)。角色应在提交的测试里按文件相对位置引用源码，不能把当前可写的 `/work/outputs` 作为测试容器的绝对路径。
-
 - **当前缺口与机制基准**：模块 12 固定 `@openai/codex` 0.172.0、`@agentclientprotocol/codex-acp` 2.12.1 与 SDK 2.12.0；现 ACP `session/new` 设 `cwd=/work`、`trust_level=trusted` 且未禁用 project docs，本次补齐此前仅置于 `session.prompt` 的角色本体：父进程生成并只读挂载 `/work/AGENTS.md`。官方默认 `project_doc_max_bytes=32768`，`context/user_instructions.rs` 仅将其作为 `agents_md.instructions` 的 user 片段注入，不能称作 system/developer 优先级。
 - **受控生成与内容门禁**：父进程按项目锁定 `pack+role` 生成独立 `AGENTS.md`（不改源 pack），整合该角色 `IDENTITY.md`、`SOUL.md`、`AGENTS.md` 原文并附加可信实际工具与目录适配；须显式声明 `load_skill`/`read_file`/`test` 等源文工具名并非原生可用 API，保留职责且不使用缺失接口。bootstrap 严禁包含需求、低信任 Wiki、旧 BLOCK、业务对话或用户附件；UTF-8 总字节必须 `<= 32768`，超出时明确拒派，严禁静默截断角色规则。
 - **只读挂载与运行时边界**：生产环境须精确只读单文件挂载至 `/work/AGENTS.md`，每次启动 `inspect` 新增校验 `source`、`target`、`RW=false` 并核实源为常规文件，模型不能修改该文件。维持现有 rootless Linux 沙箱（UID 65534、`netnone`、RO root、`cap0`、NNP、`pids128`、256Mi、CPU1、`inputs/skills/wiki` RO、`outputs/scratch` RW 及只读 bridge／当前 capability 的 UDS）、费用与取消逻辑、以及不改 broker（根分支已有 native 180s 单请求上限、echo 30s），不扩大任何工具、网络、预算或目录授权。

@@ -10,11 +10,11 @@
 
 ### 计算源码可见性门禁
 
-#### ACP 交付与固定测试的路径契约
+#### 交付与固定测试沙箱的路径契约
 
-ACP 角色执行时，声明产物 `<relative>` 写在角色容器的 `/work/outputs/<relative>`。Workflow 收齐并校验产物后，将它们按声明的相对路径写入本节点暂存目录；`DockerNodeSandbox` 把该目录只读挂载为测试容器的 `/work`，并设 `workdir=/work`。因此同一产物在正式测试时位于 `/work/<relative>`，例如 `app/server.mjs` 为 `/work/app/server.mjs`，`tests/server.test.mjs` 为 `/work/tests/server.test.mjs`。测试文件应按自身位置用相对路径定位同批源码，例如从 `tests/server.test.mjs` 使用 `new URL('../app/server.mjs', import.meta.url)`；提交的测试不能将 ACP 写入容器的 `/work/outputs` 当作测试根目录。独立审计再次从已发布产物目录运行同一固定沙箱布局。
+角色产物按团队包声明的相对路径交付。平台收集并校验产物后，将该节点暂存目录按声明的相对路径只读挂载为固定测试容器的 `/work`，并设 `workdir=/work`。因此同一产物在正式测试时位于 `/work/<relative>`，例如 `app/server.mjs` 为 `/work/app/server.mjs`，`tests/server.test.mjs` 为 `/work/tests/server.test.mjs`；测试容器不会创建任何运行时私有写入前缀（如 `/work/outputs`）的别名。测试文件应按自身位置用相对路径定位同批源码，例如从 `tests/server.test.mjs` 使用 `new URL('../app/server.mjs', import.meta.url)`；提交的源码或测试不能把某一运行时的写入前缀当作测试根目录。独立审计再次从已发布产物目录运行同一固定沙箱布局。
 
-这是两个隔离环境中的路径映射，不在测试容器中创建 `/work/outputs` 别名。原有无网、只读、非 root、固定 `node --test` 命令、产物校验及人工关口保持。P-0024 的历史失败与本次离线回归见[路径错配记录](../implementation/f3-p0024-sandbox-path-2026-12-05.md)。
+这条说明由共享角色上下文统一下发，不绑定具体运行时或适配器目录，`messages-tool-use`、外部运行时与 Pi 使用同一契约文本，后续 Codex harness 可直接复用。原有无网、只读、非 root、固定 `node --test` 命令、产物校验及人工关口保持。P-0024 的历史失败与本次离线回归见[路径错配记录](../implementation/f3-p0024-sandbox-path-2026-12-05.md)。
 
 业务服务解析全部准入群当前团队后，在任何模型请求和飞书连接之前，按实际团队的沙箱需要验证 `repoRoot/workspace` 对当前 Docker daemon 可见；纯文档团队不因默认团队需要 Docker 而被阻断；每次测试再验证实际源码目录，不能沿用另一个目录或上次 daemon 的成功结果。探针在该目录独占创建随机临时文件，以相同固定镜像、无网、非 root、只读源和资源限额执行固定 Node 内置模块脚本，比对随机内容的 SHA256；不执行用户源码或测试来证明挂载有效。探针限时、响应取消，退出后删除临时文件并清理异常容器。
 

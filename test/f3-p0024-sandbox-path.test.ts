@@ -6,14 +6,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
-import { renderAcpRoleBootstrap } from '../apps/server/src/agents/acp-role-bootstrap.js';
+import { roleTaskPrompt, TEST_SANDBOX_PATH_CONTRACT, type RoleProfile } from '../apps/server/src/agents/role-profile.js';
 import { DEFAULT_NODE_IMAGE, DockerNodeSandbox, type SandboxRunFile } from '../apps/server/src/sandbox/docker-node.js';
-import type { RoleProfile } from '../apps/server/src/agents/role-profile.js';
 
 const exec = promisify(execFile);
-const acceptance = { id: 'F3-P0024-PATH-01', version: 1, type: 'requirement_acceptance' } as const;
+const acceptance = { id: 'F3-P0024-PATH-01', version: 2, type: 'requirement_acceptance' } as const;
 const profile: RoleProfile = {
-  role: { id: 'builder', runtime: 'acp:codex', readDirs: [], writeDirs: ['app', 'tests'], skills: [] },
+  role: { id: 'builder', runtime: 'messages-tool-use', readDirs: [], writeDirs: ['app', 'tests'], skills: [] },
   name: 'Builder', identity: 'Builder identity', soul: 'Build approved code', instructions: 'Write declared outputs',
   skills: [], wiki: [],
 };
@@ -22,14 +21,18 @@ const outputs = [
   { id: 'app_tests', path: 'tests/server.test.mjs' },
 ];
 
-test(`${acceptance.id} v${acceptance.version} (${acceptance.type}): native role context distinguishes ACP output and test roots`, () => {
-  const bootstrap = renderAcpRoleBootstrap(profile, { packId: 'test-crew', packHash: 'a'.repeat(64), outputs }).content;
-  assert.match(bootstrap, /\/work\/outputs\/app\/server\.mjs/);
-  assert.match(bootstrap, /\/work\/outputs\/tests\/server\.test\.mjs/);
-  assert.match(bootstrap, /测试.*\/work\/app\/server\.mjs/s);
-  assert.match(bootstrap, /测试.*\/work\/tests\/server\.test\.mjs/s);
-  assert.match(bootstrap, /new URL\('\.\.\/app\/server\.mjs', import\.meta\.url\)/);
-  assert.match(bootstrap, /不要.*硬编码.*\/work\/outputs/s);
+test(`${acceptance.id} v${acceptance.version} (${acceptance.type}): shared role context states the runtime-independent test sandbox path contract`, () => {
+  assert.match(TEST_SANDBOX_PATH_CONTRACT, /\/work\/<relative>/);
+  assert.match(TEST_SANDBOX_PATH_CONTRACT, /以 \/work 作为测试命令工作目录/);
+  assert.match(TEST_SANDBOX_PATH_CONTRACT, /new URL\('\.\.\/app\/server\.mjs', import\.meta\.url\)/);
+  assert.match(TEST_SANDBOX_PATH_CONTRACT, /不要.*\/work\/outputs.*硬编码/s);
+  // The published messages-tool-use team pack reaches this through roleTaskPrompt.
+  const prompt = roleTaskPrompt(profile, 'implement_app');
+  assert.match(prompt, /\/work\/<relative>/);
+  assert.match(prompt, /以 \/work 作为测试命令工作目录/);
+  assert.match(prompt, /new URL\('\.\.\/app\/server\.mjs', import\.meta\.url\)/);
+  assert.match(prompt, /不要.*\/work\/outputs.*硬编码/s);
+  assert.doesNotMatch(prompt, /acp/i);
 });
 
 test(`${acceptance.id} v${acceptance.version}: fixed sandbox mounts staged relative paths at /work without an outputs alias`, async t => {
