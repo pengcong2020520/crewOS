@@ -79,10 +79,12 @@ export function inspectMessageResponse(response, chatId) {
     throw new Error(`TEST_MESSAGE_REJECTED:${Number.isInteger(response?.code) ? response.code : 'unknown'}`);
   }
   if (response.data.chat_id && response.data.chat_id !== chatId) throw new Error('TEST_RESPONSE_CHAT_MISMATCH');
+  const senderType = response.data.sender?.sender_type ?? 'unreported';
   return {
     messageId: response.data.message_id,
     chatId: response.data.chat_id ?? chatId,
-    senderType: response.data.sender?.sender_type ?? 'unreported',
+    senderType,
+    senderVerified: senderType === 'user',
     parentId: response.data.parent_id ?? null,
     rootId: response.data.root_id ?? null,
   };

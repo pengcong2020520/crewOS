@@ -252,7 +252,9 @@ async function send(command, args) {
     headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json; charset=utf-8' },
     body: JSON.stringify(request.body),
   });
-  console.log(JSON.stringify({ ...inspectMessageResponse(payload, chatId), expectedOwnerVerified: true }));
+  const receipt = inspectMessageResponse(payload, chatId);
+  console.log(JSON.stringify({ ...receipt, identityPreflightPassed: true }));
+  if (!receipt.senderVerified) process.exitCode = 2;
 }
 
 async function run() {

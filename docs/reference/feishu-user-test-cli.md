@@ -23,7 +23,7 @@
 
 ## 验证后发送
 
-先在个人测试群发送零模型费用的 `/status`。CLI 应返回 `messageId`、目标群和 `senderType`；再从 CrewOS 的真实入站事件及飞书消息读回核对测试用户 `union_id`、群、话题和 Bot 回帖。**只有这一步全部匹配，才运行付费项目 Case。**
+先在个人测试群发送零模型费用的 `/status`。CLI 应返回 `messageId`、目标群、`senderType=user` 和 `senderVerified=true`；再从 CrewOS 的真实入站事件及飞书消息读回核对测试用户 `union_id`、群、话题和 Bot 回帖。若接口已返回消息 ID 但发送者未验证，CLI 会保留该 ID 并以退出码 2 结束；先按 ID 核对，不能盲目重发。**只有这一步全部匹配，才运行付费项目 Case。**
 
 ```bash
 node --env-file=/绝对路径/feishu-test.env scripts/feishu-user-test.mjs send --text /status

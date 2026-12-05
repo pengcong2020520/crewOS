@@ -59,9 +59,12 @@ test('message API receipt checks exact chat and exposes no body or credential', 
     message_id: `om_${'e'.repeat(32)}`, chat_id: chatId, sender: { sender_type: 'user', id: 'ou_test' },
   } }, chatId);
   assert.deepEqual(result, { messageId: `om_${'e'.repeat(32)}`, chatId,
-    senderType: 'user', parentId: null, rootId: null });
+    senderType: 'user', senderVerified: true, parentId: null, rootId: null });
   assert.throws(() => inspectMessageResponse({ code: 0, data: {
     message_id: `om_${'e'.repeat(32)}`, chat_id: `oc_${'f'.repeat(32)}`,
   } }, chatId), /TEST_RESPONSE_CHAT_MISMATCH/);
+  assert.deepEqual(inspectMessageResponse({ code: 0, data: {
+    message_id: `om_${'e'.repeat(32)}`, chat_id: chatId, sender: { sender_type: 'app' },
+  } }, chatId).senderVerified, false);
   assert.throws(() => inspectMessageResponse({ code: 230001 }, chatId), /TEST_MESSAGE_REJECTED:230001/);
 });
