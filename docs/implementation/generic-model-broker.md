@@ -1,6 +1,6 @@
 # 通用父进程模型中转 · 2026-12-05
 
-原始规范在 [docs/source/](../source/00-总览导航与阅读索引.md) 中以 ACP 描述外部编码角色；原文保持不变。主人已决定后续删除 ACP，重编码角色改接 Codex App Server。本次只执行第一步：把受管 OpenClaw 已在使用的 ACP 父进程中转抽到 `apps/server/src/agents/model-response-broker.ts`，ACP 与 OpenClaw 都改为引用这一实现。
+原始规范在 [docs/source/](../source/00-总览导航与阅读索引.md) 中以 ACP 描述外部编码角色；原文保持不变。维护者已决定后续删除 ACP，重编码角色改接 Codex App Server。本次只执行第一步：把受管 OpenClaw 已在使用的 ACP 父进程中转抽到 `apps/server/src/agents/model-response-broker.ts`，ACP 与 OpenClaw 都改为引用这一实现。
 
 ## 本次边界
 

@@ -4,7 +4,7 @@
 
 CrewOS 以 Bifrost 作为统一模型网关。运行时未来只使用网关地址和按 attempt 签发的访问令牌；真实供应商密钥留在网关。CrewOS 按角色、用途和场景选择模型，Bifrost 负责协议转换和访问控制。第一版只接 OpenCode Go 的 `gpt-6-luna`，无备用链；没有可核对供应商费用凭证的服务商不得进入清单。本决定替代模块 06 早期的 CC Switch 候选路线，不改变 `docs/source/` 的原始规范。
 
-选择 Bifrost 是因为主人另一个仓库 `learn-codex-harness` 已有版本化模型清单、配置生成、网关健康检查及容器接法可供对照；CrewOS 不再另造路由与协议转换服务。本轮只交付清单和纯函数路由，**网关尚未部署，也没有运行时接入**。
+选择 Bifrost 是因为维护者的另一个仓库 [learn-codex-harness](https://github.com/pengcong2020520/learn-codex-harness) 已有版本化模型清单、配置生成、网关健康检查及容器接法可供对照；CrewOS 不再另造路由与协议转换服务。本轮只交付清单和纯函数路由，**网关尚未部署，也没有运行时接入**。
 
 ## 本机合成验证与证据层级
 
@@ -24,7 +24,7 @@ CrewOS 以 Bifrost 作为统一模型网关。运行时未来只使用网关地�
 
 下一 PR 才部署 Bifrost，配置与日志库使用持久存储，不使用参考仓临时 `tmpfs` 做 CrewOS 账本；管理密钥不发给模型容器。原始供应商回包只为提取 `list_cost` 受控留存，实施时须脱敏并限定保留范围。部署 PR 不切流量。
 
-随后单独证明：**每次物理外发前持久 intent、逐次 `fsync` 回执、断连不多发、费用凭证可核对、unknown 不自动重派、预算阻断及重复回执不重复扣费**。在这些断言通过前，Messages、群聊、评测、OpenClaw、Pi、Codex harness 不接付费网关流量。主人倾向在 Bifrost 与上游之间加入 CrewOS 出口记账件，复用现有 `model-response-broker.ts` 的记账逻辑；具体设计和能否满足门禁留给账本 PR 验证，本 PR 不实现。Pi 的持久 attempt 已随 [PR #95](https://github.com/pengcong2020520/crewOS/pull/95) 合入 main，后续切换在其基础上进行。
+随后单独证明：**每次物理外发前持久 intent、逐次 `fsync` 回执、断连不多发、费用凭证可核对、unknown 不自动重派、预算阻断及重复回执不重复扣费**。在这些断言通过前，Messages、群聊、评测、OpenClaw、Pi、Codex harness 不接付费网关流量。维护者已决定在 Bifrost 与上游之间加入 CrewOS 出口记账件，复用现有 `model-response-broker.ts` 的记账逻辑；能否满足门禁在账本 PR 中实证，本 PR 不实现。Pi 的持久 attempt 已随 [PR #95](https://github.com/pengcong2020520/crewOS/pull/95) 合入 main，后续切换在其基础上进行。
 
 本轮模型清单只声明 `providers`、`models`、`purposes`、`routes`、`scenes`、`fallbacks`、`verified` 及角色覆盖。`roleModels.fullstack-builder` 对应当前服务中的 `MODEL_BUILDER_NAME` 覆盖点，但当前服务继续读旧变量；清单不含供应商密钥。清单校验用已审核的供应商费用回执契约做准入，新增供应商须先补独立凭证证据和校验规则，再进入运行时。
 
