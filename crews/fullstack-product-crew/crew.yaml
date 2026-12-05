@@ -65,7 +65,7 @@ roles:
   - id: docs-growth-specialist
     name: 文档与增长交付官 · 许知
     color: green
-    runtime: messages-tool-use              # 挂载 Hermes Profile 兼具深度行业对标与技能自沉淀能力
+    runtime: messages-tool-use        # 使用现有 Messages 工具调用执行器
     visionAccess: false
     skills: [feishu-doc-and-diagram-delivery]
     readDirs: [inputs, context, brief, specs, app, tests, audit]

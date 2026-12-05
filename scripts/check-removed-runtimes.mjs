@@ -21,6 +21,11 @@ const retiredRuntimes = [{
     /OPENCLAW_SANDBOX_IMAGE/i, /GATEWAY_MAX_TOOL_CALLS_UNSUPPORTED/i,
     /GATEWAY_REQUEST_LIMIT/i, /GATEWAY_MANAGED_/i,
   ],
+  // Only the exact startup migration statement may name the retired table.
+  // Keep this exception tied to one file and one line, never to the whole file.
+  allowedLines: new Map([
+    ['apps/server/src/store/db.ts', "    this.raw.exec('DROP TABLE IF EXISTS runtime_sessions');"],
+  ]),
   absent: ['scripts/extract-source.mjs'],
 }];
 
@@ -39,6 +44,7 @@ function* files(rel) {
 }
 
 const failures = [];
+const usedAllowedLines = new Set();
 for (const runtime of retiredRuntimes) {
   for (const rel of runtime.absent) {
     if (existsSync(path.join(repo, rel))) failures.push(`${runtime.name}: forbidden file exists: ${rel}`);
@@ -56,6 +62,11 @@ for (const rel of allFiles) {
     if (!content) continue;
     for (const [index, line] of content.split('\n').entries()) {
       if (runtime.text.some(pattern => pattern.test(line))) {
+        const allowanceKey = `${runtime.name}:${rel}`;
+        if (runtime.allowedLines?.get(rel) === line && !usedAllowedLines.has(allowanceKey)) {
+          usedAllowedLines.add(allowanceKey);
+          continue;
+        }
         failures.push(`${runtime.name}: forbidden text: ${rel}:${index + 1}`);
       }
     }
