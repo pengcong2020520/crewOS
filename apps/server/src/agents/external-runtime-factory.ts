@@ -5,7 +5,7 @@ import type { RoleExecutor } from '../engine/workflow.js';
 import type { CrewDb } from '../store/db.js';
 import { DurableRuntimeExecutor } from './durable-runtime-executor.js';
 import { ManagedOpenClawGatewayExecutor } from './openclaw-managed-gateway.js';
-import { NATIVE_MAX_REQUESTS, startAcpResponseBroker } from './acp-response-broker.js';
+import { NATIVE_MAX_REQUESTS, startModelResponseBroker } from './model-response-broker.js';
 import { AcpCodexExecutor, ACP_LUNA_CODE_MODE_TOOL_HASHES } from './acp-codex-executor.js';
 import { ACP_NODE_IMAGE } from './acp-linux-launcher.js';
 import { buildExternalRoleContext } from './external-role-context.js';
@@ -49,7 +49,7 @@ export async function createExternalRuntimeAdapters(db: CrewDb, options: {repoRo
     const inner = new ManagedOpenClawGatewayExecutor(db, { privateRoot,apiKey:env.MODEL_API_KEY!,nodePath:node,
       openclawEntry:entry,dockerHost,sandboxImage:OPENCLAW_SANDBOX_IMAGE,
       limits:{maxRequests:NATIVE_MAX_REQUESTS,budgetUsd:.3,maxRequestBytes:256*1024,maxOutputTokens:4096},wikiContext,
-      startBroker: async brokerOptions => startAcpResponseBroker({...brokerOptions,
+      startBroker: async brokerOptions => startModelResponseBroker({...brokerOptions,
         recordReceipt:receipt => brokerOptions.recordReceipt({...receipt,
           usageComplete:receipt.usageComplete === true ? true : undefined})}) });
     executors.openclaw = new DurableRuntimeExecutor(db,'openclaw',inner);

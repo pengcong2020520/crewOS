@@ -11,7 +11,7 @@ import {promisify} from 'node:util';
 import {Readable,Writable} from 'node:stream';
 import path from 'node:path';
 import {LinuxAcpContainer} from '../dist/apps/server/src/agents/acp-linux-launcher.js';
-import {acpToolDefinitionHash,startAcpResponseBroker,claimAcpBrokerSession} from '../dist/apps/server/src/agents/acp-response-broker.js';
+import {modelToolDefinitionHash,startModelResponseBroker,claimModelBrokerSession} from '../dist/apps/server/src/agents/model-response-broker.js';
 import {readAcpOutput} from '../dist/apps/server/src/agents/acp-output-reader.js';
 import {stageAcpRoleBootstrap} from '../dist/apps/server/src/agents/acp-role-bootstrap.js';
 import {stageAcpBridge} from '../dist/apps/server/src/agents/acp-bridge-staging.js';
@@ -107,7 +107,7 @@ if(!policyPath){server=http.createServer((req,res)=>{void(async()=>{
   catalog={schemaVersion:1,approval:'captured-unreviewed',versions:{sdk:'2.12.0',acp:'2.12.1',codex:'0.172.0'},
    profile:'verified-outer-container-code-mode',protocol:extra.length?'codex-responses-lite':'responses',
    responsesLiteHeader:req.headers['x-openai-internal-codex-responses-lite']==='true',
-   bodyBytes:bytes,definitions:definitions.map(d=>({type:d.type,name:d.name,sha256:acpToolDefinitionHash(d),definition:d}))};
+   bodyBytes:bytes,definitions:definitions.map(d=>({type:d.type,name:d.name,sha256:modelToolDefinitionHash(d),definition:d}))};
   catalog.requestFields=Object.keys(value).sort();
   catalog.additionalToolsFields=extra.map(item=>Object.keys(item).sort());
   catalog.additionalToolsEnvelope=extra.map(({tools,...fields})=>fields);
@@ -124,9 +124,9 @@ await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(s
  const policyBytes=await readFile(policyPath);const policy=JSON.parse(policyBytes);
  assert.equal(policy.schemaVersion,1);assert.equal(policy.approval,'fixture-only');assert.equal(policy.codexVersion,'0.172.0');assert.equal(policy.profile,profile);
  policyHash=createHash('sha256').update(policyBytes).digest('hex');const receipts=[];
- broker=await startAcpResponseBroker({apiKey:'local-fixture-only-no-supplier-key',sessionId:path.basename(evidence),unixSocketPath:socket,
+ broker=await startModelResponseBroker({apiKey:'local-fixture-only-no-supplier-key',sessionId:path.basename(evidence),unixSocketPath:socket,
   policy:{mode:'native-tools',protocol:'codex-responses-lite',toolDefinitionHashes:policy.toolDefinitionHashes},maxRequests:2,maxRequestBytes:256*1024,maxOutputTokens:4096,
-  claimSession:()=>claimAcpBrokerSession(path.join(evidence,'session.claim')),readReceipts:async()=>receipts,
+  claimSession:()=>claimModelBrokerSession(path.join(evidence,'session.claim')),readReceipts:async()=>receipts,
   recordReceipt:async r=>{receipts.push(r);const f=await open(path.join(evidence,'receipts.jsonl'),'a',0o600);try{await f.writeFile(JSON.stringify(r)+'\n');await f.sync();}finally{await f.close();}},
   fetchImpl:async(_url,init)=>{
    const body=JSON.parse(init.body);assert.equal(body.model,'gpt-6-luna');requests++;

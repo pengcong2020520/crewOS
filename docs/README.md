@@ -4,6 +4,7 @@
 | --- | --- |
 | 从本地演练到飞书测试应用首个项目 | [README 快速开始](../README.md#本地运行) → [飞书联调手册](implementation/feishu-test-runbook.md) |
 | 在业务群讨论、立项、配对指挥台 | [飞书业务群与本机指挥台](reference/feishu-business.md) |
+| 在后台用测试用户发送飞书现场指令 | [用户身份测试 CLI](reference/feishu-user-test-cli.md) |
 | 编写与评审项目交付文档 | [输出文档规范](reference/project-document-standard.md) → [完整示例](examples/service-escalation-plan.md) |
 | 创建、评测、打包并安装团队 | [CrewPack CLI 指南](reference/crewpack-cli.md) |
 | 在浏览器编辑、评测、发布并启用团队 | [管理员工坊](reference/admin-studio.md) |

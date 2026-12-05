@@ -1,0 +1,713 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { AgentSession, AgentSessionEvent, ToolDefinition } from '@earendil-works/pi-coding-agent';
+import { Type } from 'typebox';
+import { createPrivateSession, PiAgentExecutor, safePiTimeoutDiagnostic } from '../apps/server/src/agents/pi-agent-executor.js';
+import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
+import type { NodeSandbox, SandboxResult } from '../apps/server/src/sandbox/docker-node.js';
+import { CrewDb } from '../apps/server/src/store/db.js';
+import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
+import { hashPack } from '../packages/protocol/src/hash.js';
+import { loadCrewPack } from '../packages/protocol/src/crew.js';
+
+type Step = (session: FakeSession, prompt: string) => Promise<void>;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => { resolve = settle; });
+  return { promise, resolve };
+}
+
+class FakeSession {
+  private readonly listeners = new Set<(event: AgentSessionEvent) => void>();
+  private readonly toolController = new AbortController();
+  private readonly active = new Set<Promise<unknown>>();
+  readonly calls: string[] = [];
+  readonly prompts: string[] = [];
+  aborted = false;
+  disposed = false;
+  constructor(readonly tools: ToolDefinition[], readonly step: Step,
+    readonly onAbort?: (session: FakeSession) => Promise<void>) {}
+  subscribe(listener: (event: AgentSessionEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  emit(event: AgentSessionEvent): void { for (const listener of this.listeners) listener(event); }
+  async call(name: string, id: string, args: Record<string, unknown>) {
+    this.calls.push(name);
+    this.emit({ type: 'tool_execution_start', toolName: name, toolCallId: id, args } as AgentSessionEvent);
+    const tool = this.tools.find((item) => item.name === name);
+    assert.ok(tool, `missing ${name}`);
+    const pending = tool.execute(id, args, this.toolController.signal, undefined, {} as never);
+    this.active.add(pending);
+    try { return await pending; }
+    finally { this.active.delete(pending); }
+  }
+  charge(cost = .002, model = 'gpt-6-luna', fromProvider = true): void {
+    this.emit({ type: 'message_end', message: { role: 'assistant', model,
+      usage: { input: 100, output: 30, cacheRead: 10, cacheWrite: 0,
+        cost: { total: cost, totalFromProvider: fromProvider } }, stopReason: 'stop' } } as AgentSessionEvent);
+  }
+  async prompt(prompt: string): Promise<void> { this.prompts.push(prompt); await this.step(this, prompt); }
+  async abort(): Promise<void> {
+    if (this.aborted) return;
+    this.aborted = true;
+    this.toolController.abort(new Error('PI_SESSION_ABORTED'));
+    await Promise.allSettled([...this.active]);
+    await this.onAbort?.(this);
+  }
+  dispose(): void { this.disposed = true; }
+}
+
+async function fixture(step: Step, options: { pack?: 'mvp-brief-spec-crew' | 'mvp-fullstack-crew';
+  nodeId?: 'clarify_scope' | 'design_contract' | 'implement_app' | 'independent_audit';
+  sandbox?: NodeSandbox; onAbort?: (session: FakeSession) => Promise<void>;
+  deadlineSignal?: AbortSignal; apiKey?: string } = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-port-'));
+  const pack = await loadCrewPack(path.join(process.cwd(), 'crews', options.pack ?? 'mvp-brief-spec-crew'));
+  const node = pack.workflow.nodes.find((item) => item.id === (options.nodeId ?? 'clarify_scope'))!;
+  const role = pack.manifest.roles.find((item) => item.id === node.role)!;
+  // PR1 has no runtime admission or router changes. Exercise the executor directly.
+  role.runtime = 'pi';
+  const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+  const project = db.createProject({ title: 'Pi offline harness', demand: '生成合成声明产物',
+    chatId: 'test-chat', rootId: 'test-root', ownerId: 'owner', packId: pack.manifest.id,
+    packVersion: pack.manifest.version, packHash: await hashPack(pack.dir), entryNodeId: node.id,
+    budgetLimitUsd: 2.5, stepLimitUsd: .45 });
+  const workspace = await prepareRoleWorkspace(root, pack.manifest.id, project.id, role.id, pack.dir);
+  if (node.id !== 'clarify_scope') {
+    db.emitEvent(project.id, 'gate_decision', {
+      nodeId: 'gate_kickoff', actorId: 'owner', decision: 'approve', answers: {},
+    });
+    const contents: Record<string, string> = {
+      scope_brief: '合成范围基线', clarify_questions: '[]',
+      system_spec: 'const Page = z.object({ status: z.number() });',
+    };
+    for (const id of node.dependsOnArtifacts ?? []) {
+      const artifact = pack.manifest.artifacts.find((item) => item.id === id)!;
+      const file = path.join(workspace.artifactsDir, artifact.path);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, contents[id] ?? '合成输入');
+    }
+  }
+  const sessions: FakeSession[] = [];
+  const factoryInputs: Array<{ cwd: string; agentDir: string; tools: ToolDefinition[]; systemPrompt: string }> = [];
+  const executor = new PiAgentExecutor(db, { providerId: 'opencode-go', modelId: 'gpt-6-luna',
+    apiKey: options.apiKey ?? 'fixture',
+    sandbox: options.sandbox, deadlineSignal: options.deadlineSignal,
+    createSession: async (input) => {
+      factoryInputs.push(input);
+      const session = new FakeSession(input.tools, step, options.onAbort);
+      sessions.push(session);
+      return session as unknown as AgentSession;
+    } });
+  const controller = new AbortController();
+  return { root, pack, node, db, project, workspace, sessions, factoryInputs, controller, executor,
+    execute: () => executor.execute({ project, node, workspace, pack,
+      idempotencyKey: `${project.id}:${node.id}`, signal: controller.signal }),
+    close: async () => { db.close(); await rm(root, { recursive: true, force: true }); } };
+}
+
+async function failed(call: () => Promise<unknown>): Promise<RuntimeExecutionError> {
+  try { await call(); assert.fail('expected Pi failure'); }
+  catch (error) { assert.ok(error instanceof RuntimeExecutionError); return error; }
+}
+
+async function prepareAppOutputs(session: FakeSession, server = 'export function status() { return 200; }') {
+  await session.call('load_skill', 'skill', { skill: 'tdd-slice-implementation' });
+  await session.call('write_file', 'server', { scope: 'output', artifact_id: 'app_server', content: server });
+  await session.call('write_file', 'html', { scope: 'output', artifact_id: 'app_html', content: '<!doctype html><title>Pi</title>' });
+  await session.call('write_file', 'tests', { scope: 'output', artifact_id: 'app_tests',
+    content: "import { test } from 'node:test'; test('status', () => {});" });
+}
+
+test('pinned Pi SDK creates an in-memory private session with only declared tools', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-sdk-'));
+  try {
+    const agentDir = path.join(root, 'agent');
+    await mkdir(agentDir);
+    const tool: ToolDefinition = { name: 'declared_only', label: 'declared_only', description: 'Harness tool',
+      parameters: Type.Object({}), execute: async () => ({ content: [{ type: 'text', text: 'ok' }], details: undefined }) };
+    const session = await createPrivateSession({ cwd: root, agentDir, systemPrompt: 'Isolated harness',
+      tools: [tool], providerId: 'opencode-go', modelId: 'gpt-6-luna', apiKey: 'fixture',
+      signal: AbortSignal.timeout(5_000) });
+    try {
+      assert.equal(session.model?.id, 'gpt-6-luna');
+      assert.deepEqual(session.state.tools.map((item) => item.name), ['declared_only']);
+      assert.equal(session.resourceLoader.getSkills().skills.length, 0);
+      assert.equal(session.resourceLoader.getAgentsFiles().agentsFiles.length, 0);
+      assert.equal(session.settingsManager.getCompactionEnabled(), false);
+      assert.equal(session.settingsManager.getRetryEnabled(), false);
+      assert.equal(session.settingsManager.getProviderRetrySettings().maxRetries, 0);
+      assert.equal(session.settingsManager.getCacheWarmingMode(), 'off');
+    } finally { session.dispose(); }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('Pi uses a private directory and declared read, write, edit, and question tools', async () => {
+  const state = await fixture(async (session) => {
+    await session.call('load_skill', 'skill-1', { skill: 'scope-clarify-and-dispatch' });
+    await session.call('write_file', 'scratch-1', { scope: 'scratch', path: 'notes.txt', content: '初稿' });
+    const scratch = await session.call('read_file', 'scratch-2', { scope: 'scratch', path: 'notes.txt' });
+    assert.match(JSON.stringify(scratch), /初稿/);
+    await session.call('edit_file', 'scratch-3', { scope: 'scratch', path: 'notes.txt', before: '初稿', after: '终稿' });
+    await session.call('write_file', 'output-1', { scope: 'output', artifact_id: 'scope_brief', content: 'Pi 范围说明' });
+    await session.call('submit_questions', 'questions-1', { questions: [] });
+    session.charge();
+  });
+  try {
+    const result = await state.execute();
+    assert.equal(result.artifacts.scope_brief, 'Pi 范围说明');
+    assert.equal(result.artifacts.clarify_questions, '[]');
+    assert.equal(result.costUsd, .002);
+    assert.equal(await readFile(path.join(state.workspace.scratchDir, 'notes.txt'), 'utf8'), '终稿');
+    assert.deepEqual(state.factoryInputs[0]!.tools.map((tool) => tool.name),
+      ['load_skill', 'read_file', 'write_file', 'edit_file', 'submit_questions']);
+    assert.ok(state.factoryInputs[0]!.tools.every((tool) => tool.executionMode === 'sequential'));
+    assert.ok(state.factoryInputs[0]!.cwd.startsWith(state.workspace.scratchDir + path.sep));
+    assert.notEqual(state.factoryInputs[0]!.agentDir, state.workspace.homeDir);
+    assert.deepEqual((await readdir(state.workspace.scratchDir)).filter((name) => name.startsWith('.pi-')), []);
+    assert.equal(state.sessions[0]!.disposed, true);
+  } finally { await state.close(); }
+});
+
+test('Pi rejects undeclared inputs, outputs, skills, and scratch traversal before completing declared work', async () => {
+  const state = await fixture(async (session) => {
+    await assert.rejects(session.call('load_skill', 'bad-skill', { skill: 'not-declared' }), /PI_SKILL_NOT_DECLARED/);
+    await assert.rejects(session.call('read_file', 'bad-input', { scope: 'input', artifact_id: 'secret' }), /TOOL_INPUT_NOT_DECLARED/);
+    await assert.rejects(session.call('write_file', 'bad-output', { scope: 'output', artifact_id: 'system_spec', content: 'secret' }), /TOOL_OUTPUT_NOT_DECLARED/);
+    await assert.rejects(session.call('write_file', 'bad-path', { scope: 'scratch', path: '../secret', content: 'secret' }), /TOOL_SCRATCH_PATH_DENIED/);
+    await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '合法内容' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  });
+  try {
+    const result = await state.execute();
+    assert.deepEqual(Object.keys(result.artifacts).sort(), ['clarify_questions', 'scope_brief']);
+    assert.equal(state.sessions[0]!.aborted, true, 'session is closed after completion');
+  } finally { await state.close(); }
+});
+
+test('Pi fails closed after five rejected tool calls', async () => {
+  const state = await fixture(async (session) => {
+    for (let n = 0; n < 5; n++) {
+      await assert.rejects(session.call('read_file', `blocked-${n}`,
+        { scope: 'input', artifact_id: 'secret' }), /TOOL_INPUT_NOT_DECLARED/);
+    }
+    session.charge();
+  });
+  try {
+    const error = await failed(state.execute);
+    assert.equal(error.message, 'PI_TOOL_REJECTION_LIMIT');
+    assert.equal(error.incurredCostUsd, .002);
+    assert.equal(state.sessions[0]!.aborted, true);
+  } finally { await state.close(); }
+});
+
+test('Pi repairs a failed fixed test and requires a fresh pass after the final source edit', async () => {
+  let testCalls = 0;
+  const sandbox: NodeSandbox = { runTests: async (directory, command) => {
+    testCalls++;
+    assert.deepEqual(command, ['node', '--test', 'tests/server.test.mjs']);
+    const server = await readFile(path.join(directory, 'app/server.mjs'), 'utf8');
+    const passed = server.includes('return 200');
+    return { exitCode: passed ? 0 : 1, timedOut: false, durationMs: 1,
+      image: 'node@sha256:' + 'a'.repeat(64),
+      output: passed ? 'ℹ tests 8\nℹ pass 8\nℹ fail 0\n' : '✖ status: expected 200 got 503\nℹ tests 1\nℹ pass 0\nℹ fail 1\n' };
+  } };
+  const state = await fixture(async (session) => {
+    const input = await session.call('read_file', 'input', { scope: 'input', artifact_id: 'system_spec' });
+    assert.match(JSON.stringify(input), /z.object/);
+    await session.call('load_skill', 'skill', { skill: 'tdd-slice-implementation' });
+    await session.call('write_file', 'server', { scope: 'output', artifact_id: 'app_server', content: 'export function status() { return 503; }' });
+    await session.call('write_file', 'html', { scope: 'output', artifact_id: 'app_html', content: '<!doctype html><title>Pi</title>' });
+    await session.call('write_file', 'tests', { scope: 'output', artifact_id: 'app_tests', content: "import { test } from 'node:test'; test('status', () => {});" });
+    await assert.rejects(session.call('test', 'red', {}), /TOOL_TEST_FAILED/);
+    await session.call('edit_file', 'fix', { scope: 'output', artifact_id: 'app_server', before: 'return 503', after: 'return 200' });
+    const green = await session.call('test', 'green', {});
+    assert.match(JSON.stringify(green), /tests=8, pass=8, fail=0/);
+    session.charge();
+  }, { pack: 'mvp-fullstack-crew', nodeId: 'implement_app', sandbox });
+  try {
+    const result = await state.execute();
+    assert.match(result.artifacts.app_server!, /return 200/);
+    assert.equal(testCalls, 2);
+    assert.equal(result.costUsd, .002);
+  } finally { await state.close(); }
+});
+
+test('Pi refuses publication after editing tested source without another test', async () => {
+  const sandbox: NodeSandbox = { runTests: async () => ({ exitCode: 0, timedOut: false, durationMs: 1,
+    image: 'node@sha256:' + 'a'.repeat(64), output: 'ℹ tests 8\nℹ pass 8\nℹ fail 0\n' }) };
+  const state = await fixture(async (session) => {
+    await session.call('load_skill', 'skill', { skill: 'tdd-slice-implementation' });
+    await session.call('write_file', 'server', { scope: 'output', artifact_id: 'app_server', content: 'export function status() { return 200; }' });
+    await session.call('write_file', 'html', { scope: 'output', artifact_id: 'app_html', content: '<!doctype html><title>Pi</title>' });
+    await session.call('write_file', 'tests', { scope: 'output', artifact_id: 'app_tests', content: "import { test } from 'node:test'; test('status', () => {});" });
+    await session.call('test', 'green', {});
+    await session.call('edit_file', 'stale', { scope: 'output', artifact_id: 'app_server', before: 'return 200', after: 'return 201' });
+    session.charge();
+  }, { pack: 'mvp-fullstack-crew', nodeId: 'implement_app', sandbox });
+  try {
+    assert.equal((await failed(state.execute)).message, 'PI_REQUIRED_WORK_MISSING');
+  } finally { await state.close(); }
+});
+
+test('Pi executes a same-turn test and edit in order so only the tested source can pass', async () => {
+  const testEntered = deferred<void>();
+  const releaseTest = deferred<void>();
+  let testedVersion = '';
+  const sandbox: NodeSandbox = { runTests: async (directory) => {
+    testedVersion = readFileSync(path.join(directory, 'app/server.mjs'), 'utf8');
+    testEntered.resolve();
+    await releaseTest.promise;
+    return { exitCode: 0, timedOut: false, durationMs: 1,
+      image: 'node@sha256:' + 'a'.repeat(64), output: 'ℹ tests 8\nℹ pass 8\nℹ fail 0\n' };
+  } };
+  const state = await fixture(async (session) => {
+    await prepareAppOutputs(session, 'export const version = 1;');
+    const testTool = session.tools.find((tool) => tool.name === 'test')!;
+    const editTool = session.tools.find((tool) => tool.name === 'edit_file')!;
+    // Pi 1.7.0 runs a tool-call batch in parallel unless one tool requests sequential mode.
+    const sequential = [testTool, editTool].some((tool) => tool.executionMode === 'sequential');
+    const testPromise = session.call('test', 'same-turn-test', {});
+    await testEntered.promise;
+    try {
+      const edit = () => session.call('edit_file', 'same-turn-edit', { scope: 'output', artifact_id: 'app_server',
+        before: 'version = 1', after: 'version = 2' });
+      if (sequential) {
+        releaseTest.resolve();
+        await testPromise;
+        await edit();
+      } else {
+        await edit();
+        releaseTest.resolve();
+        await testPromise;
+      }
+    } finally { releaseTest.resolve(); }
+    session.charge();
+  }, { pack: 'mvp-fullstack-crew', nodeId: 'implement_app', sandbox });
+  try {
+    const error = await failed(state.execute);
+    assert.equal(error.message, 'PI_REQUIRED_WORK_MISSING');
+    assert.match(testedVersion, /version = 1/);
+    assert.match(await readFile(path.join(state.workspace.scratchDir, '.agent-tools/implement_app/app/server.mjs'), 'utf8'), /version = 2/);
+  } finally { releaseTest.resolve(); await state.close(); }
+});
+
+test('Pi does not treat exit zero without the declared minimum test count as a pass', async () => {
+  const sandbox: NodeSandbox = { runTests: async () => ({ exitCode: 0, timedOut: false, durationMs: 1,
+    image: 'node@sha256:' + 'a'.repeat(64), output: 'ℹ tests 1\nℹ pass 1\nℹ fail 0\n' }) };
+  const state = await fixture(async (session) => {
+    await session.call('load_skill', 'skill', { skill: 'tdd-slice-implementation' });
+    await session.call('write_file', 'server', { scope: 'output', artifact_id: 'app_server', content: 'export function status() { return 200; }' });
+    await session.call('write_file', 'html', { scope: 'output', artifact_id: 'app_html', content: '<!doctype html><title>Pi</title>' });
+    await session.call('write_file', 'tests', { scope: 'output', artifact_id: 'app_tests', content: "import { test } from 'node:test'; test('status', () => {});" });
+    await assert.rejects(session.call('test', 'too-few', {}), /SANDBOX_COVERAGE_INSUFFICIENT/);
+    session.charge();
+  }, { pack: 'mvp-fullstack-crew', nodeId: 'implement_app', sandbox });
+  try {
+    assert.equal((await failed(state.execute)).message, 'PI_REQUIRED_WORK_MISSING');
+  } finally { await state.close(); }
+});
+
+test('Pi refuses a changed pack before opening a model session', async () => {
+  const state = await fixture(async () => { assert.fail('model must not start'); });
+  try {
+    state.project.pack_hash = '0'.repeat(64);
+    await assert.rejects(state.execute(), /PI_PACK_PIN_MISMATCH/);
+    assert.equal(state.sessions.length, 0);
+  } finally { await state.close(); }
+});
+
+test('Pi binds an approved workflow gate before exposing upstream input', async () => {
+  const state = await fixture(async (session, prompt) => {
+    assert.match(prompt, /合成范围基线/);
+    assert.match(prompt, /负责人已批准的关口选项/);
+    await session.call('load_skill', 'skill', { skill: 'executable-prd-and-contract' });
+    await session.call('write_file', 'spec', { scope: 'output', artifact_id: 'system_spec',
+      content: '# 契约\nconst Page = z.object({ status: z.number() });\n```mermaid\nflowchart TD\nA-->B\n```' });
+    session.charge();
+  }, { nodeId: 'design_contract' });
+  try {
+    state.db.raw.prepare("DELETE FROM project_events WHERE project_id=? AND kind='gate_decision'").run(state.project.id);
+    await assert.rejects(state.execute(), /GATE_CONTEXT_MISSING/);
+    assert.equal(state.sessions.length, 0);
+    state.db.emitEvent(state.project.id, 'gate_decision', {
+      nodeId: 'gate_kickoff', actorId: 'owner', decision: 'approve', answers: { choice: 'A' },
+    });
+    const result = await state.execute();
+    assert.match(result.artifacts.system_spec!, /z.object/);
+    assert.match(state.factoryInputs[0]!.systemPrompt, /project_events.gate_decision/);
+  } finally { await state.close(); }
+});
+
+test('Pi keeps owner return feedback in task data and rejects a forged actor', async () => {
+  const state = await fixture(async (session, prompt) => {
+    assert.match(prompt, /修正范围措辞/);
+    await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '修订后的范围' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  });
+  try {
+    state.db.emitEvent(state.project.id, 'gate_decision', {
+      nodeId: 'gate_kickoff', actorId: 'intruder', decision: 'reject', answers: { feedback: '修正范围措辞' },
+    });
+    await assert.rejects(state.execute(), /RETURN_GATE_CONTEXT_INVALID/);
+    assert.equal(state.sessions.length, 0);
+    state.db.emitEvent(state.project.id, 'gate_decision', {
+      nodeId: 'gate_kickoff', actorId: 'owner', decision: 'reject', answers: { feedback: '修正范围措辞' },
+    });
+    const result = await state.execute();
+    assert.equal(result.artifacts.scope_brief, '修订后的范围');
+    assert.doesNotMatch(state.factoryInputs[0]!.systemPrompt, /修正范围措辞/);
+  } finally { await state.close(); }
+});
+
+test('Pi rejects a forged approval before exposing upstream input', async () => {
+  const state = await fixture(async () => { assert.fail('model must not start'); }, { nodeId: 'design_contract' });
+  try {
+    state.db.raw.prepare("DELETE FROM project_events WHERE project_id=? AND kind='gate_decision'").run(state.project.id);
+    state.db.emitEvent(state.project.id, 'gate_decision', {
+      nodeId: 'gate_kickoff', actorId: 'intruder', decision: 'approve', answers: {},
+    });
+    await assert.rejects(state.execute(), /GATE_CONTEXT_INVALID/);
+    assert.equal(state.sessions.length, 0);
+  } finally { await state.close(); }
+});
+
+test('Pi requires changed output when an ordinary human gate returns to its direct target', async () => {
+  const state = await fixture(async (session, prompt) => {
+    assert.match(prompt, /人工关口打回具体修改意见/);
+    assert.match(prompt, /原范围/);
+    await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '原范围' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  });
+  try {
+    for (const [id, content] of [['scope_brief', '原范围'], ['clarify_questions', '[]']] as const) {
+      const artifact = state.pack.manifest.artifacts.find((item) => item.id === id)!;
+      const file = path.join(state.workspace.artifactsDir, artifact.path);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, content);
+    }
+    state.db.emitEvent(state.project.id, 'gate_decision', {
+      nodeId: 'gate_kickoff', actorId: 'owner', decision: 'reject', answers: { feedback: '修正范围措辞' },
+    });
+    assert.equal((await failed(state.execute)).message, 'PI_RETURN_OUTPUT_UNCHANGED');
+  } finally { await state.close(); }
+});
+
+test('Pi rejects unknown and repeated tool IDs before publication', async () => {
+  for (const mode of ['unknown', 'repeated'] as const) {
+    const state = await fixture(async (session) => {
+      session.emit({ type: 'tool_execution_start', toolName: mode === 'unknown' ? 'shell' : 'load_skill',
+        toolCallId: 'one', args: {} } as AgentSessionEvent);
+      if (mode === 'repeated') session.emit({ type: 'tool_execution_start', toolName: 'read_file',
+        toolCallId: 'one', args: {} } as AgentSessionEvent);
+      session.charge();
+    });
+    try {
+      assert.equal((await failed(state.execute)).message, 'PI_TOOL_ID_INVALID');
+    } finally { await state.close(); }
+  }
+});
+
+test('Pi rejects a single tool ID longer than 128 UTF-8 bytes', async () => {
+  const state = await fixture(async (session) => {
+    session.emit({ type: 'tool_execution_start', toolName: 'load_skill',
+      toolCallId: '界'.repeat(43), args: {} } as AgentSessionEvent);
+    if (session.aborted) return;
+    // Without the byte limit this is a complete attempt, so a missing guard cannot
+    // pass through a second prompt that repeats the oversized supplier ID.
+    await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '合成范围' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  });
+  try {
+    assert.equal((await failed(state.execute)).message, 'PI_TOOL_ID_INVALID');
+    assert.equal(state.sessions[0]!.prompts.length, 1);
+  } finally { await state.close(); }
+});
+
+test('Pi audit tool receipts remain distinct across attempts with the same supplier ID', async () => {
+  const state = await fixture(async (session) => {
+    await session.call('load_skill', 'fixed-id', { skill: 'scope-clarify-and-dispatch' });
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '合成范围' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  });
+  try {
+    await state.execute();
+    await state.execute();
+    const rows = state.db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=?
+      AND kind='agent_tool_call' AND json_extract(payload_json,'$.tool')='load_skill'`).get(state.project.id) as { n: number };
+    assert.equal(rows.n, 2);
+  } finally { await state.close(); }
+});
+
+test('Pi repairs an invalid declared draft before returning it', async () => {
+  let prompts = 0;
+  const state = await fixture(async (session, prompt) => {
+    prompts++;
+    if (prompts === 1) {
+      await session.call('load_skill', 'skill', { skill: 'executable-prd-and-contract' });
+      await session.call('write_file', 'spec', { scope: 'output', artifact_id: 'system_spec', content: '初稿' });
+    } else {
+      assert.match(prompt, /contains_zod_or_json_schema/);
+      await session.call('edit_file', 'repair', { scope: 'output', artifact_id: 'system_spec', before: '初稿',
+        after: '# 契约\nconst Page = z.object({ status: z.number() });\n```mermaid\nflowchart TD\nA-->B\n```' });
+    }
+    session.charge();
+  }, { nodeId: 'design_contract' });
+  try {
+    const result = await state.execute();
+    assert.equal(prompts, 2);
+    assert.match(result.artifacts.system_spec!, /z.object/);
+  } finally { await state.close(); }
+});
+
+test('Pi bounds the prompt before a model session starts', async () => {
+  const state = await fixture(async () => { assert.fail('model must not start'); });
+  try {
+    state.project.demand_raw = 'x'.repeat(100_000);
+    assert.equal((await failed(state.execute)).message, 'PI_PROMPT_TOO_LARGE');
+    assert.equal(state.sessions.length, 0);
+  } finally { await state.close(); }
+});
+
+test('Pi redacts sandbox diagnostics from tool errors and treats Docker CLI exits as unavailable', async () => {
+  for (const mode of ['failed-test', 'docker-cli'] as const) {
+    const secret = 'fixture-api-key';
+    const sandbox: NodeSandbox = { runTests: async () => ({ exitCode: mode === 'docker-cli' ? 125 : 1,
+      timedOut: false, durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64),
+      output: `raw-value ${secret}\nAuthorization: Bearer ${secret}\nsecret=private\nat /Users/alice/work/server.mjs\nℹ tests 8\nℹ pass 0\nℹ fail 8\n` }) };
+    const state = await fixture(async (session) => {
+      await prepareAppOutputs(session);
+      try { await session.call('test', 'test-failure', {}); assert.fail('test should fail'); }
+      catch (error) {
+        const message = String(error);
+        assert.match(message, mode === 'docker-cli' ? /PI_TEST_SANDBOX_UNAVAILABLE/ : /TOOL_TEST_FAILED/);
+        assert.doesNotMatch(message, /fixture-api-key|secret=private|\/Users\/alice/);
+        if (mode === 'failed-test') {
+          assert.match(message, /raw-value \[REDACTED\]/, 'a bare API key is redacted without a Bearer prefix');
+          assert.match(message, /HOST_PATH/);
+        }
+      }
+      session.charge();
+    }, { pack: 'mvp-fullstack-crew', nodeId: 'implement_app', sandbox, apiKey: secret });
+    try {
+      const error = await failed(state.execute);
+      assert.equal(error.message, mode === 'docker-cli' ? 'PI_TEST_SANDBOX_UNAVAILABLE' : 'PI_REQUIRED_WORK_MISSING');
+      const row = state.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
+        AND kind='agent_tool_call' AND json_extract(payload_json,'$.tool')='test' ORDER BY seq DESC LIMIT 1`)
+        .get(state.project.id) as { payload_json: string };
+      assert.doesNotMatch(row.payload_json, /fixture-api-key|secret=private|\/Users\/alice/);
+    } finally { await state.close(); }
+  }
+});
+
+test('Pi stops after the fixed test repair limit', async () => {
+  let calls = 0;
+  const sandbox: NodeSandbox = { runTests: async () => {
+    calls++;
+    return { exitCode: 1, timedOut: false, durationMs: 1,
+      image: 'node@sha256:' + 'a'.repeat(64), output: 'ℹ tests 8\nℹ pass 0\nℹ fail 8\n' };
+  } };
+  const state = await fixture(async (session) => {
+    await prepareAppOutputs(session);
+    for (let n = 0; n < 9; n++) {
+      await assert.rejects(session.call('test', `red-${n}`, {}), /TOOL_TEST_FAILED/);
+    }
+    session.charge();
+  }, { pack: 'mvp-fullstack-crew', nodeId: 'implement_app', sandbox });
+  try {
+    assert.equal((await failed(state.execute)).message, 'PI_TEST_REPAIR_LIMIT');
+    assert.equal(calls, 9);
+  } finally { await state.close(); }
+});
+
+test('Pi aborts an in-flight sandbox test when the internal budget circuit opens', async () => {
+  const entered = deferred<void>();
+  let sandboxAborted = false;
+  const sandbox: NodeSandbox = { runTests: async (_directory, _command, signal) => {
+    entered.resolve();
+    await new Promise<void>((_resolve, reject) => {
+      signal!.addEventListener('abort', () => { sandboxAborted = true; reject(new Error('SANDBOX_ABORTED')); }, { once: true });
+    });
+    assert.fail('sandbox should abort');
+  } };
+  const state = await fixture(async (session) => {
+    await prepareAppOutputs(session);
+    const running = session.call('test', 'in-flight', {});
+    await entered.promise;
+    session.charge(.46);
+    await assert.rejects(running);
+  }, { pack: 'mvp-fullstack-crew', nodeId: 'implement_app', sandbox });
+  try {
+    const error = await failed(state.execute);
+    assert.equal(error.message, 'BUDGET_CIRCUIT_OPEN');
+    assert.equal(error.incurredCostUsd, .46);
+    assert.equal(sandboxAborted, true);
+  } finally { await state.close(); }
+});
+
+test('Pi runs sandbox preflight before a model session', async () => {
+  let preflights = 0;
+  const sandbox: NodeSandbox = { preflight: async () => { preflights++; throw new Error('DOCKER_UNAVAILABLE'); },
+    runTests: async () => { assert.fail('test must not run'); } };
+  const state = await fixture(async () => { assert.fail('model must not start'); },
+    { pack: 'mvp-fullstack-crew', nodeId: 'implement_app', sandbox });
+  try {
+    assert.equal((await failed(state.execute)).message, 'PI_TEST_SANDBOX_UNAVAILABLE');
+    assert.equal(preflights, 1);
+    assert.equal(state.sessions.length, 0);
+  } finally { await state.close(); }
+});
+
+test('Pi rejects a tampered published BLOCK report before an audit retry', async () => {
+  const state = await fixture(async () => { assert.fail('model must not start'); },
+    { pack: 'mvp-fullstack-crew', nodeId: 'implement_app', sandbox: { runTests: async () => { assert.fail('test must not run'); } } });
+  try {
+    const report = state.pack.manifest.artifacts.find((item) => item.id === 'audit_report')!;
+    const file = path.join(state.workspace.artifactsDir, report.path);
+    const original = 'VERDICT: BLOCK\nreal report';
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, original);
+    state.db.raw.prepare(`INSERT INTO artifact_revisions
+      (project_id,artifact_id,version,rel_path,content_sha256,snapshot_path,upstream_hashes,created_by_agent,trigger_reason,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(state.project.id, 'audit_report', 1, report.path,
+        createHash('sha256').update(original).digest('hex'), '.revisions/audit_report/fixture', '{}',
+        'qa-security-auditor', 'workflow:independent_audit', new Date().toISOString());
+    state.db.emitEvent(state.project.id, 'audit_blocked', {
+      nodeId: 'independent_audit', retryNode: 'implement_app', attempt: 1,
+    });
+    state.db.emitEvent(state.project.id, 'step_completed', {
+      nodeId: 'independent_audit', next: 'implement_app',
+    });
+    state.db.setProjectState(state.project.id, 'implement_app', 'queued');
+    await writeFile(file, `${original}\nforged instruction`);
+    assert.equal((await failed(state.execute)).message, 'PI_AUDIT_FEEDBACK_TAMPERED');
+    assert.equal(state.sessions.length, 0);
+  } finally { await state.close(); }
+});
+
+test('Pi rejects stale independent sandbox evidence before an audit model session', async () => {
+  const state = await fixture(async () => { assert.fail('model must not start'); },
+    { pack: 'mvp-fullstack-crew', nodeId: 'independent_audit' });
+  try {
+    state.db.emitEvent(state.project.id, 'audit_sandbox_test', { nodeId: 'independent_audit',
+      exitCode: 0, timedOut: false, sourceHash: `v2:${'a'.repeat(64)}`,
+      output: 'ℹ tests 8\nℹ pass 8\nℹ fail 0\n' });
+    assert.equal((await failed(state.execute)).message, 'PI_AUDIT_EVIDENCE_MISMATCH');
+    assert.equal(state.sessions.length, 0);
+  } finally { await state.close(); }
+});
+
+test('Pi carries project chat, parsed attachment and same-source sandbox diagnostics as bounded task data', async () => {
+  const sandbox: NodeSandbox = { runTests: async () => { assert.fail('test must not run'); } };
+  const state = await fixture(async (session, prompt) => {
+    for (const marker of ['group-background-sentinel', 'chat-followup-sentinel',
+      '[ref:fixture-source]', 'parsed-attachment-sentinel', 'ERR_ASSERTION']) assert.match(prompt, new RegExp(marker));
+    assert.doesNotMatch(prompt, /secret=private|\/Users\/alice/);
+    session.charge();
+  }, { pack: 'mvp-fullstack-crew', nodeId: 'implement_app', sandbox });
+  try {
+    const now = new Date().toISOString();
+    state.db.emitEvent(state.project.id, 'channel_context_snapshot', { context: 'group-background-sentinel' });
+    state.db.emitEvent(state.project.id, 'group_message', { text: 'chat-followup-sentinel' });
+    state.db.raw.prepare(`INSERT INTO media_parse_cache
+      (cache_key,file_sha256,parser_id,parser_version,contract_version,mime_type,parsed_json,parsed_markdown,last_hit_at,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).run('fixture-cache', 'a'.repeat(64), 'fixture', '1', '1',
+        'application/pdf', '{}', 'parsed-attachment-sentinel', now, now);
+    state.db.raw.prepare(`INSERT INTO source_ledger
+      (source_id,project_id,kind,locator,content_sha256,snapshot_path,fetched_at,original_name,detected_mime,cache_key,status)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run('fixture-source', state.project.id, 'attachment',
+        'fixture:source', 'a'.repeat(64), 'fixture/snapshot', now, 'brief.pdf', 'application/pdf', 'fixture-cache', 'ready');
+    state.db.emitEvent(state.project.id, 'sandbox_test', { nodeId: 'implement_app', exitCode: 1,
+      timedOut: false, sourceHash: 'same-source', output: 'secret=private\nERR_ASSERTION\nat /Users/alice/work/server.mjs' });
+    state.db.emitEvent(state.project.id, 'sandbox_diagnostic', { sourceHash: 'same-source',
+      output: 'ERR_ASSERTION\nat /Users/alice/work/server.mjs' });
+    assert.equal((await failed(state.execute)).message, 'PI_REQUIRED_WORK_MISSING');
+  } finally { await state.close(); }
+});
+
+test('Pi enforces round, tool, cost, and unknown-price limits with incurred usage', async () => {
+  for (const mode of ['rounds', 'tools', 'budget', 'unknown'] as const) {
+    const state = await fixture(async (session) => {
+      if (mode === 'rounds') { session.charge(); session.charge(); return; }
+      if (mode === 'tools') {
+        session.emit({ type: 'tool_execution_start', toolName: 'load_skill', toolCallId: 'first', args: {} } as AgentSessionEvent);
+        session.emit({ type: 'tool_execution_start', toolName: 'load_skill', toolCallId: 'second', args: {} } as AgentSessionEvent);
+        session.charge(); return;
+      }
+      if (mode === 'budget') { session.charge(.46); return; }
+      session.charge(.002, 'unknown-model', false);
+    });
+    try {
+      if (mode === 'rounds') state.node.agentLimits = { maxRounds: 1 };
+      if (mode === 'tools') state.node.agentLimits = { maxToolCalls: 1 };
+      const error = await failed(state.execute);
+      assert.equal(error.message, { rounds: 'PI_ROUND_LIMIT', tools: 'PI_TOOL_CALL_LIMIT',
+        budget: 'BUDGET_CIRCUIT_OPEN', unknown: 'PI_COST_UNKNOWN' }[mode]);
+      assert.equal(error.incurredCostUsd, mode === 'rounds' ? .004 : mode === 'budget' ? .46 : mode === 'tools' ? .002 : 0);
+    } finally { await state.close(); }
+  }
+});
+
+test('Pi cancellation and timeout abort the private session and keep outputs unpublished', async () => {
+  for (const mode of ['stop', 'timeout'] as const) {
+    const entered = deferred<void>();
+    const abortStarted = deferred<void>();
+    const releaseLateUsage = deferred<void>();
+    const deadline = new AbortController();
+    const state = await fixture(async (session) => {
+      await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+      await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '未发布草稿' });
+      session.charge();
+      entered.resolve();
+      await new Promise<void>(() => {});
+    }, { deadlineSignal: deadline.signal,
+      onAbort: async (session) => {
+        abortStarted.resolve();
+        await releaseLateUsage.promise;
+        session.charge(.003);
+      } });
+    try {
+      const running = state.execute();
+      await entered.promise;
+      if (mode === 'stop') state.controller.abort(new Error('PROJECT_STOPPED'));
+      else deadline.abort(new Error('DEADLINE_EXPIRED'));
+      await abortStarted.promise;
+      releaseLateUsage.resolve();
+      const error = await failed(() => running);
+      assert.equal(error.message, mode === 'stop' ? 'PI_ABORTED' : 'PI_TIME_LIMIT');
+      assert.equal(error.incurredCostUsd, .005, 'usage emitted during abort drain is still counted');
+      assert.equal(state.sessions[0]!.aborted, true);
+      assert.equal(state.sessions[0]!.disposed, true);
+      await assert.rejects(readFile(path.join(state.workspace.artifactsDir, 'brief/scope-brief.md')));
+    } finally { releaseLateUsage.resolve(); await state.close(); }
+  }
+});
+
+test('Pi timeout guidance exposes bounded TAP facts without sandbox secrets', () => {
+  const output = 'secret=private\nDiagnostic only (forced test exit; never counts as pass):\n'
+    + 'ERR_HTTP_HEADERS_SENT\nat file:///work/app/server.mjs:233:12\n'
+    + 'ℹ tests 10\nℹ pass 1\nℹ fail 9\n';
+  const result: SandboxResult = { exitCode: -1, timedOut: true, output, durationMs: 20_000,
+    image: 'node@sha256:' + 'a'.repeat(64) };
+  const summary = safePiTimeoutDiagnostic(result);
+  assert.match(summary ?? '', /tests=10, pass=1, fail=9/);
+  assert.match(summary ?? '', /ERR_HTTP_HEADERS_SENT/);
+  assert.doesNotMatch(summary ?? '', /secret=private/);
+  assert.equal(safePiTimeoutDiagnostic({ ...result, output: 'no trusted diagnostic' }), undefined);
+});

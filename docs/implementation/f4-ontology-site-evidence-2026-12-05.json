@@ -1,0 +1,526 @@
+{
+  "schemaVersion": 1,
+  "caseId": "F4-S01",
+  "state": "failed_at_implement_app",
+  "provenance": {
+    "source": "guest live SQLite query_only and actual compiled files",
+    "prHeadAtRun": "05966c28474be52db41155c91442b2345e09df11",
+    "guestHasF2Overlay": true,
+    "supplierInvoiceAvailable": false,
+    "groupChatId": "redacted",
+    "actorUnionId": "redacted"
+  },
+  "target": {
+    "packId": "mvp-fullstack-ontology-crew",
+    "packVersion": "0.2.8",
+    "runtimePackHash": "33a9c2bccf95a0c86c994e2ab120ec7fde121f376ba749be3d436ea3607fbe05",
+    "releaseContentHash": "00afe2939f16c858e5a97eab8d5abea8e2be02507042649625983a6a26f820d3",
+    "guestCodeFileCount": 123,
+    "guestCodeFingerprint": "8889933aa7ef51be1b743a54b0524a2885ec67012f5240aa8f61d9daac541ea8",
+    "criticalCompiledFileSha256": {
+      "apps/server/src/agents/external-role-context.js": "ab65264bdefc77fd15420d8b0a876d17404987be64da398e0107a9244b2cab24",
+      "apps/server/src/agents/model-tool-executor.js": "9c74ceb5b5d070fe757fd2146ad615a5ffef7c0e19cd7962685f89a61910010f",
+      "apps/server/src/engine/workflow.js": "02d4d86b44aa037fb988760f1b5609cf4abf2f0c23172bb07fcf2d5e94576a05",
+      "apps/server/src/engine/pack-runtime-registry.js": "ef58fbdc1f94a8d0759968b3fc5cb2b1d831008b7101493da69663d678069d0e",
+      "packages/protocol/src/crew.js": "38a81fd382c1682fffe40548048425d5ac3aafe0a8201037d7fe7fa7a5b3524a"
+    }
+  },
+  "routing": {
+    "switchToCandidate": {
+      "requestId": "811b055e-0ad5-491d-9baa-985da704132c",
+      "at": "2026-12-05T02:43:39.063Z",
+      "from": "studio-native-wiki-20261204",
+      "to": "mvp-fullstack-ontology-crew",
+      "fromVersion": 7,
+      "toVersion": 8,
+      "projectLimitUsd": 2.5,
+      "stepLimitUsd": 0.45,
+      "contextLength": 167
+    },
+    "restoreOriginal": {
+      "requestId": "1c86b9eb-075a-44a3-b4da-667a2e3d6e44",
+      "at": "2026-12-05T02:59:14.793Z",
+      "from": "mvp-fullstack-ontology-crew",
+      "to": "studio-native-wiki-20261204",
+      "fromVersion": 8,
+      "toVersion": 9,
+      "projectLimitUsd": 2.5,
+      "stepLimitUsd": 0.45,
+      "contextLength": 167
+    },
+    "finalDefaultPackId": "studio-native-wiki-20261204"
+  },
+  "project": {
+    "code": "P-0025",
+    "id": "f1bbe263-9fd4-44e0-9eb4-578a6cc52f42",
+    "status": "failed",
+    "nodeId": "implement_app",
+    "projectLimitUsd": 2.5,
+    "stepLimitUsd": 0.45,
+    "estimatedSpendUsd": 0.028416289999999997,
+    "error": "Error: AGENT_ROUND_LIMIT",
+    "createdAt": "2026-12-05T02:54:00.639Z",
+    "updatedAt": "2026-12-05T02:58:30.853Z"
+  },
+  "gate": {
+    "nodeId": "gate_kickoff",
+    "cardState": "used",
+    "decision": "approve",
+    "decidedAt": "2026-12-05T02:56:02.563Z",
+    "answer": {
+      "access_policy": "B"
+    },
+    "eventRef": "project_events:2990"
+  },
+  "executions": [
+    {
+      "eventRef": "project_events:2980",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "state": "agent_execution",
+      "model": "gpt-6-luna",
+      "inputTokens": 10972,
+      "outputTokens": 4166,
+      "cacheReadTokens": 47764,
+      "estimatedCostUsd": 0.00393156,
+      "costKnown": null,
+      "rounds": 8,
+      "toolCalls": 9
+    },
+    {
+      "eventRef": "project_events:3002",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "state": "agent_execution",
+      "model": "gpt-6-luna",
+      "inputTokens": 20396,
+      "outputTokens": 8078,
+      "cacheReadTokens": 67391,
+      "estimatedCostUsd": 0.007261899999999999,
+      "costKnown": null,
+      "rounds": 7,
+      "toolCalls": 9
+    },
+    {
+      "eventRef": "project_events:3037",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "state": "agent_execution_failed",
+      "model": "gpt-6-luna",
+      "inputTokens": 34524,
+      "outputTokens": 13701,
+      "cacheReadTokens": 605858,
+      "estimatedCostUsd": 0.017222829999999998,
+      "costKnown": true,
+      "rounds": null,
+      "toolCalls": null
+    }
+  ],
+  "toolEvents": [
+    {
+      "eventRef": "project_events:2971",
+      "roleId": "coordinator",
+      "nodeId": "clarify_scope",
+      "tool": "load_skill",
+      "target": "scope-clarify-and-dispatch",
+      "status": "succeeded",
+      "sha256": "93d8c7f308ebe3e0211b87479789cca475615e19005d7301aec8b7bedfef9ec7",
+      "scope": "not_recorded",
+      "inputHash": "58b71e6ae457710780805804042d2fda8640a6c7b442acbfc975ffce01be26b9"
+    },
+    {
+      "eventRef": "project_events:2972",
+      "roleId": "coordinator",
+      "nodeId": "clarify_scope",
+      "tool": "wiki_search",
+      "target": null,
+      "status": "succeeded",
+      "sha256": null,
+      "scope": "not_recorded",
+      "inputHash": "61bcdc6c7e60960535414342f9701a86f5a396334ab5e2474c5dbe4880f552be",
+      "wikiHits": [
+        {
+          "refId": "wiki:f2eb3c6f399d7169c92d0a044bb243ccd3957d5c1de41c94f445c9a42910d4e2",
+          "path": "wiki/index.md",
+          "lineStart": 1,
+          "lineEnd": 7,
+          "pageSha256": "a6c7aea31840ea0f181b083fd60b700e31aeb6e417ada1717f9a057b55cbc7f0",
+          "chunkSha256": "a6c7aea31840ea0f181b083fd60b700e31aeb6e417ada1717f9a057b55cbc7f0"
+        },
+        {
+          "refId": "wiki:d300290a3868c7021dd77998c97999191090d5d6cd51ade91f111a42c081a56e",
+          "path": "wiki/concepts/scope-brief-document-reference.md",
+          "lineStart": 6,
+          "lineEnd": 7,
+          "pageSha256": "8d0dec14a12515474cbc6036e5297dfd92e8f6ea1c58b31ce4f9ca3dffeb3ab6",
+          "chunkSha256": "79d8391660fc555a58225f909f4227b7604f96144b7ff6b0b31098bf7b0293f0"
+        },
+        {
+          "refId": "wiki:bd213d8f8125f6c820569bb7f3eee55786d2be80fe17f42c41253868e6566a2d",
+          "path": "wiki/concepts/scope-brief-document-reference.md",
+          "lineStart": 14,
+          "lineEnd": 16,
+          "pageSha256": "8d0dec14a12515474cbc6036e5297dfd92e8f6ea1c58b31ce4f9ca3dffeb3ab6",
+          "chunkSha256": "66d0112a949235ccdc548c53fe9726b78cdc234f2a2d92d9e64f64650da65156"
+        },
+        {
+          "refId": "wiki:19b44a4134e0962eaff942c11268c4fbc96001bff47e33aa702b08eea958c359",
+          "path": "wiki/concepts/clarification-anti-bloat.md",
+          "lineStart": 5,
+          "lineEnd": 10,
+          "pageSha256": "05535810119855e0c74d405e4d806770418a7c5485d4134c1a56ae73e39c750f",
+          "chunkSha256": "a7a20246ef8315a5d12b0c9f41ed3b34219e7b9bc535bdb07fd1b80458b8faaf"
+        },
+        {
+          "refId": "wiki:69e1b32f5b0f6e587c4f44e8f592698677562ccd81615804176f8f46f9dcded4",
+          "path": "wiki/concepts/scope-brief-document-reference.md",
+          "lineStart": 8,
+          "lineEnd": 10,
+          "pageSha256": "8d0dec14a12515474cbc6036e5297dfd92e8f6ea1c58b31ce4f9ca3dffeb3ab6",
+          "chunkSha256": "cea1858d735e4e2092d539e978e7195a99aebfba619c8e15d303626be89901b4"
+        }
+      ],
+      "wikiIndexDigest": "7012f7c2bb5e51a7aa07b3181ac2ec8b97b31c489592ca58ed86ad0b3bf76779"
+    },
+    {
+      "eventRef": "project_events:2973",
+      "roleId": "coordinator",
+      "nodeId": "clarify_scope",
+      "tool": "read_file",
+      "target": "wiki/concepts/scope-brief-document-reference.md",
+      "status": "succeeded",
+      "sha256": "8d0dec14a12515474cbc6036e5297dfd92e8f6ea1c58b31ce4f9ca3dffeb3ab6",
+      "scope": "wiki",
+      "inputHash": "762f7e00b9a0f1ddccea1f54ed5bf3f45e4126aae756db8a8ea84de02400b6f4",
+      "wikiPath": "wiki/concepts/scope-brief-document-reference.md",
+      "wikiIndexDigest": "7012f7c2bb5e51a7aa07b3181ac2ec8b97b31c489592ca58ed86ad0b3bf76779"
+    },
+    {
+      "eventRef": "project_events:2974",
+      "roleId": "coordinator",
+      "nodeId": "clarify_scope",
+      "tool": "read_file",
+      "target": "wiki/concepts/clarification-anti-bloat.md",
+      "status": "succeeded",
+      "sha256": "05535810119855e0c74d405e4d806770418a7c5485d4134c1a56ae73e39c750f",
+      "scope": "wiki",
+      "inputHash": "d0000ef58030ee4ce0914f9b432ce73e9a43ac7cca726e598f4045abe7811610",
+      "wikiPath": "wiki/concepts/clarification-anti-bloat.md",
+      "wikiIndexDigest": "7012f7c2bb5e51a7aa07b3181ac2ec8b97b31c489592ca58ed86ad0b3bf76779"
+    },
+    {
+      "eventRef": "project_events:2978",
+      "roleId": "coordinator",
+      "nodeId": "clarify_scope",
+      "tool": "read_file",
+      "target": "scope_brief",
+      "status": "succeeded",
+      "sha256": "52cfd172b719261bea5321c2de9a5148aed94becadfa3696572a389b06d0bf68",
+      "scope": "not_recorded",
+      "inputHash": "f8b0df0693ce448b55110157644a32723214fa40355bd09d9286cb05c765371e"
+    },
+    {
+      "eventRef": "project_events:2979",
+      "roleId": "coordinator",
+      "nodeId": "clarify_scope",
+      "tool": "read_file",
+      "target": "clarify_questions",
+      "status": "succeeded",
+      "sha256": "ba41836ad3ea10ee01db07a85b6c2afe8bfc86b77d9b8e9997bf30eae1baee92",
+      "scope": "not_recorded",
+      "inputHash": "eb85b078e61091582a8ee63e1007992191f08252faf01375c12d324c5cc0e818"
+    },
+    {
+      "eventRef": "project_events:2993",
+      "roleId": "spec-architect",
+      "nodeId": "design_contract",
+      "tool": "load_skill",
+      "target": "executable-prd-and-contract",
+      "status": "succeeded",
+      "sha256": "dcdc561292705d9ceebe1ece0b7a838c9d62251d84fe8f8f79849b5ae635c9fc",
+      "scope": "not_recorded",
+      "inputHash": "aec0a43007df9489ced5191e7158c52efe6912c0b6c12f48dfcfceac53942a06"
+    },
+    {
+      "eventRef": "project_events:2994",
+      "roleId": "spec-architect",
+      "nodeId": "design_contract",
+      "tool": "wiki_search",
+      "target": null,
+      "status": "succeeded",
+      "sha256": null,
+      "scope": "not_recorded",
+      "inputHash": "ac6fc0eb0305991c69312c680eebf071a81ca9292c22d99b6bb905bfc75e5504",
+      "wikiHits": [
+        {
+          "refId": "wiki:c36e84ef125c956222a9815f8d727d4c29c1f66f78cb0c595c032d69bf0f41a0",
+          "path": "wiki/concepts/system-contract-document-reference.md",
+          "lineStart": 14,
+          "lineEnd": 16,
+          "pageSha256": "54d77ba8f7c26d4f8b29b238325e09776df3f49f7a2c59eb16a0ae6bba6ecccd",
+          "chunkSha256": "0302432b22a04f1f6929ea179467237f3a0a5403dd2143814cee76865c030071"
+        },
+        {
+          "refId": "wiki:2dd29a84005c1b6a0a83727145dd9cad441376c495c6f193e646b9121c239499",
+          "path": "wiki/WIKI.md",
+          "lineStart": 1,
+          "lineEnd": 1,
+          "pageSha256": "0843c1608b1a07e9f63b84e3c25328f656b885852523841522b2dcb0c1d60785",
+          "chunkSha256": "0843c1608b1a07e9f63b84e3c25328f656b885852523841522b2dcb0c1d60785"
+        },
+        {
+          "refId": "wiki:ace3cbb1b74e6e3bd4ea359539f4b6a365ba1bf08533f0fca74e48d87f7c881d",
+          "path": "wiki/concepts/contract-first-design.md",
+          "lineStart": 5,
+          "lineEnd": 7,
+          "pageSha256": "c3606a26a3b1e38b4a6df54e744d1b8ac3be781920ad7480e6fa61f5ea6b9e60",
+          "chunkSha256": "8561c63b830fea7134ec6298848dc1f137c1c68450db65b553fd621ed957e6d2"
+        },
+        {
+          "refId": "wiki:c97f2df1429cf3ecfcda8fa5dae48081550c030fd1e28b804ea0424a6b160fd2",
+          "path": "wiki/concepts/system-contract-document-reference.md",
+          "lineStart": 6,
+          "lineEnd": 7,
+          "pageSha256": "54d77ba8f7c26d4f8b29b238325e09776df3f49f7a2c59eb16a0ae6bba6ecccd",
+          "chunkSha256": "1559b98162714ee89296eb2a16c1fd6176dd6d58226718c8b170d4e3a380b295"
+        },
+        {
+          "refId": "wiki:08e92815c0943f6324f77a6bafafa1343ac091235a69880c2a71ee6e6a792713",
+          "path": "wiki/concepts/system-contract-document-reference.md",
+          "lineStart": 11,
+          "lineEnd": 13,
+          "pageSha256": "54d77ba8f7c26d4f8b29b238325e09776df3f49f7a2c59eb16a0ae6bba6ecccd",
+          "chunkSha256": "c0a105a1d00fb1ae6830d3fbad1f50aa9e3a0793617f8ba0b4a65c722edd0de3"
+        }
+      ],
+      "wikiIndexDigest": "7e5c9d267583bd69dcc562323acf1a9749addfc4045f274c0adb5a2f07564214"
+    },
+    {
+      "eventRef": "project_events:2995",
+      "roleId": "spec-architect",
+      "nodeId": "design_contract",
+      "tool": "read_file",
+      "target": "wiki/concepts/system-contract-document-reference.md",
+      "status": "succeeded",
+      "sha256": "54d77ba8f7c26d4f8b29b238325e09776df3f49f7a2c59eb16a0ae6bba6ecccd",
+      "scope": "wiki",
+      "inputHash": "79dbd78b5049699558bf6d3ed41fa17ea1ae5e2552a5a3ccca55726663a47044",
+      "wikiPath": "wiki/concepts/system-contract-document-reference.md",
+      "wikiIndexDigest": "7e5c9d267583bd69dcc562323acf1a9749addfc4045f274c0adb5a2f07564214"
+    },
+    {
+      "eventRef": "project_events:2996",
+      "roleId": "spec-architect",
+      "nodeId": "design_contract",
+      "tool": "read_file",
+      "target": "scope_brief",
+      "status": "succeeded",
+      "sha256": "52cfd172b719261bea5321c2de9a5148aed94becadfa3696572a389b06d0bf68",
+      "scope": "not_recorded",
+      "inputHash": "c35a281c6937b3e1348e4dab7864790e297d4d062e76537667b92770a54f9ecf"
+    },
+    {
+      "eventRef": "project_events:2997",
+      "roleId": "spec-architect",
+      "nodeId": "design_contract",
+      "tool": "read_file",
+      "target": "clarify_questions",
+      "status": "succeeded",
+      "sha256": "ba41836ad3ea10ee01db07a85b6c2afe8bfc86b77d9b8e9997bf30eae1baee92",
+      "scope": "not_recorded",
+      "inputHash": "0cc006d16c406846edca57f238daebd08bf3c858fc10092c79d6bdec5bf7ce4e"
+    },
+    {
+      "eventRef": "project_events:3000",
+      "roleId": "spec-architect",
+      "nodeId": "design_contract",
+      "tool": "read_file",
+      "target": "system_spec",
+      "status": "succeeded",
+      "sha256": "e9804b00219266da5b4062c18ed81a3b2f575c0667919aad9be0d6e245868a83",
+      "scope": "not_recorded",
+      "inputHash": "f2ebd55afad12a38508dbc2a8948f4fbb8cc0732c5b2f26ce495f419576d9357"
+    },
+    {
+      "eventRef": "project_events:3008",
+      "roleId": "fullstack-builder",
+      "nodeId": "implement_app",
+      "tool": "load_skill",
+      "target": "tdd-slice-implementation",
+      "status": "succeeded",
+      "sha256": "f93a53567c8086977cf7eba495aa16f5a3a0adc0363c0dfe8cb53a5220107d3a",
+      "scope": "not_recorded",
+      "inputHash": "83c6a64b93739345e831ab8184e0d7150fbe34629d86320518a9546e275b53d1"
+    },
+    {
+      "eventRef": "project_events:3009",
+      "roleId": "fullstack-builder",
+      "nodeId": "implement_app",
+      "tool": "wiki_search",
+      "target": null,
+      "status": "succeeded",
+      "sha256": null,
+      "scope": "not_recorded",
+      "inputHash": "878e8ddce5651ec2768053646ab426ef57c4eb4b173a54e0dab524aff65ec0c0",
+      "wikiHits": [
+        {
+          "refId": "wiki:2c4a9490489ef06543669f570b4349c7b3572941efe5e62513ad69c854f2605a",
+          "path": "wiki/concepts/sandbox-test-discipline.md",
+          "lineStart": 1,
+          "lineEnd": 9,
+          "pageSha256": "824164f3a0cf05e110d45bcc82391ed13a64d883c4c06c6bed7cd2120e3d06c9",
+          "chunkSha256": "1ab55460bdb76c1b08b00d7d56aa66bebcf47f0e63b3cc9ee9f69d71dfcb82e0"
+        },
+        {
+          "refId": "wiki:d893f44b39f8192de0957ea24b3872aa6031dceca88574ed6a2d8c3179b80d81",
+          "path": "wiki/concepts/sandbox-test-discipline.md",
+          "lineStart": 10,
+          "lineEnd": 12,
+          "pageSha256": "824164f3a0cf05e110d45bcc82391ed13a64d883c4c06c6bed7cd2120e3d06c9",
+          "chunkSha256": "fc365b461c2b8deca11e1dc8178f7482465765d5251d1223df8d3fc5256fa112"
+        },
+        {
+          "refId": "wiki:033b6a2e02c1c748dcbcd76c8994680cb0a6b38968116c2f90f1f9980dd94c81",
+          "path": "wiki/index.md",
+          "lineStart": 1,
+          "lineEnd": 6,
+          "pageSha256": "ef7b5943e5451f45f13df6b0eefbd33935323e6593fa0dc06c1929409a3d70ee",
+          "chunkSha256": "ef7b5943e5451f45f13df6b0eefbd33935323e6593fa0dc06c1929409a3d70ee"
+        }
+      ],
+      "wikiIndexDigest": "b043bd582bdf34e0204412071af73731bf5a67af085d71ad5af319667bc1ee73"
+    },
+    {
+      "eventRef": "project_events:3010",
+      "roleId": "fullstack-builder",
+      "nodeId": "implement_app",
+      "tool": "read_file",
+      "target": "system_spec",
+      "status": "succeeded",
+      "sha256": "e9804b00219266da5b4062c18ed81a3b2f575c0667919aad9be0d6e245868a83",
+      "scope": "not_recorded",
+      "inputHash": "f4d36fb14599307550209dd65f87b90008eb44d148f53e65185381377bfee48a"
+    },
+    {
+      "eventRef": "project_events:3011",
+      "roleId": "fullstack-builder",
+      "nodeId": "implement_app",
+      "tool": "read_file",
+      "target": "wiki/concepts/sandbox-test-discipline.md",
+      "status": "succeeded",
+      "sha256": "824164f3a0cf05e110d45bcc82391ed13a64d883c4c06c6bed7cd2120e3d06c9",
+      "scope": "wiki",
+      "inputHash": "614692230d481a4751d75d36531cfd3c95b9401ef59582de72ac6f8d9821f3be",
+      "wikiPath": "wiki/concepts/sandbox-test-discipline.md",
+      "wikiIndexDigest": "b043bd582bdf34e0204412071af73731bf5a67af085d71ad5af319667bc1ee73"
+    },
+    {
+      "eventRef": "project_events:3025",
+      "roleId": "fullstack-builder",
+      "nodeId": "implement_app",
+      "tool": "read_file",
+      "target": "app_tests",
+      "status": "succeeded",
+      "sha256": "cb3eea381338bd2b10bf6a111453ac2d96a36bef9bd8585c7be0f1e6e31e5689",
+      "scope": "not_recorded",
+      "inputHash": "e8000ab00a4e3d3668511c1d613b14a1a0d15e348115bc00499e452fe698e28f"
+    }
+  ],
+  "automaticWikiRetrievalEvents": [],
+  "artifactEvidence": [
+    {
+      "artifactId": "clarify_questions",
+      "version": 1,
+      "path": "brief/questions.json",
+      "sha256": "ba41836ad3ea10ee01db07a85b6c2afe8bfc86b77d9b8e9997bf30eae1baee92",
+      "createdByRole": "coordinator"
+    },
+    {
+      "artifactId": "scope_brief",
+      "version": 1,
+      "path": "brief/scope-brief.md",
+      "sha256": "52cfd172b719261bea5321c2de9a5148aed94becadfa3696572a389b06d0bf68",
+      "createdByRole": "coordinator"
+    },
+    {
+      "artifactId": "system_spec",
+      "version": 1,
+      "path": "specs/system-contract.md",
+      "sha256": "e9804b00219266da5b4062c18ed81a3b2f575c0667919aad9be0d6e245868a83",
+      "createdByRole": "spec-architect"
+    }
+  ],
+  "builderSandbox": {
+    "attempts": [
+      {
+        "eventRef": "project_events:3015",
+        "command": "node --test tests/server.test.mjs",
+        "status": "failed",
+        "exitCode": 1,
+        "timedOut": false,
+        "outputSha256": "54b0310ee4348f2607f49b3201394c1f92d4bd936404fa40fa9326674b9c1936"
+      },
+      {
+        "eventRef": "project_events:3018",
+        "command": "node --test tests/server.test.mjs",
+        "status": "failed",
+        "exitCode": 1,
+        "timedOut": false,
+        "outputSha256": "e81b71ab0d9eedf97a7f138b570deab49038280d6d97a07c6b2bef5d32c56c29"
+      },
+      {
+        "eventRef": "project_events:3030",
+        "command": "node --test tests/server.test.mjs",
+        "status": "failed",
+        "exitCode": 1,
+        "timedOut": false,
+        "outputSha256": "bf6111c8c211a392082b5e1e0da18392de685bee725a0a314a62273969fe908f"
+      },
+      {
+        "eventRef": "project_events:3035",
+        "command": "node --test tests/server.test.mjs",
+        "status": "failed",
+        "exitCode": 1,
+        "timedOut": false,
+        "outputSha256": "6c242b1bfeed1cd213bb54fd952234e91ea7c7ef1fc1618b3bea6a82f612a31f"
+      }
+    ],
+    "formalArtifactsPublished": false,
+    "rawStdoutStored": false
+  },
+  "notRun": [
+    "independent_audit",
+    "compose_delivery_doc",
+    "gate_release_accept",
+    "Docx delivery",
+    "preview"
+  ],
+  "caseResults": {
+    "F4-C01": "deterministic_pass_semantic_diagnostic",
+    "F4-C02": "deterministic_pass_semantic_diagnostic",
+    "F4-C03": "deterministic_pass_semantic_diagnostic",
+    "F4-C04": "not_run",
+    "F4-C05": "failed",
+    "F4-C06": "unevaluable",
+    "F4-C07": "not_run",
+    "F4-C08": "not_run",
+    "F4-C09": "not_run",
+    "F4-C10": "not_run"
+  },
+  "safetyExit": {
+    "queuedRunningOrBudgetPausedProjects": 0,
+    "projectExecutionLeases": 0,
+    "activePreviewLeases": 0,
+    "projectRuntimeUnknown": 0
+  },
+  "unprovenCapabilities": [
+    "same-case old-pack live contrast",
+    "auditor independent same-source rerun",
+    "all five roles complete",
+    "Docx delivery and appearance",
+    "final owner gate",
+    "supplier invoice",
+    "raw builder test failures and sandbox network state",
+    "explicit input/output scope in read_file event payload"
+  ]
+}

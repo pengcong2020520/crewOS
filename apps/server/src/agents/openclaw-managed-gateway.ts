@@ -9,20 +9,11 @@ import { verifyGatewaySessionIdle } from './openclaw-host-policy.js';
 import { boundGatewayOperation, launchManagedGateway, type ManagedGatewayHost, type ManagedGatewayHostOptions } from './openclaw-managed-host.js';
 import type { GatewayWikiContextProvider } from './external-role-context.js';
 import { loadGatewayRoleBootstrap } from './openclaw-role-bootstrap.js';
-import { NATIVE_MAX_REQUESTS, nativeRequestLimitReached } from './acp-response-broker.js';
+import { NATIVE_MAX_REQUESTS, nativeRequestLimitReached, type ModelBrokerReceipt, type ModelResponseBroker } from './model-response-broker.js';
 
 type Input = Parameters<RoleExecutor['execute']>[0] & { runtimeAttempt?: { attemptId: string; markDispatched(): void } };
-export interface GatewayBrokerReceipt {
-  requestId: string; ordinal: number; status: 'started' | 'completed' | 'unknown'; costUsd?: number;
-  inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; usageComplete?: true;
-  provider?: 'opencode-go'; model?: 'gpt-6-luna'; inputTokenSemantics?: 'provider-inclusive-input'; usageSource?: 'vendor_list_cost';
-  errorCode?: string;
-}
-export interface GatewayBroker {
-  baseUrl: string; capability: string;
-  snapshot(): { attempted: number; completed: number; unknown: number; costUsd: number; lastRejection?: string };
-  close(): Promise<void>;
-}
+export type GatewayBrokerReceipt = Omit<ModelBrokerReceipt, 'usageComplete'> & { usageComplete?: true };
+export type GatewayBroker = Pick<ModelResponseBroker, 'baseUrl' | 'capability' | 'snapshot' | 'close'>;
 export type GatewayBrokerFactory = (options: {
   apiKey: string; sessionId: string; policy: { mode: 'native-tools'; toolDefinitionHashes: readonly string[] };
   claimSession(): Promise<void>; recordReceipt(receipt: GatewayBrokerReceipt): Promise<void>;
