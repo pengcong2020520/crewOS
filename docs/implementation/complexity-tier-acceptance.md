@@ -20,7 +20,7 @@
 - `apps/server/src/eval/complexity-tiers.ts`：三级任务定义、验收 spec、`evaluateTier`、`summarizeTiers` 与 `eval:tiers` CLI。`TierResult` 分开记录 `deliveryVerdict`（交付应用独立行为验收）与 `endToEndVerdict`（真实模型 + 飞书完整链路）；离线模式后者固定 `unevaluable`、`endToEndReason: LIVE_EVIDENCE_MISSING`。汇总同样分为 `summary.delivery` 与 `summary.endToEnd`，不把两者合并成单一 `passed`。结果固定标注 `executionMode: trusted-local-fixtures`、`proves`、`liveEvidence: unevaluable` 和未测边界。
 - `apps/server/src/eval/container-acceptance.ts`：容器内 HTTP 探针。`eval:probe` 在已批准的预览内部网络中启动固定镜像的受限探针容器，按 `AcceptanceSpec` 发请求并把原始响应交回宿主评估；拒绝未固定镜像、非预览网络、公网/凭据/带路径目标和缺少 `--approved-preview` 的调用。
 - `test/complexity-tiers.test.ts`：真实 `WorkflowRunner` + 真实 `CrewDb` + 本机 Node 进程（非隔离）+ 确定性夹具执行器，跑完三级任务并执行独立验收；另含「坏应用」对照、失败后重启异常仍保持 `failed` 的回归，以及缺少信任声明时拒绝执行的回归。
-- `test/container-acceptance.test.ts`：验证探针脚本、容器安全参数、拒绝不安全目标、重启阶段语义与已知失败保留。
+- `test/container-acceptance.test.ts`：验证探针脚本、容器安全参数、拒绝不安全目标、重启阶段语义、已知失败保留，以及 CLI 默认 Docker 绝对路径与相对命令拒绝。
 - `package.json`：新增 `npm run eval:tiers` 与 `npm run eval:probe`。
 
 ```bash
@@ -72,6 +72,7 @@ CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真�
 - 真实模型执行：本结果用确定性夹具执行器，不证明模型能生成这些应用；能力边界与实测计划见 [f3-live-model-feishu-plan.md](f3-live-model-feishu-plan.md)。
 - 真实飞书：未起群、未发卡片、未同步交付文档、未做负责人现场审批；本轮无共享租户独占窗口，计划待窗口确认后串行执行。
 - 真实 Docker 预览：未用 `DockerPreviewManager` 启动交付应用，未验证只读挂载、tmpfs、健康探针和网关路由。
+- 探针机制已在临时合成 fixture 上通过真实 guest rootless daemon 烟测（网络、固定镜像、只读/非 root/caps/NNP/资源限制、事件与清理均核验）；真实生成应用、medium/complex 题面、真实预览网关网络和跨重启持久化仍未验证，见[实测计划](f3-live-model-feishu-plan.md#真实-guest-rootless-探针烟测)。
 - 浏览器与前端交互：只检查服务端返回的 HTML 标记与 API，未执行浏览器脚本或视觉验收。
 - 重启持久化只在同一临时数据目录内验证应用层「重启后读回」；Docker 预览的 `/tmp/crewos-data` 为 tmpfs，跨容器重建的持久性未验证。
 - 安全验收器本身不是安全边界：它在临时副本中以当前用户身份运行受信任夹具，仅用于离线评测；真实不可信代码仍须进入 Docker 沙箱。真实 Agent 产物的 HTTP 验收走 `eval:probe` 的隔离探针容器，见[实测计划](f3-live-model-feishu-plan.md)。

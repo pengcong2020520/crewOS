@@ -4,8 +4,8 @@ import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { DEFAULT_NODE_IMAGE } from '../apps/server/src/sandbox/docker-node.js';
-import { containerProbeScript, runContainerAcceptance, runContainerHttpProbe,
-  type ContainerProbeDockerCommand } from '../apps/server/src/eval/container-acceptance.js';
+import { containerProbeScript, defaultProbeDockerBinary, resolveProbeDockerBinary, runContainerAcceptance,
+  runContainerHttpProbe, type ContainerProbeDockerCommand } from '../apps/server/src/eval/container-acceptance.js';
 import type { AcceptanceRequest, AcceptanceSpec } from '../apps/server/src/eval/delivery-acceptance.js';
 
 const execute = promisify(execFile);
@@ -141,4 +141,12 @@ test('container acceptance rejects unpinned images, public targets and unsafe ne
   await assert.rejects(() => runContainerHttpProbe({ ...base,
     target: 'http://crewos-preview-00000000-0000-4000-8000-000000000000:8080/api' }),
   /ACCEPTANCE_TARGET_INVALID/);
+});
+
+test('probe docker binary defaults to the absolute guest path and rejects PATH lookups', () => {
+  assert.equal(defaultProbeDockerBinary, '/usr/bin/docker');
+  assert.equal(resolveProbeDockerBinary({}), '/usr/bin/docker');
+  assert.equal(resolveProbeDockerBinary({ CREWOS_DOCKER_BIN: '/opt/homebrew/bin/docker' }),
+    '/opt/homebrew/bin/docker');
+  assert.throws(() => resolveProbeDockerBinary({ CREWOS_DOCKER_BIN: 'docker' }), /ACCEPTANCE_DOCKER_BINARY_INVALID/);
 });

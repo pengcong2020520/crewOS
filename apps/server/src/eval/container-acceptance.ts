@@ -15,6 +15,13 @@ export type ContainerAcceptanceExecutionMode = typeof containerAcceptanceMode;
 const exec = promisify(execFile);
 const pinnedImage = /^node@sha256:[a-f0-9]{64}$/;
 const networkPattern = /^crewos-preview-net-[0-9a-f-]{36}$/;
+export const defaultProbeDockerBinary = '/usr/bin/docker';
+
+export function resolveProbeDockerBinary(env: NodeJS.ProcessEnv = process.env): string {
+  const binary = env.CREWOS_DOCKER_BIN ?? defaultProbeDockerBinary;
+  if (!path.isAbsolute(binary)) throw new Error('ACCEPTANCE_DOCKER_BINARY_INVALID');
+  return binary;
+}
 
 export interface ContainerProbeDockerCommand {
   run(args: string[], signal?: AbortSignal): Promise<string>;
@@ -276,7 +283,7 @@ function main(argv: string[]): void {
     process.exitCode = 1;
     return;
   }
-  const binary = process.env.CREWOS_DOCKER_BIN ?? 'docker';
+  const binary = resolveProbeDockerBinary();
   const host = process.env.CREWOS_PROBE_DOCKER_HOST ?? process.env.CREWOS_PREVIEW_DOCKER_HOST;
   if (!host) throw new Error('ACCEPTANCE_DOCKER_HOST_REQUIRED');
   const image = options.get('--image') ?? DEFAULT_NODE_IMAGE;
