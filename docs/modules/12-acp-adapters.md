@@ -2,7 +2,7 @@
 
 状态：部分。固定 Codex ACP 已在 P-0019 真实任务生成并发布三文件，builder/audit 对同一源码各完成 `20/20` fresh Docker；P-0022 活动 builder 尝试由负责人真实 `/stop` 后 `ACP_ABORTED`，已知费用只结算一次且资源清理。外层 UID65534、无网、只读围栏保持；原生 child、跨机恢复和其它 ACP 宿主未验。见[原生链验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。
 
-现行父进程模型中转已抽至 `apps/server/src/agents/model-response-broker.ts`，由 ACP 与受管 OpenClaw 共用；下方预检阶段记录中的 `acp-response-broker.ts` 是当时的文件路径。ACP 执行器、协议、错误码、回执与结算来源在本次抽取中不变，见[迁移决定](../implementation/generic-model-broker.md)。
+现行父进程模型中转位于 `apps/server/src/agents/model-response-broker.ts`。ACP 执行器、协议、错误码、回执与结算来源仍按本模块契约执行。
 
 ---
 
@@ -23,7 +23,7 @@
 ### 1.1 外层 Attempt、幂等与 UsageProof
 
 1. **派发与 CAS**：外层 `DurableRuntimeExecutor` 在 dispatch 前持久 claim，向 executor 提供稳定 `input.idempotencyKey` 与 `runtimeAttempt: { attemptId, markDispatched(): void }`；通用父 broker 仅在真实上游 `fetch` 前同步幂等 CAS 调用 `markDispatched()`，`initialize` 不触发。
-2. **持久回执与 Proof**：通用父 broker 调用适配器的 `recordReceipt` 按逐次 `intent`/`receipt` 顺序落盘；适配器仍须执行 `fsync + readback`。ACP 终态 `settled` 必须具备 `usageProof: { source: "broker_receipts", requestKey, receiptSha256, settled: true, usageComplete: true }`（`receiptSha256` 为排序键 canonical 持久 receipts SHA）；OpenClaw 保留自己的 `gateway_broker_receipts` 来源。
+2. **持久回执与 Proof**：父 broker 调用适配器的 `recordReceipt` 按逐次 `intent`/`receipt` 顺序落盘；适配器仍须执行 `fsync + readback`。ACP 终态 `settled` 必须具备 `usageProof: { source: "broker_receipts", requestKey, receiptSha256, settled: true, usageComplete: true }`。
 3. **计费与缺证语义**：已知费用只信固定 Go 路线 `usage.opencode.list_cost`，`usage.cost` 余额实扣不可替代（缺 `list_cost` 即 `unknown`）；Responses `input_tokens` 为 provider-inclusive，未核 `cacheWrite` 不得造 `0`。无完整 proof 记为 `unknown` 并保留已知部分费，**禁止自动重新派费**。 费用结算独立于产物成功：错误／取消时，只要双端清理及全部 durable 回执完整即可 settled；成功交付仍必须 native end_turn 与完整声明产物。
 
 ### 1.2 上下文、Wiki 与产物发布边界

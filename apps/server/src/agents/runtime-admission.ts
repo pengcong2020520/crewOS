@@ -5,5 +5,5 @@ export function serviceRuntimeCapabilities(host?: HostEnvironment,
   configuredAdapters: ReadonlySet<string> = new Set()): ReadonlySet<string> {
   const declared = runtimeCapabilities(host);
   return new Set(['messages-tool-use',
-    ...[...configuredAdapters].filter(id => /^(?:openclaw|acp:codex)$/.test(id) && declared.has(id))]);
+    ...[...configuredAdapters].filter(id => id === 'acp:codex' && declared.has(id))]);
 }

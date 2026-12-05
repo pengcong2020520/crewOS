@@ -4,23 +4,17 @@ import { test } from 'node:test';
 import { modelToolDefinitionHash, startModelResponseBroker, type ModelBrokerPolicy,
   type ModelBrokerReceipt } from '../apps/server/src/agents/model-response-broker.js';
 
-test('ACP and OpenClaw production paths use the same parent broker and fixed supplier route', async () => {
+test('ACP production path uses the parent broker and fixed supplier route', async () => {
   const acp = await readFile(new URL('../apps/server/src/agents/acp-codex-executor.js', import.meta.url), 'utf8');
-  const factory = await readFile(new URL('../apps/server/src/agents/external-runtime-factory.js', import.meta.url), 'utf8');
   assert.match(acp, /from ['"]\.\/model-response-broker\.js['"]/);
   assert.match(acp, /broker = await startModelResponseBroker\(/);
-  assert.match(factory, /from ['"]\.\/model-response-broker\.js['"]/);
-  assert.match(factory, /startBroker: async \(?brokerOptions\)? => startModelResponseBroker\(/);
 
   const namespace = { type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec' }] };
-  const fileTool = { type: 'function', name: 'read', parameters: { type: 'object', properties: {} } };
   const variants: { runtime: string; policy: ModelBrokerPolicy; request: Record<string, unknown> }[] = [
     { runtime: 'acp:codex', policy: { mode: 'native-tools', protocol: 'codex-responses-lite',
       toolDefinitionHashes: [modelToolDefinitionHash(namespace)] }, request: { model: 'gpt-6-luna',
       input: [{ type: 'additional_tools', id: 'at_00000000-0000-0000-0000-000000000000', role: 'developer', tools: [namespace] },
         { type: 'message', role: 'user', content: 'synthetic' }] } },
-    { runtime: 'openclaw', policy: { mode: 'native-tools', toolDefinitionHashes: [modelToolDefinitionHash(fileTool)] },
-      request: { model: 'gpt-6-luna', input: 'synthetic', tools: [fileTool] } },
   ];
   for (const { runtime, policy, request } of variants) {
     const receipts: ModelBrokerReceipt[] = [];

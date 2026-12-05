@@ -35,4 +35,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "crewos-${GITHUB_REF_NAME}.tar.gz" "crewos-${GITHUB_REF_NAME}.sha256" --verify-tag --prerelease --title "CrewOS ${GITHUB_REF_NAME} · five-role Feishu MVP" --notes-file docs/implementation/release-notes-v0.2.0-mvp.1.md
+          gh release create "$GITHUB_REF_NAME" "crewos-${GITHUB_REF_NAME}.tar.gz" "crewos-${GITHUB_REF_NAME}.sha256" --verify-tag --prerelease --title "CrewOS ${GITHUB_REF_NAME} · five-role Feishu MVP" --notes-file docs/archive/implementation/release-notes-v0.2.0-mvp.1.md

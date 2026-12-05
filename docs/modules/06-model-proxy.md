@@ -1,6 +1,6 @@
 # 06-model-proxy · 模型路由与熔断
 
-状态：部分：模型清单与离线路由已合入；开发期 Messages、OpenClaw、ACP 和 Pi 仍走既有调用路径。本轮构建 Bifrost 后置的独立出口记账件及合成容器门禁，不接付费流量；供应商 failover 与运行时切换未做。
+状态：部分：模型清单与离线路由已合入；开发期 Messages、ACP 和 Pi 仍走既有调用路径。本轮构建 Bifrost 后置的独立出口记账件及合成容器门禁，不接付费流量；供应商 failover 与运行时切换未做。
 
 ## 出口记账件候选（2026-12-05）
 
@@ -14,7 +14,7 @@ Bifrost v2.4.0 仅接 `model-internal` 网络，用内部令牌向 `model-ledger
 
 后续统一网关选 Bifrost。第一版仅登记 OpenCode Go 的 `gpt-6-luna`，不配置备用模型；新增服务商必须有可核对的供应商费用凭证，不能仅凭本地价格估算通过准入。Bifrost 负责协议转换和网关访问控制，CrewOS 根据角色与场景从版本化清单选模型。具体选择、合成验证和账本门禁见[决策记录](../implementation/model-gateway-bifrost.md)。
 
-上一轮已引入 `config/models.json`、静态校验和纯函数选模：`routes` 给用途默认模型，显式 `scene` 优先于角色覆盖，角色覆盖再优先于用途默认。现有 `MODEL_BUILDER_NAME` 仅覆盖 `fullstack-builder` 的做法，映射为清单中的 `roleModels.fullstack-builder`；当前服务仍读旧环境变量，直到后续运行时 PR 才切换。清单中的密钥字段只登记环境变量名，不存凭证；本轮新增部署文件也不改变正式 Messages、群聊、评测、OpenClaw、Pi 或 ACP 的调用地址、模型和计费。
+模型清单 `config/models.json` 提供静态校验和纯函数选模；当前服务仍读旧环境变量，直到后续运行时 PR 才切换。密钥字段只登记环境变量名，不存凭证；独立部署文件不改变现有调用地址、模型和计费。
 
 PR #98 在独立 Compose 中锁定 Bifrost v2.4.0 镜像摘要；本轮复用其 `useLedgerEgress` 选项，将 Bifrost 的唯一上游改为内部记账件。配置和模型参数由已校验清单生成，本地价格表只作网关估算与断网启动依赖，供应商 `list_cost` 才是结算凭证。只保留一个 OpenCode Go 路由、`max_retries=0`、无 fallback；账本模式关闭 `send_back_raw_response`，真实密钥只传记账件容器。部署模板不向现有执行器提供 URL 或访问令牌，**本 PR 不启动付费流量**。
 
@@ -28,7 +28,7 @@ PR #98 在独立 Compose 中锁定 Bifrost v2.4.0 镜像摘要；本轮复用其
 - **责任与外部契约**：根据角色/场景选择已登记模型；以后如启用有上限的重试、failover 或运行时热调，须先通过逐次记账门禁并留审计；首版无备用。
 - **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
 
-当前受管 OpenClaw 与 ACP 共用父进程的 `apps/server/src/agents/model-response-broker.ts`。这层只接受本次 attempt 的 capability 和受控 Responses 请求，固定转发至 OpenCode Go 的 `gpt-6-luna`；供应商密钥只留在父进程。每次外发先持久化 intent，再由运行时适配器持久化供应商回执并核验费用，缺 `usage.opencode.list_cost` 或完整用量时保持 `unknown`，不得自动重派。本次仅将既有中转移到通用位置，ACP/OpenClaw 的拒绝码、证明来源、限制和调用行为不变；它不代表 failover 或新运行时已接入。原规范偏离见[迁移决定](../implementation/generic-model-broker.md)。
+当前 ACP 使用父进程 `apps/server/src/agents/model-response-broker.ts`，固定转发至受控供应商地址；密钥留在父进程。每次外发先持久化 intent，再由适配器持久化回执并核验费用。缺完整用量时保持 `unknown`，不得自动重派。
 
 ## Plan / Tasks
 
@@ -62,7 +62,8 @@ Pi 的独立上下文已覆盖所有 `human_gate` 的返工判定、直接打回
 
 项目急停使用项目级 `AbortController` 向模型请求传播信号；超时与用户 `/stop` 分别记录。取消后不得发布产物、覆盖 `stopped` 状态或悄悄丢弃已知的先前请求费用。
 
-PR06 开发期 Messages 适配器遵循 [Claude 官方工具往返协议](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls)：模型可自行选择 `load_skill`、`read_file`、`write_file`、`edit_file`、`submit_questions` 和 `test`，每轮所有 `tool_use` 逐个执行，再在同一条用户消息中回传匹配的 `tool_result`。内核只允许本节点技能、声明的输入及输出、当前角色 scratch；`test` 固定运行该节点声明的无网 Node 测试命令，不接受模型传入命令。全部技能已加载、输出已写入隔离草稿，且需要时测试通过后，`end_turn` 才算完成。默认上限为 24 轮、48 次工具、10 分钟；节点可用 `agentLimits` 收紧，费用还受项目单步和总预算限制。越权、未知工具、重复 ID、超限与取消立即中止；可修正的内容或测试错误最多反馈 4 次。模型及工具产生的已知费用在失败时仍入账，事件仅记录目标、摘要与哈希，不记录正文。此适配器不代表 OpenClaw 或 ACP 已验收。
+PR06 开发期 Messages 适配器遵循 [Claude 官方工具往返协议](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls)：模型可自行选择 `load_skill`、`read_file`、`write_file`、`edit_file`、`submit_questions` 和 `test`，每轮所有 `tool_use` 逐个执行，再在同一条用户消息中回传匹配的 `tool_result`。内核只允许本节点技能、声明的输入及输出、当前角色 scratch；`test` 固定运行该节点声明的无网 Node 测试命令，不接受模型传入命令。全部技能已加载、输出已写入隔离草稿，且需要时测试通过后，`end_turn` 才算完成。默认上限为 24 轮、48 次工具、10 分钟；节点可用 `agentLimits` 收紧，费用还受项目单步和总预算限制。越权、未知工具、重复 ID、超限与取消立即中止；可修正的内容或测试错误最多反馈 4 次。模型及工具产生的已知费用在失败时仍入账，事件仅记录目标、摘要与哈希，不记录正文。此适配器不代表 ACP 已验收。
+
 
 **文档交付状态边界**：模型只生成节点声明的产物，不能在产物正文中断言本节点或下游已/未访问、修改、同步或发布飞书及其他外部文档。`syncFeishuDoc` 只表示工作流发布事务完成后由文档投递器尝试同步；同步成功或失败以投递事件与回执为准。需求中的业务边界（例如“首期不接入第三方平台”）仍可正常写入。对于声明同步的 Markdown 产物，模型结束前检查与文档形成近邻谓宾或介宾关系的执行状态自述并给最多 4 次 `edit_file` 返修机会；工作流在正式发布前、产物修订快照准备前用同一高置信规则兜底，违规时不写书签、修订版本或投递意图，也不调用远端。该规则不能穷尽所有自然语言表述，实际同步仍以系统回执和远端读回为准。
 
@@ -88,9 +89,10 @@ PR06 定向 harness 覆盖多轮读、写、改、测，越权路径、未声明
 
 2026-11-29 本地回归：`npm test` 85/85 通过；直接工具循环用模拟 Messages 响应和沙箱替身完成失败测试→局部编辑→复测通过，另覆盖遍历、未声明输入、符号链接、任意命令、重复 ID、调用/轮数/时长上限与测试中取消。
 
-真实模型预检运行 `npm run build` 后，使用现有 `MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_NAME` 执行 `node --env-file=/absolute/path/to/.env.local scripts/model-tool-live-preflight.mjs`。脚本在系统临时目录复制两角色包、建立独立 SQLite 与工作区，只跑 `clarify_scope` 到人工关口；要求真实服务商至少两轮调用 `load_skill`、`write_file`、`submit_questions`，账单大于零、双产物与 checkpoint 存在。终端只输出工具名、轮数、模型 ID、费用和产物哈希，删除临时工作区；任何配置缺失、费用未知、模型不调用工具、预算越线或产物/关口缺失均失败。此预检不连接飞书，不能证明飞书体验、ACP/OpenClaw 或 Docker 沙箱。
+真实模型预检运行 `npm run build` 后，使用现有 `MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_NAME` 执行 `node --env-file=/absolute/path/to/.env.local scripts/model-tool-live-preflight.mjs`。脚本在系统临时目录复制两角色包、建立独立 SQLite 与工作区，只跑 `clarify_scope` 到人工关口；要求真实服务商至少两轮调用 `load_skill`、`write_file`、`submit_questions`，账单大于零、双产物与 checkpoint 存在。终端只输出工具名、轮数、模型 ID、费用和产物哈希，删除临时工作区；任何配置缺失、费用未知、模型不调用工具、预算越线或产物/关口缺失均失败。此预检不连接飞书，不能证明飞书体验、ACP 或 Docker 沙箱。
 
-预检首先暴露 `read_file` 的声明缺口：没有上游产物的 `clarify_scope` 仍向模型展示 `scope=input`，真实模型尝试读取后被守卫以 `TOOL_INPUT_NOT_DECLARED` 拒绝。现按 `dependsOnArtifacts` 生成可用 scope；节点无上游时不展示 input，同时保留执行时的越权拒绝。定向测试核对请求 Schema，真实复跑结果见[预检记录](../implementation/model-tool-loop-live-preflight-2026-11-29.md)。
+
+预检首先暴露 `read_file` 的声明缺口：没有上游产物的 `clarify_scope` 仍向模型展示 `scope=input`，真实模型尝试读取后被守卫以 `TOOL_INPUT_NOT_DECLARED` 拒绝。现按 `dependsOnArtifacts` 生成可用 scope；节点无上游时不展示 input，同时保留执行时的越权拒绝。定向测试核对请求 Schema，真实复跑结果见[预检记录](../archive/implementation/model-tool-loop-live-preflight-2026-11-29.md)。
 
 PR08 现场又发现架构师把当前输出 `system_spec` 作为 `read_file(scope=input)` 读取：工具的 `artifact_id` 枚举同时列出输入与输出，执行守卫拒绝正确，但它被当作不可恢复越权，节点立即失败。已声明的本节点 output 错用 input scope 时应返回可修正的 `TOOL_SCOPE_MISMATCH`，指出先 `write_file(scope=output)` 后才能读；真正未声明的 artifact 仍立即拒绝。已声明 output 在隔离草稿尚未写入时也要返回可修正的缺文件指引。模型最多得到既有 4 次纠错机会，权限边界保持不变。
 

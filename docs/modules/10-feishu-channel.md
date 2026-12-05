@@ -89,7 +89,7 @@ PR04 群配置：白名单群在 `channels` 落库，保留现有 `default_pack_
 - `npm run feishu:dev` 通过官方 `@larksuiteoapi/node-sdk@1.77.0` 长连接仅接一个测试群；本地 `.env.local` 提供飞书和模型配置。
 - 默认开发命令运行五角色真实模型工具工作流；PR08 卡片审批与显式角色讨论已在两角色 brief pack 的测试群实测。PR15 管家 Bot 已在隔离群完成 F-0003 造队发布，独立常驻和故障告警待真实验收。
 - 2026-11-29 真实群联调发现：用户在已绑定话题的补充消息没有结构化 @Bot；根消息仍要求 @，已知项目的话题补充改为不要求重复 @，并对其他群消息维持拒绝。
-- [首轮真实联调](../implementation/feishu-live-acceptance-2026-11-29.md)证明同群两根消息、Bot 同话题回执及无 @ 的项目话题补充；[历史讨论会话续测](../implementation/feishu-role-chat-live-2026-11-29.md)证明群内对话与手动角色讨论；[五角色工具工作流联调](../implementation/full-mvp-live-acceptance-2026-11-29.md)证明真实交付链。[本次话题路由复测](../implementation/feishu-thread-routing-pr2-acceptance.md)证明同群 A/B 双项目的真实首回、补充及预算回帖归属。[PR08 现场记录](../implementation/feishu-card-role-chat-acceptance-2026-11-30.md)证明真实 Card 2.0 点击与原位关闭。当前正式工作流不接受手动 `/role`。
+- [首轮真实联调](../implementation/feishu-live-acceptance-2026-11-29.md)证明同群两根消息、Bot 同话题回执及无 @ 的项目话题补充；[历史讨论会话续测](../archive/implementation/feishu-role-chat-live-2026-11-29.md)证明群内对话与手动角色讨论；[五角色工具工作流联调](../archive/implementation/full-mvp-live-acceptance-2026-11-29.md)证明真实交付链。[本次话题路由复测](../implementation/feishu-thread-routing-pr2-acceptance.md)证明同群 A/B 双项目的真实首回、补充及预算回帖归属。[PR08 现场记录](../implementation/feishu-card-role-chat-acceptance-2026-11-30.md)证明真实 Card 2.0 点击与原位关闭。当前正式工作流不接受手动 `/role`。
 - [PR19 打回续跑现场记录](../archive/acceptance/2026-11-30-feishu-gate-reject-resume-live.md)证明同一合成项目中卡片打回与话题内 `/reject` 均无需重启即可生成呈现修订要求的下一张同话题关口卡；本轮未复测五角色完整交付。
 - [PR21 预算重启与五角色交付现场记录](../archive/acceptance/2026-11-30-budget-restart-fullstack-live.md)证明负责人在原项目话题显式提高单步限额后，原费用保留，研发返工与独立审计通过，文档同步并经最终卡片批准；本轮未验收生产环境。
 - [PR #6 急停回执证据](../implementation/feishu-stop-pr3-acceptance.md)记录 2026-11-29 22:55 真实飞书 UI 的取消误报、修复后的同话题单一停机回执复测及数据库费用/事件证据。

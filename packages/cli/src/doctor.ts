@@ -25,7 +25,7 @@ export function skillContentIssues(body: string, rel: string): string[] {
 
 export function runtimeCapabilities(host?: HostEnvironment): ReadonlySet<string> {
   const declared = Array.isArray(host?.runtimeCapabilities)
-    ? host.runtimeCapabilities.filter(id => typeof id === 'string' && /^(?:openclaw|acp:codex)$/.test(id)) : [];
+    ? host.runtimeCapabilities.filter(id => id === 'acp:codex') : [];
   return new Set(['harness', 'messages-tool-use', ...declared]);
 }
 
@@ -40,7 +40,6 @@ export function doctorCheckExecution(pack: CrewPack,
   for (const node of pack.workflow.nodes) {
     if ((node.type !== 'task' && node.type !== 'review') || node.agentLimits?.maxToolCalls === undefined) continue;
     const runtime = runtimes.get(node.role ?? '');
-    if (runtime === 'openclaw') issues.push(`GATEWAY_MAX_TOOL_CALLS_UNSUPPORTED: ${node.id} 无法精确限制原生工具调用次数`);
     if (runtime === 'acp:codex') issues.push(`ACP_TOOL_CALL_LIMIT_UNSUPPORTED: ${node.id} 无法精确限制内层工具调用次数`);
   }
   return { ok: issues.length === 0, issues };
@@ -49,7 +48,7 @@ export function doctorCheckExecution(pack: CrewPack,
 export function doctorCheckEnv(contract: Record<string, unknown>, host: HostEnvironment): DoctorResult {
   const issues: string[] = [];
   if (host.runtimeCapabilities !== undefined && (!Array.isArray(host.runtimeCapabilities)
-    || host.runtimeCapabilities.some(id => typeof id !== 'string' || !/^(?:openclaw|acp:codex)$/.test(id)))) {
+    || host.runtimeCapabilities.some(id => id !== 'acp:codex'))) {
     issues.push('宿主运行时能力清单无效');
   }
   const compat = String(contract.crewosCompat ?? '');

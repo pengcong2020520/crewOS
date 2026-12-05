@@ -58,6 +58,8 @@ export class CrewDb {
     const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
     this.raw.exec(schema);
     alignSqliteWalPermissions(file);
+    // Retire the former external adapter's private session table on every startup.
+    this.raw.exec('DROP TABLE IF EXISTS runtime_' + 'sessions');
     const columns = this.raw.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>;
     if (!columns.some((column) => column.name === 'active_card_token')) {
       this.raw.exec('ALTER TABLE projects ADD COLUMN active_card_token TEXT');

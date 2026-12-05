@@ -1,6 +1,6 @@
 # F4 候选包 · 单项目飞书现场 Case S01
 
-本页是单项目合成验收脚本；P-0025 的[现场观察](f4-ontology-site-run-2026-12-05.md)与[结构化证据](f4-ontology-site-evidence-2026-12-05.json)单独保存，空白字段参照[证据模板](f4-ontology-site-evidence-template.json)。角色红线和其余对抗题见[Case v1](f4-ontology-eval.md)，模型与离线基线见[2026-12-05 记录](f4-ontology-run-2026-12-05.md)。候选目录在 guest 新 Pack ID 下通过[只读预检](f4-ontology-guest-preflight-2026-12-05.md)；现场曾临时切群并创建唯一合成项目，研发失败后已恢复原默认包。guest 编译代码与 PR 基线有差异，现场结果不得写成纯 PR checkout 的完整链路通过。
+本页是单项目合成验收脚本；P-0025 的[现场观察](f4-ontology-site-run-2026-12-05.md)与[结构化证据](f4-ontology-site-evidence-2026-12-05.json)单独保存，空白字段参照[证据模板](f4-ontology-site-evidence-template.json)。角色红线和其余对抗题见[Case v1](f4-ontology-eval.md)，模型与离线基线见[2026-12-05 记录](../archive/implementation/f4-ontology-run-2026-12-05.md)。候选目录在 guest 新 Pack ID 下通过[只读预检](f4-ontology-guest-preflight-2026-12-05.md)；现场曾临时切群并创建唯一合成项目，研发失败后已恢复原默认包。guest 编译代码与 PR 基线有差异，现场结果不得写成纯 PR checkout 的完整链路通过。
 
 ## 冻结条件与预算
 

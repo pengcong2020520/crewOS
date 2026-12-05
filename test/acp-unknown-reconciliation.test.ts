@@ -255,14 +255,14 @@ test('two database connections apply one reviewed plan at most once and leave ot
     assert.equal(applyAcpUnknownReconciliation(f.db, f.input, firstPlan.planSha256).applied, true);
     assert.equal(applyAcpUnknownReconciliation(peer, f.input, secondPlan.planSha256).applied, false);
     assert.equal(peer.getProject(f.project.id)!.spent_usd, f.knownCost + .00047561);
-    const other = f.db.createProject({ title: 'unsettled OpenClaw', demand: 'synthetic', chatId: randomUUID(),
+    const other = f.db.createProject({ title: 'unsettled Pi', demand: 'synthetic', chatId: randomUUID(),
       rootId: randomUUID(), ownerId: 'owner', packId: f.pack.manifest.id, packVersion: f.pack.manifest.version,
       packHash: f.project.pack_hash, entryNodeId: f.node.id, budgetLimitUsd: 2, stepLimitUsd: .5 });
     f.db.setProjectState(other.id, f.node.id, 'failed', 'RUNTIME_OUTCOME_UNKNOWN');
     f.db.raw.prepare(`INSERT INTO runtime_attempts(attempt_id,project_id,node_id,role_id,runtime_kind,pack_hash,
       request_key,intent_epoch,owner_instance_id,state,created_at,updated_at)
       VALUES(?,?,?,?,?,?,?,0,'old','unknown',?,?)`).run(randomUUID(), other.id, f.node.id, f.node.role!,
-      'openclaw', other.pack_hash, sha('other-runtime'), new Date().toISOString(), new Date().toISOString());
+      'pi', other.pack_hash, sha('other-runtime'), new Date().toISOString(), new Date().toISOString());
     const runner = new WorkflowRunner(f.db, f.root, f.pack, { execute: async () => { throw new Error('unused'); } });
     assert.throws(() => runner.retryFailed(other.id, 'owner'), /RETRY_RUNTIME_UNSETTLED/);
     assert.equal(readUnsettledRuntimeBilling(f.db, other.id).attempts, 1);

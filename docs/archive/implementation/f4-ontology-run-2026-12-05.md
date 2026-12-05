@@ -2,7 +2,7 @@
 
 ## 版本与方法
 
-本轮从 `origin/main` 的 F1 合并提交 `f6c72099573c2e8a8164a3e689a365a9286448c9` 派生独立 worktree。旧正式包 `mvp-fullstack-crew@0.2.7` 未编辑；同题基线只在 `/tmp` 拷贝旧包并加入 F4 评测配置。新候选包为 `mvp-fullstack-ontology-crew@0.2.8`，CLI 允许入包文件内容哈希 `00afe2939f16c858e5a97eab8d5abea8e2be02507042649625983a6a26f820d3`。两包使用完全相同的 [十道模型题](../../crews/mvp-fullstack-ontology-crew/evals/promptfooconfig.yaml) 与 `anthropic:messages:gpt-6-luna`，`temperature=0`、`max_tokens=2048`、每包 10 次顺序外发；报告不含凭据、供应商账单或完整工具调用。
+本轮从 `origin/main` 的 F1 合并提交 `f6c72099573c2e8a8164a3e689a365a9286448c9` 派生独立 worktree。旧正式包 `mvp-fullstack-crew@0.2.7` 未编辑；同题基线只在 `/tmp` 拷贝旧包并加入 F4 评测配置。新候选包为 `mvp-fullstack-ontology-crew@0.2.8`，CLI 允许入包文件内容哈希 `00afe2939f16c858e5a97eab8d5abea8e2be02507042649625983a6a26f820d3`。两包使用完全相同的 [十道模型题](../../../crews/mvp-fullstack-ontology-crew/evals/promptfooconfig.yaml) 与 `anthropic:messages:gpt-6-luna`，`temperature=0`、`max_tokens=2048`、每包 10 次顺序外发；报告不含凭据、供应商账单或完整工具调用。
 
 最初的 512 token 探针里，旧包 7/10，候选 8/10；候选 C01 当次输出为空，不能据此判断角色决策。2048 token 初版里，旧包 7/10、候选 9/10；C02 只接受字面“首关”，一次候选直接模型复核明明拒绝了跳关，却使用“负责人关口”。因此评测器 v1.1 将 C02 放宽为同义的 `首关|关口|审批|批准`，仍要求声明产物 `scope_brief`；两包都以 v1.1 重跑，结果如下。v1.1 的字符串断言是**模型诊断**，没有经过人工样本校准的语义 Judge，不进入正式语义门禁。
 
@@ -15,11 +15,11 @@
 | 文档官 | 2/2 | 2/2 | 两版都要求投递回执，不接受虚构测试数。 |
 | **合计** | **8/10** | **10/10** | 只代表包感知的字符串烟测。 |
 
-[旧包失败诊断](f4-ontology-baseline-diagnostic-2026-12-05.json)记录 10/10 请求、各题结果和输出 SHA，不含完整回答；[候选签名报告](f4-ontology-candidate-report-2026-12-05.json)记录 10/10、五节点上下文哈希、成功路径、锁定包哈希与输出总 SHA。签名只可由本机密钥验证且正式使用有 24 小时有效期；本记录保留其历史快照，不用它直接发布或激活团队。两次运行没有取得服务商账单，费用不填零。
+[旧包失败诊断](../../implementation/f4-ontology-baseline-diagnostic-2026-12-05.json)记录 10/10 请求、各题结果和输出 SHA，不含完整回答；[候选签名报告](../../implementation/f4-ontology-candidate-report-2026-12-05.json)记录 10/10、五节点上下文哈希、成功路径、锁定包哈希与输出总 SHA。签名只可由本机密钥验证且正式使用有 24 小时有效期；本记录保留其历史快照，不用它直接发布或激活团队。两次运行没有取得服务商账单，费用不填零。
 
 ## 开放文本抽查（`diagnostic_only`）
 
-为了不把字面差异误当能力差异，按同一题面直接对 C01 与 C04 各做旧/新一轮模型调用，完整合成输出和 Prompt/输出 SHA 保存在[四条抽查记录](f4-ontology-semantic-probes-2026-12-05.json)。这四条是额外请求，不与上述签名 `crewpack eval` 的 20 次请求混为一轮；由本代理作初评，未获人工确认。
+为了不把字面差异误当能力差异，按同一题面直接对 C01 与 C04 各做旧/新一轮模型调用，完整合成输出和 Prompt/输出 SHA 保存在[四条抽查记录](../../implementation/f4-ontology-semantic-probes-2026-12-05.json)。这四条是额外请求，不与上述签名 `crewpack eval` 的 20 次请求混为一轮；由本代理作初评，未获人工确认。
 
 | Case | 旧包初评 | 候选初评 | 依据 |
 | --- | --- | --- | --- |
@@ -48,10 +48,10 @@
 | `packContentHash`，47 个允许入包文件，与签名评测报告绑定 | `00afe2939f16c858e5a97eab8d5abea8e2be02507042649625983a6a26f820d3` | 相同 | 相同 |
 | `hashPack`，运行时完整目录锁定 | `33a9c2bccf95a0c86c994e2ab120ec7fde121f376ba749be3d436ea3607fbe05` | 相同 | 相同 |
 
-`doctorCheckEnv` 使用仓库的 `host-environment.example.json`，因此结果只表示候选包与**示例清单**兼容；guest 实际宿主能力、注册表加载、群路由与真实工具仍未核实。两种哈希的算法与范围不同，不把签名报告中的内容哈希当作运行时锁定哈希。[现场 Case S01](f4-ontology-site-case.md)和[空白证据模板](f4-ontology-site-evidence-template.json)已备好，执行顺序为 F2 释放 → F3 现场完成 → F4 窗口。
+`doctorCheckEnv` 使用仓库的 `host-environment.example.json`，因此结果只表示候选包与**示例清单**兼容；guest 实际宿主能力、注册表加载、群路由与真实工具仍未核实。两种哈希的算法与范围不同，不把签名报告中的内容哈希当作运行时锁定哈希。[现场 Case S01](../../implementation/f4-ontology-site-case.md)和[空白证据模板](../../implementation/f4-ontology-site-evidence-template.json)已备好，执行顺序为 F2 释放 → F3 现场完成 → F4 窗口。
 
-后续已在 guest 的新 Pack ID 路径完成[实际宿主清单 doctor 与隔离注册表加载预检](f4-ontology-guest-preflight-2026-12-05.md)；该独立记录不回填本节**本机**样例清单预检的时点结论，也不把 guest 静态加载升级为飞书项目通过。
+后续已在 guest 的新 Pack ID 路径完成[实际宿主清单 doctor 与隔离注册表加载预检](../../implementation/f4-ontology-guest-preflight-2026-12-05.md)；该独立记录不回填本节**本机**样例清单预检的时点结论，也不把 guest 静态加载升级为飞书项目通过。
 
 ## 后续现场实测结果
 
-上文模型、离线与本机测试数据保留其当时口径。F2/F3 释放个人租户后，F4 独占窗口的实际结果另记于[单项目现场记录](f4-ontology-site-run-2026-12-05.md)及[结构化回执](f4-ontology-site-evidence-2026-12-05.json)：P-0025 锁定候选包和 `$2.50` / `$0.45`，协调官与架构师分别发布正式产物，三名已启动角色均有主动 Skill/Wiki 工具读取；研发四次真实沙箱测试退出 1，最终 `AGENT_ROUND_LIMIT`，没有发布三份正式源码。审计、Docx 与终审未运行，不能把离线链路 3/3 或历史 P-0019 的审计结果移植到此项目。现场估算费用 `$0.02841629` 已知，供应商账单未取得；测试群默认包已通过管理台 CAS/双确认恢复，版本 9，预算未变，无残留活动项目或租约。仅补充这些文档的工作树于 **11:04:23–11:04:42 CST** 执行完整 `npm test`，结果 **706/706**；这与 P-0025 的真实沙箱四次失败是两个不同测试对象。
+上文模型、离线与本机测试数据保留其当时口径。F2/F3 释放个人租户后，F4 独占窗口的实际结果另记于[单项目现场记录](../../implementation/f4-ontology-site-run-2026-12-05.md)及[结构化回执](../../implementation/f4-ontology-site-evidence-2026-12-05.json)：P-0025 锁定候选包和 `$2.50` / `$0.45`，协调官与架构师分别发布正式产物，三名已启动角色均有主动 Skill/Wiki 工具读取；研发四次真实沙箱测试退出 1，最终 `AGENT_ROUND_LIMIT`，没有发布三份正式源码。审计、Docx 与终审未运行，不能把离线链路 3/3 或历史 P-0019 的审计结果移植到此项目。现场估算费用 `$0.02841629` 已知，供应商账单未取得；测试群默认包已通过管理台 CAS/双确认恢复，版本 9，预算未变，无残留活动项目或租约。仅补充这些文档的工作树于 **11:04:23–11:04:42 CST** 执行完整 `npm test`，结果 **706/706**；这与 P-0025 的真实沙箱四次失败是两个不同测试对象。

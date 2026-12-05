@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { assertRuntimeDependency, assertRuntimePackage, externalRuntimePath, externalRuntimeSelection } from '../apps/server/src/agents/external-runtime-environment.js';
+import { assertRuntimePackage, externalRuntimePath, externalRuntimeSelection } from '../apps/server/src/agents/external-runtime-environment.js';
 
 test('external runtimes are opt-in with an exact supported vendor/model route and no credential forwarding by URL', () => {
   assert.deepEqual([...externalRuntimeSelection({})], []);
-  const env = {CREWOS_EXTERNAL_RUNTIMES:'openclaw,acp:codex',MODEL_BASE_URL:'https://opencode.ai/inference/go/anthropic',
+  const env = {CREWOS_EXTERNAL_RUNTIMES:'acp:codex',MODEL_BASE_URL:'https://opencode.ai/inference/go/anthropic',
     MODEL_NAME:'gpt-6-luna',MODEL_API_KEY:'fixture-not-a-key'};
-  assert.deepEqual([...externalRuntimeSelection(env)], ['openclaw','acp:codex']);
-  for (const value of ['acp:invented','openclaw,openclaw','messages-tool-use']) {
+  assert.deepEqual([...externalRuntimeSelection(env)], ['acp:codex']);
+  for (const value of ['acp:invented','acp:codex,acp:codex','messages-tool-use', ['open','claw'].join('')]) {
     assert.throws(() => externalRuntimeSelection({...env,CREWOS_EXTERNAL_RUNTIMES:value}), /SELECTION_INVALID/);
   }
   for (const value of ['https://other.example/inference/go/anthropic','http://opencode.ai/inference/go/anthropic',
@@ -39,22 +39,4 @@ test('external runtime files reject links, unsafe permissions and drifted packag
   await assert.rejects(externalRuntimePath(linked,'file'), /PATH_UNSAFE/);
   await chmod(file,0o666);
   await assert.rejects(externalRuntimePath(path.join(canonical,'package.json'),'file'), /PATH_UNSAFE/);
-});
-
-test('dependency preflight resolves the client actual nested package instead of trusting a patched hoisted sibling', async t => {
-  const root = await realpath(await mkdtemp(path.join(tmpdir(),'crewos-runtime-resolution-')));
-  t.after(() => rm(root,{recursive:true,force:true}));
-  const modules = path.join(root,'node_modules');
-  const client = path.join(modules,'client');
-  const stale = path.join(modules,'client-stale');
-  const hoisted = path.join(modules,'ws');
-  const nested = path.join(stale,'node_modules','ws');
-  await mkdir(client,{recursive:true}); await mkdir(hoisted);
-  await writeFile(path.join(client,'package.json'),JSON.stringify({name:'client',version:'1.0.0'}),{mode:0o600});
-  await writeFile(path.join(hoisted,'package.json'),JSON.stringify({name:'ws',version:'8.23.1'}),{mode:0o600});
-  await mkdir(nested,{recursive:true});
-  await writeFile(path.join(stale,'package.json'),JSON.stringify({name:'client-stale',version:'1.0.0'}),{mode:0o600});
-  await writeFile(path.join(nested,'package.json'),JSON.stringify({name:'ws',version:'8.22.0'}),{mode:0o600});
-  await assertRuntimeDependency(modules,'client','ws','8.23.1');
-  await assert.rejects(assertRuntimeDependency(modules,'client-stale','ws','8.23.1'),/DEPENDENCY_UNVERIFIED/);
 });

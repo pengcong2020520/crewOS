@@ -176,7 +176,7 @@ for (const unsettledState of ['running', 'unknown'] as const) {
     f.db.raw.prepare(`INSERT INTO runtime_attempts(attempt_id,project_id,node_id,role_id,runtime_kind,pack_hash,
       request_key,intent_epoch,owner_instance_id,owner_pid,state,cost_usd,charged_usd,created_at,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(`pending-${unsettledState}`, project.id, project.current_node_id,
-      'coordinator', 'openclaw', project.pack_hash, `private-${unsettledState}`, 0, 'private-owner', 123,
+      'coordinator', 'pi', project.pack_hash, `private-${unsettledState}`, 0, 'private-owner', 123,
       unsettledState, .03, .02, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');
     const beforeProject = f.db.getProject(project.id)!;
     const beforeAttempt = f.db.raw.prepare('SELECT * FROM runtime_attempts WHERE project_id=?').get(project.id);

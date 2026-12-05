@@ -258,7 +258,7 @@ test('Feishu budget reply shows only scoped unsettled runtime totals and keeps z
     ['partial', 'unknown', .02, .02], ['zero', 'running', 0, 0],
   ] as const) f.db.raw.prepare(`INSERT INTO runtime_attempts(attempt_id,project_id,node_id,role_id,runtime_kind,
     pack_hash,request_key,intent_epoch,owner_instance_id,owner_pid,state,cost_usd,charged_usd,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, project.id, 'build', 'builder', 'openclaw', project.pack_hash,
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, project.id, 'build', 'builder', 'pi', project.pack_hash,
     `PRIVATE_REQUEST_${id}`, 0, 'PRIVATE_OWNER', 123, state, cost, charged,
     '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');
   await f.receive(message('budget-unsettled', '/budget', 'root'));

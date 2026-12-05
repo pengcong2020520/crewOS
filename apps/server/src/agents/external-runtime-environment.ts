@@ -1,18 +1,14 @@
 import { execFile } from 'node:child_process';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
 
-export const OPENCLAW_VERSION = '2026.11.12';
-export const OPENCLAW_SANDBOX_IMAGE = 'sha256:663d12b367ba9e5c02d82d0c30d3265c77db7d5a0d410f6c6abac2d9ab9fbde1';
 const run = promisify(execFile);
-// The fixed OpenClaw package exports manifest is 161 KB; metadata remains bounded.
 const maxMetadataBytes = 256 * 1024;
 
 export function externalRuntimeSelection(env: NodeJS.ProcessEnv): ReadonlySet<string> {
   const ids = (env.CREWOS_EXTERNAL_RUNTIMES ?? '').split(',').map(v => v.trim()).filter(Boolean);
-  if (new Set(ids).size !== ids.length || ids.some(id => !['openclaw', 'acp:codex'].includes(id))) {
+  if (new Set(ids).size !== ids.length || ids.some(id => id !== 'acp:codex')) {
     throw new Error('EXTERNAL_RUNTIME_SELECTION_INVALID');
   }
   if (ids.length) {
@@ -41,16 +37,6 @@ export async function assertRuntimePackage(root: string, name: string, version: 
   }
 }
 
-export async function assertRuntimeDependency(root: string, from: string, dependency: string, version: string): Promise<void> {
-  const file = createRequire(path.join(root,from,'package.json')).resolve(`${dependency}/package.json`);
-  const relative = path.relative(root,file);
-  if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('EXTERNAL_RUNTIME_DEPENDENCY_UNVERIFIED');
-  await externalRuntimePath(file,'file');
-  if ((await lstat(file)).size > maxMetadataBytes || JSON.parse(await readFile(file,'utf8')).version !== version) {
-    throw new Error('EXTERNAL_RUNTIME_DEPENDENCY_UNVERIFIED');
-  }
-}
-
 /** Startup inventory probe only: never opens a model or native agent session. */
 export async function preflightExternalDocker(images: readonly string[]): Promise<string> {
   if (process.platform !== 'linux' || !process.getuid?.()) throw new Error('EXTERNAL_RUNTIME_LINUX_REQUIRED');
@@ -70,10 +56,4 @@ export async function preflightExternalDocker(images: readonly string[]): Promis
     }
   }
   return dockerHost;
-}
-
-export async function assertOpenClawNode(file: string): Promise<void> {
-  await externalRuntimePath(file, 'file');
-  const { stdout } = await run(file, ['--version'], {env:{PATH:'/usr/local/bin:/usr/bin:/bin'},timeout:5_000,maxBuffer:256});
-  if (stdout.trim() !== 'v24.22.3') throw new Error('EXTERNAL_RUNTIME_NODE_VERSION_UNVERIFIED');
 }

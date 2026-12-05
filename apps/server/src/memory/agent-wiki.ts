@@ -14,8 +14,8 @@ const MAX_QUERY_BYTES = 256;
 const MAX_HITS = 5;
 const MAX_EXCERPT_BYTES = 1_200;
 const MAX_DIAGNOSTICS = 512;
-const humanStart = '<!-- openclaw:human:start -->';
-const humanEnd = '<!-- openclaw:human:end -->';
+const humanStart = '<!-- crewos:human:start -->';
+const humanEnd = '<!-- crewos:human:end -->';
 const sourceTuple = (source: RoleWikiSource) => [source.packId, source.version, source.packHash];
 const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value)
   && !Number.isNaN(Date.parse(`${value}T00:00:00Z`))
@@ -82,7 +82,7 @@ function lineAt(content: string, offset: number): number {
 function humanBlocks(path: string, content: string): WikiHumanBlock[] {
   const blocks: WikiHumanBlock[] = [];
   let opening: number | undefined;
-  for (const match of content.matchAll(/openclaw:human:/g)) {
+  for (const match of content.matchAll(/crewos:human:/g)) {
     const begin = content.lastIndexOf('<!--', match.index);
     const end = content.indexOf('-->', match.index);
     if (begin < 0 || end < 0 || content.slice(begin, end + 3).includes('\n')) throw new Error(`WIKI_HUMAN_MARKER_INVALID: ${path}`);

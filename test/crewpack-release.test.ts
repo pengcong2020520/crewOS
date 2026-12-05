@@ -264,12 +264,12 @@ test('external runtime admission stays consistent across CLI release, archive in
   try {
     const manifestPath = path.join(packDir, 'crew.yaml');
     const manifest = YAML.parse(await readFile(manifestPath, 'utf8')) as { roles: Array<{ runtime: string }> };
-    manifest.roles[0]!.runtime = 'openclaw';
+    manifest.roles[0]!.runtime = 'acp:codex';
     await writeFile(manifestPath, YAML.stringify(manifest));
-    const externalHost: HostEnvironment = { ...host, runtimeCapabilities: ['openclaw'] };
+    const externalHost: HostEnvironment = { ...host, runtimeCapabilities: ['acp:codex'] };
     const pack = await loadCrewPack(packDir);
     assert.equal(doctorCheckExecution(pack).ok, false);
-    assert.equal(doctorCheckExecution(pack, new Set(['openclaw', 'messages-tool-use'])).ok, true);
+    assert.equal(doctorCheckExecution(pack, new Set(['acp:codex', 'messages-tool-use'])).ok, true);
     const unknown = structuredClone(pack);
     unknown.manifest.roles[0]!.runtime = 'acp:invented';
     assert.equal(doctorCheckExecution(unknown,
@@ -288,7 +288,7 @@ test('external runtime admission stays consistent across CLI release, archive in
     await assert.rejects(installCrewPack(archivePath, externalHost, installedRoot,
       new Set(['messages-tool-use'])), /CREWPACK_INSTALL_REJECTED/);
     assert.equal((await installCrewPack(archivePath, externalHost, installedRoot,
-      new Set(['messages-tool-use', 'openclaw']))).packId, pack.manifest.id);
+      new Set(['messages-tool-use', 'acp:codex']))).packId, pack.manifest.id);
 
     const canonical = path.join(dir, 'crews', pack.manifest.id);
     await cp(packDir, canonical, { recursive: true });
@@ -296,7 +296,7 @@ test('external runtime admission stays consistent across CLI release, archive in
       new Set(['messages-tool-use']));
     await assert.rejects(withoutAdapter.forPackId(pack.manifest.id), /PACK_NOT_EXECUTABLE/);
     const withAdapter = new PackRuntimeRegistry(db, dir, value => value, externalHost,
-      new Set(['messages-tool-use', 'openclaw']));
+      new Set(['messages-tool-use', 'acp:codex']));
     const registered = await withAdapter.forPackId(pack.manifest.id);
     const actor = { unionId: 'admin-union', chatId: 'ops-chat' };
     const source = { packId: pack.manifest.id, version: pack.manifest.version, packHash: registered.packHash };
@@ -305,7 +305,7 @@ test('external runtime admission stays consistent across CLI release, archive in
     await assert.rejects(forgedHostOnly.cloneRegisteredScaffold(denied.id, actor, source),
       /FORGE_SOURCE_EXECUTION_UNSUPPORTED/);
     const admittedForge = new CrewForge(db, dir, {}, new Set([actor.unionId]), undefined, false,
-      externalHost, new Set(['openclaw']));
+      externalHost, new Set(['acp:codex']));
     const limited = admittedForge.start(actor, 'external-limit-team', '静态拒绝无法精确计数的工具上限', 'external-limit-start');
     await admittedForge.cloneRegisteredScaffold(limited.id, actor, source);
     const workflowAsset = await admittedForge.readScaffoldAssetFull(limited.id, actor, 'workflow.yaml');
@@ -317,20 +317,20 @@ test('external runtime admission stays consistent across CLI release, archive in
       beforeSha256: workflowAsset.sha256, afterSha256: sha256(Buffer.from(limitedText)), content: limitedText },
     'external-limit-workflow');
     await assert.rejects(admittedForge.recordScaffold(limited.id, actor),
-      /FORGE_STATIC_GATE_FAILED:.*GATEWAY_MAX_TOOL_CALLS_UNSUPPORTED/);
+      /FORGE_STATIC_GATE_FAILED:.*ACP_TOOL_CALL_LIMIT_UNSUPPORTED/);
     assert.equal(admittedForge.get(limited.id, actor).stage, 'scaffold');
     const started = admittedForge.start(actor, 'external-admitted-team', '克隆外部运行时包', 'external-admitted-start');
     assert.equal((await admittedForge.cloneRegisteredScaffold(started.id, actor, source)).stage, 'scaffold');
     assert.equal((await admittedForge.recordScaffold(started.id, actor)).stage, 'trial');
     const clonedDir = path.join(dir, 'crews/external-admitted-team');
-    assert.equal((await loadCrewPack(clonedDir)).manifest.roles[0]!.runtime, 'openclaw');
+    assert.equal((await loadCrewPack(clonedDir)).manifest.roles[0]!.runtime, 'acp:codex');
     const forgeReportDir = path.join(dir, 'data/forge-reports');
     await mkdir(forgeReportDir, { recursive: true });
     await writeFile(path.join(forgeReportDir, 'external.json'),
       JSON.stringify(await fixtureReport(clonedDir, process.env.CREWOS_EVAL_STATE_DIR)));
-    const adapters = createForgeReleaseAdapters(dir, externalHost, new Set(['openclaw']));
+    const adapters = createForgeReleaseAdapters(dir, externalHost, new Set(['acp:codex']));
     const publishingForge = new CrewForge(db, dir, adapters, new Set([actor.unionId]), undefined, false,
-      externalHost, new Set(['openclaw']));
+      externalHost, new Set(['acp:codex']));
     assert.equal((await publishingForge.recordTrialReportName(started.id, actor, 'external.json', 'external-report')).stage, 'review');
     assert.equal((await publishingForge.reviewEvidence(started.id, actor)).packId, 'external-admitted-team');
     const approval = await publishingForge.armReview(started.id, actor, 'external-card');
@@ -347,7 +347,6 @@ test('external runtime admission stays consistent across CLI release, archive in
 
 test('unsupported external maxToolCalls is rejected by eval, pack, ZIP doctor and install before model use', async () => {
   for (const [runtime, code] of [
-    ['openclaw', 'GATEWAY_MAX_TOOL_CALLS_UNSUPPORTED'],
     ['acp:codex', 'ACP_TOOL_CALL_LIMIT_UNSUPPORTED'],
   ] as const) {
     const { dir, packDir } = await sourcePack();

@@ -1,0 +1,69 @@
+#!/usr/bin/env node
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const repo = fileURLToPath(new URL('..', import.meta.url));
+const scanRoots = ['apps', 'packages', 'scripts', 'crews', 'test', 'deploy', '.github', 'config', 'docs'];
+const rootFiles = ['package.json', 'package-lock.json', 'README.md', 'AGENTS.md',
+  ...readdirSync(repo).filter(name => /^\.env.*\.example$/.test(name))];
+const excluded = new Set(['scripts/check-removed-runtimes.mjs', 'docs/modules/04-openclaw-bridge.md']);
+const excludedTrees = ['docs/source/', 'docs/archive/'];
+
+// Extend this array when another runtime is retired. Keep historical source and
+// acceptance records in the excluded trees; active code and docs must stay clean.
+const retiredRuntimes = [{
+  name: 'OpenClaw',
+  fileNames: [/openclaw/i],
+  text: [
+    /openclaw/i, /@openclaw\//i, /gateway_broker_receipts/i, /gateway_usage/i,
+    /runtime_sessions/i, /CREWOS_OPENCLAW_/i, /OPENCLAW_VERSION/i,
+    /OPENCLAW_SANDBOX_IMAGE/i, /GATEWAY_MAX_TOOL_CALLS_UNSUPPORTED/i,
+    /GATEWAY_REQUEST_LIMIT/i, /GATEWAY_MANAGED_/i,
+  ],
+  absent: ['scripts/extract-source.mjs'],
+}];
+
+function ignored(rel) {
+  return excluded.has(rel) || excludedTrees.some(prefix => rel.startsWith(prefix));
+}
+
+function* files(rel) {
+  if (ignored(rel)) return;
+  const full = path.join(repo, rel);
+  if (!existsSync(full)) return;
+  const stat = statSync(full);
+  if (stat.isDirectory()) {
+    for (const entry of readdirSync(full)) yield* files(path.posix.join(rel, entry));
+  } else if (stat.isFile()) yield rel;
+}
+
+const failures = [];
+for (const runtime of retiredRuntimes) {
+  for (const rel of runtime.absent) {
+    if (existsSync(path.join(repo, rel))) failures.push(`${runtime.name}: forbidden file exists: ${rel}`);
+  }
+}
+const allFiles = [...new Set([...scanRoots.flatMap(root => [...files(root)]),
+  ...rootFiles.flatMap(file => [...files(file)])])];
+for (const rel of allFiles) {
+  const bytes = readFileSync(path.join(repo, rel));
+  const content = bytes.includes(0) ? '' : bytes.toString('utf8');
+  for (const runtime of retiredRuntimes) {
+    if (runtime.fileNames.some(pattern => pattern.test(rel))) {
+      failures.push(`${runtime.name}: forbidden file name: ${rel}`);
+    }
+    if (!content) continue;
+    for (const [index, line] of content.split('\n').entries()) {
+      if (runtime.text.some(pattern => pattern.test(line))) {
+        failures.push(`${runtime.name}: forbidden text: ${rel}:${index + 1}`);
+      }
+    }
+  }
+}
+if (failures.length) {
+  for (const failure of failures) console.error(failure);
+  process.exitCode = 1;
+} else {
+  console.log(`Removed runtime guard passed (${allFiles.length} files scanned).`);
+}
