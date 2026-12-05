@@ -53,6 +53,7 @@
 3. **外层账本与错误结果**：共享 `RuntimeExecutionError` 显式返回 `not_started`、`settled` 或 `unknown`；只有确认远端闲置且完整 fresh 费用已得才能 settled，已知费用必须保留。低层桥接的成功与 settled 错误都必须带内部 `usageProof`：`source=gateway_usage`、`requestKey=input.idempotencyKey`、`settled=true`、`usageComplete=true`，`receiptSha256` 来自实际持久化 final metering payload 的递归键排序 canonical JSON SHA-256；缺失或冲突回执不能生成证明，也不能标为 settled。恢复在途 run 时必须保持相同 requestKey，不把旧请求费用绑定给新 attempt。外层统一 durable ledger 负责 attempt 与费用幂等，桥接不自行二次记项目费用；二次数据库故障不能把付费派发误报为 not_started。
 4. **远端状态未知不盲目重派**：若遇到超时、连接中断或宿主机重启导致远端执行结果处于未知状态，**不得盲目重派同一个或新的 `agent` 任务**，必须保留未知态等待核对，防止双写与重复计费。
 5. **真实取消语义**：触发 `cancel` 时，必须向远端发送 `sessions.abort` 并清理 `queued` 队列中的待执行项；**严禁将本地连接断开等同于远端任务停止**。
+6. **总时限夹具的可观察边界（2026-12-05）**：`round-limit-timeout` 用例原先用 `maxDurationMs=100` 与 host 启动竞速；CI 负载下截止先于派发会合法得到 `not_started`，与“派发后总超时必须 settled 并保留账单”的断言冲突。现按 `PiAgentExecutor` 既有约定为 `ManagedOpenClawGatewayExecutor` 增加仅协议夹具使用的可选 `deadlineSignal`（生产仍走 `AbortSignal.timeout`），在 Fake Gateway 观察到 `agent` 派发后的 `agent.wait` 再触发截止，不依赖墙钟、未削弱断言。重复并发运行已稳定；生产账单状态推进未发现竞态。
 
 ### 3.2 四维 Token 校验与双口径费用记账
 

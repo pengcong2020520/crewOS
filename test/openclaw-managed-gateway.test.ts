@@ -37,6 +37,7 @@ async function fixture(t: TestContext, scenario = 'success',
   let hosts = 0; let stopped = 0; let marked = 0;
   const hostDirectories: string[] = [];
   const controller = new AbortController();
+  const deadline = new AbortController();
   let enteredWait = () => {};
   const waitEntered = new Promise<void>(resolve => { enteredWait = resolve; });
   const startBroker: GatewayBrokerFactory = async options => {
@@ -53,6 +54,7 @@ async function fixture(t: TestContext, scenario = 'success',
   const executor = new ManagedOpenClawGatewayExecutor(db, { privateRoot, apiKey: 'supplier-secret-fixture',
     nodePath: '/fixed/node', openclawEntry: '/fixed/openclaw.mjs', dockerHost: 'unix:///fixed/docker.sock', sandboxImage: 'sha256:' + 'a'.repeat(64),
     limits, startBroker,
+    ...(scenario === 'round-limit-timeout' ? { deadlineSignal: deadline.signal } : {}),
     toolDefinitions: ['read', 'write', 'edit', 'apply_patch'].map(name => ({ type: 'function', name, parameters: { type: 'object' } })),
     launchHost: async options => {
       hosts++; assert.equal(JSON.stringify(options).includes('supplier-secret-fixture'), false);
@@ -74,7 +76,7 @@ async function fixture(t: TestContext, scenario = 'success',
         if (method === 'agent.wait') enteredWait();
         if(method==='agent.wait' && scenario.startsWith('round-limit')) {
           if(scenario==='round-limit-abort') controller.abort();
-          if(scenario==='round-limit-timeout') await new Promise(resolve=>setTimeout(resolve,150));
+          if(scenario==='round-limit-timeout') deadline.abort(new Error('DEADLINE_EXPIRED'));
           throw new Error('GATEWAY_RUN_FAILED');
         }
         if (method === 'sessions.usage' && gateway.agentParams.length > 0
@@ -346,7 +348,6 @@ test('round-limit failure keeps complete settled bills, while owner stop, total 
   for(const [scenario,expected] of [['round-limit','GATEWAY_REQUEST_LIMIT'],['round-limit-abort','GATEWAY_ABORTED'],
     ['round-limit-timeout','GATEWAY_TIME_LIMIT'],['round-limit-busy','GATEWAY_RUN_FAILED'],['round-limit-below','GATEWAY_RUN_FAILED']]) {
     const f=await fixture(t,scenario!,{maxRequests:scenario==='round-limit-below'?3:1,budgetUsd:.09,maxRequestBytes:57*1024});
-    if(scenario==='round-limit-timeout')f.node.agentLimits={maxDurationMs:100};
     await assert.rejects(f.execute(),error=>{
       assert(error instanceof RuntimeExecutionError);assert.equal(error.message,expected);
       assert.equal(error.outcome,'settled');assert.equal(error.incurredCostUsd,.0002);assert(error.usageProof);return true;
