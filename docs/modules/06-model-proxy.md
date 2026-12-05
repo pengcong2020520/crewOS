@@ -22,6 +22,12 @@
 
 本 PR 只提供可直接调用的执行器及离线协议测试，不修改运行时路由、服务准入、工作流、持久 attempt 或部署配置。后续 PR 再处理持久 attempt／费用结算、Pi 显式服务准入及任务级分层；本轮通过测试不表示 Pi 已在业务流程中启用，也不表示模型、飞书或 Docker 已现场验收。
 
+PR #93 审核后的修正：Pi 1.7.0 内存设置显式关闭自动压缩、自动重试和缓存预热，避免 `compaction_end`、`entry_appended` 的额外模型费用绕过 `message_end` 计费；真实 SDK 离线用例读取设置断言。所有声明工具标记顺序执行，同轮 `test` 与源码编辑按 Pi 的批次语义测试，防止旧源码测试通过后新源码被误报通过。工具事件每次执行有独立去重 nonce、供应商工具 ID 限长；内部预算熔断会取消在途沙箱测试，取消时等 Pi 会话完成用量回收再卸载监听。
+
+Pi 的独立上下文已覆盖所有 `human_gate` 的返工判定、直接打回后的已发布产物原文字节比较、群聊消息与立项背景、已解析附件来源、同源码沙箱失败诊断，并复用共享 `readGatewayBaseline` 读取返工基线；固定 Docker 测试前执行 `sandbox.preflight`。这仍不是完整 F2 上下文对齐：共享外部运行时还包含上轮未发布草稿的返工提示、审计角色的细化证据来源与分轮报告协议，以及 Wiki 检索引用验证，Pi 未逐项复用这些语义。PR2–PR4 接线前需补齐并核验；持久 attempt、预算重启草稿绑定与费用结算归 PR2，本 PR1 移除了执行器的预算重启声明，不以本轮离线用例证明跨 attempt 恢复。
+
+依赖风险：2026-12-05 在本分支执行 `npm audit --omit=dev` 得到 4 条生产依赖告警（3 critical、1 high），main 为 0 条。来源是 Pi 1.7.0 嵌套锁定的 `cross-spawn@7.0.6` 与 `minimatch@11.0.3`；前者的命令／参数注入公告限定 Windows 执行场景（[GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)、[GHSA-m6qr-m48x-3xhh](https://github.com/advisories/GHSA-m6qr-m48x-3xhh)、[GHSA-w3gc-668g-rf8f](https://github.com/advisories/GHSA-w3gc-668g-rf8f)），后者涉及长通配模式的计算／内存耗尽及 `escape()` 匹配偏差（[GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)、[GHSA-hqmv-qgp3-jx75](https://github.com/advisories/GHSA-hqmv-qgp3-jx75)、[GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4)）。Pi 当前未装配到服务，仓库 Linux 常驻路径不触发 Windows 条件；后续接线仍需按实际调用面复核，PR1 不改上游锁定依赖或添加 overrides。
+
 五角色 MVP 先使用显式的角色模型覆盖：`MODEL_NAME` 是默认模型，`MODEL_BUILDER_NAME` 可单独指定研发模型；每次模型请求及费用事件记录实际模型。真实联调表明高上下文研发修复与审计对模型延迟/价格的要求不同，审计超时必须停在原节点，不能自动按另一模型猜测输出或假报完成。供应商 failover、429 指数退避和管理员热调仍属于本模块后续工作。
 
 本轮计费修复：服务商返回有效 `usage.cost` 或 `usage.opencode.list_cost` 时以其为准。缺失费用时，仅对 OpenCode Go 已核实的精确模型 ID 使用内置每百万 token 单价，按普通输入、输出、缓存读取及缓存写入分别计算；`gpt-6-luna` 按 272K 上下文档位选价。缺 token 用量、未知模型或非 OpenCode Go 端点必须明确阻断并记录未定价风险，绝不记作 0。价格核查日期 2026-11-29，来源：[OpenCode Go 官方模型价格接口](https://opencode.ai/inference/go/v1/models)：`gpt-6-luna` ≤272K 为 input $0.10/output $0.50/cache read $0.01/cache write 30 分钟 $0.125、12 小时 $0.25；>272K 为 $0.20/$0.75/$0.02，cache write 30 分钟 $0.25、12 小时 $0.50；`kimi-k3.1-pro` 为 $2.00/$10.00/$0.20/$2.00。当前 Messages 用量回执未提供缓存写入时效，兜底一律用较高的 12 小时价，避免低估；若服务商回传费用则优先用回传值。此兜底是保守估算，服务商账单仍是最终口径；价格变化须版本化更新与回归。
@@ -34,7 +40,7 @@ PR06 开发期 Messages 适配器遵循 [Claude 官方工具往返协议](https:
 
 ## Harness 验收
 
-2026-12-05 Pi PR1：`npm ci`、清空 `dist/` 后运行 `npm test`，728/728 通过；`npm run build && node --test dist/test/pi-agent-executor.test.js`，13/13 通过。定向用例以私有 Pi SDK 会话、模拟模型事件和模拟 `NodeSandbox` 覆盖声明围栏、读写测改、关口绑定、包哈希、测试数、轮数／工具／费用上限、未知价格、取消与超时。这些是离线协议证据；Pi 仍未装配进路由，也没有真实模型、飞书或 Docker 现场回执。
+2026-12-05 Pi PR1 初版：`npm ci`、清空 `dist/` 后运行 `npm test`，728/728 通过；`npm run build && node --test dist/test/pi-agent-executor.test.js`，13/13 通过。审核修订后清空 `dist/` 再运行 `npm test`，742/742 通过；`npm run build && node --test dist/test/pi-agent-executor.test.js`，27/27 通过。新增真实 SDK 设置、同轮测试与编辑竞态、守卫回退、取消用量回收、F2 返工与上下文、沙箱预检及费用熔断的离线断言。这些是离线协议证据；Pi 仍未装配进路由，也没有真实模型、飞书或 Docker 现场回执。
 
 写作规范接入的自动化覆盖唯一标记、版本与 UTF-8 上限、独立编译目录和 cwd、丢失／损坏标准零模型拒绝及混合 JSON/Markdown 契约；完整回归 373/373。该结果证明提示接线与资产打包，不证明模型内容或视觉已达标，见[本轮证据](../archive/acceptance/2026-12-03-project-document-quality.md)。
 
