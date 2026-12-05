@@ -80,7 +80,6 @@ export interface AcceptanceRunInput {
   requestTimeoutMs?: number;
   bootTimeoutMs?: number;
   dataDir?: string;
-  env?: Record<string, string>;
 }
 
 const identifier = /^[a-z][a-z0-9_-]{0,80}$/;
@@ -180,7 +179,13 @@ export function evaluateAcceptanceResponse(request: AcceptanceRequest, response:
   }
   if (expectation.textIncludes !== undefined && !text.includes(expectation.textIncludes)) return 'TEXT_MISSING';
   for (const [name, expected] of Object.entries(expectation.headerEquals ?? {})) {
-    if ((response.headers.get(name) ?? '') !== expected) return 'HEADER_MISMATCH';
+    const actual = response.headers.get(name) ?? '';
+    // Compare content types by media type so `application/json; charset=utf-8`
+    // satisfies a declared `application/json` without demanding exact bytes.
+    const matches = name.toLowerCase() === 'content-type' && !expected.includes(';')
+      ? actual.split(';', 1)[0]!.trim().toLowerCase() === expected.trim().toLowerCase()
+      : actual === expected;
+    if (!matches) return 'HEADER_MISMATCH';
   }
   return undefined;
 }
@@ -204,12 +209,13 @@ interface RunningApp {
   tail(): string;
 }
 
-async function startApp(input: { cwd: string; entry: string; dataDir: string; env: Record<string, string>;
+async function startApp(input: { cwd: string; entry: string; dataDir: string;
   bootTimeoutMs: number }): Promise<RunningApp> {
   const port = await freePort();
-  const env: NodeJS.ProcessEnv = { ...process.env, ...input.env, HOST: '127.0.0.1', PORT: String(port),
+  // Pass only the declared runtime contract, never the whole host environment,
+  // so credentials and unrelated variables cannot leak into the artifact.
+  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '', HOST: '127.0.0.1', PORT: String(port),
     CREWOS_DATA_DIR: input.dataDir };
-  delete env.NODE_TEST_CONTEXT;
   const child = spawn(process.execPath, [input.entry], { cwd: input.cwd, env, stdio: 'pipe' });
   let output = '';
   const append = (chunk: Buffer) => { output = `${output}${chunk.toString('utf8')}`.slice(-16_000); };
@@ -274,7 +280,7 @@ export async function runDeliveryAcceptance(input: AcceptanceRunInput): Promise<
     const relativeEntry = path.relative(path.join(artifactsDir, 'app'), entryFile);
     if (relativeEntry.startsWith('..')) throw new Error('ACCEPTANCE_ENTRY_INVALID');
     const start = () => startApp({ cwd: path.join(appRoot, 'app'), entry: relativeEntry, dataDir,
-      env: input.env ?? {}, bootTimeoutMs });
+      bootTimeoutMs });
     app = await start();
     for (const phase of input.spec.phases) {
       if (phase.restart) {

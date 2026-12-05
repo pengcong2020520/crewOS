@@ -300,7 +300,7 @@ function main(argv: string[]): void {
   const artifacts = options.get('--artifacts');
   const requested = options.get('--tier') ?? 'all';
   if (!artifacts) throw new Error('TIER_ARGUMENT_INVALID');
-  if (requested !== 'all' && !(requested in tierDefinitions)) throw new Error('TIER_ARGUMENT_INVALID');
+  if (requested !== 'all' && !Object.hasOwn(tierDefinitions, requested)) throw new Error('TIER_ARGUMENT_INVALID');
   if (!options.has('--trusted-local-fixtures')) {
     process.stderr.write('TIER_TRUST_REQUIRED: eval:tiers runs published server code with the local Node runtime '
       + 'and only accepts trusted local fixtures. Review the artifacts, then pass --trusted-local-fixtures. '

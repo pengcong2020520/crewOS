@@ -158,6 +158,38 @@ test('container acceptance preserves a known required failure over a later infra
   assert.equal(result.infrastructureError, 'ACCEPTANCE_RESTART_UNSUPPORTED');
 });
 
+test('container acceptance keeps a required status failure when a bodyless response returns 204', async () => {
+  const docker = new ProbeFake((requests) => requests.map((item) => ({
+    id: item.id,
+    status: item.method === 'DELETE' ? 204 : 200,
+    headers: { 'content-type': 'text/plain' },
+    text: item.method === 'DELETE' ? '' : 'ready',
+    durationMs: 1,
+  })));
+  const spec: AcceptanceSpec = {
+    schemaVersion: 1,
+    id: 'container-probe-bodyless',
+    title: 'Bodyless response probe',
+    phases: [
+      { name: 'write', requests: [request] },
+      { name: 'restart', restart: true, requests: [
+        { id: 'delete_authorized', description: 'deletes the entries expecting 200',
+          method: 'DELETE', path: '/api/entries', expect: { status: 200 }, requiresRestart: false },
+        { id: 'deleted', description: 'reflects the delete immediately',
+          method: 'GET', path: '/api/entries', expect: { status: 200, textIncludes: 'ready' },
+          requiresRestart: false },
+      ] },
+    ],
+  };
+  const result = await runContainerAcceptance({ docker, image: DEFAULT_NODE_IMAGE,
+    network: 'crewos-preview-net-00000000-0000-4000-8000-000000000000',
+    target: 'http://crewos-preview-00000000-0000-4000-8000-000000000000:8080', spec });
+  assert.equal(result.verdict, 'failed');
+  assert.deepEqual(result.failedRequired, ['delete_authorized']);
+  assert.equal(result.checks.find((check) => check.id === 'delete_authorized')?.status, 'failed');
+  assert.equal(result.checks.find((check) => check.id === 'deleted')?.status, 'passed');
+});
+
 test('container acceptance rejects unpinned images, public targets and unsafe networks', async () => {
   const docker = new ProbeFake(ok);
   const base = { docker, image: DEFAULT_NODE_IMAGE,

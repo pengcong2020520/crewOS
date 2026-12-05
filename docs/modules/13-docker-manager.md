@@ -74,6 +74,14 @@ MVP 的 Node 测试应在 20 秒内退出；超时要清理容器并留下完整
 
 用户 `/stop` 需终止正在运行的 Docker CLI 并强制回收对应测试容器；取消不同于超时，不运行强制退出诊断，不能用取消时的测试输出算 PASS。停止后不继续审计或发布产物。
 
+### 容器内 HTTP 验收探针（F3）
+
+`apps/server/src/eval/container-acceptance.ts` 实现 `npm run eval:probe`：在已批准的预览内部网络 `crewos-preview-net-<lease>` 中运行一次 `--rm` 探针容器，固定 `node@sha256` 镜像、只读根文件系统、非 root `65534:65534`、`--cap-drop ALL`、`no-new-privileges`、PID/内存/CPU 限额、无宿主挂载。探针只把 `AcceptanceSpec` 声明的请求转成原始响应，断言仍在宿主执行，容器内不运行应用代码或测试。缺少 `--approved-preview`、非预览网络、公网/凭据/带路径目标和未固定镜像均被拒绝；Docker CLI 必须是绝对路径。
+
+宿主评估使用 `evaluateProbePhase`。对 204/205/304 这类不允许携带响应体的状态码，构造 `Response` 时必须传 `null` body，否则 `new Response(text, { status })` 会抛 `TypeError`，被误记为 `ACCEPTANCE_PROBE_FAILED`，把真实的 required 失败藏成 `unevaluable`。回归用例要求应用对 `DELETE` 返回 204 而题面要求 200 时，结果必须为 `failed` 且 `failedRequired` 含该检查，后续 `deleted` 等检查仍保留。
+
+`restart` 阶段需要宿主提供受控重启；缺少时只把依赖重启的持久化项记 `unevaluable`，同阶段不依赖重启的 required 项继续执行，总体保持 `unevaluable`。预览的 tmpfs 数据目录不满足跨重启持久化。真实 guest rootless daemon 已用合成 fixture 烟测镜像/网络/非 root/只读/资源限制与清理；真实生成应用和真实预览网关网络仍未验收。
+
 ## Harness 验收
 
 常驻 Linux 迁移标记的权限回归须独立于测试进程的 `umask`：公开负例在写入合成临时文件后显式设为 `0644`，再验证 `NOT_PRIVATE`；随后 `0600` 正例和符号链接负例保留。验证覆盖 `umask 022/077`，不得放宽生产读取门禁或修改真实标记／父目录权限来让测试通过。

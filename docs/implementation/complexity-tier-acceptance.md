@@ -71,19 +71,19 @@ CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真�
 
 | 用例 | 交付应用验收 `deliveryVerdict` | 完整链路 `endToEndVerdict` | 现场观察 |
 | --- | --- | --- | --- |
-| medium | failed | failed | `P-0024` / `e2d63226-0438-4f90-8e7d-cc5af5d4a0be`：范围书与空澄清题已发布，负责人经飞书 UI `/approve P-0024` 通过 `gate_kickoff`；`implement_app` 的模型自带测试硬编码 `/work/outputs/app/server.mjs`，而平台测试沙箱以 `/work` 为根，12/12 测试因模块不存在启动失败。项目费用 `$0.02983792`，无预览租约与容器。 |
+| medium | unevaluable | failed | `P-0024` / `e2d63226-0438-4f90-8e7d-cc5af5d4a0be`：范围书与空澄清题已发布，负责人经飞书 UI `/approve P-0024` 通过 `gate_kickoff`；`implement_app` 的模型自带测试硬编码 `/work/outputs/app/server.mjs`，而平台测试沙箱以 `/work` 为根，12/12 测试因模块不存在启动失败。项目费用 `$0.02983792`，无预览租约与容器；未进入独立验收，交付层按口径记 `unevaluable`。 |
 | complex | unevaluable | unevaluable | 未启动。medium 在研发节点失败后按安全停止口径终止本轮付费窗口，不盲目重复。 |
 
 关键证据：`design_contract` 首次因 `GATEWAY_VENDOR_RESPONSE_INCOMPLETE` 失败（`$0.00360186`），按计划做一次受控重试后成功；`implement_app`（acp:codex，`30be517e-2439-4cab-97c8-0543f1ea870c`）产物哈希 `bb9bd43bc4dffe237b602fadc65011ea98e4948aa6680f124cf7a02750849c27`。失败属于模型生成测试的路径错误，不是 Docker/探针基础设施故障，故未记为可重试故障。现场结果详见[真实模型与飞书计划](f3-live-model-feishu-plan.md#2026-12-05-现场执行结果deepseek-v41-flash-接管)。
 
-因此本轮不能用任何 `passed` 更新 `endToEnd`；`delivery` 也没有新的通过项。medium 的失败同时说明：即使团队包结构兼容，模型仍需要明确的“测试沙箱根目录”契约，后续应在包说明或 ACP 角色引导中补齐并用评测固定。
+因此本轮不能用任何 `passed` 更新 `endToEnd`；`delivery` 也没有新的通过项。medium 的完整链路失败同时说明：即使团队包结构兼容，模型仍需要明确的“测试沙箱根目录”契约，后续应在包说明或 ACP 角色引导中补齐并用评测固定。
 
 ## 明确未测边界
 
 以下在完整链路中不是 `passed`，`endToEndVerdict` 一律为 `unevaluable`：
 
 - 真实模型执行：本结果用确定性夹具执行器，不证明模型能生成这些应用；能力边界与实测计划见 [f3-live-model-feishu-plan.md](f3-live-model-feishu-plan.md)。
-- 真实飞书：未起群、未发卡片、未同步交付文档、未做负责人现场审批；本轮无共享租户独占窗口，计划待窗口确认后串行执行。
+- 真实飞书：已在个人测试租户「ai 团队测试」群创建 `P-0024`，并通过飞书 UI 完成 `/new`、范围书与空澄清题发布、`gate_kickoff` 的 `/approve`；但审计、交付文档同步和负责人终审未触发，卡片自动投递与读回也未验证。
 - 真实 Docker 预览：未用 `DockerPreviewManager` 启动交付应用，未验证只读挂载、tmpfs、健康探针和网关路由。
 - 探针机制已在临时合成 fixture 上通过真实 guest rootless daemon 烟测（网络、固定镜像、只读/非 root/caps/NNP/资源限制、事件与清理均核验）；真实生成应用、medium/complex 题面、真实预览网关网络和跨重启持久化仍未验证，见[实测计划](f3-live-model-feishu-plan.md#真实-guest-rootless-探针烟测)。
 - 浏览器与前端交互：只检查服务端返回的 HTML 标记与 API，未执行浏览器脚本或视觉验收。

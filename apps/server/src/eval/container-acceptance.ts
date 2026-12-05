@@ -201,7 +201,10 @@ export function evaluateProbePhase(phase: AcceptancePhase, responses: ProbeRespo
     } else {
       status = raw.status;
       const text = raw.text ?? '';
-      const response = new Response(text, { status: raw.status!, headers: raw.headers });
+      // 204/205/304 responses are not allowed to carry a body; passing an empty
+      // string to the Response constructor throws and would mask a required failure.
+      const bodyless = raw.status === 204 || raw.status === 205 || raw.status === 304;
+      const response = new Response(bodyless ? null : text, { status: raw.status!, headers: raw.headers });
       reason = evaluateAcceptanceResponse(request, response, text);
     }
     return {

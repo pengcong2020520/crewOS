@@ -16,6 +16,14 @@
 
 Harness 用可控 SQLite 夹具验证缺项、跳步、角色越权和重复关口的判定；真实历史基线只由个人测试租户的只读证据运行产生，不能把夹具成绩记为产品成绩。此入口不执行模型、飞书、Docker 或工作流，也不改变任何项目状态。
 
+## F3 复杂任务分级验收（2026-12-05）
+
+本模块同时承载 F3 的分级行为验收能力。`apps/server/src/eval/complexity-tiers.ts` 定义 `f3-complexity-v1` 的 simple/medium/complex 三级合成任务与声明式 `AcceptanceSpec`；`apps/server/src/eval/delivery-acceptance.ts` 复制受信任产物到临时目录、按 `HOST`/`PORT`/`CREWOS_DATA_DIR` 启动 `app/server.mjs`，逐项校验页面标记、状态码、JSON 路径/类型/长度、文本与响应头，并支持阶段间重启。它必须显式声明 `trust: 'trusted-local-fixtures'`，不是沙箱：只用于离线受信任夹具，真实不可信产物走 [13-docker-manager](13-docker-manager.md) 的隔离探针。
+
+结果分开记录 `deliveryVerdict`（交付应用独立行为验收）与 `endToEndVerdict`（真实模型 + 飞书完整链路）；离线模式后者固定 `unevaluable`（`LIVE_EVIDENCE_MISSING`），不得折叠成单一 `passed`。受信任产物启动时只接收白名单环境变量 `PATH`、`HOST`、`PORT`、`CREWOS_DATA_DIR`，不透传宿主 `process.env`。
+
+2026-12-05 的现实结果里，`P-0024` 在研发节点因模型生成测试硬编码 `/work/outputs` 失败，未产出可发布应用，未进入探针；按判定口径交付层记 `unevaluable`、完整链路记 `failed`。分级口径、证据和未测边界见[复杂任务分级验收](../implementation/complexity-tier-acceptance.md)。
+
 状态：部分。既有五角色真实飞书链、SQLite 书签、失败重试与两道人审已验；新增持久外部调用的 P-0019 人工补记、负责人独立重试、等待终审态双 Bot 重启及最终交付已在个人测试租户实测。重叠进程修复、执行中断电、pi-durable、完整多实例及其它外部 outbox 仍待现场验证。
 
 ## Spec
