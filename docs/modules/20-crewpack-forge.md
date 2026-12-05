@@ -2,6 +2,10 @@
 
 状态：部分。`init → doctor → eval → pack → install` 本机路径和隔离飞书管理员四步造队已有验收；独立管理员 Web 工坊又在真实浏览器完成已登记版本克隆、新 Pack ID 的完整文件编辑与 CAS 冲突、doctor、多轮真实模型评测返工后 8/8 签名、固定 ZIP 发布下载及准入群独立激活。正式包只用于新项目，新正式包项目的完整交付、自动预览和负责人停止已另行实测。隔离群热修卡只验到批准进入待评测发布；自动语义造队、完整热修发布、跨机器签名信任与卸载尚未完成。上述 Web 链路已合入主线，真实证据见[本轮验收](../archive/acceptance/2026-12-03-preview-studio-live.md)。
 
+## F4 · 五角色本体表现评测
+
+以[角色标准和 Case v1](../implementation/f4-ontology-eval.md)核查同一复杂任务中的身份、立场、Skill、Wiki、输入权限、声明产物和独立审计。[guest 只读预检](../implementation/f4-ontology-guest-preflight-2026-12-05.md)证明新目录可加载及实际宿主清单 doctor 通过；[单项目现场记录](../implementation/f4-ontology-site-run-2026-12-05.md)记录 P-0025 在个人测试群的实际结果：协调官与架构师正式产物及三角色主动 Skill/Wiki 工具读取可核，研发真实沙箱测试四次退出 1 后到达 `AGENT_ROUND_LIMIT`，审计、Docx 与终审未触发。guest 编译代码含 F2 等工作叠加，不能归因于 F4 PR 的纯 checkout。候选改动只创建新版团队包，旧正式包及其锁定项目保持原样；测试群临时切换后已恢复原默认包。评测分别记录本体装配、模型工具读取与产物职责：自动 `external_wiki_retrieval` 只证明调度器检索，不能证明模型主动 `wiki_search` 或逐个 Skill 文件读取。开放语义判断先用于诊断，未用人工样本校准和确认前不进入发布门禁。
+
 ## Web 工坊编辑、评测与发布契约
 
 管理员工坊使用独立的本机端口，默认 `127.0.0.1:4873`，由管理员 Bot 进程持有同一个 `CrewForge` 实例。端口只在显式启用时监听，并严格解析配置。浏览器必须通过管理员 Bot 的 `/studio <一次性配对码>`，由飞书原始 `union_id`、受权管理员群 `chat_id`、管理员白名单共同建立短期会话；业务 Bot 的 Web 配对和本机 Host/Origin 均不授予造队权限。所有写请求重核身份、会话归属、同源与 CSRF；退出或服务重启清除浏览器授权。

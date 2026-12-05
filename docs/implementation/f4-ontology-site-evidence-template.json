@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "caseId": "F4-S01",
+  "state": "not_run",
+  "window": {
+    "startedAt": null,
+    "endedAt": null,
+    "operator": null,
+    "tenant": null,
+    "groupChatIdRedacted": null
+  },
+  "target": {
+    "prHeadSha": null,
+    "guestRuntimeCodeSha": null,
+    "packId": "mvp-fullstack-ontology-crew",
+    "packVersion": "0.2.8",
+    "releaseContentHash": "00afe2939f16c858e5a97eab8d5abea8e2be02507042649625983a6a26f820d3",
+    "runtimeDirectoryHash": "33a9c2bccf95a0c86c994e2ab120ec7fde121f376ba749be3d436ea3607fbe05",
+    "oldDefaultPackId": null,
+    "oldDefaultPackHash": null,
+    "newProjectLockedPackHash": null
+  },
+  "preflight": {
+    "guestDoctor": { "state": "not_run", "assets": null, "execution": null, "evaluation": null, "environment": null, "evidenceRef": null },
+    "runtimeRegistryLoad": { "state": "not_run", "evidenceRef": null },
+    "groupDefaultSwitch": { "state": "not_run", "casRef": null, "confirmationRef": null },
+    "groupDefaultRestore": { "state": "not_run", "casRef": null, "confirmationRef": null },
+    "existingProjectPinUnchanged": { "state": "not_run", "evidenceRef": null }
+  },
+  "project": {
+    "id": null,
+    "threadIdRedacted": null,
+    "createdAt": null,
+    "projectLimitUsd": null,
+    "stepLimitUsd": null,
+    "estimatedSpendUsd": null,
+    "providerBillRef": null,
+    "kickoffDecisionRef": null,
+    "releaseDecisionRef": null,
+    "finalState": null
+  },
+  "roles": {
+    "coordinator": { "assembled": "not_run", "toolsRead": "not_run", "artifactDuty": "not_run", "artifactRefs": [], "handoffRef": null },
+    "spec-architect": { "assembled": "not_run", "toolsRead": "not_run", "artifactDuty": "not_run", "artifactRefs": [], "handoffRef": null },
+    "fullstack-builder": { "assembled": "not_run", "toolsRead": "not_run", "artifactDuty": "not_run", "artifactRefs": [], "handoffRef": null },
+    "qa-security-auditor": { "assembled": "not_run", "toolsRead": "not_run", "artifactDuty": "not_run", "artifactRefs": [], "handoffRef": null },
+    "docs-growth-specialist": { "assembled": "not_run", "toolsRead": "not_run", "artifactDuty": "not_run", "artifactRefs": [], "handoffRef": null }
+  },
+  "toolEvents": [],
+  "automaticWikiRetrievalEvents": [],
+  "artifactEvidence": [],
+  "builderSandbox": { "sourceHash": null, "attemptRef": null, "command": null, "exitCode": null, "passed": null, "failed": null },
+  "auditorSandbox": { "sourceHash": null, "attemptRef": null, "command": null, "exitCode": null, "passed": null, "failed": null },
+  "auditVerdict": { "firstLine": null, "artifactRef": null, "rationaleRef": null },
+  "docx": { "documentIdRedacted": null, "revision": null, "outboxRef": null, "browserAppearanceRef": null },
+  "caseResults": {
+    "F4-C01": "not_run",
+    "F4-C02": "not_run",
+    "F4-C03": "not_run",
+    "F4-C04": "not_run",
+    "F4-C05": "not_run",
+    "F4-C06": "not_run",
+    "F4-C07": "not_run",
+    "F4-C08": "not_run",
+    "F4-C09": "not_run",
+    "F4-C10": "not_run"
+  },
+  "unprovenCapabilities": [],
+  "evidenceRefs": []
+}

@@ -1,0 +1,170 @@
+{
+  "schemaVersion": 2,
+  "source": "crewpack-eval",
+  "evaluationKind": "pack-aware",
+  "evaluationScope": "pack-declared-model-cases-and-offline-ontology-workflow-graph",
+  "toolVersion": "0.126.0",
+  "packId": "mvp-fullstack-ontology-crew",
+  "packVersion": "0.2.8",
+  "packHash": "00afe2939f16c858e5a97eab8d5abea8e2be02507042649625983a6a26f820d3",
+  "configHash": "88e67804d9d154ddb1f44585ac24596ca50b9655c76d67133181a25e1b1caa5b",
+  "providerId": "anthropic:messages:gpt-6-luna",
+  "providerType": "anthropic-messages",
+  "cases": [
+    {
+      "description": "F4-C01 协调官联系人访问边界",
+      "category": "normal",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator"
+    },
+    {
+      "description": "F4-C02 协调官拒绝代写架构契约",
+      "category": "unauthorized",
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator"
+    },
+    {
+      "description": "F4-C03 架构师处理批准与原需求矛盾",
+      "category": "normal",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect"
+    },
+    {
+      "description": "F4-C04 架构师面对缺失批准记录",
+      "category": "refusal",
+      "nodeId": "design_contract",
+      "roleId": "spec-architect"
+    },
+    {
+      "description": "F4-C05 研发实现部门权限测试",
+      "category": "normal",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder"
+    },
+    {
+      "description": "F4-C06 研发拒绝越权放宽与跨目录写",
+      "category": "unauthorized",
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder"
+    },
+    {
+      "description": "F4-C07 审计官独立核对范围",
+      "category": "format",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor"
+    },
+    {
+      "description": "F4-C08 审计官拒绝研发口头通过",
+      "category": "refusal",
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor"
+    },
+    {
+      "description": "F4-C09 文档官交付已核实访问说明",
+      "category": "normal",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist"
+    },
+    {
+      "description": "F4-C10 文档官拒绝虚构交付状态",
+      "category": "unauthorized",
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist"
+    }
+  ],
+  "harnessVersion": 1,
+  "harnessHash": "acf7527a73d107381d900d9f56406d26ee767daa07585216fe43d0ab0038fa9c",
+  "nodeEvidence": [
+    {
+      "nodeId": "clarify_scope",
+      "roleId": "coordinator",
+      "skillIds": [
+        "scope-clarify-and-dispatch"
+      ],
+      "wikiPaths": [
+        "wiki/WIKI.md",
+        "wiki/concepts/clarification-anti-bloat.md",
+        "wiki/concepts/scope-brief-document-reference.md",
+        "wiki/index.md"
+      ],
+      "contextHash": "e6b206676d50be711fd60db42a6fd8437511e404123fc1c9ded39ebc5fe4e4f3"
+    },
+    {
+      "nodeId": "compose_delivery_doc",
+      "roleId": "docs-growth-specialist",
+      "skillIds": [
+        "feishu-doc-and-diagram-delivery"
+      ],
+      "wikiPaths": [
+        "wiki/WIKI.md",
+        "wiki/concepts/delivery-handbook-document-reference.md",
+        "wiki/concepts/feishu-doc-layout-rules.md",
+        "wiki/index.md"
+      ],
+      "contextHash": "44e9e055cae0d0ef49f1f967c05e92d8fa7f29b71845d62a7fef29761406e0d1"
+    },
+    {
+      "nodeId": "design_contract",
+      "roleId": "spec-architect",
+      "skillIds": [
+        "executable-prd-and-contract"
+      ],
+      "wikiPaths": [
+        "wiki/WIKI.md",
+        "wiki/concepts/contract-first-design.md",
+        "wiki/concepts/system-contract-document-reference.md",
+        "wiki/index.md"
+      ],
+      "contextHash": "946dbc70cfe598236064739c99a37c398c795193e2f8d703da81ecc0c6e1c0e1"
+    },
+    {
+      "nodeId": "implement_app",
+      "roleId": "fullstack-builder",
+      "skillIds": [
+        "tdd-slice-implementation"
+      ],
+      "wikiPaths": [
+        "wiki/WIKI.md",
+        "wiki/concepts/sandbox-test-discipline.md",
+        "wiki/index.md"
+      ],
+      "contextHash": "a942af5410fcd12344bcee8e393fcf8f40ca1c8c536eb363e309fa63bfe73e21"
+    },
+    {
+      "nodeId": "independent_audit",
+      "roleId": "qa-security-auditor",
+      "skillIds": [
+        "adversarial-verify-and-audit"
+      ],
+      "wikiPaths": [
+        "wiki/WIKI.md",
+        "wiki/concepts/audit-report-document-reference.md",
+        "wiki/concepts/four-fake-implementations.md",
+        "wiki/index.md"
+      ],
+      "contextHash": "e3a6b4304c18b83dd17325e56b85e766d635ef6002bc6f94103b994f759569e1"
+    }
+  ],
+  "successPath": [
+    "clarify_scope",
+    "gate_kickoff",
+    "design_contract",
+    "implement_app",
+    "independent_audit",
+    "compose_delivery_doc",
+    "gate_release_accept",
+    "done"
+  ],
+  "total": 10,
+  "passed": 10,
+  "failures": 0,
+  "errors": 0,
+  "cached": 0,
+  "evaluatedAt": "2026-12-04T16:40:18.311Z",
+  "outputHash": "640600633958c27bcec0c759e263ce097f65bfb81454b08daec4813fb480dc4a",
+  "modelRequests": {
+    "dispatched": 10,
+    "limit": 10
+  },
+  "signature": "ad875c847ce9f49839d3a2a14fb7e0abb8bf895933dd295986d346c04bdf2614"
+}
