@@ -1,0 +1,35 @@
+# 在后台用测试用户执行飞书现场指令
+
+这条测试入口通过飞书官方消息 API 发送**测试用户本人**的群消息和话题回复。它适合 CrewOS 的 `/status`、`/new`、`/approve 编号`、`/reject 编号`、`/retry 编号` 文本链路：命令在后台运行，不需要反复切到飞书窗口。卡片的实际显示、点击和文档外观仍需单独做 UI 验收。
+
+## 一次性准备
+
+1. 在个人测试租户使用与 CrewOS 业务应用同一开发者名下的测试应用。启用机器人能力，让应用及被授权测试用户都能访问**个人测试群**。在开发者后台申请 `im:message`、`im:message.send_as_user`、`im:message.group_msg:get_as_user` 和 `offline_access`，注册 `http://localhost:8765/callback` 为 OAuth 回调地址，然后发布生效。飞书的[发消息接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US)要求前两项权限才能以用户身份发送；[读取群消息](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list)需要第三项，CLI 用它确认话题父消息属于测试群；[刷新用户凭证](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/refresh-user-access-token-v3)还需要 `offline_access`。
+2. 在**仓库外**的受保护环境文件里设置下列四项，并把文件权限设为 `0600`。`CREWOS_FEISHU_TEST_OWNER_UNION_ID` 是该测试用户在 CrewOS 业务应用入站事件中的 `union_id`；不同开发者名下的应用可能得到不同的 `union_id`，必须先核对。不要把环境文件、App Secret 或令牌提交到仓库。
+
+   ```dotenv
+   CREWOS_FEISHU_TEST_APP_ID=cli_...
+   CREWOS_FEISHU_TEST_APP_SECRET=...
+   CREWOS_FEISHU_TEST_OWNER_UNION_ID=on_...
+   CREWOS_FEISHU_TEST_CHAT_ID=oc_...
+   ```
+
+3. 从仓库根目录运行登录命令。它只打印授权链接并在本机回环地址等候五分钟，**不会自行打开或切换浏览器**。测试用户自行打开链接、确认一次授权即可；CLI 验证授权范围和 `union_id` 后，把用户令牌存入 `~/.config/crewos/feishu-user-test.json`，文件权限为 `0600`。令牌可自动刷新，App Secret 仍只从进程环境读取。
+
+   ```bash
+   node --env-file=/绝对路径/feishu-test.env scripts/feishu-user-test.mjs login
+   node --env-file=/绝对路径/feishu-test.env scripts/feishu-user-test.mjs whoami
+   ```
+
+## 验证后发送
+
+先在个人测试群发送零模型费用的 `/status`。CLI 应返回 `messageId`、目标群和 `senderType`；再从 CrewOS 的真实入站事件及飞书消息读回核对测试用户 `union_id`、群、话题和 Bot 回帖。**只有这一步全部匹配，才运行付费项目 Case。**
+
+```bash
+node --env-file=/绝对路径/feishu-test.env scripts/feishu-user-test.mjs send --text /status
+node --env-file=/绝对路径/feishu-test.env scripts/feishu-user-test.mjs reply --parent-id om_... --text-file /绝对路径/gate-decision.txt
+```
+
+`reply` 只接受 `om_...` 父消息 ID；关口文件写明确项目编号，例如 `/approve P-0026 access_policy=B`。发送仅限环境文件指定的测试群。CLI 不输出消息正文、访问令牌或 App Secret；`status` 可查看令牌有效期，`logout` 可删除本地令牌。
+
+Mac 锁屏时 API 调用仍可在后台运行，但系统睡眠会暂停本机任务。长时间现场运行可把执行器放在持续在线的主机；在本机运行时可用 `caffeinate -i` 防止任务期间空闲睡眠，同时保留锁屏。当前此 CLI 只完成离线回归，**用户授权、消息发送、同身份入站与话题回复尚未在个人测试租户实测**。
