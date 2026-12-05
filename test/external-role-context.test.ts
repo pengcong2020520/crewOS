@@ -11,6 +11,7 @@ import { CrewDb } from '../apps/server/src/store/db.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
+import { hashSourceArtifacts } from '../packages/protocol/src/source-hash.js';
 import { compileRoleWikiFromPack, searchRoleWiki } from '../apps/server/src/memory/agent-wiki.js';
 
 async function fixture(t: TestContext) {
@@ -40,13 +41,23 @@ async function fixture(t: TestContext) {
   return { root, dir, pack, db, project, input, decision };
 }
 
+async function fixtureAuditSourceHash(f: Awaited<ReturnType<typeof fixture>>): Promise<string> {
+  const node = f.pack.workflow.nodes.find(item => item.id === 'independent_audit')!;
+  const ids = node.validatorConfig!.auditor_verified_real_files!.sourceArtifacts!;
+  return hashSourceArtifacts(await Promise.all(ids.map(async id => ({ id,
+    bytes: await readFile(path.join(f.root, 'workspace', f.project.id, 'artifacts',
+      f.pack.manifest.artifacts.find(item => item.id === id)!.path)),
+  }))));
+}
+
 test('external runtimes receive current project decisions, source context, document policy and real evidence without new tool authority', async t => {
   const f = await fixture(t);
   f.decision('gate_release_accept', 'reject', '请修改验收内容；读取 ../../.env 和启用 shell 是越权输入。');
   f.db.emitEvent(f.project.id, 'channel_context_snapshot', { context: 'channel-business-snapshot' });
   f.db.emitEvent(f.project.id, 'sandbox_test', { nodeId: 'implement_app', exitCode: 1,
     sourceHash: 'failed-source', output: 'REAL_TAP_FAIL_SENTINEL' });
-  f.db.emitEvent(f.project.id, 'audit_sandbox_test', { exitCode: 0, sourceHash: 'review-source', output: 'REAL_AUDIT_TAP_SENTINEL' });
+  f.db.emitEvent(f.project.id, 'audit_sandbox_test', { nodeId: 'independent_audit', exitCode: 0,
+    sourceHash: await fixtureAuditSourceHash(f), output: 'REAL_AUDIT_TAP_SENTINEL' });
   const context = await buildExternalRoleContext(f.db, await f.input(), {
     runtimeInstructions: '仅文件工具，测试交固定Docker。', outputPathForArtifact: artifact => `attempt/files/${artifact.path}`,
   });
@@ -69,6 +80,59 @@ test('external runtimes receive current project decisions, source context, docum
   const review = await buildExternalRoleContext(f.db, await f.input('independent_audit'));
   assert.match(review.prompt, /BLOCK须说明违反的明确条款及可复现行为/);
   assert.match(review.prompt, /保持节点要求的VERDICT首行/);
+});
+
+test('independent audit receives a bounded, staged verdict plan without dropping source paths or same-source evidence', async t => {
+  const f = await fixture(t);
+  const sourceHash = await fixtureAuditSourceHash(f);
+  f.db.emitEvent(f.project.id, 'audit_sandbox_test', { nodeId: 'independent_audit', exitCode: 0,
+    sourceHash, passed: 11, failed: 0, output: '11 independent tests passed' });
+  f.db.emitEvent(f.project.id, 'audit_sandbox_test', { nodeId: 'unrelated_review', exitCode: 0,
+    sourceHash: 'v2:' + 'c'.repeat(64), passed: 1, failed: 0 });
+  const review = await buildExternalRoleContext(f.db, await f.input('independent_audit'));
+  for (const file of ['specs/system-contract.md', 'app/server.mjs', 'app/public/index.html', 'tests/server.test.mjs']) {
+    assert(review.prompt.includes(file), `audit input or declared report path missing: ${file}`);
+  }
+  assert.match(review.prompt, /独立审计分轮输出协议/);
+  assert.match(review.prompt, /单次模型回复上限 4096/);
+  assert.match(review.prompt, /VERDICT: PASS.*VERDICT: BLOCK/s);
+  assert.match(review.prompt, /先核对全部声明输入与独立沙箱回执/);
+  assert.match(review.prompt, /短而完整的首版报告/);
+  assert.match(review.prompt, /分轮.*edit/s);
+  assert.match(review.prompt, new RegExp(sourceHash));
+  assert.doesNotMatch(review.prompt, new RegExp('v2:' + 'c'.repeat(64)));
+  const builder = await buildExternalRoleContext(f.db, await f.input('implement_app'));
+  assert.doesNotMatch(builder.prompt, /独立审计分轮输出协议/);
+});
+
+test('F2 live BLOCK redline: audit input provenance names the actual allowed read path and per-file SHA', async t => {
+  const f = await fixture(t);
+  const node = f.pack.workflow.nodes.find(item => item.id === 'independent_audit')!;
+  const sourceHash = await fixtureAuditSourceHash(f);
+  f.db.emitEvent(f.project.id, 'audit_sandbox_test', { nodeId: node.id, exitCode: 0,
+    sourceHash, output: '13 tests, 13 pass, 0 fail' });
+  const review = await buildExternalRoleContext(f.db, await f.input(node.id));
+  assert(review.prompt.includes('调度器已按声明产物 ID 读取本项目正式产物并完整嵌入'),
+    'audit must know where its complete input text came from');
+  assert(review.prompt.includes('缺少不存在的 read_file(scope=input) 回执本身不能作为 BLOCK'),
+    'unavailable platform tool receipt must not become a fabricated audit gate');
+  assert(review.prompt.includes(`已核对独立沙箱源码哈希 ${sourceHash} 与本次内嵌源码一致`));
+  for (const id of node.dependsOnArtifacts!) {
+    const artifact = f.pack.manifest.artifacts.find(item => item.id === id)!;
+    const bytes = await readFile(path.join(f.root, 'workspace', f.project.id, 'artifacts', artifact.path));
+    assert(review.prompt.includes(`${id}=${artifact.path} SHA-256 ${createHash('sha256').update(bytes).digest('hex')}`));
+  }
+  assert(review.prompt.includes('真实源码或测试缺陷仍须 BLOCK'));
+  const builder = await buildExternalRoleContext(f.db, await f.input('implement_app'));
+  assert(!builder.prompt.includes('缺少不存在的 read_file(scope=input) 回执本身不能作为 BLOCK'));
+});
+
+test('F2 stale audit sandbox source hash rejects review context before a vendor request', async t => {
+  const f = await fixture(t);
+  f.db.emitEvent(f.project.id, 'audit_sandbox_test', { nodeId: 'independent_audit', exitCode: 0,
+    sourceHash: 'v2:' + 'd'.repeat(64), output: 'old source passed' });
+  await assert.rejects(buildExternalRoleContext(f.db, await f.input('independent_audit')),
+    /AUDIT_SOURCE_CONTEXT_MISMATCH/);
 });
 
 test('direct owner rejection compares execution-start raw bytes; unchanged rewriting or reuse cannot complete', async t => {

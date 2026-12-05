@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import net from 'node:net';
 import { LinuxAcpContainer } from '../dist/apps/server/src/agents/acp-linux-launcher.js';
 import { pinAcpSessionTitle } from '../dist/apps/server/src/agents/acp-completion-turns.js';
-import { startAcpResponseBroker, claimAcpBrokerSession } from '../dist/apps/server/src/agents/acp-response-broker.js';
+import { startModelResponseBroker, claimModelBrokerSession } from '../dist/apps/server/src/agents/model-response-broker.js';
 import { stageAcpBridge } from '../dist/apps/server/src/agents/acp-bridge-staging.js';
 
 if (process.platform !== 'linux' || process.argv.some(a => a === '--live')) throw new Error('ACP_ZERO_MODEL_LINUX_ONLY');
@@ -66,9 +66,9 @@ await writeFile(probeFile, probe, { mode: 0o644 });
 const bridge = await stageAcpBridge(stage, path.join(root, 'scripts/acp-uds-bridge.mjs'));
 const receipts = [];
 const socketPath = path.join(stage, 'broker.sock');
-const broker = await startAcpResponseBroker({ apiKey: 'not-a-supplier-key', sessionId: path.basename(stage),
+const broker = await startModelResponseBroker({ apiKey: 'not-a-supplier-key', sessionId: path.basename(stage),
   unixSocketPath: socketPath, maxRequests: 1, maxRequestBytes: 57 * 1024, requestReserveUsd: .03,
-  claimSession: () => claimAcpBrokerSession(path.join(stage, 'session.claim')),
+  claimSession: () => claimModelBrokerSession(path.join(stage, 'session.claim')),
   readReceipts: async () => receipts,
   recordReceipt: async r => { receipts.push(r); await writeFile(path.join(stage, 'receipts.json'), JSON.stringify(receipts), { mode: 0o600 }); },
   fetchImpl: async () => { if (fixture) return syntheticResponse(); throw new Error('PREFLIGHT_VENDOR_FORBIDDEN'); } });

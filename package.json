@@ -9,7 +9,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-build-assets.mjs",
     "check": "tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/*.test.js",
+    "test": "npm run build && node --test dist/test/*.test.js scripts/feishu-user-test-core.test.mjs",
+    "feishu:test-user": "node scripts/feishu-user-test.mjs",
     "demo": "npm run build && node dist/apps/server/src/cli.js demo",
     "eval:functional": "npm run build && node dist/apps/server/src/eval/functional-baseline.js",
     "eval:tiers": "npm run build && node dist/apps/server/src/eval/complexity-tiers.js",
@@ -42,6 +43,7 @@
   "dependencies": {
     "@agentclientprotocol/codex-acp": "2.12.1",
     "@agentclientprotocol/sdk": "2.12.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
     "@larksuiteoapi/node-sdk": "1.77.0",
     "@openai/codex": "0.172.0",
     "@openclaw/gateway-client": "2026.11.12",
@@ -53,6 +55,7 @@
     "node-html-parser": "9.0.7",
     "pdfjs-dist": "6.5.438",
     "semver": "7.7.3",
+    "typebox": "1.4.3",
     "yaml": "^2.8.1"
   },
   "devDependencies": {

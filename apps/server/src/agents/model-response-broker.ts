@@ -3,13 +3,16 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { chmod, lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
-export type AcpBrokerPolicy = { mode: 'echo' } | {
+/** Parent-owned Responses relay shared by managed external runtimes.
+ * Existing ACP_BROKER wire errors, claim contents and user-agent stay fixed for
+ * compatibility with durable attempts and the current OpenClaw/ACP clients. */
+export type ModelBrokerPolicy = { mode: 'echo' } | {
   mode: 'native-tools';
   protocol?: 'responses' | 'codex-responses-lite';
   /** SHA-256 of canonical exact tool definitions, reviewed for the pinned agent. */
   toolDefinitionHashes: readonly string[];
 };
-export function acpToolDefinitionHash(value: unknown): string {
+export function modelToolDefinitionHash(value: unknown): string {
   const canonical = (v: unknown): unknown => Array.isArray(v) ? v.map(canonical)
     : record(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canonical(v[k])])) : v;
   return createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
@@ -34,7 +37,7 @@ export function nativeRequestLimitReached(snapshot: { attempted: number; lastRej
     && Number.isSafeInteger(snapshot.attempted) && snapshot.attempted >= effectiveLimit;
 }
 
-export interface AcpBrokerReceipt {
+export interface ModelBrokerReceipt {
   requestId: string;
   ordinal: number;
   status: 'started' | 'completed' | 'unknown';
@@ -50,7 +53,7 @@ export interface AcpBrokerReceipt {
   inputTokenSemantics?: 'provider-inclusive-input';
   usageComplete?: boolean;
 }
-export interface AcpResponseBroker {
+export interface ModelResponseBroker {
   baseUrl: string;
   capability: string;
   /** Current trusted admission state, sharing the exact supplier-dispatch caps. */
@@ -60,7 +63,7 @@ export interface AcpResponseBroker {
   close(): Promise<void>;
 }
 /** Workflow input excludes cache reads; receipts retain the provider-inclusive original. */
-export function acpBrokerUsageTotals(receipts: readonly AcpBrokerReceipt[]): {
+export function modelBrokerUsageTotals(receipts: readonly ModelBrokerReceipt[]): {
   costUsd:number; inputTokens:number; outputTokens:number; cacheReadTokens:number; providerInputTokens:number;
 } {
   const rows=[...new Map(receipts.map(r=>[r.requestId,r])).values()];
@@ -89,7 +92,7 @@ function hasRemoteInput(value: unknown): boolean {
   return Object.entries(value).some(([key, child]) =>
     ['url', 'image_url', 'file_url', 'file_id'].includes(key) || hasRemoteInput(child));
 }
-export function acpRequestToolDefinitions(value: Record<string,unknown>, protocol: 'responses'|'codex-responses-lite'): unknown[] {
+export function modelRequestToolDefinitions(value: Record<string,unknown>, protocol: 'responses'|'codex-responses-lite'): unknown[] {
   const extras: Record<string,unknown>[] = [];
   const scan = (entry:unknown):void => {
     if (Array.isArray(entry)) { for(const child of entry) scan(child); }
@@ -115,7 +118,7 @@ export function acpRequestToolDefinitions(value: Record<string,unknown>, protoco
   return definitions;
 }
 
-function parseRequest(body: string, policy: AcpBrokerPolicy, maxOutputTokens: number): Record<string, unknown> {
+function parseRequest(body: string, policy: ModelBrokerPolicy, maxOutputTokens: number): Record<string, unknown> {
   let value: unknown;
   try { value = JSON.parse(body); } catch { throw new Error('ACP_BROKER_JSON_INVALID'); }
   const fields = new Set(['model', 'instructions', 'input', 'tools', 'tool_choice', 'parallel_tool_calls',
@@ -137,8 +140,8 @@ function parseRequest(body: string, policy: AcpBrokerPolicy, maxOutputTokens: nu
   if (hasRemoteInput(value.input)) throw new Error('ACP_BROKER_REMOTE_INPUT_DENIED');
   if (value.max_output_tokens !== undefined && (!count(value.max_output_tokens) || value.max_output_tokens < 1
     || value.max_output_tokens > maxOutputTokens)) throw new Error('ACP_BROKER_OUTPUT_LIMIT_DENIED');
-  const definitions = acpRequestToolDefinitions(value, policy.mode === 'native-tools' ? policy.protocol ?? 'responses' : 'responses');
-  if (policy.mode === 'native-tools' && definitions.some(tool => !policy.toolDefinitionHashes.includes(acpToolDefinitionHash(tool)))) {
+  const definitions = modelRequestToolDefinitions(value, policy.mode === 'native-tools' ? policy.protocol ?? 'responses' : 'responses');
+  if (policy.mode === 'native-tools' && definitions.some(tool => !policy.toolDefinitionHashes.includes(modelToolDefinitionHash(tool)))) {
     throw new Error('ACP_BROKER_TOOL_SCHEMA_DENIED');
   }
   // The child chooses no upstream, headers, persisted server conversation or
@@ -148,7 +151,7 @@ function parseRequest(body: string, policy: AcpBrokerPolicy, maxOutputTokens: nu
     parallel_tool_calls: false, max_output_tokens: value.max_output_tokens ?? maxOutputTokens, store: false };
 }
 
-function finalUsage(body: string, contentType: string): Pick<AcpBrokerReceipt,
+function finalUsage(body: string, contentType: string): Pick<ModelBrokerReceipt,
   'costUsd' | 'balanceCostUsd' | 'inputTokens' | 'outputTokens' | 'cacheReadTokens'> & { successful: boolean; usageComplete: boolean } {
   let response: unknown;
   let successful = true;
@@ -183,8 +186,8 @@ function finalUsage(body: string, contentType: string): Pick<AcpBrokerReceipt,
     cacheReadTokens: count(details?.cached_tokens) ? details.cached_tokens : undefined };
 }
 
-export async function startAcpResponseBroker(options: {
-  policy?: AcpBrokerPolicy;
+export async function startModelResponseBroker(options: {
+  policy?: ModelBrokerPolicy;
   /** Private parent directory (0700). Only this socket is mounted into the agent. */
   unixSocketPath?: string;
   apiKey: string;
@@ -192,9 +195,9 @@ export async function startAcpResponseBroker(options: {
   /** Atomically persist an exclusive session claim. It must survive process shutdown. */
   claimSession(): Promise<void>;
   /** Persist each intent before the vendor request, and its trusted receipt afterwards. */
-  recordReceipt(receipt: AcpBrokerReceipt): Promise<void>;
+  recordReceipt(receipt: ModelBrokerReceipt): Promise<void>;
   /** Existing history is never discarded or automatically replayed by this preflight broker. */
-  readReceipts(): Promise<readonly AcpBrokerReceipt[]>;
+  readReceipts(): Promise<readonly ModelBrokerReceipt[]>;
   /** Synchronous durable wrapper CAS, immediately before the only supplier fetch. */
   markDispatched?(): void;
   fetchImpl?: typeof fetch;
@@ -204,7 +207,7 @@ export async function startAcpResponseBroker(options: {
   maxRequestBytes?: number;
   maxOutputTokens?: number;
   requestReserveUsd?: number;
-}): Promise<AcpResponseBroker> {
+}): Promise<ModelResponseBroker> {
   const policy = options.policy ?? { mode: 'echo' };
   if (!['echo','native-tools'].includes(policy.mode) || policy.mode==='native-tools'
     && policy.protocol!==undefined && !['responses','codex-responses-lite'].includes(policy.protocol)) throw new Error('ACP_BROKER_POLICY_INVALID');
@@ -287,10 +290,10 @@ export async function startAcpResponseBroker(options: {
     }
     if (attempted >= maxRequests) { deny(res, 409, 'ACP_BROKER_REQUEST_LIMIT'); return; }
     busy = true;
-    let intent: AcpBrokerReceipt | undefined;
+    let intent: ModelBrokerReceipt | undefined;
     let sent = false;
     let receiptCompleted = false;
-    let knownUsage: Pick<AcpBrokerReceipt, 'costUsd' | 'balanceCostUsd' | 'inputTokens' | 'outputTokens' | 'cacheReadTokens'> | undefined;
+    let knownUsage: Pick<ModelBrokerReceipt, 'costUsd' | 'balanceCostUsd' | 'inputTokens' | 'outputTokens' | 'cacheReadTokens'> | undefined;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     controller.signal.addEventListener('abort', () => {
@@ -419,7 +422,7 @@ function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 /** Trusted parent-only helper. Claims are intentionally never auto-released. */
-export async function claimAcpBrokerSession(claimPath: string): Promise<void> {
+export async function claimModelBrokerSession(claimPath: string): Promise<void> {
   let handle;
   try { handle = await open(claimPath, 'wx', 0o600); }
   catch { throw new Error('ACP_BROKER_SESSION_ALREADY_CLAIMED'); }
