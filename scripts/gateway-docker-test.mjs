@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { buildBifrostArtifacts, serializeBifrostArtifacts } from '../dist/packages/protocol/src/model-gateway-config.js';
@@ -103,6 +104,10 @@ async function jsonFetch(url, body, headers = {}) {
 try {
   await new Promise(resolve => fake.listen(0, '0.0.0.0', resolve));
   const fakePort = fake.address().port;
+  const portProbe = net.createServer();
+  await new Promise(resolve => portProbe.listen(0, '127.0.0.1', resolve));
+  const gatewayHostPort = portProbe.address().port;
+  await new Promise(resolve => portProbe.close(resolve));
   const manifest = JSON.parse(await readFile('config/models.json', 'utf8'));
   const pricing = JSON.parse(await readFile('config/bifrost-pricing.json', 'utf8'));
   const files = serializeBifrostArtifacts(buildBifrostArtifacts(manifest, pricing, { useLedgerEgress: true }));
@@ -110,7 +115,7 @@ try {
     assert.ok(!content.includes(supplierKey) && !content.includes(internalToken));
     await writeFile(path.join(dir, name), content, { mode: 0o644 });
   }
-  await writeFile(override, `services:\n  gateway:\n    ports: ["127.0.0.1::8080"]\n  model-ledger-egress:\n    extra_hosts: ["host.docker.internal:host-gateway"]\n    environment:\n      NODE_ENV: test\n      CREWOS_EGRESS_TEST_UPSTREAM_URL: http://host.docker.internal:${fakePort}\n`);
+  await writeFile(override, `services:\n  gateway:\n    ports: ["127.0.0.1:${gatewayHostPort}:8080"]\n  model-ledger-egress:\n    extra_hosts: ["host.docker.internal:host-gateway"]\n    environment:\n      NODE_ENV: test\n      CREWOS_EGRESS_TEST_UPSTREAM_URL: http://host.docker.internal:${fakePort}\n`);
   stage = 'compose-validate';
   docker([...composeArgs, 'config', '-q']);
   stage = 'compose-start';
