@@ -8,7 +8,7 @@ import { hashSourceArtifacts } from '../../../../packages/protocol/src/source-ha
 import type { RoleExecutor } from '../engine/workflow.js';
 import type { CrewDb } from '../store/db.js';
 import { documentWritingInstructions } from './document-writing.js';
-import { loadRoleProfile, type RoleProfile } from './role-profile.js';
+import { loadRoleProfile, TEST_SANDBOX_PATH_CONTRACT, type RoleProfile } from './role-profile.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 
 type Input = Parameters<RoleExecutor['execute']>[0];
@@ -280,6 +280,7 @@ export async function buildExternalRoleContext(db: CrewDb, input: Input,
     (node.type === 'review' || consumesAudit) && auditSandbox && `独立沙箱复跑回执（仅可引用实际证据）：\n${JSON.stringify(auditSandbox)}`,
     node.instructions ?? '',
     `Write only these private session files: ${outputs.map(artifact => `${artifact.id}=${options.outputPathForArtifact?.(artifact) ?? `outputs/${artifact.path}`}`).join(', ')}. Each must be nonempty valid UTF-8, at most 60000 bytes.`,
+    TEST_SANDBOX_PATH_CONTRACT,
     '仅私有文件回执与校验算完成，文字承诺无效；不把文档同步状态或调度器执行约束写进产物正文。系统收集声明文件并按节点契约运行固定Docker独立测试；未取得真实测试回执，不能声称已经执行或通过。',
   ].filter(Boolean).join('\n\n');
   if (Buffer.byteLength(prompt, 'utf8') > 192 * 1024) throw new Error('GATEWAY_PROMPT_TOO_LARGE');
