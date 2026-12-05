@@ -23,7 +23,7 @@ function usageProof(input: Input) {
 }
 
 test('external review and release gates authenticate committed audit bytes without consuming a tampered approval', async () => {
-  for (const runtime of ['acp:codex'] as const) for (const topology of ['direct-review', 'release-evidence'] as const) {
+  for (const runtime of ['acp:codex', 'pi'] as const) for (const topology of ['direct-review', 'release-evidence'] as const) {
     const root = await mkdtemp(path.join(tmpdir(), 'crewos-durable-audit-gate-'));
     const packDir = path.join(root, 'crews/mvp-fullstack-crew');
     let db: CrewDb | undefined;
@@ -112,7 +112,7 @@ test('external review and release gates authenticate committed audit bytes witho
 });
 
 test('external runtime gates verify committed artifact bytes before accepting the owner decision', async () => {
-  for (const runtime of ['acp:codex']) {
+  for (const runtime of ['acp:codex', 'pi'] as const) {
     const f = await fixture();
     try {
       f.input.pack.manifest.roles[0]!.runtime = runtime;

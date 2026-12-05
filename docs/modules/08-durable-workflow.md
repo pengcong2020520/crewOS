@@ -1,5 +1,11 @@
 # 08-durable-workflow · 持久化工作流
 
+## Pi 发布产物的人工关口校验（本分支，离线实现）
+
+人工审批前，所有通过持久 attempt 发布产物的运行时（现有 Pi 与 ACP）按完成的 `step_checkpoints` 和最新 `artifact_revisions` 校验声明路径、发布角色、工作流节点及当前文件 SHA。审计节点产物也使用同一发布证明；旧 Messages 路径保留其工具事件校验。若前置节点的正式产物被改写，关口以 `GATE_ARTIFACT_TAMPERED` 拦下且不记录审批决定。本分支不改变 Pi 服务准入与工作流路由。
+
+离线 harness：`test/durable-runtime-executor.test.ts` 分别用 Pi 与 ACP 的持久发布路径验证前置 task 和审计产物被改写后，审批保持等待且不写关口决定；在本地 macOS 完整 `npm test` 为 738 通过、1 项仅限 Linux POSIX ACL 测试跳过。此结果不代表飞书审批或正式服务现场验证。
+
 ## Bifrost 出口账本门禁（2026-12-05）
 
 本轮在独立部署模板中加入常驻出口记账件，不将任何 Messages、群聊、评测、Pi 或 ACP 请求切往网关，也不改变既有 attempt 账本。Bifrost 的异步日志不能作为逐次外发前的 durable intent 或回执；独立 SQLite WAL 账本采用 `synchronous=FULL`，每次 intent、dispatched 与终态回执在事务提交后才推进网络步骤。Bifrost 的内容日志与 raw response 回显关闭；出口记账件只在有界内存读取原始回包以提取费用与用量，不保存正文。
