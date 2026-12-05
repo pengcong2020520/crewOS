@@ -75,7 +75,7 @@ export function runtimeChargeDelta(db: CrewDb, context: RuntimeChargeContext): n
   const { projectId, nodeId, roleId, runtime, packHash, attemptId, costUsd } = context;
   if (!money(costUsd)) throw new Error('RUNTIME_COST_INVALID');
   if (!attemptId) {
-    if (['openclaw', 'acp:codex'].includes(runtime) && costUsd > 0) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
+    if (['openclaw', 'acp:codex', 'pi'].includes(runtime) && costUsd > 0) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
     return costUsd;
   }
   const row = db.raw.prepare('SELECT * FROM runtime_attempts WHERE attempt_id=?').get(attemptId) as Attempt | undefined;
@@ -105,8 +105,11 @@ export function runtimeChargeDelta(db: CrewDb, context: RuntimeChargeContext): n
 /** Durable generation boundary; publication, validation, gates and charging stay in Workflow. */
 export class DurableRuntimeExecutor implements RoleExecutor {
   private readonly instance = randomUUID();
+  get budgetRestartMode(): 'new-attempt-with-draft' | undefined {
+    return this.runtime === 'pi' ? this.inner.budgetRestartMode : undefined;
+  }
   constructor(readonly db: CrewDb, readonly runtime: string, readonly inner: RoleExecutor) {
-    if (!['openclaw', 'acp:codex'].includes(runtime)) throw new Error('DURABLE_RUNTIME_UNSUPPORTED');
+    if (!['openclaw', 'acp:codex', 'pi'].includes(runtime)) throw new Error('DURABLE_RUNTIME_UNSUPPORTED');
   }
 
   async execute(input: Input): Promise<ExecutionResult> {
@@ -163,9 +166,33 @@ export class DurableRuntimeExecutor implements RoleExecutor {
     if (claim.blocked) {
       if (claim.active) throw new RuntimeExecutionError('RUNTIME_ATTEMPT_ACTIVE', 0, this.runtime, 0, 0, 0,
         { outcome: 'unknown' });
-      throw new RuntimeExecutionError('RUNTIME_OUTCOME_UNKNOWN', claim.blocked.cost_usd,
-        this.runtime, claim.blocked.input_tokens, claim.blocked.output_tokens, claim.blocked.cache_read_tokens,
-        { attemptId: claim.blocked.attempt_id, outcome: 'unknown' });
+      let blocked = claim.blocked;
+      if (this.runtime === 'pi' && blocked.state === 'unknown' && blocked.owner_pid !== null
+        && ownerDead(blocked.owner_pid)) {
+        const { readPiAttemptKnownUsage } = await import('./pi-attempt-meter.js');
+        const recovered = await readPiAttemptKnownUsage(input.workspace.scratchDir, blocked.attempt_id);
+        if (recovered && (recovered.costUsd > blocked.cost_usd || recovered.inputTokens > blocked.input_tokens
+          || recovered.outputTokens > blocked.output_tokens || recovered.cacheReadTokens > blocked.cache_read_tokens)) {
+          blocked = this.db.transaction(() => {
+            const costUsd = Math.max(blocked.cost_usd, recovered.costUsd);
+            const inputTokens = Math.max(blocked.input_tokens, recovered.inputTokens);
+            const outputTokens = Math.max(blocked.output_tokens, recovered.outputTokens);
+            const cacheReadTokens = Math.max(blocked.cache_read_tokens, recovered.cacheReadTokens);
+            const update = this.db.raw.prepare(`UPDATE runtime_attempts SET cost_usd=?,input_tokens=?,output_tokens=?,
+              cache_read_tokens=?,updated_at=? WHERE attempt_id=? AND state='unknown' AND cost_usd=?
+              AND input_tokens=? AND output_tokens=? AND cache_read_tokens=?`)
+              .run(costUsd, inputTokens, outputTokens,
+                cacheReadTokens, new Date().toISOString(), blocked.attempt_id, blocked.cost_usd,
+                blocked.input_tokens, blocked.output_tokens, blocked.cache_read_tokens);
+            if (update.changes === 1) this.db.emitEvent(input.project.id, 'pi_attempt_known_usage_recovered', {
+              attemptId: blocked.attempt_id, nodeId: input.node.id, knownCostUsd: costUsd });
+            return this.db.raw.prepare('SELECT * FROM runtime_attempts WHERE attempt_id=?').get(blocked.attempt_id) as unknown as Attempt;
+          });
+        }
+      }
+      throw new RuntimeExecutionError('RUNTIME_OUTCOME_UNKNOWN', blocked.cost_usd,
+        this.runtime, blocked.input_tokens, blocked.output_tokens, blocked.cache_read_tokens,
+        { attemptId: blocked.attempt_id, outcome: 'unknown' });
     }
     const row = claim.row!;
     const callKey = callKeyFor(claim.key, row.attempt_id);
