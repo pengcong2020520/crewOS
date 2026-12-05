@@ -12,7 +12,7 @@ const TOKEN_URL = 'https://accounts.feishu.cn/oauth/v3/token';
 const USER_INFO_URL = 'https://open.feishu.cn/open-apis/authen/v1/user_info';
 const MESSAGE_BASE = 'https://open.feishu.cn/open-apis';
 const DEFAULT_TOKEN_FILE = join(homedir(), '.config', 'crewos', 'feishu-user-test.json');
-const DEFAULT_REDIRECT = 'http://localhost:8765/callback';
+const DEFAULT_REDIRECT = 'http://127.0.0.1:8765/callback';
 const HELP = `Usage: node scripts/feishu-user-test.mjs <login|status|whoami|send|reply|logout> [options]
 
 login                Print a one-time OAuth URL and wait on a local callback.

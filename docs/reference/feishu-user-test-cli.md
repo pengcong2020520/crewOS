@@ -4,7 +4,7 @@
 
 ## 一次性准备
 
-1. 在个人测试租户使用与 CrewOS 业务应用同一开发者名下的测试应用。启用机器人能力，让应用及被授权测试用户都能访问**个人测试群**。在开发者后台申请 `im:message`、`im:message.send_as_user`、`im:message.group_msg:get_as_user` 和 `offline_access`，注册 `http://localhost:8765/callback` 为 OAuth 回调地址，然后发布生效。飞书的[发消息接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US)要求前两项权限才能以用户身份发送；[读取群消息](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list)需要第三项，CLI 用它确认话题父消息属于测试群；[刷新用户凭证](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/refresh-user-access-token-v3)还需要 `offline_access`。
+1. 在个人测试租户使用与 CrewOS 业务应用同一开发者名下的测试应用。启用机器人能力，让应用及被授权测试用户都能访问**个人测试群**。在开发者后台申请 `im:message`、`im:message.send_as_user`、`im:message.group_msg:get_as_user` 和 `offline_access`，注册 `http://127.0.0.1:8765/callback` 为 OAuth 回调地址，然后发布生效。飞书的[发消息接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US)要求前两项权限才能以用户身份发送；[读取群消息](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list)需要第三项，CLI 用它确认话题父消息属于测试群；[刷新用户凭证](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/refresh-user-access-token-v3)还需要 `offline_access`。
 2. 在**仓库外**的受保护环境文件里设置下列四项，并把文件权限设为 `0600`。`CREWOS_FEISHU_TEST_OWNER_UNION_ID` 是该测试用户在 CrewOS 业务应用入站事件中的 `union_id`；不同开发者名下的应用可能得到不同的 `union_id`，必须先核对。不要把环境文件、App Secret 或令牌提交到仓库。
 
    ```dotenv
