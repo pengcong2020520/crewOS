@@ -25,7 +25,7 @@
 
 ## 验证后发送
 
-先在个人测试群发送零模型费用的 `/status`。CLI 应返回 `messageId`、目标群、`senderType=user` 和 `senderVerified=true`；再从 CrewOS 的真实入站事件及飞书消息读回核对测试用户 `union_id`、群、话题和 Bot 回帖。若接口已返回消息 ID 但发送者未验证，CLI 会保留该 ID 并以退出码 2 结束；先按 ID 核对，不能盲目重发。**只有这一步全部匹配，才运行付费项目 Case。**
+先运行 `whoami` 核对测试用户的 `union_id`，再在个人测试群发送零模型费用的 `/status`。CLI 应返回 `messageId`、目标群、`senderType=user` 和 `senderVerified=true`；随后以官方消息接口读回同一消息及 Bot 回帖，并核对 CrewOS 常驻入站日志。若接口已返回消息 ID 但发送者未验证，CLI 会保留该 ID 并以退出码 2 结束；先按 ID 核对，不能盲目重发。**只有身份、群、入站与回帖全部匹配，才运行付费项目 Case。**
 
 ```bash
 node --env-file=/绝对路径/feishu-test.env scripts/feishu-user-test.mjs send --text /status
@@ -34,4 +34,4 @@ node --env-file=/绝对路径/feishu-test.env scripts/feishu-user-test.mjs reply
 
 `reply` 只接受 `om_...` 父消息 ID；关口文件写明确项目编号，例如 `/approve P-0026 access_policy=B`。发送仅限环境文件指定的测试群。CLI 不输出消息正文、访问令牌或 App Secret；`status` 可查看令牌有效期，`logout` 可删除本地令牌。
 
-Mac 锁屏时 API 调用仍可在后台运行，但系统睡眠会暂停本机任务。长时间现场运行可把执行器放在持续在线的主机；在本机运行时可用 `caffeinate -i` 防止任务期间空闲睡眠，同时保留锁屏。当前此 CLI 只完成离线回归，**用户授权、消息发送、同身份入站与话题回复尚未在个人测试租户实测**。
+Mac 锁屏时 API 调用仍可在后台运行，但系统睡眠会暂停本机任务。长时间现场运行可把执行器放在持续在线的主机；在本机运行时可用 `caffeinate -i` 防止任务期间空闲睡眠，同时保留锁屏。[个人测试租户实测](../archive/acceptance/2026-12-05-feishu-user-cli-live.md)已覆盖 OAuth、用户身份发送 `/status`、CrewOS 入站与 Bot 同消息回帖读回；项目话题内的关口命令、卡片点击和付费链尚未由此验证。
