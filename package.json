@@ -37,6 +37,9 @@
     "pack:draft": "npm run build && node dist/packages/cli/src/cli.js pack-draft",
     "preview": "npm run build && node dist/apps/server/src/preview/cli.js",
     "preview:compose": "node scripts/preview-compose.mjs",
+    "gateway:config": "npm run build && node scripts/gateway-config.mjs",
+    "gateway:check": "npm run build && node scripts/gateway-check.mjs",
+    "gateway:compose": "node scripts/gateway-compose.mjs",
     "extract:source": "node scripts/extract-source.mjs",
     "runtime:reconcile": "node dist/apps/server/src/ops/acp-unknown-reconciliation-cli.js"
   },

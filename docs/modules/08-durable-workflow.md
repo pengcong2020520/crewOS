@@ -1,5 +1,13 @@
 # 08-durable-workflow · 持久化工作流
 
+## Bifrost 部署与账本门禁（2026-12-05）
+
+模型清单 PR 已合入主线。本轮只加入 Bifrost 的独立部署、配置生成和检查，不将任何 Messages、群聊、评测、OpenClaw、Pi 或 ACP 请求切往网关，也不改变既有 attempt 账本。Bifrost 的配置与日志 SQLite 库持久化，但其异步日志不能作为逐次外发前的 durable intent 或回执。`send_back_raw_response` 只为后续提取 `usage.opencode.list_cost`；内容日志关闭，原始回包的受控提取、脱敏和最小留存由下一账本 PR 实现。
+
+维护者已决定在 Bifrost 与上游之间加入 CrewOS 出口记账件，复用现有 `model-response-broker.ts` 的逐次账本逻辑。账本 PR 必须实证每次物理外发前持久 intent、`markDispatched`、逐次 `fsync` 回执、断连不多发、unknown 不自动重派、预算阻断与重复回执去重；当前本机合成探测在 `max_retries=0` 下仍观察到断连 3 次上游命中，因此本 PR 的健康检查或 Docker 合成探测不构成付费准入。门禁通过前任何运行时都不得使用本轮网关处理付费流量。
+
+本轮 5 项网关配置定向用例及清 `dist/` 后的 786 项完整离线回归通过；没有新建或结算 CrewOS attempt，也没有 guest 或飞书现场证据。
+
 ## Pi PR2 · 持久 attempt 与外发边界（2026-12-05）
 
 Pi 仍按 `crew.yaml` 的角色选运行时；本轮只让独立 `PiAgentExecutor` 可由 `DurableRuntimeExecutor('pi', ...)` 包装，不把它接入服务路由或准入。Pi 接入分三个 PR：#93 提供执行器，本 PR 处理持久尝试和结算，PR3 才接线。ACP 后续移除，大任务路径改为 Codex harness（Codex App Server），不做节点级大小任务分流。

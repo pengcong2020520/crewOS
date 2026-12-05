@@ -1,0 +1,11 @@
+{
+  "opencode-go/gpt-6-luna": {
+    "provider": "opencode-go",
+    "base_model": "gpt-6-luna",
+    "mode": "responses",
+    "input_cost_per_token": 0.0000002,
+    "output_cost_per_token": 0.00000075,
+    "cache_read_input_token_cost": 0.00000002,
+    "cache_creation_input_token_cost": 0.0000005
+  }
+}

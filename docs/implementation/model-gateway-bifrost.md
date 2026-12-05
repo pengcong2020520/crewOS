@@ -22,7 +22,7 @@ CrewOS 以 Bifrost 作为统一模型网关。运行时未来只使用网关地�
 
 ## 账本门禁与分步接入
 
-下一 PR 才部署 Bifrost，配置与日志库使用持久存储，不使用参考仓临时 `tmpfs` 做 CrewOS 账本；管理密钥不发给模型容器。原始供应商回包只为提取 `list_cost` 受控留存，实施时须脱敏并限定保留范围。部署 PR 不切流量。
+模型清单后的部署 PR 提供 Bifrost Compose 与启动检查，配置与日志库使用持久存储，不使用参考仓临时 `tmpfs` 做 CrewOS 账本；管理密钥不发给模型容器。原始供应商回包只为提取 `list_cost` 受控留存，实施时须脱敏并限定保留范围。该 PR 不切流量，也不在 guest 安装或启动服务。
 
 随后单独证明：**每次物理外发前持久 intent、逐次 `fsync` 回执、断连不多发、费用凭证可核对、unknown 不自动重派、预算阻断及重复回执不重复扣费**。在这些断言通过前，Messages、群聊、评测、OpenClaw、Pi、Codex harness 不接付费网关流量。维护者已决定在 Bifrost 与上游之间加入 CrewOS 出口记账件，复用现有 `model-response-broker.ts` 的记账逻辑；能否满足门禁在账本 PR 中实证，本 PR 不实现。Pi 的持久 attempt 已随 [PR #95](https://github.com/pengcong2020520/crewOS/pull/95) 合入 main，后续切换在其基础上进行。
 

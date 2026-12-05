@@ -1,5 +1,7 @@
 # CrewOS 本机 Linux 常驻运维参考
 
+模型网关的独立 Bifrost Compose 与候选用户服务见[部署模板](model-gateway-deployment.md)。该模板未在 `crewos-resident` 安装、启动或接入模型流量；现有常驻运行状态仍以本页已验记录为准。
+
 自 2026-12-03 起，CrewOS 业务与管理员常驻消费者已从迁移基线 `8dbceb8` 迁入 Lima guest `crewos-resident` 运行；macOS 原生业务/admin Bot 已停止；Mac 继续提供 VM 控制入口，其旧业务库与工作区保留迁移前副本。本文为当前接手环境的运维参考，相关配置与预览架构见 [configuration.md](./configuration.md) 与 [preview.md](./preview.md)。
 
 ## 1. 运行位置与双 Namespace 拓扑
