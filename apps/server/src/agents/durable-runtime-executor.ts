@@ -3,7 +3,6 @@ import type { CrewDb } from '../store/db.js';
 import type { ExecutionResult, RoleExecutor } from '../engine/workflow.js';
 import { RuntimeExecutionError, type RuntimeOutcome, type RuntimeUsageProof } from './runtime-error.js';
 import { isAcpUnknownReconciled } from '../ops/acp-unknown-reconciliation.js';
-import { readPiAttemptKnownUsage } from './pi-attempt-meter.js';
 
 type Input = Parameters<RoleExecutor['execute']>[0];
 interface Attempt {
@@ -170,6 +169,7 @@ export class DurableRuntimeExecutor implements RoleExecutor {
       let blocked = claim.blocked;
       if (this.runtime === 'pi' && blocked.state === 'unknown' && blocked.owner_pid !== null
         && ownerDead(blocked.owner_pid)) {
+        const { readPiAttemptKnownUsage } = await import('./pi-attempt-meter.js');
         const recovered = await readPiAttemptKnownUsage(input.workspace.scratchDir, blocked.attempt_id);
         if (recovered && (recovered.costUsd > blocked.cost_usd || recovered.inputTokens > blocked.input_tokens
           || recovered.outputTokens > blocked.output_tokens || recovered.cacheReadTokens > blocked.cache_read_tokens)) {

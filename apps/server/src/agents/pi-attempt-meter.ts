@@ -14,8 +14,8 @@ const digest = (value: string) => createHash('sha256').update(value).digest('hex
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
 const money = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const receiptMaxBytes = 256_000;
-/** Broker's reviewed 64 KiB body and 8192 output-token reserve. */
-export const piBrokerRequestReserveUsd = (64 * 1024 * .5 + 8192 * .75) / 1_000_000;
+/** Broker's reviewed 256 KiB body and 8192 output-token reserve. */
+export const piBrokerRequestReserveUsd = (256 * 1024 * .5 + 8192 * .75) / 1_000_000;
 
 async function privateDirectory(dir: string): Promise<void> {
   const info = await lstat(dir);
@@ -88,7 +88,7 @@ export class PiAttemptMeter {
       policy: { mode: 'native-tools', protocol: 'pi-responses',
         toolDefinitionHashes: definitions.map(modelToolDefinitionHash) },
       maxRequests: resolveNativeRequestLimit(undefined, options.maxRounds),
-      maxOutputTokens: 8192, budgetUsd: options.budgetUsd,
+      maxRequestBytes: 256 * 1024, maxOutputTokens: 8192, budgetUsd: options.budgetUsd,
       fetchImpl: options.fetchImpl, markDispatched: options.markDispatched,
       claimSession: () => claimModelBrokerSession(path.join(stage, 'session.claim')),
       readReceipts: async () => receipts,
@@ -173,10 +173,13 @@ export async function readPiAttemptKnownUsage(scratchDir: string, attemptId: str
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
         return undefined;
       }
-      if (!contents.endsWith('\n')) return undefined;
+      // A kill may cut only the final append. Earlier newline-terminated
+      // receipts remain valid evidence; never parse or bill the torn tail.
+      const completeEnd = contents.lastIndexOf('\n');
+      if (completeEnd < 0) continue;
       const starts = new Set<string>();
       const settled = new Set<string>();
-      for (const line of contents.trimEnd().split('\n')) {
+      for (const line of contents.slice(0, completeEnd).split('\n')) {
         const row = JSON.parse(line) as ModelBrokerReceipt;
         if (!row || !/^[a-f0-9-]{36}$/.test(row.requestId) || !count(row.ordinal)
           || row.ordinal < 1 || row.ordinal > 24 || row.provider !== 'opencode-go' || row.model !== 'gpt-6-luna') {

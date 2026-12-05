@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -10,7 +10,7 @@ import { convertResponsesTools } from '@earendil-works/pi-ai/api/openai-response
 import { Type } from 'typebox';
 import type { AgentSession, AgentSessionEvent, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { PiAgentExecutor, createPrivateSession } from '../apps/server/src/agents/pi-agent-executor.js';
-import { PiAttemptMeter } from '../apps/server/src/agents/pi-attempt-meter.js';
+import { PiAttemptMeter, readPiAttemptKnownUsage } from '../apps/server/src/agents/pi-attempt-meter.js';
 import { DurableRuntimeExecutor, runtimeChargeDelta } from '../apps/server/src/agents/durable-runtime-executor.js';
 import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
 import { WorkflowRunner, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
@@ -38,20 +38,23 @@ function deferred() {
 
 class FakePiSession {
   private readonly listeners = new Set<(event: AgentSessionEvent) => void>();
+  private readonly requestController = new AbortController();
   readonly state = {} as AgentSession['state'];
   private pending?: Promise<void>;
-  constructor(readonly factory: Factory, readonly run: (session: FakePiSession) => Promise<void>,
-    readonly onAbort?: () => Promise<void> | void) {}
+  constructor(readonly factory: Factory, readonly run: (session: FakePiSession) => Promise<void>) {}
   subscribe(listener: (event: AgentSessionEvent) => void) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   emit(event: AgentSessionEvent) { for (const listener of this.listeners) listener(event); }
   async prompt(): Promise<void> { this.pending = this.run(this); await this.pending; }
-  async abort(): Promise<void> { await this.onAbort?.(); await this.pending?.catch(() => {}); }
+  async abort(): Promise<void> {
+    this.requestController.abort(new Error('PI_REQUEST_ABORTED'));
+    await this.pending?.catch(() => {});
+  }
   dispose(): void {}
   async request(): Promise<Response> {
     assert.ok(this.factory.baseUrl);
     const definitions = convertResponsesTools(this.factory.tools, { supportsStrictMode: false,
       supportsOpenAIGrammarTools: false });
-    return fetch(`${this.factory.baseUrl}/responses`, { method: 'POST',
+    return fetch(`${this.factory.baseUrl}/responses`, { method: 'POST', signal: this.requestController.signal,
       headers: { authorization: `Bearer ${this.factory.apiKey}`, 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'gpt-6-luna', stream: true, store: false,
         input: [{ type: 'additional_tools', role: 'developer', tools: definitions },
@@ -72,7 +75,7 @@ class FakePiSession {
 }
 
 async function fixture(options: { run?: (session: FakePiSession) => Promise<void>;
-  onAbort?: () => Promise<void> | void; supplier?: typeof fetch } = {}) {
+  supplier?: typeof fetch } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-durable-'));
   const packDir = path.join(root, 'crews/harness-crew');
   await cp(path.join(process.cwd(), 'crews/harness-crew'), packDir, { recursive: true });
@@ -99,7 +102,7 @@ async function fixture(options: { run?: (session: FakePiSession) => Promise<void
         const response = await session.request(); assert.equal(response.status, 200);
         session.charge();
         await session.tool('write_file', 'write-1', { scope: 'output', artifact_id: 'scope_brief', content: 'Pi verified output' });
-      }), options.onAbort) as unknown as AgentSession;
+      })) as unknown as AgentSession;
     } });
   const durable = new DurableRuntimeExecutor(db, 'pi', inner);
   const charge = (attemptId: string | undefined, costUsd: number) => db.transaction(() =>
@@ -114,13 +117,13 @@ async function failed(call: () => Promise<unknown>): Promise<RuntimeExecutionErr
   catch (error) { assert.ok(error instanceof RuntimeExecutionError); return error; }
 }
 
-test('real Pi SDK goes through its bounded Responses broker and settles supplier list_cost', async () => {
+test('real Pi SDK completes with history over 64 KiB and settles supplier list_cost', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-real-broker-'));
   const scratch = path.join(root, 'scratch'); await mkdir(scratch);
   let toolCalls = 0;
   const tool: ToolDefinition = { name: 'declared_only', label: 'declared_only', description: 'Synthetic tool',
     parameters: Type.Object({ value: Type.String() }, { additionalProperties: false }),
-    execute: async () => { toolCalls++; return { content: [{ type: 'text' as const, text: 'ok' }], details: undefined }; } };
+    execute: async () => { toolCalls++; return { content: [{ type: 'text' as const, text: 'x'.repeat(70_000) }], details: undefined }; } };
   const usage = supplierUsage(.0003).usage;
   const sse = (ordinal: number) => {
     const output = ordinal === 1
@@ -138,10 +141,12 @@ test('real Pi SDK goes through its bounded Responses broker and settles supplier
       + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response })}\n\n`;
   };
   let session: AgentSession | undefined; let meter: PiAttemptMeter | undefined; let dispatches = 0;
+  const requestBytes: number[] = [];
   try {
     meter = await PiAttemptMeter.start({ scratchDir: scratch, attemptId: '00000000-0000-0000-0000-000000000001',
       requestKey: 'a'.repeat(64), tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2,
       markDispatched: () => { dispatches++; }, fetchImpl: async (_url, init) => {
+        requestBytes.push(Buffer.byteLength(String(init?.body), 'utf8'));
         const body = JSON.parse(String(init?.body)) as { input: Array<{ type: string; tools?: unknown[] }> };
         assert.equal(body.input[0]?.type, 'additional_tools');
         assert.equal(body.input[0]?.tools?.length, 1);
@@ -157,12 +162,25 @@ test('real Pi SDK goes through its bounded Responses broker and settles supplier
     await session.prompt('Hello', { expandPromptTemplates: false });
     await session.abort(); await meter.close();
     assert.equal(dispatches, 2);
+    assert.ok(requestBytes[1]! > 64 * 1024, `second request contained only ${requestBytes[1]} bytes`);
+    assert.ok(requestBytes[1]! <= 256 * 1024);
     assert.equal(toolCalls, 1);
     assert.equal(meter.totals().costUsd, .0006);
     assert.notEqual(sdkCost, meter.totals().costUsd);
     assert.equal(meter.totals().inputTokens, 18);
     assert.equal((await meter.settledProof())?.source, 'broker_receipts');
   } finally { session?.dispose(); await meter?.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('Pi requires a durable runtime attempt before using its real session path', async () => {
+  const f = await fixture();
+  try {
+    const standalone = new PiAgentExecutor(f.db, { providerId: 'unsupported-offline-provider',
+      modelId: 'fixture', apiKey: 'synthetic-parent-only' });
+    const error = await failed(() => standalone.execute(f.input));
+    assert.equal(error.message, 'PI_RUNTIME_ATTEMPT_REQUIRED');
+    assert.equal((f.db.raw.prepare('SELECT count(*) AS n FROM runtime_attempts').get() as { n: number }).n, 0);
+  } finally { await f.close(); }
 });
 
 test('Pi broker rejects a forged tool schema before supplier dispatch', async () => {
@@ -241,6 +259,20 @@ test('WorkflowRunner can settle a Pi attempt without admitting Pi in the service
   } finally { await f.close(); }
 });
 
+test('WorkflowRunner rejects a Pi result without its durable attempt even at zero cost', async () => {
+  const f = await fixture();
+  let executions = 0;
+  try {
+    const runner = new WorkflowRunner(f.db, f.root, f.input.pack, { execute: async () => {
+      executions++;
+      return { costUsd: 0, artifacts: { scope_brief: 'untrusted attemptless output' } };
+    } });
+    await assert.rejects(runner.resume(f.input.project.id), /RUNTIME_ATTEMPT_REQUIRED/);
+    assert.equal(executions, 1);
+    assert.equal((f.db.raw.prepare('SELECT count(*) AS n FROM artifact_revisions').get() as { n: number }).n, 0);
+  } finally { await f.close(); }
+});
+
 test('missing supplier list_cost leaves Pi attempt unknown with no automatic redispatch', async () => {
   let calls = 0;
   const f = await fixture({ supplier: async () => { calls++; return supplierResponse(null); },
@@ -254,6 +286,28 @@ test('missing supplier list_cost leaves Pi attempt unknown with no automatic red
     await assert.rejects(f.durable.execute(f.input), /RUNTIME_OUTCOME_UNKNOWN/);
     assert.equal(calls, 1);
   } finally { await f.close(); }
+});
+
+test('Pi recovery keeps complete receipts when SIGKILL tears only the final JSONL line', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-torn-receipt-'));
+  const scratch = path.join(root, 'scratch');
+  const attemptId = randomUUID();
+  const runDir = path.join(scratch, '.pi-attempts', attemptId, randomUUID());
+  const requestId = randomUUID();
+  const started = { requestId, ordinal: 1, status: 'started', provider: 'opencode-go',
+    model: 'gpt-6-luna', inputTokenSemantics: 'provider-inclusive-input' };
+  const completed = { ...started, status: 'completed', costUsd: .004, inputTokens: 10,
+    outputTokens: 2, cacheReadTokens: 1, usageSource: 'vendor_list_cost', usageComplete: true };
+  try {
+    await mkdir(runDir, { recursive: true, mode: 0o700 });
+    const file = path.join(runDir, 'receipts.jsonl');
+    await writeFile(file, `${JSON.stringify(started)}\n${JSON.stringify(completed)}\n{"requestId":"torn`, { mode: 0o600 });
+    assert.deepEqual(await readPiAttemptKnownUsage(scratch, attemptId), {
+      costUsd: .004, inputTokens: 9, outputTokens: 2, cacheReadTokens: 1,
+    });
+    await writeFile(file, `${JSON.stringify(started)}\nnot-json\n${JSON.stringify(completed)}\n{"requestId":"torn`);
+    assert.equal(await readPiAttemptKnownUsage(scratch, attemptId), undefined);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test('Pi reserves enough for one request and pauses before dispatch when budget cannot cover it', async () => {
@@ -307,24 +361,30 @@ test('SIGKILL after Pi dispatch leaves a durable unknown that restart never redi
     await new DurableRuntimeExecutor(db, 'pi', { execute: async input => {
       const tool = { name: 'declared_only', label: 'declared_only', description: 'Synthetic',
         parameters: { type: 'object', properties: {}, additionalProperties: false }, execute: async () => ({ content: [] }) };
+      let supplierCalls = 0;
       const meter = await PiAttemptMeter.start({ scratchDir: workspace.scratchDir,
         attemptId: input.runtimeAttempt.attemptId, requestKey: input.idempotencyKey,
         tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2,
         markDispatched: input.runtimeAttempt.markDispatched,
-        fetchImpl: async () => new Response(JSON.stringify({ status: 'completed', usage: {
-          input_tokens: 10, output_tokens: 2, input_tokens_details: { cached_tokens: 1 },
-          cost: 0, opencode: { list_cost: .004 } } }), { headers: { 'content-type': 'application/json' } }) });
-      const response = await fetch(meter.broker.baseUrl + '/responses', { method: 'POST',
+        fetchImpl: async () => {
+          if (++supplierCalls === 1) return new Response(JSON.stringify({ status: 'completed', usage: {
+            input_tokens: 10, output_tokens: 2, input_tokens_details: { cached_tokens: 1 },
+            cost: 0, opencode: { list_cost: .004 } } }), { headers: { 'content-type': 'application/json' } });
+          await writeFile(path.join(root, 'second-in-flight'), 'ready');
+          await new Promise(() => { setInterval(() => {}, 1000); });
+          throw new Error('UNREACHABLE');
+        } });
+      const request = () => fetch(meter.broker.baseUrl + '/responses', { method: 'POST',
         headers: { authorization: 'Bearer ' + meter.broker.capability, 'content-type': 'application/json' },
         body: JSON.stringify({ model: 'gpt-6-luna', input: [
           { type: 'additional_tools', role: 'developer', tools: [{ type: 'function',
             name: 'declared_only', description: 'Synthetic',
             parameters: { type: 'object', properties: {}, additionalProperties: false } }] },
           { type: 'message', role: 'user', content: 'fixture' } ], stream: true, store: false }) });
+      const response = await request();
       if (response.status !== 200) throw new Error('FIXTURE_BROKER_REJECTED');
       await response.text();
-      await writeFile(path.join(root, 'receipt-ready'), 'ready');
-      await new Promise(() => { setInterval(() => {}, 1000); });
+      await request();
     } }).execute({ project, node, pack, workspace, signal: new AbortController().signal,
       idempotencyKey: 'stable-pi-lineage' });
   `;
@@ -336,7 +396,7 @@ test('SIGKILL after Pi dispatch leaves a durable unknown that restart never redi
     let running = false;
     for (let attempt = 0; attempt < 200; attempt++) {
       const state = reopened.raw.prepare('SELECT state FROM runtime_attempts').get() as { state: string } | undefined;
-      if (state?.state === 'running' && await readFile(path.join(f.root, 'receipt-ready')).then(() => true).catch(() => false)) {
+      if (state?.state === 'running' && await readFile(path.join(f.root, 'second-in-flight')).then(() => true).catch(() => false)) {
         running = true; break;
       }
       if (child.exitCode !== null) break;
@@ -355,6 +415,13 @@ test('SIGKILL after Pi dispatch leaves a durable unknown that restart never redi
     assert.equal(error.message, 'RUNTIME_OUTCOME_UNKNOWN');
     assert.equal(error.incurredCostUsd, .004);
     assert.equal(redispatched, 0);
+    const receiptDir = path.join(f.input.workspace.scratchDir, '.pi-attempts', error.attemptId!);
+    const runDirs = await readdir(receiptDir);
+    assert.equal(runDirs.length, 1);
+    const receiptText = await readFile(path.join(receiptDir, runDirs[0]!, 'receipts.jsonl'), 'utf8');
+    const completeLines = receiptText.slice(0, receiptText.lastIndexOf('\n')).split('\n');
+    assert.deepEqual(completeLines.map(line => (JSON.parse(line) as { status: string }).status),
+      ['started', 'completed', 'started']);
     assert.equal((reopened.raw.prepare('SELECT state FROM runtime_attempts').get() as { state: string }).state, 'unknown');
     const context = { projectId: f.input.project.id, nodeId: f.input.node.id,
       roleId: f.input.node.role!, runtime: 'pi', packHash: f.input.project.pack_hash,
@@ -370,13 +437,24 @@ test('SIGKILL after Pi dispatch leaves a durable unknown that restart never redi
   }
 });
 
-test('Pi cancellation waits for in-flight supplier receipt and bills known usage once', async () => {
-  const started = deferred(); const release = deferred();
+test('Pi cancellation marks an in-flight request unknown and bills only prior receipts once', async () => {
+  const started = deferred(); let supplierCalls = 0;
   const controller = new AbortController();
-  const f = await fixture({ supplier: async () => { started.resolve(); await release.promise; return supplierResponse(.004); },
-    onAbort: async () => { await new Promise<void>(resolve => setImmediate(resolve)); release.resolve(); }, run: async session => {
-      await session.request(); session.charge();
-    } });
+  const f = await fixture({ supplier: async (_url, init) => {
+    if (++supplierCalls === 1) return supplierResponse(.004);
+    started.resolve();
+    await new Promise<void>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (!signal) { reject(new Error('FIXTURE_SIGNAL_MISSING')); return; }
+      if (signal.aborted) { reject(signal.reason); return; }
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    throw new Error('UNREACHABLE');
+  }, run: async session => {
+    assert.equal((await session.request()).status, 200);
+    session.charge();
+    await session.request();
+  } });
   f.input.signal = controller.signal;
   try {
     const run = f.durable.execute(f.input);
@@ -384,12 +462,13 @@ test('Pi cancellation waits for in-flight supplier receipt and bills known usage
     controller.abort(new Error('PROJECT_STOPPED'));
     const error = await failed(() => run);
     assert.equal(error.message, 'PI_ABORTED');
-    assert.equal(error.outcome, 'settled');
+    assert.equal(error.outcome, 'unknown');
     assert.equal(error.incurredCostUsd, .004);
+    assert.equal(supplierCalls, 2);
     f.charge(error.attemptId, error.incurredCostUsd);
     f.charge(error.attemptId, error.incurredCostUsd);
     assert.equal(f.db.getProject(f.input.project.id)!.spent_usd, .004);
-  } finally { release.resolve(); await f.close(); }
+  } finally { await f.close(); }
 });
 
 test('Pi budget restart checks pinned draft before dispatch and requires explicit adoption', async () => {

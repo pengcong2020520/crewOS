@@ -480,7 +480,7 @@ test('Pi repairs an invalid declared draft before returning it', async () => {
 test('Pi bounds the prompt before a model session starts', async () => {
   const state = await fixture(async () => { assert.fail('model must not start'); });
   try {
-    state.project.demand_raw = 'x'.repeat(100_000);
+    state.project.demand_raw = 'x'.repeat(180_000);
     assert.equal((await failed(state.execute)).message, 'PI_PROMPT_TOO_LARGE');
     assert.equal(state.sessions.length, 0);
   } finally { await state.close(); }

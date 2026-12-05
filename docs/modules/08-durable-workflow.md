@@ -4,11 +4,11 @@
 
 Pi 仍按 `crew.yaml` 的角色选运行时；本轮只让独立 `PiAgentExecutor` 可由 `DurableRuntimeExecutor('pi', ...)` 包装，不把它接入服务路由或准入。Pi 接入分三个 PR：#93 提供执行器，本 PR 处理持久尝试和结算，PR3 才接线。ACP 后续移除，大任务路径改为 Codex harness（Codex App Server），不做节点级大小任务分流。
 
-每次 Pi 执行先按项目、节点、角色、锁定包、request key 与持久 intent epoch 原子领取 `not_started` attempt。父进程的模型中转在每次供应商请求前持久化 intent、调用 `markDispatched()` 并确认事务提交，随后才外发；供应商回执逐次持久化。进程强杀留下的 `running` 在恢复时变为 `unknown`；重启时扫描该 attempt 的私有回执日志，恢复已落盘的部分费用与 token，但不推定缺失请求的最终结果，仍不自动重派。完整结果和供应商费用凭证先进入 attempt，再交工作流发布与在同一事务内至多一次入账。取消与超时先收束在途请求、保存已知费用；未闭合请求维持 `unknown` 并等待人工处置。本 PR 尚无 Pi 专用的 `unknown` 核账 CLI，不能借 ACP 的核账入口放行 Pi 重试。
+每次 Pi 执行先按项目、节点、角色、锁定包、request key 与持久 intent epoch 原子领取 `not_started` attempt。父进程的模型中转在每次供应商请求前持久化 intent、调用 `markDispatched()` 并确认事务提交，随后才外发；供应商回执逐次持久化。进程强杀留下的 `running` 在恢复时变为 `unknown`；重启时扫描该 attempt 的私有回执日志，恢复已落盘的部分费用与 token，但不推定缺失请求的最终结果，仍不自动重派。强杀截断的回执尾行不抹掉此前已完整落盘的费用；只有 `started`、无终态的在途请求仍为未知。完整结果和供应商费用凭证先进入 attempt，再交工作流发布与在同一事务内至多一次入账。Pi 取消或超时时会断开在途 HTTP 请求，这些请求记为 `unknown`，此前已落回执的费用保留。PR3 在具备 Pi 的核账路径或明确人工处置规程之前不得启用 Pi；ACP 将移除，不能沿用 ACP 的核账入口。
 
-预算显式重启仅在已持久的 `budget_attempt_restarted` 意图下生成新 attempt。首次新模型请求前须重新核对旧草稿的路径、安全性、字节数和内容摘要与该事件相同；旧草稿只是未发布参考，模型仍须提交全部声明输出，并在最后一次改动后重新测试。此摘要不约束随后由负责人明确发起的另一轮 `/retry`。PR3 接入服务时须透传 `budgetRestartMode`、按角色装配 Pi，并单独验证飞书命令和生产部署；本 PR 的离线用例不能替代现场结果。
+预算显式重启仅在已持久的 `budget_attempt_restarted` 意图下生成新 attempt。首次新模型请求前须重新核对旧草稿的路径、安全性、字节数和内容摘要与该事件相同；旧草稿只是未发布参考，模型仍须提交全部声明输出，并在最后一次改动后重新测试。此摘要不约束随后由负责人明确发起的另一轮 `/retry`。PR3 接入服务时须透传 `budgetRestartMode`、按角色装配 Pi，并单独验证飞书命令和生产部署；本 PR 的离线用例不能替代现场结果。Pi 请求带完整历史且 `store:false`，父进程中转对单次请求使用 256 KiB 上限，提示词还受执行器的前置字节上限约束；历史继续增长超过上限时显式失败并保留已知费用。
 
-离线 harness：`test/pi-durable-attempt.test.ts` 用真实 Pi 1.7.0 SDK 与本地假供应商验证两轮工具调用、schema 围栏和回执证明；用独立子进程在回执落盘后 SIGKILL，验证重启恢复已知费用、状态仍为 `unknown`、无二次派发；另验缺回执、取消、重复扣费和预算草稿绑定。在最新 main 基线清理 `dist/` 后 `npm test` 为 772/772。对构建产物暂时移除 Pi 正费用的 attempt 门禁、预算草稿哈希校验、强杀费用恢复及取消前两处排空等待时，对应定向测试均失败，随后恢复构建产物。
+离线 harness：`test/pi-durable-attempt.test.ts` 用真实 Pi 1.7.0 SDK 与本地假供应商验证两轮工具调用、超过 64 KiB 的历史请求、schema 围栏和回执证明；用独立子进程在第二次请求仅有 `started` 回执时 SIGKILL，验证重启恢复第一次已知费用、状态仍为 `unknown`、无二次派发；另验截断尾行、取消中断在途请求、重复扣费、预算草稿绑定与无 attempt 结果拦截。清理 `dist/` 后 `npm test` 为 775/775。对构建产物暂时移除 Pi 执行器和工作流的 attempt 门禁，对应定向测试均失败，随后恢复构建产物。
 
 ## F2 范围关口打回的角色交接（2026-12-05）
 

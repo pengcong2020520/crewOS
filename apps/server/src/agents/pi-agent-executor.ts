@@ -27,7 +27,7 @@ type ExecuteInput = Parameters<RoleExecutor['execute']>[0];
 type PiSession = Pick<AgentSession, 'prompt' | 'abort' | 'subscribe' | 'dispose' | 'state'>;
 type FactoryInput = { cwd: string; agentDir: string; systemPrompt: string; tools: ToolDefinition[];
   providerId: string; modelId: string; apiKey: string; signal: AbortSignal; baseUrl?: string };
-const maxPromptBytes = 100_000;
+const maxPromptBytes = 180_000;
 const maxRecoverableToolFailures = 4;
 const maxRecoverableTestFailures = 8;
 const maxTestDiagnosticChars = 4_000;
@@ -697,8 +697,8 @@ export class PiAgentExecutor implements RoleExecutor {
           throw fail('PI_RETURN_OUTPUT_UNCHANGED');
         }
       } finally {
-        // Pi may emit a final assistant usage event while draining an in-flight abort.
-        // Keep the subscription until abort() has reached idle.
+        // Keep listeners until abort reaches idle so already completed usage is captured.
+        // An interrupted supplier request still has unknown outcome and cost.
         await requestAbort();
         runSignal.removeEventListener('abort', onAbort);
         runSignal.removeEventListener('abort', rejectOnAbort);
