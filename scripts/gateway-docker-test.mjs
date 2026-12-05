@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,6 +14,8 @@ const testSupplierKey = 'synthetic-supplier-key';
 const testSetupToken = 'synthetic-setup-token';
 const nodeImage = 'node@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54';
 const dir = await mkdtemp(path.join(os.tmpdir(), 'crewos-gateway-docker-'));
+// Bifrost runs as uid 1000 and must traverse the test bind mount.
+await chmod(dir, 0o755);
 const compose = path.resolve('deploy/model-gateway.compose.yaml');
 const override = path.join(dir, 'test.compose.yaml');
 const env = {
