@@ -6,7 +6,7 @@
 
 静态 Compose 检查只证明模板的网络、挂载和密钥声明；CI Docker 假上游集成还须从 Bifrost 容器内验证不能连接公网 IP、不能读取真实供应商密钥，并验证出口记账件能连接假上游。这些仅证明 CI 合成环境，不代表 guest/Lima 实际部署。本 PR 不启动或修改 `crewos-resident` 的常驻服务；真实网络路由、回环端口与卷权限在未来 guest 部署时另行验收。
 
-PR #98 的双网模板检查是历史结果，不代表本轮单网拓扑；本轮以新模板的离线检查和 CI 合成容器回执为准。
+PR #98 的双网模板检查是历史结果，不代表本轮单网拓扑。本轮[CI 合成容器门禁](https://github.com/pengcong2020520/crewOS/actions/runs/47535582263)已从 Bifrost 容器验证内部健康可达、公网 IP 不可达、环境没有供应商密钥；临时客户端仅加入内部网络，非流式和流式 Responses 均通过。这不等于 guest/Lima 现场网络验收。
 
 状态：部分。本机 Linux 原生文件系统、双 UID/独立 rootless daemon、真实项目无网 Docker 研发与审计测试已验。当前项目终审后自动产生健康预览租约并回帖原话题；仅重建网关后，同一应用容器、网络、数据卷和到期时间保持，W-07 与外部页面读写同一数据。负责人 Web 停止后直接 HTTP 为 `404`，应用容器、加载器、卷和网络均已清理，项目 `done` 与费用保留。该网关重建不等于 daemon 故障恢复；自然到期、独立物理主机和跨主机恢复仍未验。早期隔离证据见 [PR16 飞书真实验收](../implementation/preview-feishu-live-acceptance-2026-12-01.md) 与 [PR13 编排验收](../implementation/preview-compose-acceptance.md)，本次现场证据见[预览与工坊记录](../archive/acceptance/2026-12-03-preview-studio-live.md)。
 

@@ -68,6 +68,8 @@ PR06 开发期 Messages 适配器遵循 [Claude 官方工具往返协议](https:
 
 ## Harness 验收
 
+2026-12-05 出口记账件候选：清理 `dist/` 后本地 `npm test` 为 789/789；[CI 合成容器门禁](https://github.com/pengcong2020520/crewOS/actions/runs/47535582263)在锁定 Bifrost v2.4.0 与本地假上游上输出 `LEDGER_GATE_7_OK`，覆盖 Responses 非流式／流式头透传、七项账本断言与 Bifrost 公网／真实密钥隔离。[CD candidate](https://github.com/pengcong2020520/crewOS/actions/runs/47535586169)打包通过。这些是离线与 CI 合成环境证据；未安装 guest、未连接真实 OpenCode Go 或飞书、未切任何运行时付费流量。完整门禁口径见[部署参考](../reference/model-gateway-deployment.md)。
+
 2026-12-05 Bifrost 部署模板：`npm run build && node --test dist/test/model-gateway-config.test.js` 5/5，清空 `dist/` 后 `npm test` 786/786；配置生成与 `gateway-check --offline` 通过，Docker Compose 使用 `/dev/null` 作环境文件、仅注入合成变量时 `config -q` 通过。这些是本机离线与静态模板证据；Docker 假上游 CI、guest 持久卷和真实服务状态须另看各自回执，本轮未切付费流量。
 
 2026-12-05 模型清单 PR：`npm run build && node --test dist/test/model-manifest.test.js` 6/6，通过合法清单、缺/假费用凭证服务商、跨用途及循环 fallback、五个既有角色和场景解析；清空 `dist/` 后 `npm test` 781/781。`verified` 是清单条目的人工核对日期，不代表本 PR 请求过真实模型；这些均为离线证据，不构成沙箱或现场验收。
