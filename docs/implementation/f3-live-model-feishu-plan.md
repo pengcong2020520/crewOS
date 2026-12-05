@@ -66,6 +66,7 @@ CREWOS_PROBE_DOCKER_HOST=unix:///path/to/docker.sock npm run eval:probe -- \
 - 客机 `/usr/bin/docker` 29.10.1，`SecurityOptions` 含 `name=rootless`；Mac 通过 SSH 转发该 rootless socket，未使用 Mac 本地 daemon。
 - 临时内部网络 `crewos-preview-net-ee2636d5-e2ea-41ef-9355-65ea73ea4b50`，合成应用 `crewos-preview-ce3a269f-e3e6-4fd4-a169-6d195582eedc` 运行固定镜像 `node@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54`。
 - `eval:probe --tier simple` 返回 `delivery` 4/4 通过；Docker 事件依次为 `create/start/die/destroy`，退出码 `0`，镜像与预期 digest 一致。
+- 另用合成留言板跑 `--tier medium`：write 阶段 9/9 通过；无受控重启时 `persisted` 记 `unevaluable`，同阶段的 `delete_authorized`/`deleted` 继续执行并通过；总体 `unevaluable`、`failedRequired=[]`、探针运行 2 次。这验证了只跳过持久化断言、继续非依赖项的最小修复。
 - 运行中 inspect 看到 `NetworkMode` 与该内部网络一致、只读根、`User=65534:65534`、`CapDrop=["ALL"]`、`no-new-privileges`、`PidsLimit=32`、内存 `128MiB`、`/tmp` tmpfs。
 - 结束后无 `crewos-f3-probe-*` 残留；合成应用与临时网络均已删除，客机 Docker 仅剩 `bridge/host/none`。
 - 未覆盖：真实生成应用、medium/complex 题面、真实预览网关网络、跨重启持久化、Docker Desktop 或其他 daemon；这些仍按 `unevaluable` 处理。

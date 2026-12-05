@@ -20,7 +20,7 @@
 - `apps/server/src/eval/complexity-tiers.ts`：三级任务定义、验收 spec、`evaluateTier`、`summarizeTiers` 与 `eval:tiers` CLI。`TierResult` 分开记录 `deliveryVerdict`（交付应用独立行为验收）与 `endToEndVerdict`（真实模型 + 飞书完整链路）；离线模式后者固定 `unevaluable`、`endToEndReason: LIVE_EVIDENCE_MISSING`。汇总同样分为 `summary.delivery` 与 `summary.endToEnd`，不把两者合并成单一 `passed`。结果固定标注 `executionMode: trusted-local-fixtures`、`proves`、`liveEvidence: unevaluable` 和未测边界。
 - `apps/server/src/eval/container-acceptance.ts`：容器内 HTTP 探针。`eval:probe` 在已批准的预览内部网络中启动固定镜像的受限探针容器，按 `AcceptanceSpec` 发请求并把原始响应交回宿主评估；拒绝未固定镜像、非预览网络、公网/凭据/带路径目标和缺少 `--approved-preview` 的调用。
 - `test/complexity-tiers.test.ts`：真实 `WorkflowRunner` + 真实 `CrewDb` + 本机 Node 进程（非隔离）+ 确定性夹具执行器，跑完三级任务并执行独立验收；另含「坏应用」对照、失败后重启异常仍保持 `failed` 的回归，以及缺少信任声明时拒绝执行的回归。
-- `test/container-acceptance.test.ts`：验证探针脚本、容器安全参数、拒绝不安全目标、重启阶段语义、已知失败保留，以及 CLI 默认 Docker 绝对路径与相对命令拒绝。
+- `test/container-acceptance.test.ts`：验证探针脚本、容器安全参数、拒绝不安全目标、重启不可用时仅跳过持久化断言并继续非依赖项、已知失败保留，以及 CLI 默认 Docker 绝对路径与相对命令拒绝。
 - `package.json`：新增 `npm run eval:tiers` 与 `npm run eval:probe`。
 
 ```bash
@@ -35,7 +35,7 @@ CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真�
 - `eval:tiers` 及 `runDeliveryAcceptance` 会在本机以当前用户身份执行传入的 `app/server.mjs`。这是**受信任本地夹具的执行器，不是沙箱，也不是隔离边界**。
 - 因此执行前必须显式声明 `trust: 'trusted-local-fixtures'`，CLI 必须传 `--trusted-local-fixtures`。缺少声明时直接拒绝，不读取或启动产物。
 - 不要把真实模型/Agent 生成且未经审查的产物指向该 CLI。真实产物应在既有的 Docker 无网、只读、非 root 沙箱或预览容器中运行，再用 `eval:probe` 在隔离网络内验收。探针容器固定镜像、只读根文件系统、非 root、`cap-drop ALL`、无宿主挂载，只发题面声明的 HTTP 请求；它只连接 `crewos-preview-net-<lease>` 内部网络，并强制 `--approved-preview`。
-- `eval:probe` 当前按阶段执行；`restart` 阶段需要宿主受控重启。预览的 tmpfs 数据目录不满足跨重启持久化，相关检查记 `unevaluable`，不能写成 `passed` 或 `failed`。
+- `eval:probe` 当前按阶段执行；`restart` 阶段需要宿主受控重启。缺少受控重启时，只跳过 restart 持久化断言并记 `unevaluable`，继续执行同阶段及后续不依赖重启的 required 项；总体仍为 `unevaluable`，逐项保留跳过原因。预览的 tmpfs 数据目录不满足跨重启持久化，不能把未重启的读回写成 `passed` 或 `failed`。
 - 本页所有 `passed` 都只表示「受信任夹具在该本机执行器下通过独立行为验收」，不表示模型能力、飞书链路或 Docker 隔离已验收。
 
 ## 本次离线结果

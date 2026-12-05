@@ -34,6 +34,8 @@ export interface AcceptanceRequest {
   body?: string;
   expect: AcceptanceExpectation;
   required?: boolean;
+  /** Only false for checks that can run without the process restart. Defaults to restart-dependent. */
+  requiresRestart?: boolean;
 }
 
 export interface AcceptancePhase {
@@ -54,7 +56,7 @@ export interface AcceptanceCheckResult {
   phase: string;
   description: string;
   required: boolean;
-  status: 'passed' | 'failed';
+  status: 'passed' | 'failed' | 'unevaluable';
   reasonCode: string;
   observed: { method: string; path: string; status?: number; durationMs: number; sample?: string };
 }

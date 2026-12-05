@@ -95,10 +95,42 @@ test('container acceptance keeps restart phases unevaluable without a controlled
     target: 'http://crewos-preview-00000000-0000-4000-8000-000000000000:8080', spec: twoPhaseSpec });
   assert.equal(result.verdict, 'unevaluable');
   assert.equal(result.infrastructureError, 'ACCEPTANCE_RESTART_UNSUPPORTED');
-  assert.equal(result.checks.length, 1);
+  assert.equal(result.checks.length, 2);
   assert.equal(result.checks[0]?.status, 'passed');
+  assert.equal(result.checks[1]?.status, 'unevaluable');
+  assert.equal(result.checks[1]?.reasonCode, 'ACCEPTANCE_RESTART_UNSUPPORTED');
   assert.equal(result.executionMode, 'isolated-container');
   assert.equal(result.probe.runs, 1);
+});
+
+test('container acceptance still runs restart-independent checks when restart is unavailable', async () => {
+  const docker = new ProbeFake(ok);
+  const spec: AcceptanceSpec = {
+    schemaVersion: 1,
+    id: 'container-probe-mixed-restart',
+    title: 'Mixed restart probe',
+    phases: [
+      { name: 'first', requests: [request] },
+      { name: 'restart', restart: true, requests: [
+        { ...request, id: 'persisted', description: 'survives the restart' },
+        { ...request, id: 'after_restart', description: 'does not need the restart', path: '/after',
+          requiresRestart: false },
+      ] },
+    ],
+  };
+  const result = await runContainerAcceptance({ docker, image: DEFAULT_NODE_IMAGE,
+    network: 'crewos-preview-net-00000000-0000-4000-8000-000000000000',
+    target: 'http://crewos-preview-00000000-0000-4000-8000-000000000000:8080', spec });
+  assert.equal(result.verdict, 'unevaluable');
+  assert.equal(result.infrastructureError, 'ACCEPTANCE_RESTART_UNSUPPORTED');
+  assert.deepEqual(result.failedRequired, []);
+  assert.equal(result.checks.length, 3);
+  assert.equal(result.checks[1]?.id, 'persisted');
+  assert.equal(result.checks[1]?.status, 'unevaluable');
+  assert.equal(result.checks[2]?.id, 'after_restart');
+  assert.equal(result.checks[2]?.status, 'passed');
+  assert.equal(result.probe.runs, 2);
+  assert.equal(docker.calls.filter((call) => call[0] === 'run').length, 2);
 });
 
 test('container acceptance runs every phase when the host supplies a restart', async () => {

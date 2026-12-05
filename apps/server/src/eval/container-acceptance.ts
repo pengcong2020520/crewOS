@@ -221,6 +221,18 @@ function failedCheckIds(checks: AcceptanceCheckResult[]): string[] {
   return checks.filter((check) => check.required && check.status === 'failed').map((check) => check.id);
 }
 
+function unevaluableCheck(phase: AcceptancePhase, request: AcceptanceRequest, reasonCode: string): AcceptanceCheckResult {
+  return {
+    id: request.id,
+    phase: phase.name,
+    description: request.description,
+    required: request.required !== false,
+    status: 'unevaluable',
+    reasonCode,
+    observed: { method: request.method, path: request.path, durationMs: 0 },
+  };
+}
+
 export async function runContainerAcceptance(input: ContainerAcceptanceInput): Promise<ContainerAcceptanceResult> {
   validateAcceptanceSpec(input.spec);
   validateProbeSettings(input.image, input.network, input.target);
@@ -228,26 +240,44 @@ export async function runContainerAcceptance(input: ContainerAcceptanceInput): P
   const checks: AcceptanceCheckResult[] = [];
   let restarts = 0;
   let runs = 0;
+  let restartSkipped = false;
   let infrastructureError: string | undefined;
   try {
     for (const phase of input.spec.phases) {
+      let requests = phase.requests;
+      let skipped: AcceptanceRequest[] = [];
       if (phase.restart) {
-        if (!input.restartTarget) throw new Error('ACCEPTANCE_RESTART_UNSUPPORTED');
-        await input.restartTarget();
-        restarts++;
+        if (input.restartTarget) {
+          await input.restartTarget();
+          restarts++;
+        } else {
+          restartSkipped = true;
+          skipped = phase.requests.filter((request) => request.requiresRestart !== false);
+          requests = phase.requests.filter((request) => request.requiresRestart === false);
+        }
       }
-      const responses = await runContainerHttpProbe({ docker: input.docker, image: input.image,
-        network: input.network, target: input.target, requests: phase.requests, requestTimeoutMs,
-        signal: input.signal });
-      runs++;
-      checks.push(...evaluateProbePhase(phase, responses));
+      if (requests.length) {
+        const responses = await runContainerHttpProbe({ docker: input.docker, image: input.image,
+          network: input.network, target: input.target, requests, requestTimeoutMs, signal: input.signal });
+        runs++;
+        const evaluated = new Map(evaluateProbePhase({ ...phase, requests }, responses)
+          .map((check) => [check.id, check]));
+        for (const request of phase.requests) {
+          const check = evaluated.get(request.id);
+          checks.push(check ?? unevaluableCheck(phase, request, 'ACCEPTANCE_RESTART_UNSUPPORTED'));
+        }
+      } else {
+        checks.push(...skipped.map((request) => unevaluableCheck(phase, request, 'ACCEPTANCE_RESTART_UNSUPPORTED')));
+      }
     }
   } catch (error) {
     infrastructureError = error instanceof Error && /^ACCEPTANCE_[A-Z_]+/.test(error.message)
       ? error.message.split(':', 1)[0]! : 'ACCEPTANCE_PROBE_FAILED';
   }
+  if (!infrastructureError && restartSkipped) infrastructureError = 'ACCEPTANCE_RESTART_UNSUPPORTED';
   const failedRequired = failedCheckIds(checks);
-  const verdict = failedRequired.length ? 'failed' : infrastructureError ? 'unevaluable' : 'passed';
+  const unevaluable = checks.some((check) => check.status === 'unevaluable');
+  const verdict = failedRequired.length ? 'failed' : infrastructureError || unevaluable ? 'unevaluable' : 'passed';
   return { schemaVersion: acceptanceSchemaVersion, specId: input.spec.id, title: input.spec.title,
     verdict, checks, failedRequired,
     app: { entry: 'app/server.mjs', restarts, stdoutTail: '' },
