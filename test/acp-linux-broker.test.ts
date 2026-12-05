@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { acpBrokerUsageTotals, acpToolDefinitionHash, nativeRequestLimitReached, resolveNativeRequestLimit, startAcpResponseBroker, type AcpBrokerReceipt, type AcpBrokerPolicy } from '../apps/server/src/agents/acp-response-broker.js';
+import { modelBrokerUsageTotals, modelToolDefinitionHash, nativeRequestLimitReached, resolveNativeRequestLimit, startModelResponseBroker, type ModelBrokerReceipt, type ModelBrokerPolicy } from '../apps/server/src/agents/model-response-broker.js';
 import { publicFailureSummary } from '../apps/server/src/gateway/public-error.js';
 import { linuxAcpArguments, stopAcpResources } from '../apps/server/src/agents/acp-linux-launcher.js';
 
@@ -13,9 +13,9 @@ const body = (extra = {}) => ({ model: 'gpt-6-luna', input: 'synthetic', tools: 
 const usage = () => new Response(JSON.stringify({ status: 'completed', usage: { input_tokens: 10, output_tokens: 2,
   input_tokens_details:{cached_tokens:0},cost: 0, opencode: { list_cost: .00001 } } }), { headers: { 'content-type': 'application/json' } });
 
-async function setup(policy: AcpBrokerPolicy = { mode: 'echo' }, extra = {}) {
-  const receipts: AcpBrokerReceipt[] = []; const forwarded: Record<string, unknown>[] = [];
-  const broker = await startAcpResponseBroker({ apiKey: 'supplier-key-parent-only', sessionId: 'synthetic-test', policy,
+async function setup(policy: ModelBrokerPolicy = { mode: 'echo' }, extra = {}) {
+  const receipts: ModelBrokerReceipt[] = []; const forwarded: Record<string, unknown>[] = [];
+  const broker = await startModelResponseBroker({ apiKey: 'supplier-key-parent-only', sessionId: 'synthetic-test', policy,
     claimSession: async () => {}, readReceipts: async () => receipts,
     recordReceipt: async r => { receipts.push(r); },
     fetchImpl: async (_url, init) => { forwarded.push(JSON.parse(String(init?.body))); return usage(); }, ...extra });
@@ -29,7 +29,7 @@ test('echo remains one request/tool_choice none; native reviewed schema enables 
   try { assert.equal((await a.request(body())).status, 200); assert.equal(a.forwarded[0]!.tool_choice, 'none');
     assert.equal((await a.request(body())).status, 409); assert.equal(a.broker.snapshot().costUsd, .00001); }
   finally { await a.broker.close(); }
-  const b = await setup({ mode: 'native-tools', toolDefinitionHashes: [acpToolDefinitionHash(tool)] }, {maxRequests:3});
+  const b = await setup({ mode: 'native-tools', toolDefinitionHashes: [modelToolDefinitionHash(tool)] }, {maxRequests:3});
   try { for (let i = 0; i < 3; i++) assert.equal((await b.request(body())).status, 200);
     assert.equal((await b.request(body())).status, 409); assert.equal(b.forwarded[0]!.tool_choice, 'auto');
     assert.equal(b.receipts.filter(r => r.status === 'completed').length, 3); assert.equal(b.broker.snapshot().unknown, 0); }
@@ -38,7 +38,7 @@ test('echo remains one request/tool_choice none; native reviewed schema enables 
 });
 
 test('native default admits 24 accounted requests, blocks the 25th and rejects a host cap above the protocol ceiling', async () => {
-  const policy = { mode:'native-tools' as const, toolDefinitionHashes:[acpToolDefinitionHash(tool)] };
+  const policy = { mode:'native-tools' as const, toolDefinitionHashes:[modelToolDefinitionHash(tool)] };
   const a = await setup(policy);
   try {
     for(let i=0;i<24;i++) assert.equal((await a.request(body())).status,200);
@@ -62,7 +62,7 @@ test('node rounds only tighten the host and request-limit diagnostics require th
     assert.throws(()=>resolveNativeRequestLimit(n,1),/CONFIG_INVALID/);
     assert.throws(()=>resolveNativeRequestLimit(24,n),/CONFIG_INVALID/);
   }
-  const policy={mode:'native-tools' as const,toolDefinitionHashes:[acpToolDefinitionHash(tool)]};
+  const policy={mode:'native-tools' as const,toolDefinitionHashes:[modelToolDefinitionHash(tool)]};
   const a=await setup(policy,{maxRequests:resolveNativeRequestLimit(24,1)});
   try { assert.equal((await a.request(body())).status,200);assert.equal((await a.request(body())).status,409);
     assert(nativeRequestLimitReached(a.broker.snapshot(),1));assert.equal(a.forwarded.length,1); }
@@ -76,7 +76,7 @@ test('node rounds only tighten the host and request-limit diagnostics require th
 });
 
 test('a reached request count does not relabel a simultaneous budget or unknown-bill seal as a round limit',async()=>{
-  const policy={mode:'native-tools' as const,toolDefinitionHashes:[acpToolDefinitionHash(tool)]};
+  const policy={mode:'native-tools' as const,toolDefinitionHashes:[modelToolDefinitionHash(tool)]};
   for(const unknown of [false,true]) {
     const a=await setup(policy,{maxRequests:1,budgetUsd:.04,fetchImpl:async()=>unknown?new Response('{}'):
       new Response(JSON.stringify({status:'completed',usage:{input_tokens:10,output_tokens:2,
@@ -91,7 +91,7 @@ test('a reached request count does not relabel a simultaneous budget or unknown-
 });
 
 test('native policy rejects tool schema drift/provider tools/remote input/foreign fields before supplier', async () => {
-  const a = await setup({ mode: 'native-tools', toolDefinitionHashes: [acpToolDefinitionHash(tool)] });
+  const a = await setup({ mode: 'native-tools', toolDefinitionHashes: [modelToolDefinitionHash(tool)] });
   try {
     for (const payload of [body({ tools: [{ ...tool, name: 'exec' }] }), body({ tools: [{ type: 'web_search' }] }),
       body({ input: [{ type: 'input_file', file_url: 'https://example.test/file' }] }),
@@ -122,7 +122,7 @@ test('missing vendor usage is unknown and seals campaign; zero balance does not 
 test('real local broker persists complete rejected-response bills, withholds their bodies and seals further forwarding', async () => {
   for(const failure of ['incomplete','limit-breach']){
     let calls=0;
-    const a=await setup({mode:'native-tools',toolDefinitionHashes:[acpToolDefinitionHash(tool)]},{maxRequests:3,maxOutputTokens:4096,
+    const a=await setup({mode:'native-tools',toolDefinitionHashes:[modelToolDefinitionHash(tool)]},{maxRequests:3,maxOutputTokens:4096,
       fetchImpl:async()=>{calls++;return new Response(JSON.stringify({status:calls===1?'completed':failure==='incomplete'?'incomplete':'completed',
         output:calls===1?[]:[{type:'function_call',name:'write',arguments:'PARTIAL_BODY_MUST_NOT_FORWARD'}],
         usage:{input_tokens:calls===1?150:100,output_tokens:calls===1?30:failure==='incomplete'?2048:4097,
@@ -144,7 +144,7 @@ test('F2 audit at the real 4096 output cap settles a non-complete vendor respons
   const prompt = process.env.CREWOS_F2_AUDIT_PROMPT_FILE
     ? await readFile(process.env.CREWOS_F2_AUDIT_PROMPT_FILE, 'utf8') : 'synthetic independent audit input';
   const forwarded: Record<string, unknown>[] = [];
-  const a = await setup({ mode: 'native-tools', toolDefinitionHashes: [acpToolDefinitionHash(tool)] }, {
+  const a = await setup({ mode: 'native-tools', toolDefinitionHashes: [modelToolDefinitionHash(tool)] }, {
     maxRequests: 3, maxRequestBytes: 256 * 1024, maxOutputTokens: 4096, budgetUsd: .3,
     fetchImpl: async (_url: unknown, init?: RequestInit) => { forwarded.push(JSON.parse(String(init?.body))); return new Response(JSON.stringify({ status: 'incomplete',
       output: [{ type: 'function_call', name: 'write', arguments: 'VERDICT: PASS\nPARTIAL_AUDIT_NOT_FORWARDED' }],
@@ -193,8 +193,8 @@ test('UDS broker accepts only capability and fixed local host; mount plan contai
 test('dispatch CAS precedes supplier and close waits for unknown receipt after in-flight cancellation', async () => {
   const order: string[] = []; let ready!: () => void;
   const started = new Promise<void>(resolve => { ready = resolve; });
-  const receipts: AcpBrokerReceipt[] = [];
-  const broker = await startAcpResponseBroker({ apiKey:'parent-only',sessionId:'cancel-fixture',
+  const receipts: ModelBrokerReceipt[] = [];
+  const broker = await startModelResponseBroker({ apiKey:'parent-only',sessionId:'cancel-fixture',
     claimSession:async()=>{},readReceipts:async()=>receipts,
     recordReceipt:async r=>{ await new Promise(resolve=>setTimeout(resolve,5));receipts.push(r);order.push(r.status); },
     markDispatched:()=>{ order.push('dispatch-cas'); },
@@ -209,7 +209,7 @@ test('dispatch CAS precedes supplier and close waits for unknown receipt after i
 });
 
 test('native trusted body/output limits grow within reserve while model and echo cannot lift caps',async()=>{
- const policy={mode:'native-tools' as const,toolDefinitionHashes:[acpToolDefinitionHash(tool)]};
+ const policy={mode:'native-tools' as const,toolDefinitionHashes:[modelToolDefinitionHash(tool)]};
  let dispatched=0;
  const a=await setup(policy,{maxRequestBytes:256*1024,maxOutputTokens:8192,
   markDispatched:()=>{dispatched++;}});
@@ -275,7 +275,7 @@ test('native trusted body/output limits grow within reserve while model and echo
 });
 
 test('native requests permit the existing Go coding deadline while echo keeps its tighter preflight bound',async()=>{
- const policy={mode:'native-tools' as const,toolDefinitionHashes:[acpToolDefinitionHash(tool)]};
+ const policy={mode:'native-tools' as const,toolDefinitionHashes:[modelToolDefinitionHash(tool)]};
  const a=await setup(policy,{timeoutMs:180_000});
  try{assert.equal((await a.request(body())).status,200);assert.equal(a.forwarded.length,1);}
  finally{await a.broker.close();}
@@ -287,9 +287,9 @@ test('CodeMode catalog requires reviewed whole namespace and closes nested addit
  const ns={type:'namespace',name:'functions',tools:[{type:'custom',name:'exec',format:{type:'grammar',syntax:'lark',definition:'start: /.+/'}}]};
  const envelope={type:'additional_tools',id:'at_00000000-0000-0000-0000-000000000000',role:'developer',tools:[ns]};
  const request=body({tools:undefined,input:[envelope,{type:'message',role:'user',content:'synthetic'}]});
- const a=await setup({mode:'native-tools',toolDefinitionHashes:[acpToolDefinitionHash(ns)]});
+ const a=await setup({mode:'native-tools',toolDefinitionHashes:[modelToolDefinitionHash(ns)]});
  try{assert.equal((await a.request(request)).status,400);assert.equal(a.forwarded.length,0);}finally{await a.broker.close();}
- const b=await setup({mode:'native-tools',protocol:'codex-responses-lite',toolDefinitionHashes:[acpToolDefinitionHash(ns)]});
+ const b=await setup({mode:'native-tools',protocol:'codex-responses-lite',toolDefinitionHashes:[modelToolDefinitionHash(ns)]});
  try{
   assert.equal((await b.request(request)).status,200);
   assert.equal((await b.request({...request,input:[{...envelope,tools:[{...ns,name:'foreign'}]}]})).status,400);
@@ -304,7 +304,7 @@ test('Workflow token normalization subtracts cached input while authoritative li
  const a=await setup({mode:'echo'},{fetchImpl:async()=>new Response(JSON.stringify({status:'completed',usage:{input_tokens:100,
   output_tokens:5,input_tokens_details:{cached_tokens:80},cost:0,opencode:{list_cost:.0005}}}))});
  try{assert.equal((await a.request(body())).status,200);assert.equal(a.receipts.at(-1)?.inputTokens,100);
-  assert.deepEqual(acpBrokerUsageTotals(a.receipts),{costUsd:.0005,inputTokens:20,providerInputTokens:100,outputTokens:5,cacheReadTokens:80});
+  assert.deepEqual(modelBrokerUsageTotals(a.receipts),{costUsd:.0005,inputTokens:20,providerInputTokens:100,outputTokens:5,cacheReadTokens:80});
  }finally{await a.broker.close();}
 });
 

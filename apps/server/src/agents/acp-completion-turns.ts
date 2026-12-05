@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import type { ArtifactDefinition } from '../../../../packages/protocol/src/crew.js';
-import { acpToolDefinitionHash, type AcpBrokerReceipt, type AcpResponseBroker } from './acp-response-broker.js';
+import { modelToolDefinitionHash, type ModelBrokerReceipt, type ModelResponseBroker } from './model-response-broker.js';
 import { readAcpOutput } from './acp-output-reader.js';
 
 /** codex-acp 2.12.1 suppresses its auxiliary title model after a confirmed
@@ -20,7 +20,7 @@ export async function pinAcpSessionTitle(sessionId: string, roleId: string,
 
 /** Validate the current journal without claiming that either runtime resource
  * has stopped. A settlement proof remains a separate post-cleanup operation. */
-export async function assertAcpTurnAccounting(broker: AcpResponseBroker, receipts: readonly AcpBrokerReceipt[], file: string): Promise<void> {
+export async function assertAcpTurnAccounting(broker: ModelResponseBroker, receipts: readonly ModelBrokerReceipt[], file: string): Promise<void> {
   const s = broker.snapshot(); const integer = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) >= 0;
   const money = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
   const starts = receipts.filter(r => r.status === 'started'); const finals = receipts.filter(r => r.status === 'completed');
@@ -39,12 +39,12 @@ export async function assertAcpTurnAccounting(broker: AcpResponseBroker, receipt
   let durable: unknown;
   try { durable = (await readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line)); }
   catch { throw new Error('ACP_TURN_ACCOUNTING_UNKNOWN'); }
-  if (acpToolDefinitionHash(durable) !== acpToolDefinitionHash(receipts)) throw new Error('ACP_TURN_ACCOUNTING_UNKNOWN');
+  if (modelToolDefinitionHash(durable) !== modelToolDefinitionHash(receipts)) throw new Error('ACP_TURN_ACCOUNTING_UNKNOWN');
   if (finals.some(r => r.errorCode !== undefined)) throw new Error('ACP_BROKER_TERMINAL_RESPONSE');
   if (s.lastRejection || broker.snapshot().lastRejection) throw new Error('ACP_BROKER_REJECTED');
 }
 
-export function canContinueAcpTurn(broker: AcpResponseBroker): boolean {
+export function canContinueAcpTurn(broker: ModelResponseBroker): boolean {
   return !broker.snapshot().lastRejection && broker.canDispatch();
 }
 

@@ -5,15 +5,15 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { test, type TestContext } from 'node:test';
 import { AcpToolStatusAudit, assertAcpTurnAccounting, canContinueAcpTurn, completeAcpTurns, pinAcpSessionTitle } from '../apps/server/src/agents/acp-completion-turns.js';
-import { acpToolDefinitionHash, startAcpResponseBroker, type AcpBrokerReceipt } from '../apps/server/src/agents/acp-response-broker.js';
+import { modelToolDefinitionHash, startModelResponseBroker, type ModelBrokerReceipt } from '../apps/server/src/agents/model-response-broker.js';
 
 const tool={type:'function',name:'write',parameters:{type:'object',properties:{}}};
 const outputs=[{id:'app_server',path:'app/server.mjs'},{id:'app_html',path:'app/public/index.html'},{id:'app_tests',path:'tests/server.test.mjs'}];
 async function fixture(t:TestContext,scenario='success',maxRequests=24){
  const root=await realpath(await mkdtemp(path.join(tmpdir(),'crewos-acp-turn-')));const receiptFile=path.join(root,'receipts.jsonl');
- const out=path.join(root,'outputs');await mkdir(out);const receipts:AcpBrokerReceipt[]=[];let claims=0,calls=0;
- const broker=await startAcpResponseBroker({apiKey:'synthetic-parent-only',sessionId:'same-private-attempt',
-  policy:{mode:'native-tools',toolDefinitionHashes:[acpToolDefinitionHash(tool)]},maxRequests,budgetUsd:scenario==='budget'?.04:.3,
+ const out=path.join(root,'outputs');await mkdir(out);const receipts:ModelBrokerReceipt[]=[];let claims=0,calls=0;
+ const broker=await startModelResponseBroker({apiKey:'synthetic-parent-only',sessionId:'same-private-attempt',
+  policy:{mode:'native-tools',toolDefinitionHashes:[modelToolDefinitionHash(tool)]},maxRequests,budgetUsd:scenario==='budget'?.04:.3,
   claimSession:async()=>{claims++;},readReceipts:async()=>receipts,
   recordReceipt:async r=>{receipts.push(r);await appendFile(receiptFile,JSON.stringify(r)+'\n',{mode:0o600});},
   fetchImpl:async()=>{calls++;return scenario==='unknown'?new Response('{}'):new Response(JSON.stringify({

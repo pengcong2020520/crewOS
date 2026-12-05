@@ -10,6 +10,8 @@
 - **责任与外部契约**：根据角色能力档选择供应商；429/超时指数退避与有上限的 failover；运行时热调留审计。
 - **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
 
+当前受管 OpenClaw 与 ACP 共用父进程的 `apps/server/src/agents/model-response-broker.ts`。这层只接受本次 attempt 的 capability 和受控 Responses 请求，固定转发至 OpenCode Go 的 `gpt-6-luna`；供应商密钥只留在父进程。每次外发先持久化 intent，再由运行时适配器持久化供应商回执并核验费用，缺 `usage.opencode.list_cost` 或完整用量时保持 `unknown`，不得自动重派。本次仅将既有中转移到通用位置，ACP/OpenClaw 的拒绝码、证明来源、限制和调用行为不变；它不代表 failover 或新运行时已接入。原规范偏离见[迁移决定](../implementation/generic-model-broker.md)。
+
 ## Plan / Tasks
 
 1. 固定输入输出类型、失败语义和持久化字段，并补对应测试夹具。
