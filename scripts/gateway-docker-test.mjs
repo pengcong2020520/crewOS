@@ -39,7 +39,9 @@ function docker(args) {
   return result.stdout;
 }
 let hits = 0;
+let lastUpstreamPath = '';
 const fake = http.createServer(async (request, response) => {
+  lastUpstreamPath = request.url ?? '';
   if (request.url !== '/v1/responses') { response.writeHead(404); response.end(); return; }
   for await (const _chunk of request) { /* Drain request before sending a supplier receipt. */ }
   hits++;
@@ -92,7 +94,11 @@ try {
   const modelResponse = await fetch(`${base}/v1/responses`, { method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
     body: JSON.stringify({ model: 'opencode-go/gpt-6-luna', input: 'synthetic request' }) });
-  assert.equal(modelResponse.status, 200);
+  if (modelResponse.status !== 200) {
+    const failure = await modelResponse.text();
+    throw new Error(`MODEL_STATUS_${modelResponse.status} upstream_hits=${hits} upstream_path=${lastUpstreamPath} `
+      + `gateway_error=${sanitize(failure)}`);
+  }
   const body = await modelResponse.json();
   assert.equal(hits, 1);
   assert.equal(body.extra_fields?.raw_response?.usage?.opencode?.list_cost, 0.012345);
