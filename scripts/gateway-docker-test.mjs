@@ -25,9 +25,15 @@ const env = {
 };
 const composeArgs = ['compose', '--env-file', '/dev/null', '-p', project, '-f', compose, '-f', override];
 let stage = 'startup';
+function sanitize(value) {
+  return String(value ?? '').replaceAll(testSupplierKey, '[REDACTED_SUPPLIER_KEY]')
+    .replaceAll(testSetupToken, '[REDACTED_SETUP_TOKEN]').slice(-3000);
+}
 function docker(args) {
   const result = spawnSync('docker', args, { cwd: process.cwd(), env, encoding: 'utf8', maxBuffer: 4_000_000 });
-  if (result.error || result.status !== 0) throw new Error(`DOCKER_EXIT_${result.status ?? 'ERROR'}`);
+  if (result.error || result.status !== 0) {
+    throw new Error(`DOCKER_EXIT_${result.status ?? 'ERROR'} ${sanitize(result.stderr || result.error?.message)}`);
+  }
   return result.stdout;
 }
 let hits = 0;
@@ -99,8 +105,21 @@ try {
   const clientProbe = "const h=await fetch('http://gateway:8080/health'); if(!h.ok)process.exit(2); let escaped=false; try{await fetch('http://1.1.1.1/',{signal:AbortSignal.timeout(1500)});escaped=true}catch{} if(escaped)process.exit(3)";
   docker(['run', '--rm', '--network', `${project}_model-internal`, '--entrypoint', 'node', nodeImage, '-e', clientProbe]);
   console.log('GATEWAY_DOCKER_OK health image config auth fake-upstream=1 internal-network');
-} catch {
-  console.error(`GATEWAY_DOCKER_FAILED ${stage}`);
+} catch (error) {
+  console.error(`GATEWAY_DOCKER_FAILED ${stage} ${sanitize(error.message)}`);
+  if (stage === 'compose-start') {
+    const status = spawnSync('docker', [...composeArgs, 'ps', '-a', '--format', 'json'],
+      { cwd: process.cwd(), env, encoding: 'utf8' });
+    console.error(`GATEWAY_DOCKER_STATUS ${sanitize(status.stdout || status.stderr)}`);
+    const containerId = spawnSync('docker', ['ps', '-a', '--filter', `label=com.docker.compose.project=${project}`,
+      '--filter', 'label=com.docker.compose.service=gateway', '--format', '{{.ID}}'],
+    { cwd: process.cwd(), env, encoding: 'utf8' }).stdout.trim();
+    if (containerId) {
+      const logs = spawnSync('docker', ['logs', '--tail', '50', containerId],
+        { cwd: process.cwd(), env, encoding: 'utf8' });
+      console.error(`GATEWAY_DOCKER_LOGS ${sanitize(logs.stdout + logs.stderr)}`);
+    }
+  }
   process.exitCode = 1;
 } finally {
   try { docker([...composeArgs, 'down', '-v', '--remove-orphans']); }
