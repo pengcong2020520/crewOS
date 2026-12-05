@@ -2,6 +2,10 @@
 
 状态：部分。`init → doctor → eval → pack → install` 本机路径和隔离飞书管理员四步造队已有验收；独立管理员 Web 工坊又在真实浏览器完成已登记版本克隆、新 Pack ID 的完整文件编辑与 CAS 冲突、doctor、多轮真实模型评测返工后 8/8 签名、固定 ZIP 发布下载及准入群独立激活。正式包只用于新项目，新正式包项目的完整交付、自动预览和负责人停止已另行实测。隔离群热修卡只验到批准进入待评测发布；自动语义造队、完整热修发布、跨机器签名信任与卸载尚未完成。上述 Web 链路已合入主线，真实证据见[本轮验收](../archive/acceptance/2026-12-03-preview-studio-live.md)。
 
+## 测试常驻库换库时的团队包保留规则
+
+已发布 `crewforge_sessions` 是工坊团队包的运行时入口；其 `release_json` 指向固定 `data/forge-releases/<sessionId>.crew.zip`，已激活版本另在 `crew_packs` 指向 `data/pack-snapshots/` 下的不可变快照。换库时只保留当前服务准入的发布包、正式 ZIP 和逐包哈希一致的快照；未发布会话、评测任务与 Web 请求回执属于旧运行历史。仓库内置包保留在 `crews/`，其旧登记快照只有在当前运行时可执行、内容哈希一致时才复制。具体冷备与默认群回退见[换库数据清单](../implementation/resident-db-reset-plan.md)。
+
 ## F4 · 五角色本体表现评测
 
 以[角色标准和 Case v1](../implementation/f4-ontology-eval.md)核查同一复杂任务中的身份、立场、Skill、Wiki、输入权限、声明产物和独立审计。[guest 只读预检](../implementation/f4-ontology-guest-preflight-2026-12-05.md)证明新目录可加载及实际宿主清单 doctor 通过；[单项目现场记录](../implementation/f4-ontology-site-run-2026-12-05.md)记录 P-0025 在个人测试群的实际结果：协调官与架构师正式产物及三角色主动 Skill/Wiki 工具读取可核，研发真实沙箱测试四次退出 1 后到达 `AGENT_ROUND_LIMIT`，审计、Docx 与终审未触发。guest 编译代码含 F2 等工作叠加，不能归因于 F4 PR 的纯 checkout。候选改动只创建新版团队包，旧正式包及其锁定项目保持原样；测试群临时切换后已恢复原默认包。评测分别记录本体装配、模型工具读取与产物职责：自动 `external_wiki_retrieval` 只证明调度器检索，不能证明模型主动 `wiki_search` 或逐个 Skill 文件读取。开放语义判断先用于诊断，未用人工样本校准和确认前不进入发布门禁。

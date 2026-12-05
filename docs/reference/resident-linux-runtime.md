@@ -117,3 +117,27 @@ Mac 控制仓库根（`RUNTIME_ROOT`）已启用 `.crewos-linux-runtime.json`，
 | **新增后旧行复核** | 本轮项目与团队包新增后，对迁移前 `16` 个项目、`7` 个包、`2` 条摘要逐字段重核，`missing/changed=0`；2026-12-03 该次核验时总量 `17/8/3` 各新增 1，唯一 channel 仅 `default_pack_id` 与 `channel_context` 因显式激活改变，`PRAGMA quick_check=ok`、活动数 `0`。 | 这证明旧行保全，不要求新增行与迁移前基线相同；主线运行代码已在双账户部署并完成飞书/Web 复核；Mac 控制根与实际 npm 委派也已核对。 |
 | **容器与 Preview 现场链** | 双 rootless daemon 通过固定镜像无网/无 bind/只读 canary，`4871/healthz` 正常。2026-12-03 的正式团队项目已完成终审 → `done` → 自动健康租约 → 原话题 URL → Web W-07 与外部页面同租约交互；仅重建网关后原应用容器、网络、卷及到期时间不变且数据保持。负责人停止后直接 HTTP `404`，应用容器、加载器、卷和网络不存在，项目状态与费用未变。详见[本轮现场记录](../archive/acceptance/2026-12-03-preview-studio-live.md)。 | 网关重建接回租约不等于 daemon 故障恢复；本轮由负责人主动停止，未测自然到期回收、整机重启或跨主机恢复。 |
 | **Studio / Eval 链** | 独立管理员工坊真实完成精确版本克隆、CAS 编辑、doctor、8/8 签名模型评测、固定 ZIP 发布下载和准入群独立激活；`4873` 本机可达。 | 评测是声明节点探针，不替代真实工具链或自动语义造队；生产 SSO 未做。 |
+
+## 7. 换库升级：冷备旧历史，迁入团队配置
+
+维护者在删除旧执行器后的版本升级测试 guest 时使用此流程。工具只在本地业务根运行，不连接 Lima、不读取 `.env`，默认 dry-run；`--apply` 才移动文件。表与磁盘目录的逐项取舍见[换库数据清单](../implementation/resident-db-reset-plan.md)。操作前记录当前 guest 代码提交及三个 unit 状态，确认旧项目与预览已收束；旧项目、费用、群聊正文和评测任务仅留冷备，新库不再提供查询。
+
+1. **停服并防止自动重启。** 在 Mac 侧按第 4 节的 `limactl shell` 命令，对 `UID501` 的 business/admin 和 `UID1000` 的 preview 执行 `systemctl --user disable --now`。再次检查三者 `ActiveState=inactive`、`UnitFileState=disabled`，确认没有其它同应用消费者；保持 VM 运行。脚本还会检查旧 DB 文件是否被进程持有，并在可访问时检查本用户 business/admin unit；检查失败或发现持有者会拒绝 apply。
+2. **在 guest 的业务账户进入已升级的代码根。** 以下命令在 guest 内执行，`RUNTIME_ROOT` 是实际业务根的绝对路径；`COLD_BACKUP` 指向同一文件系统、仓库外一个尚不存在的目录。先在新代码上完成依赖安装与构建，再预览精确迁移计划：
+   ```sh
+   cd "$RUNTIME_ROOT"
+   npm ci
+   COLD_BACKUP="$(dirname "$RUNTIME_ROOT")/crewos-cold-backups/reset-$(date -u +%Y%m%dT%H%M%SZ)"
+   npm run db:reset -- --root "$RUNTIME_ROOT" --backup-dir "$COLD_BACKUP"
+   ```
+   若业务库不在默认 `data/crewos.sqlite`，两个命令都加 `--db data/<实际库名>.sqlite`。核对输出中 `oldCounts`、`migrated`、`skipped`、`skippedPacks`、`defaultPackFallbacks`、快照和 ZIP 路径；预期被删除或未准入的运行时包不进入新库。dry-run 不创建冷备目录，也不移动活文件。
+3. **执行并检查本地结果。** 停服状态保持不变，用同一个冷备目录执行：
+   ```sh
+   npm run db:reset -- --root "$RUNTIME_ROOT" --backup-dir "$COLD_BACKUP" --apply
+   ```
+   输出 `mode: applied` 和 `coldBackup` 绝对路径后，确认 `PRAGMA foreign_key_check` 为空、`integrity_check=ok`；脚本已执行两项检查。可用只读 SQLite 再核对 `channels`、`crew_packs`、`crewforge_sessions` 与 `projects`、`runtime_attempts`、`project_events`、`source_ledger` 行数。保留冷备原位，不把它移入 Git 或发到飞书。
+4. **启动与现场核对。** 在相应账户执行第 4 节的 `systemctl --user enable --now` 恢复 business/admin/preview；检查两个 Bot 连接 ready、`4871/healthz` 及 `4872`/`4873` 端口。用测试群检查群名、背景、预算、默认团队和管理员已发布团队；旧项目列表应为空。再由维护者决定是否新建最小项目验证新账单与快照路径。离线合成库测试和 CI 不能替代本步 guest 与飞书现场验收。
+
+### 换库回滚
+
+若迁移或启动核对失败，先再次持久停用三个 unit，保留失败后的新库和目录作为 `COLD_BACKUP/post-reset/`，再把 `COLD_BACKUP/old/` 中同名路径移回业务根。移动顺序覆盖 `data/crewos.sqlite` 及其 `-wal`、`-shm`、`-journal`、`workspace/`、`data/pack-snapshots/`、`data/forge-releases/`、`data/external-runtimes/`、`data/agent-homes/`、`data/intake/`、`data/archives/`、`data/incidents/`、`data/forge-reports/`、`data/forge-eval-usage/`、`data/forge-eval-diagnostics/`；只移动实际存在的路径，不覆盖其它 `data/` 内容或 `.env`。恢复与旧库兼容的上一版代码和依赖，复核旧库 `integrity_check`、群与项目数量，再按第 4 节恢复服务。若脚本在 apply 中途报错，先检查它打印的冷备路径和自动恢复结果，确认文件位置后再手动操作；不要在来源不明时启动新旧两套消费者。

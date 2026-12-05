@@ -1,0 +1,350 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { cp, mkdtemp, readFile, realpath, rm, writeFile, mkdir } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { CrewDb } from '../apps/server/src/store/db.js';
+import { PackRuntimeRegistry } from '../apps/server/src/engine/pack-runtime-registry.js';
+import { ChannelConfiguration } from '../apps/server/src/gateway/channel-configuration.js';
+import { startConsoleServer } from '../apps/server/src/web/console-server.js';
+import { readProjectBillingSnapshot } from '../apps/server/src/web/project-billing.js';
+import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { buildPackArchive, collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/pack.js';
+import { packRelease } from '../packages/cli/src/release.js';
+import { runPackHarness } from '../packages/cli/src/pack-harness.js';
+import { evaluationScope, packEvalPrompt, type EvalReport } from '../packages/cli/src/eval.js';
+import YAML from 'yaml';
+
+const repoRoot = path.resolve('.');
+const cli = path.join(repoRoot, 'scripts', 'resident-db-reset.mjs');
+const at = '2026-12-05T00:00:00.000Z';
+const run = (root: string, backup: string, apply = false) => spawnSync(process.execPath,
+  [cli, '--root', root, '--backup-dir', backup, ...(apply ? ['--apply'] : [])],
+  { cwd: repoRoot, encoding: 'utf8', timeout: 30_000, maxBuffer: 1_000_000 });
+
+test('cold reset keeps channel settings and runnable snapshots, skips old runtime packs and all project history', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'crewos-db-reset-')));
+  const backup = `${root}-cold`;
+  let db: CrewDb | undefined;
+  let fresh: CrewDb | undefined;
+  let consoleServer: Awaited<ReturnType<typeof startConsoleServer>> | undefined;
+  try {
+    for (const id of ['mvp-fullstack-crew', 'mvp-brief-spec-crew'])
+      await cp(path.join(repoRoot, 'crews', id), path.join(root, 'crews', id), { recursive: true });
+    const obsoleteDir = path.join(root, 'crews', 'obsolete-pack');
+    await cp(path.join(repoRoot, 'crews', 'mvp-fullstack-crew'), obsoleteDir, { recursive: true });
+    const obsoleteManifestFile = path.join(obsoleteDir, 'crew.yaml');
+    const obsoleteManifest = YAML.parse(await readFile(obsoleteManifestFile, 'utf8')) as
+      { id: string; version: string; roles: Array<{ runtime: string }> };
+    obsoleteManifest.id = 'obsolete-pack';
+    for (const role of obsoleteManifest.roles) role.runtime = 'openclaw';
+    await writeFile(obsoleteManifestFile, YAML.stringify(obsoleteManifest));
+    const obsoleteWorkflow = YAML.parse(await readFile(path.join(obsoleteDir, 'workflow.yaml'), 'utf8')) as
+      { entry: string; coordinator: string };
+    db = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
+    const runtime = new PackRuntimeRegistry(db, root, (pack) => pack.manifest.id);
+    runtime.seedChannel('chat-live', 'feishu', '研发群', 'mvp-brief-spec-crew', 7, 1);
+    runtime.seedChannel('chat-old', 'lark', '旧运行时群', 'obsolete-pack', 8, 1.5);
+    db.raw.prepare('UPDATE channels SET channel_context=? WHERE chat_id=?').run('保留完整业务背景', 'chat-live');
+    new ChannelConfiguration(db, runtime, { allowedChatIds: new Set(), adminUnionIds: new Set() });
+    db.raw.prepare('INSERT INTO channel_config_versions(chat_id,version) VALUES (?,?)').run('chat-old', 4);
+    db.raw.prepare(`INSERT INTO channel_config_changes
+      (request_id,chat_id,actor_union_id,payload_sha256,previous_json,result_json,created_at)
+      VALUES (?,?,?,?,?,?,?)`).run('old-config', 'chat-old', 'admin', 'a'.repeat(64), '{"v":3}', '{"v":4}', at);
+    db.raw.prepare('INSERT INTO feishu_user_identities VALUES (?,?,?,?)').run('app', 'open', 'union', at);
+    db.raw.prepare('INSERT INTO feishu_role_images VALUES (?,?,?,?,?)').run('app', 'feishu', 'b'.repeat(64), 'img', at);
+    const brief = await runtime.forChat('chat-live');
+    db.raw.prepare(`INSERT INTO crew_packs (pack_id,version,pack_hash,storage_dir,manifest_json)
+      VALUES (?,?,?,?,?)`).run(obsoleteManifest.id, obsoleteManifest.version, 'c'.repeat(64),
+      path.join(root, 'data', 'pack-snapshots', obsoleteManifest.id, 'missing'), JSON.stringify(obsoleteManifest));
+    const oldSessionId = randomUUID();
+    const oldFiles = await collectPackFiles(obsoleteDir);
+    const contentHash = packContentHash(oldFiles);
+    const fakeReport = Buffer.from('{"synthetic":true}');
+    const archive = buildPackArchive(oldFiles, { packContentHash: contentHash }, { 'crewpack.eval.json': fakeReport });
+    const archivePath = path.join(root, 'data', 'forge-releases', `${oldSessionId}.crew.zip`);
+    await mkdir(path.dirname(archivePath), { recursive: true });
+    await writeFile(archivePath, archive);
+    db.raw.prepare(`INSERT INTO crewforge_sessions
+      (id,display_no,actor_union_id,chat_id,pack_id,goal,stage,pack_hash,eval_json,release_json,created_at,updated_at)
+      VALUES (?,?,?,?,?,'old pack','published',?,?,?,?,?)`).run(oldSessionId, 1, 'admin', 'chat-old', obsoleteManifest.id,
+        contentHash, JSON.stringify({ packHash: contentHash, reportSha256: sha256(fakeReport) }),
+        JSON.stringify({ archivePath, archiveSha256: sha256(archive) }), at, at);
+    const project = db.createProject({ title: 'Old OpenClaw project', demand: 'old work', chatId: 'chat-old',
+      rootId: 'root-old', ownerId: 'owner', packId: obsoleteManifest.id,
+      packVersion: obsoleteManifest.version, packHash: 'c'.repeat(64), entryNodeId: obsoleteWorkflow.entry,
+      budgetLimitUsd: 8, stepLimitUsd: 1.5 });
+    db.raw.prepare(`INSERT INTO runtime_attempts
+      (attempt_id,project_id,node_id,role_id,runtime_kind,pack_hash,request_key,intent_epoch,owner_instance_id,
+       state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,1,'owner','unknown',?,?)`)
+      .run(randomUUID(), project.id, obsoleteWorkflow.entry, obsoleteWorkflow.coordinator, 'openclaw',
+        'c'.repeat(64), 'request', at, at);
+    db.raw.prepare(`INSERT INTO source_ledger
+      (source_id,project_id,kind,locator,content_sha256,snapshot_path,fetched_at)
+      VALUES (?,?,?,?,?,?,?)`).run('source-old', project.id, 'file', 'old', 'd'.repeat(64),
+        path.join(root, 'workspace', project.id, 'source'), at);
+    await mkdir(path.join(root, 'workspace', project.id), { recursive: true });
+    await writeFile(path.join(root, 'workspace', project.id, 'source'), 'private project history');
+    await mkdir(path.join(root, 'data', 'external-runtimes'), { recursive: true });
+    await writeFile(path.join(root, 'data', 'external-runtimes', 'old.txt'), 'external state');
+    db.close(); db = undefined;
+
+    const beforeDb = await readFile(path.join(root, 'data', 'crewos.sqlite'));
+    const dry = run(root, backup);
+    assert.equal(dry.status, 0, dry.stderr);
+    const preview = JSON.parse(dry.stdout) as { mode: string; coldBackup: string; migrated: Record<string, number>;
+      defaultPackFallbacks: Array<{ chatId: string; from: string; to: string }> };
+    assert.equal(preview.mode, 'dry-run');
+    assert.equal(preview.coldBackup, backup);
+    assert.equal(preview.migrated.crew_packs, 1);
+    assert.deepEqual(preview.defaultPackFallbacks, [
+      { chatId: 'chat-old', from: 'obsolete-pack', to: 'mvp-fullstack-crew' },
+    ]);
+    assert.deepEqual(await readFile(path.join(root, 'data', 'crewos.sqlite')), beforeDb);
+    await assert.rejects(readFile(path.join(backup, 'old', 'data', 'crewos.sqlite')));
+
+    const applied = run(root, backup, true);
+    assert.equal(applied.status, 0, applied.stderr);
+    const report = JSON.parse(applied.stdout) as { mode: string; migrated: Record<string, number>;
+      skipped: Record<string, number>; moved: string[] };
+    assert.equal(report.mode, 'applied');
+    assert.equal(report.migrated.channels, 2);
+    assert.equal(report.migrated.channel_config_changes, 2);
+    assert.equal(report.migrated.crewforge_sessions, 0);
+    assert.equal(report.skipped.projects, 1);
+    assert.ok(report.moved.includes('workspace'));
+    assert.deepEqual(await readFile(path.join(backup, 'old', 'data', 'crewos.sqlite')), beforeDb);
+    assert.equal((await readFile(path.join(backup, 'old', 'workspace', project.id, 'source'), 'utf8')),
+      'private project history');
+    await assert.rejects(readFile(path.join(root, 'data', 'forge-releases', `${oldSessionId}.crew.zip`)));
+
+    fresh = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
+    for (const table of ['projects', 'project_events', 'runtime_attempts', 'runtime_attempt_reconciliations',
+      'runtime_sessions', 'source_ledger', 'step_checkpoints', 'forge_eval_jobs']) {
+      assert.equal(Number(fresh.raw.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n), 0, table);
+    }
+    assert.deepEqual(fresh.raw.prepare('PRAGMA foreign_key_check').all(), []);
+    assert.equal(fresh.raw.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
+    assert.equal(fresh.raw.prepare('SELECT channel_context FROM channels WHERE chat_id=?').get('chat-live')!.channel_context,
+      '保留完整业务背景');
+    assert.equal(fresh.raw.prepare('SELECT default_budget_usd FROM channels WHERE chat_id=?').get('chat-live')!.default_budget_usd, 7);
+    assert.equal(fresh.raw.prepare('SELECT version FROM channel_config_versions WHERE chat_id=?').get('chat-old')!.version, 5);
+    assert.equal(fresh.raw.prepare('SELECT COUNT(*) AS n FROM feishu_user_identities').get()!.n, 1);
+    assert.equal(fresh.raw.prepare('SELECT COUNT(*) AS n FROM feishu_role_images').get()!.n, 1);
+    assert.equal(fresh.raw.prepare('SELECT pack_id FROM crew_packs').get()!.pack_id, 'mvp-brief-spec-crew');
+    assert.equal(readProjectBillingSnapshot(fresh, project.id), undefined);
+    const restarted = new PackRuntimeRegistry(fresh, root, (pack) => pack.manifest.id);
+    const live = await restarted.forChat('chat-live');
+    const fallback = await restarted.forChat('chat-old');
+    assert.equal(live.packHash, brief.packHash);
+    assert.equal(fallback.pack.manifest.id, 'mvp-fullstack-crew');
+    const next = fresh.createProject({ title: 'New project', demand: 'new work', chatId: 'chat-live', rootId: 'new-root',
+      ownerId: 'new-owner', packId: live.pack.manifest.id, packVersion: live.pack.manifest.version,
+      packHash: live.packHash, entryNodeId: live.pack.workflow.entry, budgetLimitUsd: 7, stepLimitUsd: 1 });
+    consoleServer = await startConsoleServer({ db: fresh, repoRoot: root, allowedChatIds: new Set(['chat-live']), port: 0 });
+    const detail = await fetch(`${consoleServer.address}/api/projects/${next.id}`);
+    assert.equal(detail.status, 200);
+    const body = await detail.json() as { workflow: { entry: string }; billing: { totalUsd: number } };
+    assert.equal(body.workflow.entry, live.pack.workflow.entry); // pinnedPack used the restored snapshot.
+    assert.equal(body.billing.totalUsd, 0);
+    assert.equal((await fetch(`${consoleServer.address}/api/projects/${project.id}`)).status, 404);
+  } finally {
+    if (consoleServer) await consoleServer.close();
+    fresh?.close(); db?.close();
+    await rm(root, { recursive: true, force: true });
+    await rm(backup, { recursive: true, force: true });
+  }
+});
+
+test('a signed, currently admitted Forge release retains its ZIP and formal snapshot', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'crewos-db-reset-formal-')));
+  const backup = `${root}-cold`;
+  const state = path.join(root, 'private-signing-state');
+  const previousState = process.env.CREWOS_EVAL_STATE_DIR;
+  process.env.CREWOS_EVAL_STATE_DIR = state;
+  let db: CrewDb | undefined;
+  let fresh: CrewDb | undefined;
+  try {
+    const id = 'published-brief-team';
+    const dir = path.join(root, 'crews', id);
+    await cp(path.join(repoRoot, 'crews', 'mvp-fullstack-crew'), path.join(root, 'crews', 'mvp-fullstack-crew'),
+      { recursive: true });
+    await cp(path.join(repoRoot, 'crews', 'mvp-fullstack-crew'), dir, { recursive: true });
+    const manifestFile = path.join(dir, 'crew.yaml');
+    const manifest = YAML.parse(await readFile(manifestFile, 'utf8')) as Record<string, unknown>;
+    manifest.id = id;
+    await writeFile(manifestFile, YAML.stringify(manifest));
+    await mkdir(state, { recursive: true, mode: 0o700 });
+    const key = randomBytes(32);
+    await writeFile(path.join(state, 'eval-signing-key'), key, { mode: 0o600 });
+    const pack = await loadCrewPack(dir);
+    const harness = await runPackHarness(pack);
+    const categories = ['normal', 'normal', 'format', 'refusal', 'unauthorized'];
+    assert.equal(harness.nodes.length, categories.length);
+    await mkdir(path.join(dir, 'evals'), { recursive: true });
+    await writeFile(path.join(dir, 'evals', 'promptfooconfig.yaml'), YAML.stringify({
+      description: 'synthetic signed fixture', prompts: [packEvalPrompt],
+      providers: [{ id: 'anthropic:messages:MODEL_NAME', config: { max_tokens: 256 } }],
+      tests: harness.nodes.map((node, index) => ({ description: `synthetic case ${index + 1}`,
+        metadata: { crewosCase: categories[index], nodeId: node.nodeId },
+        vars: { question: '请依据当前节点和角色资料解释自己的职责和应交产物。' },
+        assert: [{ type: 'contains', value: 'PASS' }] })),
+    }));
+    const files = await collectPackFiles(dir);
+    const config = files.find((file) => file.path === 'evals/promptfooconfig.yaml')!;
+    const reportBody: Omit<EvalReport, 'signature'> = {
+      schemaVersion: 2, source: 'crewpack-eval', evaluationKind: 'pack-aware', evaluationScope,
+      toolVersion: '0.126.0', packId: id, packVersion: pack.manifest.version,
+      packHash: packContentHash(files), configHash: config.sha256,
+      providerId: 'anthropic:messages:gpt-6-luna', providerType: 'anthropic-messages',
+      cases: harness.nodes.map((node, index) => ({ description: `synthetic case ${index + 1}`,
+        category: categories[index]!, nodeId: node.nodeId, roleId: node.roleId })),
+      harnessVersion: 1, harnessHash: harness.harnessHash, nodeEvidence: harness.nodes,
+      successPath: harness.successPath, total: categories.length, passed: categories.length,
+      failures: 0, errors: 0, cached: 0, evaluatedAt: new Date().toISOString(),
+      outputHash: sha256(Buffer.from('offline signed fixture')),
+      modelRequests: { dispatched: categories.length, limit: categories.length },
+    };
+    const report = { ...reportBody, signature: createHmac('sha256', key)
+      .update(JSON.stringify(reportBody)).digest('hex') };
+    const reportPath = path.join(root, 'data', 'forge-reports', 'formal.json');
+    await mkdir(path.dirname(reportPath), { recursive: true });
+    await writeFile(reportPath, JSON.stringify(report));
+    const sessionId = randomUUID();
+    const archivePath = path.join(root, 'data', 'forge-releases', `${sessionId}.crew.zip`);
+    const release = await packRelease(dir, reportPath, archivePath);
+    db = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
+    db.raw.prepare(`INSERT INTO crewforge_sessions
+      (id,display_no,actor_union_id,chat_id,pack_id,goal,stage,pack_hash,eval_json,release_json,created_at,updated_at)
+      VALUES (?,?,?,?,?,'formal team','published',?,?,?,?,?)`).run(sessionId, 1, 'admin', 'ops', id,
+        reportBody.packHash, JSON.stringify({ source: 'crewpack-eval', evaluationScope,
+          packHash: reportBody.packHash, reportSha256: sha256(Buffer.from(JSON.stringify(report))),
+          providerId: reportBody.providerId, total: reportBody.total, passed: reportBody.passed,
+          failures: 0, errors: 0, modelRequests: reportBody.modelRequests }),
+        JSON.stringify({ archivePath, archiveSha256: release.archiveSha256, evalPassed: true, evaluationScope }), at, at);
+    const host = { crewosVersion: '0.2.0', modelCapabilities: { default: ['tool_use', 'structured_output'] },
+      mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'] };
+    const oldRegistry = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host);
+    oldRegistry.seedChannel('formal-chat', 'feishu', '正式团队群', id, 3, 0.5);
+    const initial = await oldRegistry.forChat('formal-chat');
+    db.close(); db = undefined;
+
+    const applied = run(root, backup, true);
+    assert.equal(applied.status, 0, applied.stderr);
+    const output = JSON.parse(applied.stdout) as { migrated: Record<string, number>; snapshots: string[]; releases: string[] };
+    assert.equal(output.migrated.crewforge_sessions, 1);
+    assert.equal(output.migrated.crew_packs, 1);
+    assert.equal(output.snapshots.length, 1);
+    assert.equal(output.releases.length, 1);
+    assert.deepEqual(await readFile(archivePath), await readFile(path.join(backup, 'old', 'data',
+      'forge-releases', `${sessionId}.crew.zip`)));
+    fresh = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
+    const restarted = new PackRuntimeRegistry(fresh, root, (ready) => ready.manifest.id, host);
+    const active = await restarted.forChat('formal-chat');
+    assert.equal(active.packHash, initial.packHash);
+    assert.equal(active.pack.manifest.id, id);
+    assert.equal(fresh.raw.prepare('SELECT COUNT(*) AS n FROM projects').get()!.n, 0);
+  } finally {
+    fresh?.close(); db?.close();
+    if (previousState === undefined) delete process.env.CREWOS_EVAL_STATE_DIR;
+    else process.env.CREWOS_EVAL_STATE_DIR = previousState;
+    await rm(root, { recursive: true, force: true });
+    await rm(backup, { recursive: true, force: true });
+  }
+});
+
+test('apply refuses an open database and leaves the old files untouched', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'crewos-db-reset-in-use-')));
+  const backup = `${root}-cold`;
+  const file = path.join(root, 'data', 'crewos.sqlite');
+  let db: CrewDb | undefined;
+  let holder: DatabaseSync | undefined;
+  try {
+    await cp(path.join(repoRoot, 'crews', 'mvp-fullstack-crew'),
+      path.join(root, 'crews', 'mvp-fullstack-crew'), { recursive: true });
+    db = new CrewDb(file);
+    db.raw.prepare(`INSERT INTO channels(chat_id,name,default_pack_id,created_at)
+      VALUES ('chat','In use','mvp-fullstack-crew',?)`).run(at);
+    db.close(); db = undefined;
+    holder = new DatabaseSync(file);
+    const before = await readFile(file);
+    const result = run(root, backup, true);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /RESET_DATABASE_IN_USE/);
+    assert.deepEqual(await readFile(file), before);
+    await assert.rejects(readFile(path.join(backup, 'old', 'data', 'crewos.sqlite')));
+  } finally {
+    holder?.close(); db?.close();
+    await rm(root, { recursive: true, force: true });
+    await rm(backup, { recursive: true, force: true });
+  }
+});
+
+test('a stopped writer with committed WAL data moves the database, WAL and SHM together', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'crewos-db-reset-wal-')));
+  const backup = `${root}-cold`;
+  const file = path.join(root, 'data', 'crewos.sqlite');
+  let db: CrewDb | undefined;
+  try {
+    await cp(path.join(repoRoot, 'crews', 'mvp-fullstack-crew'),
+      path.join(root, 'crews', 'mvp-fullstack-crew'), { recursive: true });
+    db = new CrewDb(file);
+    db.close(); db = undefined;
+    const writer = spawnSync(process.execPath, ['-e', `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(${JSON.stringify(file)});
+      db.exec('PRAGMA journal_mode=WAL');
+      db.prepare("INSERT INTO channels(chat_id,name,default_pack_id,created_at) VALUES ('wal-chat','WAL group','mvp-fullstack-crew','now')").run();
+      process.kill(process.pid, 'SIGKILL');
+    `], { encoding: 'utf8', timeout: 5_000 });
+    assert.equal(writer.signal, 'SIGKILL', writer.stderr);
+    assert.ok((await readFile(`${file}-wal`)).length > 0);
+    assert.ok((await readFile(`${file}-shm`)).length > 0);
+    const applied = run(root, backup, true);
+    assert.equal(applied.status, 0, applied.stderr);
+    const result = JSON.parse(applied.stdout) as { migrated: Record<string, number>; moved: string[] };
+    assert.equal(result.migrated.channels, 1);
+    assert.ok(result.moved.includes('data/crewos.sqlite-wal'));
+    assert.ok(result.moved.includes('data/crewos.sqlite-shm'));
+    assert.ok((await readFile(path.join(backup, 'old', 'data', 'crewos.sqlite-wal'))).length > 0);
+    {
+      const fresh = new CrewDb(file);
+      try { assert.equal(fresh.raw.prepare('SELECT name FROM channels WHERE chat_id=?').get('wal-chat')!.name, 'WAL group'); }
+      finally { fresh.close(); }
+    }
+  } finally {
+    db?.close();
+    await rm(root, { recursive: true, force: true });
+    await rm(backup, { recursive: true, force: true });
+  }
+});
+
+test('snapshot hash mismatch fails before moving the old database', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'crewos-db-reset-hash-')));
+  const backup = `${root}-cold`;
+  const file = path.join(root, 'data', 'crewos.sqlite');
+  let db: CrewDb | undefined;
+  try {
+    for (const id of ['mvp-fullstack-crew', 'mvp-brief-spec-crew'])
+      await cp(path.join(repoRoot, 'crews', id), path.join(root, 'crews', id), { recursive: true });
+    db = new CrewDb(file);
+    const registry = new PackRuntimeRegistry(db, root, (pack) => pack.manifest.id);
+    registry.seedChannel('chat', 'feishu', 'Team', 'mvp-brief-spec-crew', 2, 0.4);
+    const installed = await registry.forChat('chat');
+    await writeFile(path.join(installed.pack.dir, 'crew.yaml'), 'tampered snapshot');
+    db.close(); db = undefined;
+    const before = await readFile(file);
+    const result = run(root, backup, true);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /RESET_PACK_SNAPSHOT_INVALID/);
+    assert.deepEqual(await readFile(file), before);
+    await assert.rejects(readFile(path.join(backup, 'old', 'data', 'crewos.sqlite')));
+  } finally {
+    db?.close();
+    await rm(root, { recursive: true, force: true });
+    await rm(backup, { recursive: true, force: true });
+  }
+});
