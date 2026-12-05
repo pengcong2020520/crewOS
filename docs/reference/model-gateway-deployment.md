@@ -16,7 +16,7 @@
 
 `model-internal` 是 Docker 内部网络；Bifrost 只接该网络，没有公网路由或宿主机端口。出口记账件同时接内部网与 `model-egress`，独占真实上游密钥；控制 API 仅发布宿主机回环端口。后续模型容器只可接 `crewos-model-gateway_model-internal`，不能接 `model-egress` 或默认可出网网络。配置生成目录默认是 `data/model-gateway/generated/`，只含环境变量引用和本地价格；Bifrost 与记账件分别使用持久卷。`gateway-compose down` 不删卷。
 
-清单中的 OpenCode Go 地址以 `/v1` 结尾；配置生成时去掉这一段，因为 Bifrost v2.4.0 转发 Responses 时会自行追加 `/v1/responses`。第 3 个 PR 的出口记账件地址也必须提供服务根地址。
+清单中的 OpenCode Go 地址以 `/v1` 结尾；配置生成时 Bifrost 的上游改用记账件服务根地址，因为 Bifrost v2.4.0 转发 Responses 时会自行追加 `/v1/responses`。记账件再向固定的 OpenCode Go `/v1/responses` 发送一次 HTTPS 请求。
 
 出口记账件独占 `OPENCODE_GO_API_KEY` 与 `CREWOS_EGRESS_ADMIN_TOKEN`；Bifrost 只持 `CREWOS_EGRESS_INTERNAL_TOKEN` 与 `BIFROST_SETUP_TOKEN`，没有真实供应商密钥。控制 API 用独立管理员令牌签发、查询或取消随机 lease；推理路径还要求内部令牌与经 Bifrost 透传的 lease 令牌。Bifrost 关闭内容日志及 raw response 回显；记账件最多读取有界原始 JSON/SSE 到内存，提取 `usage.opencode.list_cost` 后只持久保存状态、用量、费用和 SHA-256 摘要，原始正文保留期仅为请求处理期间。Bifrost 的估算金额和异步日志不作为 CrewOS 结算凭证。
 

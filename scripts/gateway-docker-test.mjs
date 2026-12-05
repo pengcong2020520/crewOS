@@ -1,12 +1,12 @@
 // CI-only: pinned Bifrost, real ledger container, synthetic credentials and local fake supplier.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { buildBifrostArtifacts, serializeBifrostArtifacts } from '../dist/packages/protocol/src/model-gateway-config.js';
 import { checkLiveGateway } from './gateway-check.mjs';
 
@@ -15,6 +15,8 @@ const supplierKey = 'synthetic-supplier-key';
 const setupToken = 'synthetic-setup-token';
 const internalToken = 'synthetic-internal-token-32-bytes';
 const adminToken = 'synthetic-admin-token-32-bytes--';
+const nodeImage = 'node@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54';
+const execFileAsync = promisify(execFile);
 const dir = await mkdtemp(path.join(os.tmpdir(), 'crewos-ledger-ci-'));
 await chmod(dir, 0o755); // Bifrost's non-root UID must traverse this synthetic bind mount.
 const compose = path.resolve('deploy/model-gateway.compose.yaml');
@@ -100,14 +102,20 @@ async function jsonFetch(url, body, headers = {}) {
     body: JSON.stringify(body) });
   return { status: response.status, body: await response.text() };
 }
+async function gatewayFetch(route, body, headers = {}) {
+  const program = `const r=await fetch('http://gateway:8080'+${JSON.stringify(route)},
+    {method:'POST',headers:${JSON.stringify({ 'content-type': 'application/json', ...headers })},
+     body:${JSON.stringify(JSON.stringify(body))}});
+    console.log(JSON.stringify({status:r.status,body:await r.text()}));`;
+  const { stdout } = await execFileAsync('docker', ['run', '--rm', '--network', `${project}_model-internal`,
+    '--entrypoint', 'node', nodeImage, '--input-type=module', '-e', program],
+  { env, encoding: 'utf8', timeout: 120_000, maxBuffer: 4_000_000 });
+  return JSON.parse(stdout.trim());
+}
 
 try {
   await new Promise(resolve => fake.listen(0, '0.0.0.0', resolve));
   const fakePort = fake.address().port;
-  const portProbe = net.createServer();
-  await new Promise(resolve => portProbe.listen(0, '127.0.0.1', resolve));
-  const gatewayHostPort = portProbe.address().port;
-  await new Promise(resolve => portProbe.close(resolve));
   const manifest = JSON.parse(await readFile('config/models.json', 'utf8'));
   const pricing = JSON.parse(await readFile('config/bifrost-pricing.json', 'utf8'));
   const files = serializeBifrostArtifacts(buildBifrostArtifacts(manifest, pricing, { useLedgerEgress: true }));
@@ -115,7 +123,7 @@ try {
     assert.ok(!content.includes(supplierKey) && !content.includes(internalToken));
     await writeFile(path.join(dir, name), content, { mode: 0o644 });
   }
-  await writeFile(override, `services:\n  gateway:\n    ports: ["127.0.0.1:${gatewayHostPort}:8080"]\n  model-ledger-egress:\n    extra_hosts: ["host.docker.internal:host-gateway"]\n    environment:\n      NODE_ENV: test\n      CREWOS_EGRESS_TEST_UPSTREAM_URL: http://host.docker.internal:${fakePort}\n`);
+  await writeFile(override, `services:\n  model-ledger-egress:\n    extra_hosts: ["host.docker.internal:host-gateway"]\n    environment:\n      NODE_ENV: test\n      CREWOS_EGRESS_TEST_UPSTREAM_URL: http://host.docker.internal:${fakePort}\n`);
   stage = 'compose-validate';
   docker([...composeArgs, 'config', '-q']);
   stage = 'compose-start';
@@ -130,17 +138,14 @@ try {
   const publicProbe = spawnSync('docker', ['exec', gatewayId, 'wget', '-T', '2', '-q', '-O', '/dev/null', 'http://1.1.1.1/'],
     { env, encoding: 'utf8', timeout: 5000 });
   assert.notEqual(publicProbe.status, 0, 'Bifrost container reached public IP');
-  const gatewayPort = Number(docker([...composeArgs, 'port', 'gateway', '8080']).trim().split(':').at(-1));
   const ledgerPort = Number(docker([...composeArgs, 'port', 'model-ledger-egress', '8081']).trim().split(':').at(-1));
-  assert.ok(Number.isInteger(gatewayPort) && gatewayPort > 0);
   assert.ok(Number.isInteger(ledgerPort) && ledgerPort > 0);
-  const gatewayBase = `http://127.0.0.1:${gatewayPort}`;
   ledgerBase = `http://127.0.0.1:${ledgerPort}`;
-  stage = 'host-auth-check';
-  assert.equal((await jsonFetch(`${gatewayBase}/v1/responses`, { model: 'opencode-go/gpt-6-luna', input: 'unauthorized' })).status, 401);
+  stage = 'internal-auth-check';
+  assert.equal((await gatewayFetch('/v1/responses', { model: 'opencode-go/gpt-6-luna', input: 'unauthorized' })).status, 401);
 
   async function virtualKey() {
-    const result = await jsonFetch(`${gatewayBase}/api/governance/virtual-keys`, {
+    const result = await gatewayFetch('/api/governance/virtual-keys', {
       name: `synthetic-${randomUUID()}`,
       provider_configs: [{ provider: 'opencode-go', allowed_models: ['gpt-6-luna'], key_ids: ['*'] }],
       is_active: true, expires_at: new Date(Date.now() + 120_000).toISOString(),
@@ -167,11 +172,8 @@ try {
   }
   const key = await virtualKey();
   async function throughBifrost(token, mode, stream = false) {
-    const response = await fetch(`${gatewayBase}/v1/responses`, { method: 'POST',
-      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json',
-        'x-bf-eh-x-crewos-lease': token },
-      body: JSON.stringify({ model: 'opencode-go/gpt-6-luna', input: `synthetic-${mode}`, stream }) });
-    return { status: response.status, body: await response.text() };
+    return gatewayFetch('/v1/responses', { model: 'opencode-go/gpt-6-luna', input: `synthetic-${mode}`, stream },
+      { authorization: `Bearer ${key}`, 'x-bf-eh-x-crewos-lease': token });
   }
 
   stage = 'responses-json-header';
@@ -231,7 +233,9 @@ try {
   assert.deepEqual(replay, { delta: 0, spent: .012345 });
   assert.equal(upstreamFailure, undefined, upstreamFailure?.message);
   for (const service of ['gateway', 'model-ledger-egress']) {
-    const logs = docker(['logs', container(service)]);
+    const result = spawnSync('docker', ['logs', container(service)], { env, encoding: 'utf8', maxBuffer: 4_000_000 });
+    assert.equal(result.status, 0);
+    const logs = result.stdout + result.stderr;
     assert.ok(!logs.includes(supplierKey) && !logs.includes('synthetic-gateway-answer'),
       `${service} logged a credential or raw supplier body`);
   }

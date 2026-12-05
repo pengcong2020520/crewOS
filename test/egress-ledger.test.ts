@@ -85,6 +85,7 @@ test('proxy persists completed receipt before response and closes EOF as unknown
     for await (const _ of req) { /* drain */ }
     hits++;
     if (req.headers['x-synthetic-mode'] === 'eof') { req.socket.destroy(); return; }
+    if (['cancel', 'timeout'].includes(String(req.headers['x-synthetic-mode']))) return;
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(vendorBody(.012345)));
   });
@@ -94,11 +95,11 @@ test('proxy persists completed receipt before response and closes EOF as unknown
   const internal = 'synthetic-internal-token-32-bytes';
   const admin = 'synthetic-admin-token-32-bytes--';
   const proxy = await startEgressLedgerProxy({ store, apiKey: key, internalToken: internal, adminToken: admin,
-    upstreamBaseUrl: `http://127.0.0.1:${supplierPort}`, port: 0, timeoutMs: 5000,
+    upstreamBaseUrl: `http://127.0.0.1:${supplierPort}`, port: 0, timeoutMs: 1000,
     fetchImpl: (url, init) => {
       const body = JSON.parse(Buffer.from(init?.body as Uint8Array).toString('utf8')) as { input?: string };
       const headers = new Headers(init?.headers);
-      headers.set('x-synthetic-mode', body.input === 'eof' ? 'eof' : 'ok');
+      headers.set('x-synthetic-mode', ['eof', 'cancel', 'timeout'].includes(body.input ?? '') ? body.input! : 'ok');
       return fetch(url, { ...init, headers });
     } });
   const register = async (suffix: string) => {
@@ -127,6 +128,19 @@ test('proxy persists completed receipt before response and closes EOF as unknown
     const again = await send(two.token, 'ok');
     assert.equal(again.status, 409);
     assert.equal(hits, 2);
+    const cancelled = await register('cancel');
+    const pending = send(cancelled.token, 'cancel');
+    for (let i = 0; hits < 3 && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(hits, 3);
+    const stop = await fetch(`${proxy.baseUrl}/admin/leases/${cancelled.id}/cancel`, { method: 'POST',
+      headers: { 'x-crewos-admin-token': admin } });
+    assert.equal(stop.status, 200); await stop.body?.cancel();
+    assert.equal((await pending).status, 502);
+    assert.equal(store.receipts(cancelled.id)[0]?.status, 'unknown');
+    const timedOut = await register('timeout');
+    assert.equal((await send(timedOut.token, 'timeout')).status, 502);
+    assert.equal(store.receipts(timedOut.id)[0]?.status, 'unknown');
+    assert.equal(hits, 4);
   } finally {
     await proxy.close();
     supplier.closeAllConnections();
