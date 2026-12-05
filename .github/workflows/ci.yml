@@ -30,3 +30,15 @@ jobs:
         run: docker build -f deploy/preview.Dockerfile -t crewos-preview-gateway:ci .
       - name: Check Docker CLI inside gateway image
         run: docker run --rm --entrypoint docker crewos-preview-gateway:ci --version
+  model-gateway:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Test pinned Bifrost with a synthetic upstream
+        run: node scripts/gateway-docker-test.mjs

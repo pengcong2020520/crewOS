@@ -1,0 +1,40 @@
+name: crewos-model-gateway
+
+services:
+  gateway:
+    image: maximhq/bifrost:v2.4.0@sha256:a1c90607dcfd13c1fb2f9476ceb3bb24407a50ade7fdf3e61a59fb42b09e5c57
+    environment:
+      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:?OpenCode Go key required only in gateway}
+      BIFROST_SETUP_TOKEN: ${BIFROST_SETUP_TOKEN:?management setup token required only in gateway}
+    volumes:
+      - type: bind
+        source: ${CREWOS_GATEWAY_CONFIG_DIR:?absolute generated config directory required}
+        target: /gateway-config
+        read_only: true
+      - type: volume
+        source: gateway-data
+        target: /app/data
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - cp /gateway-config/config.json /gateway-config/model-parameters.json /gateway-config/pricing.json /app/data/; exec /app/docker-entrypoint.sh /app/main
+    networks: [model-internal, model-egress]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    pids_limit: 128
+    mem_limit: 256m
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8080/health]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+
+networks:
+  model-internal:
+    internal: true
+  model-egress: {}
+
+volumes:
+  gateway-data: {}

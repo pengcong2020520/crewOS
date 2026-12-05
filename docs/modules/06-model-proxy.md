@@ -1,12 +1,14 @@
 # 06-model-proxy · 模型路由与熔断
 
-状态：部分：开发期直接 Messages 适配器支持角色模型覆盖和实际模型/费用记账；Pi 的持久 attempt 已实现但未接服务准入；统一网关仍未部署、未接任何运行时。本轮先加入不接流量的模型清单及离线路由，供应商 failover 与管理员热调未做。
+状态：部分：模型清单与离线路由已合入；开发期 Messages、OpenClaw、ACP 和 Pi 仍走既有调用路径。本轮新增不接流量的 Bifrost Compose、配置生成和检查；供应商 failover、账本出口与运行时切换未做。
 
 ## 2026-12-05 统一网关决定与本轮范围
 
 后续统一网关选 Bifrost。第一版仅登记 OpenCode Go 的 `gpt-6-luna`，不配置备用模型；新增服务商必须有可核对的供应商费用凭证，不能仅凭本地价格估算通过准入。Bifrost 负责协议转换和网关访问控制，CrewOS 根据角色与场景从版本化清单选模型。具体选择、合成验证和账本门禁见[决策记录](../implementation/model-gateway-bifrost.md)。
 
-本轮只引入 `config/models.json`、静态校验和纯函数选模：`routes` 给用途默认模型，显式 `scene` 优先于角色覆盖，角色覆盖再优先于用途默认。现有 `MODEL_BUILDER_NAME` 仅覆盖 `fullstack-builder` 的做法，映射为清单中的 `roleModels.fullstack-builder`；当前服务仍读旧环境变量，直到后续运行时 PR 才切换。清单中的密钥字段只登记环境变量名，不存凭证；新增配置不启动 Bifrost，也不改变正式 Messages、群聊、评测、OpenClaw、Pi 或 ACP 的调用地址、模型和计费。
+上一轮已引入 `config/models.json`、静态校验和纯函数选模：`routes` 给用途默认模型，显式 `scene` 优先于角色覆盖，角色覆盖再优先于用途默认。现有 `MODEL_BUILDER_NAME` 仅覆盖 `fullstack-builder` 的做法，映射为清单中的 `roleModels.fullstack-builder`；当前服务仍读旧环境变量，直到后续运行时 PR 才切换。清单中的密钥字段只登记环境变量名，不存凭证；本轮新增部署文件也不改变正式 Messages、群聊、评测、OpenClaw、Pi 或 ACP 的调用地址、模型和计费。
+
+本轮部署 PR 在独立 Compose 中锁定 Bifrost v2.4.0 镜像摘要。配置和模型参数由已校验清单生成；本地价格表只作网关估算与断网启动依赖，供应商 `list_cost` 才是后续结算凭证。只保留一个 OpenCode Go key 引用、`max_retries=0`、无 fallback；`send_back_raw_response=true` 供以后从回包提取供应商费用。配置库与日志库使用持久卷，关闭日志内容记录；setup token 与供应商密钥只传网关容器。部署模板不向现有执行器提供 URL 或访问令牌，**本 PR 不启动付费流量**。配置可在后续账本 PR 将上游改指向出口记账件，但当前仍指向清单登记的 OpenCode Go 地址。
 
 付费流量切换前，账本门禁必须证明每次物理外发前持久 intent、逐次 `fsync` 回执、断连不多发、`usage.opencode.list_cost` 可核对；仅靠 Bifrost 的虚拟密钥限额和异步日志不能替代这些保障。网关配置与日志库后续持久化，原始回包只为提取费用凭证而受控留存。本轮的清单单测与 `npm test` 只算离线证据，不等于沙箱、飞书、Docker 或 guest 现场验收。
 
@@ -22,8 +24,8 @@
 
 ## Plan / Tasks
 
-1. 本 PR 校验模型清单、费用凭证声明、用途/备用链一致性及角色/场景解析；不接运行时。
-2. 后续独立 PR 部署锁版本 Bifrost 与持久配置/日志库，再独立证明逐次账本门禁；达标前不切付费流量。
+1. 清单 PR 已校验费用凭证声明、用途/备用链一致性及角色/场景解析；不接运行时。
+2. 本 PR 部署锁版本 Bifrost 模板与持久配置/日志库，核对清单到配置、健康与版本，仍不接运行时；后续独立 PR 证明逐次账本门禁，达标前不切付费流量。
 3. 各运行时逐个迁移并分别做离线和现场验收，最后删除 ACP、旧中转与套接字桥。
 
 ### 既有 Pi 与 Messages 实施记录
@@ -57,6 +59,8 @@ PR06 开发期 Messages 适配器遵循 [Claude 官方工具往返协议](https:
 **文档交付状态边界**：模型只生成节点声明的产物，不能在产物正文中断言本节点或下游已/未访问、修改、同步或发布飞书及其他外部文档。`syncFeishuDoc` 只表示工作流发布事务完成后由文档投递器尝试同步；同步成功或失败以投递事件与回执为准。需求中的业务边界（例如“首期不接入第三方平台”）仍可正常写入。对于声明同步的 Markdown 产物，模型结束前检查与文档形成近邻谓宾或介宾关系的执行状态自述并给最多 4 次 `edit_file` 返修机会；工作流在正式发布前、产物修订快照准备前用同一高置信规则兜底，违规时不写书签、修订版本或投递意图，也不调用远端。该规则不能穷尽所有自然语言表述，实际同步仍以系统回执和远端读回为准。
 
 ## Harness 验收
+
+2026-12-05 Bifrost 部署模板：`npm run build && node --test dist/test/model-gateway-config.test.js` 5/5，清空 `dist/` 后 `npm test` 786/786；配置生成与 `gateway-check --offline` 通过，Docker Compose 使用 `/dev/null` 作环境文件、仅注入合成变量时 `config -q` 通过。这些是本机离线与静态模板证据；Docker 假上游 CI、guest 持久卷和真实服务状态须另看各自回执，本轮未切付费流量。
 
 2026-12-05 模型清单 PR：`npm run build && node --test dist/test/model-manifest.test.js` 6/6，通过合法清单、缺/假费用凭证服务商、跨用途及循环 fallback、五个既有角色和场景解析；清空 `dist/` 后 `npm test` 781/781。`verified` 是清单条目的人工核对日期，不代表本 PR 请求过真实模型；这些均为离线证据，不构成沙箱或现场验收。
 
