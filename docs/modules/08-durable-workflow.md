@@ -1,12 +1,12 @@
 # 08-durable-workflow · 持久化工作流
 
-## Bifrost 部署与账本门禁（2026-12-05）
+## Bifrost 出口账本门禁（2026-12-05）
 
-模型清单 PR 已合入主线。本轮只加入 Bifrost 的独立部署、配置生成和检查，不将任何 Messages、群聊、评测、OpenClaw、Pi 或 ACP 请求切往网关，也不改变既有 attempt 账本。Bifrost 的配置与日志 SQLite 库持久化，但其异步日志不能作为逐次外发前的 durable intent 或回执。`send_back_raw_response` 只为后续提取 `usage.opencode.list_cost`；内容日志关闭，原始回包的受控提取、脱敏和最小留存由下一账本 PR 实现。
+本轮在独立部署模板中加入常驻出口记账件，不将任何 Messages、群聊、评测、OpenClaw、Pi 或 ACP 请求切往网关，也不改变既有 attempt 账本。Bifrost 的异步日志不能作为逐次外发前的 durable intent 或回执；独立 SQLite WAL 账本采用 `synchronous=FULL`，每次 intent、dispatched 与终态回执在事务提交后才推进网络步骤。Bifrost 的内容日志与 raw response 回显关闭；出口记账件只在有界内存读取原始回包以提取费用与用量，不保存正文。
 
-维护者已决定在 Bifrost 与上游之间加入 CrewOS 出口记账件，复用现有 `model-response-broker.ts` 的逐次账本逻辑。账本 PR 必须实证每次物理外发前持久 intent、`markDispatched`、逐次 `fsync` 回执、断连不多发、unknown 不自动重派、预算阻断与重复回执去重；当前本机合成探测在 `max_retries=0` 下仍观察到断连 3 次上游命中，因此本 PR 的健康检查或 Docker 合成探测不构成付费准入。门禁通过前任何运行时都不得使用本轮网关处理付费流量。
+七项 CI 合成容器断言须实证每次物理外发前持久 intent、逐次 FULL 同步回执、断连时物理外发仅一次、流式与非流式 `list_cost`、unknown 不自动重派、预算硬阻断与重复回执不双扣。断连先写 unknown 再向 Bifrost 返回完整 502，后续同 lease 409。旧模板在 `max_retries=0` 下的直接 TCP 断连曾出现 3 次上游命中，故此处必须测完整链路。lease 的新预算由 `min(项目单步上限, 项目剩余预算, 节点上限, 全局护栏)` 确定；本 PR 不改旧执行器的 `$0.30` 门禁，团队包默认单步 `$0.45` 只在新 lease 申请中生效。门禁通过前任何运行时都不得使用本轮网关处理付费流量。
 
-本轮 5 项网关配置定向用例及清 `dist/` 后的 786 项完整离线回归通过；没有新建或结算 CrewOS attempt，也没有 guest 或飞书现场证据。
+本轮清 `dist/` 后离线回归 789/789；[CI 合成容器门禁](https://github.com/pengcong2020520/crewOS/actions/runs/47535582263)已在锁定镜像上输出 `LEDGER_GATE_7_OK`，含物理到达前 intent、进程实际 WAL/FULL 设置、断连单发、流式／非流式供应商费用、unknown 锁定、预算硬阻断和重复回执零增量。这只证明 CI 合成环境；未做 guest／飞书现场或真实费用核对。PR #98 的 786 项离线回归属于旧双网模板的历史证据。
 
 ## Pi PR2 · 持久 attempt 与外发边界（2026-12-05）
 

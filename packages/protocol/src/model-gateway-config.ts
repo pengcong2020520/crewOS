@@ -65,10 +65,11 @@ export function buildBifrostArtifacts(manifestInput: unknown, pricingInput: unkn
       model_parameters_url: 'file:///app/data/model-parameters.json', mcp_library_sync_interval: 0 } },
     providers: {
       [selected.providerId]: {
-        keys: [{ name: selected.providerId, value: `env.${provider.keyEnv}`, models: [selected.modelId], weight: 1 }],
+        keys: [{ name: selected.providerId, value: `env.${options.useLedgerEgress ? 'CREWOS_EGRESS_INTERNAL_TOKEN' : provider.keyEnv}`,
+          models: [selected.modelId], weight: 1 }],
         network_config: networkConfig,
         custom_provider_config: { base_provider_type: provider.type },
-        send_back_raw_response: true,
+        send_back_raw_response: !options.useLedgerEgress,
       },
     },
     // Attempt-scoped virtual keys are created only after the next PR's ledger gate.

@@ -4,7 +4,7 @@ services:
   gateway:
     image: maximhq/bifrost:v2.4.0@sha256:a1c90607dcfd13c1fb2f9476ceb3bb24407a50ade7fdf3e61a59fb42b09e5c57
     environment:
-      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:?OpenCode Go key required only in gateway}
+      CREWOS_EGRESS_INTERNAL_TOKEN: ${CREWOS_EGRESS_INTERNAL_TOKEN:?internal token required in gateway}
       BIFROST_SETUP_TOKEN: ${BIFROST_SETUP_TOKEN:?management setup token required only in gateway}
     volumes:
       - type: bind
@@ -18,7 +18,10 @@ services:
       - /bin/sh
       - -ec
       - cp /gateway-config/config.json /gateway-config/model-parameters.json /gateway-config/pricing.json /app/data/; exec /app/docker-entrypoint.sh /app/main
-    networks: [model-internal, model-egress]
+    networks: [model-internal]
+    depends_on:
+      model-ledger-egress:
+        condition: service_healthy
     restart: unless-stopped
     stop_grace_period: 30s
     security_opt: [no-new-privileges:true]
@@ -31,6 +34,35 @@ services:
       timeout: 3s
       retries: 12
 
+  model-ledger-egress:
+    build:
+      context: ..
+      dockerfile: deploy/egress-ledger.Dockerfile
+    environment:
+      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:?real supplier key required only in ledger}
+      CREWOS_EGRESS_INTERNAL_TOKEN: ${CREWOS_EGRESS_INTERNAL_TOKEN:?internal token required in ledger}
+      CREWOS_EGRESS_ADMIN_TOKEN: ${CREWOS_EGRESS_ADMIN_TOKEN:?admin token required only in ledger}
+      CREWOS_EGRESS_DB_PATH: /home/node/data/ledger.sqlite
+    volumes:
+      - type: volume
+        source: ledger-data
+        target: /home/node/data
+    ports:
+      - 127.0.0.1:${CREWOS_EGRESS_PORT:-18081}:8081
+    networks: [model-internal, model-egress]
+    read_only: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    pids_limit: 128
+    mem_limit: 256m
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8081/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+
 networks:
   model-internal:
     internal: true
@@ -38,3 +70,4 @@ networks:
 
 volumes:
   gateway-data: {}
+  ledger-data: {}

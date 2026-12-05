@@ -26,9 +26,10 @@ export async function checkGatewayFiles(projectRoot = root, configDir = defaultG
 export async function checkGatewayCompose(file = composeFile) {
   const compose = YAML.parse(await readFile(file, 'utf8'));
   required(compose?.services?.gateway?.image === BIFROST_IMAGE, 'GATEWAY_IMAGE_DRIFT');
-  required(Object.keys(compose.services).length === 1, 'GATEWAY_EXTRA_SERVICE');
+  required(Object.keys(compose.services).sort().join(',') === 'gateway,model-ledger-egress', 'GATEWAY_SERVICE_DRIFT');
   required(compose.services.gateway.ports === undefined, 'GATEWAY_HOST_PORT_FORBIDDEN');
-  required(JSON.stringify(compose.services.gateway.networks) === JSON.stringify(['model-internal', 'model-egress'])
+  required(JSON.stringify(compose.services.gateway.networks) === JSON.stringify(['model-internal'])
+    && JSON.stringify(compose.services['model-ledger-egress'].networks) === JSON.stringify(['model-internal', 'model-egress'])
     && compose.networks?.['model-internal']?.internal === true
     && compose.networks?.['model-egress']?.internal !== true, 'GATEWAY_NETWORK_DRIFT');
   const volumes = compose.services.gateway.volumes;
@@ -36,8 +37,15 @@ export async function checkGatewayCompose(file = composeFile) {
     && volumes.some(volume => volume.type === 'volume' && volume.target === '/app/data')
     && volumes.some(volume => volume.type === 'bind' && volume.target === '/gateway-config' && volume.read_only === true),
   'GATEWAY_PERSISTENCE_DRIFT');
-  required(Object.keys(compose.services.gateway.environment).sort().join(',') === 'BIFROST_SETUP_TOKEN,OPENCODE_GO_API_KEY',
+  required(Object.keys(compose.services.gateway.environment).sort().join(',') === 'BIFROST_SETUP_TOKEN,CREWOS_EGRESS_INTERNAL_TOKEN'
+    && Object.keys(compose.services['model-ledger-egress'].environment).sort().join(',') ===
+      'CREWOS_EGRESS_ADMIN_TOKEN,CREWOS_EGRESS_DB_PATH,CREWOS_EGRESS_INTERNAL_TOKEN,OPENCODE_GO_API_KEY',
     'GATEWAY_SECRET_SCOPE_DRIFT');
+  required(compose.services['model-ledger-egress'].read_only === true
+    && compose.services['model-ledger-egress'].volumes?.some(v => v.type === 'volume' && v.target === '/home/node/data')
+    && compose.services['model-ledger-egress'].ports?.length === 1
+    && String(compose.services['model-ledger-egress'].ports[0]).startsWith('127.0.0.1:'),
+  'GATEWAY_LEDGER_DRIFT');
 }
 
 function docker(args) {
@@ -59,10 +67,16 @@ export async function checkLiveGateway(expected, project = 'crewos-model-gateway
     && mounts.some(mount => mount.Destination === '/gateway-config' && mount.Type === 'bind' && mount.RW === false),
   'GATEWAY_RUNNING_PERSISTENCE_DRIFT');
   const networks = Object.keys(JSON.parse(runDocker(['inspect', '--format', '{{json .NetworkSettings.Networks}}', id])));
-  required(networks.length === 2 && networks.includes(`${project}_model-internal`)
-    && networks.includes(`${project}_model-egress`), 'GATEWAY_RUNNING_NETWORK_DRIFT');
+  required(networks.length === 1 && networks.includes(`${project}_model-internal`), 'GATEWAY_RUNNING_NETWORK_DRIFT');
   required(runDocker(['network', 'inspect', '--format', '{{.Internal}}', `${project}_model-internal`]).trim() === 'true',
     'GATEWAY_INTERNAL_NETWORK_DRIFT');
+  const gatewayEnv = JSON.parse(runDocker(['inspect', '--format', '{{json .Config.Env}}', id]));
+  required(!gatewayEnv.some(value => value.startsWith('OPENCODE_GO_API_KEY=')), 'GATEWAY_REAL_KEY_EXPOSED');
+  const ledgerIds = runDocker(['ps', '--filter', `label=com.docker.compose.project=${project}`,
+    '--filter', 'label=com.docker.compose.service=model-ledger-egress', '--format', '{{.ID}}']).trim().split('\n').filter(Boolean);
+  required(ledgerIds.length === 1, 'GATEWAY_LEDGER_NOT_UNIQUE');
+  required(runDocker(['inspect', '--format', '{{.State.Health.Status}}', ledgerIds[0]]).trim() === 'healthy',
+    'GATEWAY_LEDGER_UNHEALTHY');
   for (const name of MODEL_GATEWAY_FILES) {
     const deployed = runDocker(['exec', id, 'cat', `/app/data/${name}`]);
     required(sha(deployed) === sha(expected[name]),
