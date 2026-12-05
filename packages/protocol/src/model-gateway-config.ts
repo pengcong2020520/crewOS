@@ -1,7 +1,7 @@
 import { selectModel, validateModelManifest, type ModelManifest } from './model-manifest.js';
 
 export const BIFROST_IMAGE = 'maximhq/bifrost:v2.4.0@sha256:a1c90607dcfd13c1fb2f9476ceb3bb24407a50ade7fdf3e61a59fb42b09e5c57';
-export const MODEL_GATEWAY_RELAY_URL = 'http://model-ledger-egress:8081/v1';
+export const MODEL_GATEWAY_RELAY_URL = 'http://model-ledger-egress:8081';
 export const MODEL_GATEWAY_FILES = ['config.json', 'model-parameters.json', 'pricing.json'] as const;
 
 export interface BifrostArtifacts {
@@ -49,7 +49,9 @@ export function buildBifrostArtifacts(manifestInput: unknown, pricingInput: unkn
   }
   required(Object.keys(price).every((field) => ['provider', 'base_model', 'mode', ...Object.keys(minimumRates)].includes(field)),
     'local pricing has unsupported fields');
-  const upstreamBaseUrl = options.useLedgerEgress ? MODEL_GATEWAY_RELAY_URL : provider.baseUrl;
+  // Bifrost appends /v1/responses itself. The manifest records the client-facing /v1 URL.
+  required(provider.baseUrl.endsWith('/v1'), 'OpenCode Go base URL must end at /v1');
+  const upstreamBaseUrl = options.useLedgerEgress ? MODEL_GATEWAY_RELAY_URL : provider.baseUrl.slice(0, -3);
   const networkConfig: Record<string, unknown> = { base_url: upstreamBaseUrl, max_retries: 0 };
   if (options.useLedgerEgress) networkConfig.allow_private_network = true;
   const config = {

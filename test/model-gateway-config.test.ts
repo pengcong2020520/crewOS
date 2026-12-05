@@ -28,7 +28,7 @@ test('Bifrost artifacts are one-provider, one-key, no-fallback and keep actual k
     { name: 'opencode-go', value: 'env.OPENCODE_GO_API_KEY', models: ['gpt-6-luna'], weight: 1 },
   ]);
   assert.equal(config.providers['opencode-go']?.network_config.base_url,
-    'https://opencode.ai/inference/go/openai/v1');
+    'https://opencode.ai/inference/go/openai');
   assert.equal(config.providers['opencode-go']?.network_config.max_retries, 0);
   assert.equal(config.providers['opencode-go']?.send_back_raw_response, true);
   assert.deepEqual(config.governance.virtual_keys, []);
@@ -65,6 +65,10 @@ test('gateway generation rejects missing receipt, extra model, fallback and inco
   const cheap = copy(pricing);
   (cheap['opencode-go/gpt-6-luna'] as Record<string, unknown>).input_cost_per_token = 0;
   assert.throws(() => buildBifrostArtifacts(manifest, cheap), /below the reviewed conservative rate/);
+  const wrongUpstreamPath = copy(manifest);
+  (wrongUpstreamPath.providers as Record<string, { baseUrl: string }>)['opencode-go']!.baseUrl =
+    'https://opencode.ai/inference/go/openai';
+  assert.throws(() => buildBifrostArtifacts(wrongUpstreamPath, pricing), /audited endpoint/);
 });
 
 test('the reserved ledger egress target changes only the upstream network address', async () => {

@@ -59,7 +59,7 @@ try {
   const artifacts = buildBifrostArtifacts(manifest, pricing);
   // Only this synthetic test points the provider at a local fake upstream.
   artifacts.config.providers['opencode-go'].network_config = {
-    base_url: `http://host.docker.internal:${port}/v1`, max_retries: 0, allow_private_network: true,
+    base_url: `http://host.docker.internal:${port}`, max_retries: 0, allow_private_network: true,
   };
   const files = serializeBifrostArtifacts(artifacts);
   for (const [name, content] of Object.entries(files)) {

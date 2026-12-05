@@ -15,6 +15,8 @@
 
 `model-internal` 是 Docker 内部网络；Bifrost 同时接它和 `model-egress`，没有宿主机端口。后续模型容器只可接 `crewos-model-gateway_model-internal`，不能接 `model-egress` 或默认可出网网络。配置生成目录默认是 `data/model-gateway/generated/`，只含环境变量引用和本地价格；Bifrost 启动时复制到持久卷 `/app/data`，配置与日志分别落 `config.db`、`logs.db`。`gateway-compose down` 不删卷。
 
+清单中的 OpenCode Go 地址以 `/v1` 结尾；配置生成时去掉这一段，因为 Bifrost v2.4.0 转发 Responses 时会自行追加 `/v1/responses`。第 3 个 PR 的出口记账件地址也必须提供服务根地址。
+
 网关容器独占 `OPENCODE_GO_API_KEY` 和 `BIFROST_SETUP_TOKEN`。用户服务、模型容器、预览网关均不接收它们；没有静态虚拟密钥。`send_back_raw_response` 已开启以供下一 PR 提取供应商 `usage.opencode.list_cost`，`disable_content_logging` 关闭内容日志；是否彻底不留原文仍须用真实部署版本核对，不能把配置开关当验收。下一 PR 必须在提取后脱敏并限制原始回包留存。Bifrost 的估算金额和异步日志不作为 CrewOS 结算凭证。
 
 ## 操作与验收边界
