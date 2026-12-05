@@ -28,6 +28,8 @@ test('FULL WAL intent, dispatched CAS, exact charge once and recovery lock', asy
     const lease = store.register(application('a', { projectStepLimitUsd: .7, projectRemainingUsd: .6,
       nodeLimitUsd: .5 }));
     assert.equal(lease.budgetUsd, .5);
+    assert.throws(() => store.register({ ...application('hidden'), budgetUsd: 20 } as LeaseApplication),
+      /EGRESS_LEASE_INVALID/);
     assert.equal(lease.token.length, 64);
     assert.equal(store.getByToken(lease.token)?.attemptId, 'a');
     const intent = store.beginRequest(lease.id);
@@ -71,6 +73,8 @@ test('raw JSON and SSE require one completed terminal with exact vendor list cos
   'application/json'), /EGRESS_USAGE_UNKNOWN/);
   assert.throws(() => parseVendorUsage(Buffer.from('data: {"type":"response.created"}\n\n'),
     'text/event-stream'), /EGRESS_VENDOR_INCOMPLETE/);
+  assert.throws(() => parseVendorUsage(Buffer.from(JSON.stringify({ ...vendorBody(.01), status: 'incomplete' })),
+    'application/json'), /EGRESS_VENDOR_INCOMPLETE/);
 });
 
 test('proxy persists completed receipt before response and closes EOF as unknown 502', async () => {

@@ -107,7 +107,11 @@ export class EgressLeaseStore {
   }
 
   register(input: LeaseApplication): EgressLease & { token: string } {
-    required(['attempt', 'chat', 'eval'].includes(input.callerType) && identifier(input.projectId)
+    required(input && typeof input === 'object' && !Array.isArray(input)
+      && Object.keys(input).every(key => ['callerType', 'projectId', 'nodeId', 'attemptId',
+        'projectStepLimitUsd', 'projectRemainingUsd', 'nodeLimitUsd', 'maxRequests',
+        'maxOutputTokens', 'maxRequestBytes', 'allowedModels', 'ttlSeconds'].includes(key))
+      && ['attempt', 'chat', 'eval'].includes(input.callerType) && identifier(input.projectId)
       && identifier(input.nodeId) && identifier(input.attemptId)
       && (input.projectStepLimitUsd === undefined || positive(input.projectStepLimitUsd))
       && positive(input.projectRemainingUsd)

@@ -127,8 +127,11 @@ try {
   assert.notEqual(publicProbe.status, 0, 'Bifrost container reached public IP');
   const gatewayPort = Number(docker([...composeArgs, 'port', 'gateway', '8080']).trim().split(':').at(-1));
   const ledgerPort = Number(docker([...composeArgs, 'port', 'model-ledger-egress', '8081']).trim().split(':').at(-1));
+  assert.ok(Number.isInteger(gatewayPort) && gatewayPort > 0);
+  assert.ok(Number.isInteger(ledgerPort) && ledgerPort > 0);
   const gatewayBase = `http://127.0.0.1:${gatewayPort}`;
   ledgerBase = `http://127.0.0.1:${ledgerPort}`;
+  stage = 'host-auth-check';
   assert.equal((await jsonFetch(`${gatewayBase}/v1/responses`, { model: 'opencode-go/gpt-6-luna', input: 'unauthorized' })).status, 401);
 
   async function virtualKey() {
@@ -222,10 +225,15 @@ try {
      })}); console.log(JSON.stringify({delta:result.chargeDeltaUsd,spent:s.getLease(${JSON.stringify(jsonLease.id)}).spentUsd})); s.close();`]).trim());
   assert.deepEqual(replay, { delta: 0, spent: .012345 });
   assert.equal(upstreamFailure, undefined, upstreamFailure?.message);
+  for (const service of ['gateway', 'model-ledger-egress']) {
+    const logs = docker(['logs', container(service)]);
+    assert.ok(!logs.includes(supplierKey) && !logs.includes('synthetic-gateway-answer'),
+      `${service} logged a credential or raw supplier body`);
+  }
   console.log('LEDGER_GATE_7_OK intent-before-dispatch full-sync eof-single list-cost-json-sse unknown-lock budget-block receipt-idempotency header-forward network-isolation');
 } catch (error) {
-  console.error(`LEDGER_GATE_FAILED ${stage} ${sanitize(error.message)}`);
-  if (stage === 'compose-start') {
+  console.error(`LEDGER_GATE_FAILED ${stage} ${sanitize(error.stack ?? error.message)} ${sanitize(error.cause?.message)}`);
+  if (stage !== 'startup') {
     const status = spawnSync('docker', [...composeArgs, 'ps', '-a'], { env, encoding: 'utf8' });
     console.error(`LEDGER_GATE_STATUS ${sanitize(status.stdout || status.stderr)}`);
     for (const service of ['gateway', 'model-ledger-egress']) {
