@@ -16,15 +16,15 @@
 2. 核实 CC Switch 可嵌入接口或明确 HTTP 边界；不嵌入凭证。
 3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
 
-### Pi 分层运行时 PR1 · 独立执行器
+### Pi PR1 · 独立执行器
 
 从已关闭的 PR #13 提取 Pi 角色执行能力，按当前 `RoleExecutor` 和三参 `RoleToolWorkspace` 契约重新接线。精确锁定 `@earendil-works/pi-coding-agent@1.7.0` 与 `typebox@1.4.3`。每个节点创建内存会话和私有临时目录，只注册 CrewOS 显式工具；`load_skill`、声明输入、当前角色草稿、声明输出及固定测试命令均受本节点围栏约束。模型用量以供应商回执或已核实的 OpenCode Go 价格计算，未知费用阻断，失败与取消保留已知费用；限轮、限工具、限时与预算熔断在执行器内生效。
 
-本 PR 只提供可直接调用的执行器及离线协议测试，不修改运行时路由、服务准入、工作流、持久 attempt 或部署配置。后续 PR 再处理持久 attempt／费用结算、Pi 显式服务准入及任务级分层；本轮通过测试不表示 Pi 已在业务流程中启用，也不表示模型、飞书或 Docker 已现场验收。
+本 PR 只提供可直接调用的执行器及离线协议测试，不修改运行时路由、服务准入、工作流、持久 attempt 或部署配置。后续 PR2 处理持久 attempt／费用结算，PR3 处理 Pi 显式服务准入与按角色选运行时的接线；本轮通过测试不表示 Pi 已在业务流程中启用，也不表示模型、飞书或 Docker 已现场验收。
 
 PR #93 审核后的修正：Pi 1.7.0 内存设置显式关闭自动压缩、自动重试和缓存预热，避免 `compaction_end`、`entry_appended` 的额外模型费用绕过 `message_end` 计费；真实 SDK 离线用例读取设置断言。所有声明工具标记顺序执行，同轮 `test` 与源码编辑按 Pi 的批次语义测试，防止旧源码测试通过后新源码被误报通过。工具事件每次执行有独立去重 nonce、供应商工具 ID 限长；内部预算熔断会取消在途沙箱测试，取消时等 Pi 会话完成用量回收再卸载监听。
 
-Pi 的独立上下文已覆盖所有 `human_gate` 的返工判定、直接打回后的已发布产物原文字节比较、群聊消息与立项背景、已解析附件来源、同源码沙箱失败诊断，并复用共享 `readGatewayBaseline` 读取返工基线；固定 Docker 测试前执行 `sandbox.preflight`。这仍不是完整 F2 上下文对齐：共享外部运行时还包含上轮未发布草稿的返工提示、审计角色的细化证据来源与分轮报告协议，以及 Wiki 检索引用验证，Pi 未逐项复用这些语义。PR2–PR4 接线前需补齐并核验；持久 attempt、预算重启草稿绑定与费用结算归 PR2，本 PR1 移除了执行器的预算重启声明，不以本轮离线用例证明跨 attempt 恢复。
+Pi 的独立上下文已覆盖所有 `human_gate` 的返工判定、直接打回后的已发布产物原文字节比较、群聊消息与立项背景、已解析附件来源、同源码沙箱失败诊断，并复用共享 `readGatewayBaseline` 读取返工基线；固定 Docker 测试前执行 `sandbox.preflight`。这仍不是完整 F2 上下文对齐：现有角色上下文实现还包含上轮未发布草稿的返工提示、审计角色的细化证据来源与分轮报告协议，以及 Wiki 检索引用验证，Pi 未逐项复用这些语义。PR2–PR3 接线前需补齐并核验；持久 attempt、预算重启草稿绑定与费用结算归 PR2，本 PR1 移除了执行器的预算重启声明，不以本轮离线用例证明跨 attempt 恢复。
 
 依赖风险：2026-12-05 在本分支执行 `npm audit --omit=dev` 得到 4 条生产依赖告警（3 critical、1 high），main 为 0 条。来源是 Pi 1.7.0 嵌套锁定的 `cross-spawn@7.0.6` 与 `minimatch@11.0.3`；前者的命令／参数注入公告限定 Windows 执行场景（[GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)、[GHSA-m6qr-m48x-3xhh](https://github.com/advisories/GHSA-m6qr-m48x-3xhh)、[GHSA-w3gc-668g-rf8f](https://github.com/advisories/GHSA-w3gc-668g-rf8f)），后者涉及长通配模式的计算／内存耗尽及 `escape()` 匹配偏差（[GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)、[GHSA-hqmv-qgp3-jx75](https://github.com/advisories/GHSA-hqmv-qgp3-jx75)、[GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4)）。Pi 当前未装配到服务，仓库 Linux 常驻路径不触发 Windows 条件；后续接线仍需按实际调用面复核，PR1 不改上游锁定依赖或添加 overrides。
 
@@ -40,7 +40,7 @@ PR06 开发期 Messages 适配器遵循 [Claude 官方工具往返协议](https:
 
 ## Harness 验收
 
-2026-12-05 Pi PR1 初版：`npm ci`、清空 `dist/` 后运行 `npm test`，728/728 通过；`npm run build && node --test dist/test/pi-agent-executor.test.js`，13/13 通过。审核修订后清空 `dist/` 再运行 `npm test`，742/742 通过；`npm run build && node --test dist/test/pi-agent-executor.test.js`，27/27 通过。新增真实 SDK 设置、同轮测试与编辑竞态、守卫回退、取消用量回收、F2 返工与上下文、沙箱预检及费用熔断的离线断言。这些是离线协议证据；Pi 仍未装配进路由，也没有真实模型、飞书或 Docker 现场回执。
+2026-12-05 Pi PR1 初版：`npm ci`、清空 `dist/` 后运行 `npm test`，728/728 通过；`npm run build && node --test dist/test/pi-agent-executor.test.js`，13/13 通过。审核修订后清空 `dist/` 再运行 `npm test`，742/742 通过；`npm run build && node --test dist/test/pi-agent-executor.test.js`，27/27 通过。复核又补强单个超长工具 ID、可控取消后用量和裸 API key 脱敏用例，定向 28/28、清空 `dist/` 后完整 `npm test` 743/743 通过；对构建产物临时移除各自守卫时三项定向测试分别失败，随后重新构建恢复。这些是离线协议证据；Pi 仍未装配进路由，也没有真实模型、飞书或 Docker 现场回执。
 
 写作规范接入的自动化覆盖唯一标记、版本与 UTF-8 上限、独立编译目录和 cwd、丢失／损坏标准零模型拒绝及混合 JSON/Markdown 契约；完整回归 373/373。该结果证明提示接线与资产打包，不证明模型内容或视觉已达标，见[本轮证据](../archive/acceptance/2026-12-03-project-document-quality.md)。
 

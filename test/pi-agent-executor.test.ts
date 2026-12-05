@@ -67,7 +67,7 @@ class FakeSession {
 async function fixture(step: Step, options: { pack?: 'mvp-brief-spec-crew' | 'mvp-fullstack-crew';
   nodeId?: 'clarify_scope' | 'design_contract' | 'implement_app' | 'independent_audit';
   sandbox?: NodeSandbox; onAbort?: (session: FakeSession) => Promise<void>;
-  deadlineSignal?: AbortSignal } = {}) {
+  deadlineSignal?: AbortSignal; apiKey?: string } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-port-'));
   const pack = await loadCrewPack(path.join(process.cwd(), 'crews', options.pack ?? 'mvp-brief-spec-crew'));
   const node = pack.workflow.nodes.find((item) => item.id === (options.nodeId ?? 'clarify_scope'))!;
@@ -97,7 +97,8 @@ async function fixture(step: Step, options: { pack?: 'mvp-brief-spec-crew' | 'mv
   }
   const sessions: FakeSession[] = [];
   const factoryInputs: Array<{ cwd: string; agentDir: string; tools: ToolDefinition[]; systemPrompt: string }> = [];
-  const executor = new PiAgentExecutor(db, { providerId: 'opencode-go', modelId: 'gpt-6-luna', apiKey: 'fixture',
+  const executor = new PiAgentExecutor(db, { providerId: 'opencode-go', modelId: 'gpt-6-luna',
+    apiKey: options.apiKey ?? 'fixture',
     sandbox: options.sandbox, deadlineSignal: options.deadlineSignal,
     createSession: async (input) => {
       factoryInputs.push(input);
@@ -405,11 +406,11 @@ test('Pi requires changed output when an ordinary human gate returns to its dire
   } finally { await state.close(); }
 });
 
-test('Pi rejects unknown, repeated and oversized tool IDs before publication', async () => {
-  for (const mode of ['unknown', 'repeated', 'oversized'] as const) {
+test('Pi rejects unknown and repeated tool IDs before publication', async () => {
+  for (const mode of ['unknown', 'repeated'] as const) {
     const state = await fixture(async (session) => {
       session.emit({ type: 'tool_execution_start', toolName: mode === 'unknown' ? 'shell' : 'load_skill',
-        toolCallId: mode === 'oversized' ? 'x'.repeat(129) : 'one', args: {} } as AgentSessionEvent);
+        toolCallId: 'one', args: {} } as AgentSessionEvent);
       if (mode === 'repeated') session.emit({ type: 'tool_execution_start', toolName: 'read_file',
         toolCallId: 'one', args: {} } as AgentSessionEvent);
       session.charge();
@@ -418,6 +419,24 @@ test('Pi rejects unknown, repeated and oversized tool IDs before publication', a
       assert.equal((await failed(state.execute)).message, 'PI_TOOL_ID_INVALID');
     } finally { await state.close(); }
   }
+});
+
+test('Pi rejects a single tool ID longer than 128 UTF-8 bytes', async () => {
+  const state = await fixture(async (session) => {
+    session.emit({ type: 'tool_execution_start', toolName: 'load_skill',
+      toolCallId: '界'.repeat(43), args: {} } as AgentSessionEvent);
+    if (session.aborted) return;
+    // Without the byte limit this is a complete attempt, so a missing guard cannot
+    // pass through a second prompt that repeats the oversized supplier ID.
+    await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '合成范围' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  });
+  try {
+    assert.equal((await failed(state.execute)).message, 'PI_TOOL_ID_INVALID');
+    assert.equal(state.sessions[0]!.prompts.length, 1);
+  } finally { await state.close(); }
 });
 
 test('Pi audit tool receipts remain distinct across attempts with the same supplier ID', async () => {
@@ -471,7 +490,7 @@ test('Pi redacts sandbox diagnostics from tool errors and treats Docker CLI exit
     const secret = 'fixture-api-key';
     const sandbox: NodeSandbox = { runTests: async () => ({ exitCode: mode === 'docker-cli' ? 125 : 1,
       timedOut: false, durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64),
-      output: `Authorization: Bearer ${secret}\nsecret=private\nat /Users/alice/work/server.mjs\nℹ tests 8\nℹ pass 0\nℹ fail 8\n` }) };
+      output: `raw-value ${secret}\nAuthorization: Bearer ${secret}\nsecret=private\nat /Users/alice/work/server.mjs\nℹ tests 8\nℹ pass 0\nℹ fail 8\n` }) };
     const state = await fixture(async (session) => {
       await prepareAppOutputs(session);
       try { await session.call('test', 'test-failure', {}); assert.fail('test should fail'); }
@@ -479,10 +498,13 @@ test('Pi redacts sandbox diagnostics from tool errors and treats Docker CLI exit
         const message = String(error);
         assert.match(message, mode === 'docker-cli' ? /PI_TEST_SANDBOX_UNAVAILABLE/ : /TOOL_TEST_FAILED/);
         assert.doesNotMatch(message, /fixture-api-key|secret=private|\/Users\/alice/);
-        if (mode === 'failed-test') assert.match(message, /REDACTED|HOST_PATH/);
+        if (mode === 'failed-test') {
+          assert.match(message, /raw-value \[REDACTED\]/, 'a bare API key is redacted without a Bearer prefix');
+          assert.match(message, /HOST_PATH/);
+        }
       }
       session.charge();
-    }, { pack: 'mvp-fullstack-crew', nodeId: 'implement_app', sandbox });
+    }, { pack: 'mvp-fullstack-crew', nodeId: 'implement_app', sandbox, apiKey: secret });
     try {
       const error = await failed(state.execute);
       assert.equal(error.message, mode === 'docker-cli' ? 'PI_TEST_SANDBOX_UNAVAILABLE' : 'PI_REQUIRED_WORK_MISSING');
@@ -645,6 +667,8 @@ test('Pi enforces round, tool, cost, and unknown-price limits with incurred usag
 test('Pi cancellation and timeout abort the private session and keep outputs unpublished', async () => {
   for (const mode of ['stop', 'timeout'] as const) {
     const entered = deferred<void>();
+    const abortStarted = deferred<void>();
+    const releaseLateUsage = deferred<void>();
     const deadline = new AbortController();
     const state = await fixture(async (session) => {
       await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
@@ -653,19 +677,25 @@ test('Pi cancellation and timeout abort the private session and keep outputs unp
       entered.resolve();
       await new Promise<void>(() => {});
     }, { deadlineSignal: deadline.signal,
-      onAbort: async (session) => { await Promise.resolve(); session.charge(.003); } });
+      onAbort: async (session) => {
+        abortStarted.resolve();
+        await releaseLateUsage.promise;
+        session.charge(.003);
+      } });
     try {
       const running = state.execute();
       await entered.promise;
       if (mode === 'stop') state.controller.abort(new Error('PROJECT_STOPPED'));
       else deadline.abort(new Error('DEADLINE_EXPIRED'));
+      await abortStarted.promise;
+      releaseLateUsage.resolve();
       const error = await failed(() => running);
       assert.equal(error.message, mode === 'stop' ? 'PI_ABORTED' : 'PI_TIME_LIMIT');
       assert.equal(error.incurredCostUsd, .005, 'usage emitted during abort drain is still counted');
       assert.equal(state.sessions[0]!.aborted, true);
       assert.equal(state.sessions[0]!.disposed, true);
       await assert.rejects(readFile(path.join(state.workspace.artifactsDir, 'brief/scope-brief.md')));
-    } finally { await state.close(); }
+    } finally { releaseLateUsage.resolve(); await state.close(); }
   }
 });
 
