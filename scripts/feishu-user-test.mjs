@@ -8,7 +8,9 @@ import {
   createOAuthProof, inspectMessageResponse, parseLoopbackRedirect,
 } from './feishu-user-test-core.mjs';
 
-const TOKEN_URL = 'https://accounts.feishu.cn/oauth/v3/token';
+// Feishu's v3 token endpoint currently rejects valid S256 PKCE with 20049.
+// Keep authorization-code exchange and refresh on the documented v2 endpoint.
+const TOKEN_URL = 'https://open.feishu.cn/open-apis/authen/v2/oauth/token';
 const USER_INFO_URL = 'https://open.feishu.cn/open-apis/authen/v1/user_info';
 const MESSAGE_BASE = 'https://open.feishu.cn/open-apis';
 const DEFAULT_TOKEN_FILE = join(homedir(), '.config', 'crewos', 'feishu-user-test.json');
@@ -105,8 +107,8 @@ async function requestJson(url, options) {
 async function exchangeToken(params) {
   const payload = await requestJson(TOKEN_URL, {
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams(params),
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+    body: JSON.stringify(params),
   });
   if (!payload.access_token || !payload.refresh_token || !Number.isFinite(payload.expires_in)) {
     throw new Error('TEST_TOKEN_RESPONSE_INCOMPLETE');
@@ -177,6 +179,7 @@ async function validToken() {
 }
 
 async function login() {
+  const oauthWaitMs = 30 * 60 * 1000;
   const appId = env('CREWOS_FEISHU_TEST_APP_ID');
   const appSecret = env('CREWOS_FEISHU_TEST_APP_SECRET');
   env('CREWOS_FEISHU_TEST_OWNER_UNION_ID');
@@ -208,13 +211,13 @@ async function login() {
   try {
     console.log(JSON.stringify({ authorizationUrl: buildAuthorizeUrl({
       appId, redirectUri, state: proof.state, challenge: proof.challenge,
-    }), expiresInSeconds: 300 }));
+    }), expiresInSeconds: oauthWaitMs / 1000 }));
     let timeoutId;
     let code;
     try {
       code = await Promise.race([
         codePromise,
-        new Promise((_, reject) => { timeoutId = setTimeout(() => reject(new Error('TEST_OAUTH_TIMEOUT')), 300_000); }),
+        new Promise((_, reject) => { timeoutId = setTimeout(() => reject(new Error('TEST_OAUTH_TIMEOUT')), oauthWaitMs); }),
       ]);
     } finally { clearTimeout(timeoutId); }
     const payload = await exchangeToken({

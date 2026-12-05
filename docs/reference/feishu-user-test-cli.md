@@ -14,7 +14,9 @@
    CREWOS_FEISHU_TEST_CHAT_ID=oc_...
    ```
 
-3. 从仓库根目录运行登录命令。它只打印授权链接并在本机回环地址等候五分钟，**不会自行打开或切换浏览器**。测试用户自行打开链接、确认一次授权即可；CLI 验证授权范围和 `union_id` 后，把用户令牌存入 `~/.config/crewos/feishu-user-test.json`，文件权限为 `0600`。令牌可自动刷新，App Secret 仍只从进程环境读取。
+3. 从仓库根目录运行登录命令。它只打印授权链接并在本机回环地址等候三十分钟，**不会自行打开或切换浏览器**。测试用户自行打开链接、确认一次授权即可；CLI 验证授权范围和 `union_id` 后，把用户令牌存入 `~/.config/crewos/feishu-user-test.json`，文件权限为 `0600`。令牌可自动刷新，App Secret 仍只从进程环境读取。
+
+   换取和刷新用户令牌使用飞书文档中的 v2 OAuth token 接口。个人测试租户现场遇到 v3 对有效 PKCE 返回 `20049`；[飞书官方 SDK 仓库的复现记录](https://github.com/larksuite/oapi-sdk-go/issues/230)报告相同现象及 v2 成功的对照。授权码一次性使用；遇到该错误须重新发起授权。
 
    ```bash
    node --env-file=/绝对路径/feishu-test.env scripts/feishu-user-test.mjs login
