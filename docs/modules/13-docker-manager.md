@@ -2,11 +2,11 @@
 
 ## 模型网关网络模板（2026-12-05）
 
-本轮新增独立的 Bifrost Compose 网络：`model-internal` 标记 `internal: true`，留给后续需要模型的容器；`model-egress` 仅供 Bifrost 向上游出口通信。Bifrost 同时接两网，不发布宿主机端口；setup token 与真实供应商密钥只放在 Bifrost 的环境，不放到模型容器。未来模型容器只接 `model-internal`，不得同时接 `model-egress`、预览网络或默认可出网网络。现有计算沙箱与预览租约网络不在本 PR 迁移，也不把它们接到 Bifrost。
+本轮把 Bifrost Compose 改为「Bifrost 只接 `model-internal`；出口记账件同时接 `model-internal` 与 `model-egress`」。前者标记 `internal: true`，Bifrost 没有默认网桥、公网出口或宿主机端口；真实供应商密钥只在出口记账件环境中，Bifrost 仅有内部令牌和自己的 setup token。出口记账件把私有 SQLite WAL 库放在独立持久卷，控制 API 仅发布宿主机回环端口并要求独立管理员令牌。未来模型容器只接 `model-internal`，不得同时接 `model-egress`、预览网络或默认可出网网络。现有计算沙箱与预览租约网络不在本 PR 迁移，也不把它们接到 Bifrost。
 
-静态 Compose 检查只证明模板的网络、挂载和密钥声明；Docker 假上游集成只证明该测试环境的通信与隔离，不代表 guest/Lima 上的实际部署。合并前不启动或修改 `crewos-resident` 的常驻服务；真实网络路由、端口与持久卷权限在未来 guest 部署时另行验收。
+静态 Compose 检查只证明模板的网络、挂载和密钥声明；CI Docker 假上游集成还须从 Bifrost 容器内验证不能连接公网 IP、不能读取真实供应商密钥，并验证出口记账件能连接假上游。这些仅证明 CI 合成环境，不代表 guest/Lima 实际部署。本 PR 不启动或修改 `crewos-resident` 的常驻服务；真实网络路由、回环端口与卷权限在未来 guest 部署时另行验收。
 
-本机使用合成变量运行 `docker compose --env-file /dev/null -f deploy/model-gateway.compose.yaml config -q` 通过静态解析；五项配置测试覆盖双网、无宿主端口、持久卷、独占 setup token、生成文件无密钥。CI 的独立 Docker job 另用假上游验证运行拓扑；其结果不回填为 guest 现场验收。
+PR #98 的双网模板检查是历史结果，不代表本轮单网拓扑；本轮以新模板的离线检查和 CI 合成容器回执为准。
 
 状态：部分。本机 Linux 原生文件系统、双 UID/独立 rootless daemon、真实项目无网 Docker 研发与审计测试已验。当前项目终审后自动产生健康预览租约并回帖原话题；仅重建网关后，同一应用容器、网络、数据卷和到期时间保持，W-07 与外部页面读写同一数据。负责人 Web 停止后直接 HTTP 为 `404`，应用容器、加载器、卷和网络均已清理，项目 `done` 与费用保留。该网关重建不等于 daemon 故障恢复；自然到期、独立物理主机和跨主机恢复仍未验。早期隔离证据见 [PR16 飞书真实验收](../implementation/preview-feishu-live-acceptance-2026-12-01.md) 与 [PR13 编排验收](../implementation/preview-compose-acceptance.md)，本次现场证据见[预览与工坊记录](../archive/acceptance/2026-12-03-preview-studio-live.md)。
 

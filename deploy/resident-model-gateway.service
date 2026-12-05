@@ -1,5 +1,5 @@
 [Unit]
-Description=CrewOS rootless Bifrost model gateway
+Description=CrewOS rootless Bifrost and egress ledger
 After=docker.service
 Requires=docker.service
 

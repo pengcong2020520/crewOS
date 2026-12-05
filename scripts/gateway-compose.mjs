@@ -1,4 +1,4 @@
-// Run only on the Linux owner of a rootless Docker daemon. The Compose file passes secrets to Bifrost alone.
+// Run only on the Linux owner of a rootless Docker daemon. Only the ledger receives the supplier key.
 import { spawnSync } from 'node:child_process';
 import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
@@ -33,7 +33,7 @@ try {
   const compose = ['--host', dockerHost, 'compose', '--env-file', '/dev/null', '-f', path.join(root, 'deploy/model-gateway.compose.yaml')];
   if (command === 'up') {
     await writeGatewayConfig(root, configDir);
-    docker([...compose, 'up', '-d', '--wait'], env);
+    docker([...compose, 'up', '-d', '--build', '--wait'], env);
     const expected = await checkGatewayFiles(root, configDir);
     await checkLiveGateway(expected);
   } else if (command === 'check') {

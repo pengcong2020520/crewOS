@@ -1,4 +1,4 @@
-// CI-only synthetic probe. It uses an isolated Compose project and never reads a repository .env.
+// CI-only: pinned Bifrost, real ledger container, synthetic credentials and local fake supplier.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -9,129 +9,239 @@ import path from 'node:path';
 import { buildBifrostArtifacts, serializeBifrostArtifacts } from '../dist/packages/protocol/src/model-gateway-config.js';
 import { checkLiveGateway } from './gateway-check.mjs';
 
-const project = `crewos-gateway-test-${process.pid}`;
-const testSupplierKey = 'synthetic-supplier-key';
-const testSetupToken = 'synthetic-setup-token';
-const nodeImage = 'node@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54';
-const dir = await mkdtemp(path.join(os.tmpdir(), 'crewos-gateway-docker-'));
-// Bifrost runs as uid 1000 and must traverse the test bind mount.
-await chmod(dir, 0o755);
+const project = `crewos-ledger-ci-${process.pid}`;
+const supplierKey = 'synthetic-supplier-key';
+const setupToken = 'synthetic-setup-token';
+const internalToken = 'synthetic-internal-token-32-bytes';
+const adminToken = 'synthetic-admin-token-32-bytes--';
+const dir = await mkdtemp(path.join(os.tmpdir(), 'crewos-ledger-ci-'));
+await chmod(dir, 0o755); // Bifrost's non-root UID must traverse this synthetic bind mount.
 const compose = path.resolve('deploy/model-gateway.compose.yaml');
 const override = path.join(dir, 'test.compose.yaml');
-const env = {
-  PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp',
+const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp',
   ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
-  CREWOS_GATEWAY_CONFIG_DIR: dir,
-  OPENCODE_GO_API_KEY: testSupplierKey,
-  BIFROST_SETUP_TOKEN: testSetupToken,
-};
+  CREWOS_GATEWAY_CONFIG_DIR: dir, OPENCODE_GO_API_KEY: supplierKey,
+  BIFROST_SETUP_TOKEN: setupToken, CREWOS_EGRESS_INTERNAL_TOKEN: internalToken,
+  CREWOS_EGRESS_ADMIN_TOKEN: adminToken };
 const composeArgs = ['compose', '--env-file', '/dev/null', '-p', project, '-f', compose, '-f', override];
 let stage = 'startup';
 function sanitize(value) {
-  return String(value ?? '').replaceAll(testSupplierKey, '[REDACTED_SUPPLIER_KEY]')
-    .replaceAll(testSetupToken, '[REDACTED_SETUP_TOKEN]').slice(-3000);
+  return String(value ?? '').replaceAll(supplierKey, '[KEY]').replaceAll(setupToken, '[SETUP]')
+    .replaceAll(internalToken, '[INTERNAL]').replaceAll(adminToken, '[ADMIN]').slice(-4000);
 }
 function docker(args) {
   const result = spawnSync('docker', args, { cwd: process.cwd(), env, encoding: 'utf8', maxBuffer: 4_000_000 });
-  if (result.error || result.status !== 0) {
-    throw new Error(`DOCKER_EXIT_${result.status ?? 'ERROR'} ${sanitize(result.stderr || result.error?.message)}`);
-  }
+  if (result.error || result.status !== 0) throw new Error(`DOCKER_EXIT_${result.status ?? 'ERROR'} ${sanitize(result.stderr || result.error?.message)}`);
   return result.stdout;
 }
-let hits = 0;
-let lastUpstreamPath = '';
-const fake = http.createServer(async (request, response) => {
-  lastUpstreamPath = request.url ?? '';
-  if (request.url !== '/v1/responses') { response.writeHead(404); response.end(); return; }
-  for await (const _chunk of request) { /* Drain request before sending a supplier receipt. */ }
-  hits++;
-  response.writeHead(200, { 'content-type': 'application/json' });
-  response.end(JSON.stringify({ id: 'resp_synthetic', object: 'response', status: 'completed', model: 'gpt-6-luna',
+function container(service) {
+  const id = docker(['ps', '--filter', `label=com.docker.compose.project=${project}`,
+    '--filter', `label=com.docker.compose.service=${service}`, '--format', '{{.ID}}']).trim();
+  assert.match(id, /^[a-f0-9]+$/);
+  return id;
+}
+function inspectLedger(expression) {
+  const id = container('model-ledger-egress');
+  return JSON.parse(docker(['exec', id, 'node', '--input-type=module', '-e',
+    `import { DatabaseSync } from 'node:sqlite'; const db=new DatabaseSync('/home/node/data/ledger.sqlite',{readOnly:true}); console.log(JSON.stringify(${expression})); db.close();`]).trim());
+}
+function vendorBody(cost) {
+  return { id: 'resp_synthetic', object: 'response', status: 'completed', model: 'gpt-6-luna',
     output: [{ type: 'message', id: 'msg_synthetic', role: 'assistant', status: 'completed',
       content: [{ type: 'output_text', text: 'synthetic-gateway-answer', annotations: [] }] }],
-    usage: { input_tokens: 17, output_tokens: 4, total_tokens: 21, opencode: { list_cost: 0.012345 } } }));
+    usage: { input_tokens: 17, output_tokens: 4, total_tokens: 21,
+      input_tokens_details: { cached_tokens: 2 }, cost: 0, opencode: { list_cost: cost } } };
+}
+const hits = { json: 0, stream: 0, eof: 0, missing: 0, budget: 0 };
+let upstreamFailure;
+let ledgerBase = '';
+const fake = http.createServer(async (request, response) => {
+  try {
+    assert.equal(request.url, '/v1/responses');
+    assert.equal(request.headers.authorization, `Bearer ${supplierKey}`);
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const mode = Object.keys(hits).find(name => JSON.stringify(body.input).includes(`synthetic-${name}`));
+    assert.ok(mode, `unknown fake upstream mode ${JSON.stringify(body.input)}`);
+    hits[mode]++;
+    // The physical arrival must observe a committed started intent and dispatched CAS.
+    const durable = inspectLedger(`({journal:db.prepare('PRAGMA journal_mode').get().journal_mode,
+      sync:db.prepare('PRAGMA synchronous').get().synchronous,
+      row:db.prepare("SELECT status,dispatched FROM egress_receipts WHERE status='started' ORDER BY rowid DESC LIMIT 1").get()})`);
+    assert.equal(durable.journal, 'wal');
+    assert.equal(durable.sync, 2);
+    assert.deepEqual(durable.row, { status: 'started', dispatched: 1 });
+    const durabilityResponse = await fetch(`${ledgerBase}/admin/durability`,
+      { headers: { 'x-crewos-admin-token': adminToken } });
+    assert.equal(durabilityResponse.status, 200);
+    assert.deepEqual(await durabilityResponse.json(), { journalMode: 'wal', synchronous: 2 });
+    if (mode === 'eof') { request.socket.destroy(); return; }
+    if (mode === 'stream') {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(`event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_synthetic' } })}\n\n`);
+      response.end(`event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: vendorBody(.023456) })}\n\ndata: [DONE]\n\n`);
+      return;
+    }
+    const result = vendorBody(.012345);
+    if (mode === 'missing') delete result.usage.opencode;
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(result));
+  } catch (error) {
+    upstreamFailure = error;
+    if (!response.headersSent) response.writeHead(500, { 'content-type': 'application/json' });
+    response.end('{}');
+  }
 });
+
+async function jsonFetch(url, body, headers = {}) {
+  const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify(body) });
+  return { status: response.status, body: await response.text() };
+}
+
 try {
   await new Promise(resolve => fake.listen(0, '0.0.0.0', resolve));
-  const port = fake.address().port;
+  const fakePort = fake.address().port;
   const manifest = JSON.parse(await readFile('config/models.json', 'utf8'));
   const pricing = JSON.parse(await readFile('config/bifrost-pricing.json', 'utf8'));
-  const artifacts = buildBifrostArtifacts(manifest, pricing);
-  // Only this synthetic test points the provider at a local fake upstream.
-  artifacts.config.providers['opencode-go'].network_config = {
-    base_url: `http://host.docker.internal:${port}`, max_retries: 0, allow_private_network: true,
-  };
-  const files = serializeBifrostArtifacts(artifacts);
+  const files = serializeBifrostArtifacts(buildBifrostArtifacts(manifest, pricing, { useLedgerEgress: true }));
   for (const [name, content] of Object.entries(files)) {
-    assert.ok(!content.includes(testSupplierKey) && !content.includes(testSetupToken));
+    assert.ok(!content.includes(supplierKey) && !content.includes(internalToken));
     await writeFile(path.join(dir, name), content, { mode: 0o644 });
   }
-  await writeFile(override, 'services:\n  gateway:\n    extra_hosts: ["host.docker.internal:host-gateway"]\n    ports: ["127.0.0.1::8080"]\n');
+  await writeFile(override, `services:\n  gateway:\n    ports: ["127.0.0.1::8080"]\n  model-ledger-egress:\n    extra_hosts: ["host.docker.internal:host-gateway"]\n    environment:\n      NODE_ENV: test\n      CREWOS_EGRESS_TEST_UPSTREAM_URL: http://host.docker.internal:${fakePort}\n`);
   stage = 'compose-validate';
   docker([...composeArgs, 'config', '-q']);
   stage = 'compose-start';
-  docker([...composeArgs, 'up', '-d', '--wait', '--wait-timeout', '120']);
+  docker([...composeArgs, 'up', '-d', '--build', '--wait', '--wait-timeout', '150']);
   stage = 'live-check';
   await checkLiveGateway(files, project, docker);
-  const hostPort = Number(docker([...composeArgs, 'port', 'gateway', '8080']).trim().split(':').at(-1));
-  assert.ok(Number.isInteger(hostPort) && hostPort > 0);
-  const base = `http://127.0.0.1:${hostPort}`;
-  stage = 'auth-check';
-  const noKey = await fetch(`${base}/v1/responses`, { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'opencode-go/gpt-6-luna', input: 'synthetic request' }) });
-  assert.equal(noKey.status, 401); await noKey.body?.cancel();
-  const created = await fetch(`${base}/api/governance/virtual-keys`, { method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-bifrost-setup-token': testSetupToken },
-    body: JSON.stringify({ name: `synthetic-${randomUUID()}`, metadata: { attempt: 'synthetic-attempt' },
+  const gatewayId = container('gateway');
+  const gatewayEnv = JSON.parse(docker(['inspect', '--format', '{{json .Config.Env}}', gatewayId]));
+  assert.ok(!gatewayEnv.some(value => value.startsWith('OPENCODE_GO_API_KEY=')));
+  assert.ok(!docker(['exec', gatewayId, 'sh', '-c', 'env']).includes(supplierKey));
+  docker(['exec', gatewayId, 'wget', '-T', '2', '-q', '-O', '/dev/null', 'http://model-ledger-egress:8081/health']);
+  const publicProbe = spawnSync('docker', ['exec', gatewayId, 'wget', '-T', '2', '-q', '-O', '/dev/null', 'http://1.1.1.1/'],
+    { env, encoding: 'utf8', timeout: 5000 });
+  assert.notEqual(publicProbe.status, 0, 'Bifrost container reached public IP');
+  const gatewayPort = Number(docker([...composeArgs, 'port', 'gateway', '8080']).trim().split(':').at(-1));
+  const ledgerPort = Number(docker([...composeArgs, 'port', 'model-ledger-egress', '8081']).trim().split(':').at(-1));
+  const gatewayBase = `http://127.0.0.1:${gatewayPort}`;
+  ledgerBase = `http://127.0.0.1:${ledgerPort}`;
+  assert.equal((await jsonFetch(`${gatewayBase}/v1/responses`, { model: 'opencode-go/gpt-6-luna', input: 'unauthorized' })).status, 401);
+
+  async function virtualKey() {
+    const result = await jsonFetch(`${gatewayBase}/api/governance/virtual-keys`, {
+      name: `synthetic-${randomUUID()}`,
       provider_configs: [{ provider: 'opencode-go', allowed_models: ['gpt-6-luna'], key_ids: ['*'] }],
-      is_active: true, expires_at: new Date(Date.now() + 60_000).toISOString() }) });
-  assert.equal(created.status, 200);
-  const keyResponse = await created.json();
-  const virtualKey = keyResponse.virtual_key ?? keyResponse.virtualKey ?? keyResponse;
-  const key = virtualKey.value ?? virtualKey.key;
-  assert.equal(typeof key, 'string');
-  stage = 'fake-upstream';
-  const modelResponse = await fetch(`${base}/v1/responses`, { method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-    body: JSON.stringify({ model: 'opencode-go/gpt-6-luna', input: 'synthetic request' }) });
-  if (modelResponse.status !== 200) {
-    const failure = await modelResponse.text();
-    throw new Error(`MODEL_STATUS_${modelResponse.status} upstream_hits=${hits} upstream_path=${lastUpstreamPath} `
-      + `gateway_error=${sanitize(failure)}`);
+      is_active: true, expires_at: new Date(Date.now() + 120_000).toISOString(),
+    }, { 'x-bifrost-setup-token': setupToken });
+    assert.equal(result.status, 200, sanitize(result.body));
+    const parsed = JSON.parse(result.body);
+    const key = (parsed.virtual_key ?? parsed.virtualKey ?? parsed).value ?? (parsed.virtual_key ?? parsed.virtualKey ?? parsed).key;
+    assert.equal(typeof key, 'string');
+    return key;
   }
-  const body = await modelResponse.json();
-  assert.equal(hits, 1);
-  assert.equal(body.extra_fields?.raw_response?.usage?.opencode?.list_cost, 0.012345);
-  const containerId = docker(['ps', '--filter', `label=com.docker.compose.project=${project}`,
-    '--filter', 'label=com.docker.compose.service=gateway', '--format', '{{.ID}}']).trim();
-  const logsResult = spawnSync('docker', ['logs', containerId], { cwd: process.cwd(), env, encoding: 'utf8' });
-  assert.equal(logsResult.status, 0);
-  const gatewayLogs = `${logsResult.stdout}${logsResult.stderr}`;
-  assert.ok(!gatewayLogs.includes(testSupplierKey) && !gatewayLogs.includes(testSetupToken)
-    && !gatewayLogs.includes('synthetic-gateway-answer'));
-  stage = 'network-isolation';
-  const clientProbe = "const h=await fetch('http://gateway:8080/health'); if(!h.ok)process.exit(2); let escaped=false; try{await fetch('http://1.1.1.1/',{signal:AbortSignal.timeout(1500)});escaped=true}catch{} if(escaped)process.exit(3)";
-  docker(['run', '--rm', '--network', `${project}_model-internal`, '--entrypoint', 'node', nodeImage, '-e', clientProbe]);
-  console.log('GATEWAY_DOCKER_OK health image config auth fake-upstream=1 internal-network');
+  async function lease(suffix, overrides = {}) {
+    const result = await jsonFetch(`${ledgerBase}/admin/leases`, {
+      callerType: 'attempt', projectId: 'P-CI', nodeId: 'build', attemptId: suffix,
+      projectRemainingUsd: 1, maxRequests: 3, maxOutputTokens: 1024, maxRequestBytes: 4096,
+      allowedModels: ['gpt-6-luna'], ...overrides,
+    }, { 'x-crewos-admin-token': adminToken });
+    assert.equal(result.status, 201, sanitize(result.body));
+    return JSON.parse(result.body);
+  }
+  async function state(id) {
+    const response = await fetch(`${ledgerBase}/admin/leases/${id}`, { headers: { 'x-crewos-admin-token': adminToken } });
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  const key = await virtualKey();
+  async function throughBifrost(token, mode, stream = false) {
+    const response = await fetch(`${gatewayBase}/v1/responses`, { method: 'POST',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json',
+        'x-bf-eh-x-crewos-lease': token },
+      body: JSON.stringify({ model: 'opencode-go/gpt-6-luna', input: `synthetic-${mode}`, stream }) });
+    return { status: response.status, body: await response.text() };
+  }
+
+  stage = 'responses-json-header';
+  const jsonLease = await lease('json');
+  const jsonResult = await throughBifrost(jsonLease.token, 'json');
+  assert.equal(jsonResult.status, 200, sanitize(jsonResult.body));
+  assert.equal(hits.json, 1, 'Responses header was not forwarded to the ledger');
+  const jsonState = await state(jsonLease.id);
+  assert.equal(jsonState.receipts[0].status, 'completed');
+  assert.equal(jsonState.receipts[0].costUsd, .012345);
+  assert.equal(jsonState.spentUsd, .012345);
+
+  stage = 'responses-stream-header';
+  const streamLease = await lease('stream');
+  const streamResult = await throughBifrost(streamLease.token, 'stream', true);
+  assert.equal(streamResult.status, 200, sanitize(streamResult.body));
+  assert.equal(hits.stream, 1, 'Streaming Responses header was not forwarded to the ledger');
+  assert.equal((await state(streamLease.id)).receipts[0].costUsd, .023456);
+
+  stage = 'eof-single-dispatch';
+  const eofLease = await lease('eof');
+  const eofResult = await throughBifrost(eofLease.token, 'eof');
+  assert.notEqual(eofResult.status, 200);
+  assert.equal(hits.eof, 1, 'Bifrost repeated the physical supplier request');
+  assert.equal((await state(eofLease.id)).receipts[0].status, 'unknown');
+  const again = await throughBifrost(eofLease.token, 'eof');
+  assert.notEqual(again.status, 200);
+  assert.equal(hits.eof, 1, 'unknown lease was re-dispatched');
+  const directBlocked = await jsonFetch(`${ledgerBase}/v1/responses`, { model: 'gpt-6-luna', input: 'synthetic-eof' },
+    { authorization: `Bearer ${internalToken}`, 'x-crewos-lease': eofLease.token });
+  assert.equal(directBlocked.status, 409);
+
+  stage = 'missing-cost';
+  const missingLease = await lease('missing');
+  const missingResult = await throughBifrost(missingLease.token, 'missing');
+  assert.notEqual(missingResult.status, 200);
+  assert.equal((await state(missingLease.id)).receipts[0].status, 'unknown');
+
+  stage = 'budget-hard-stop';
+  const budgetLease = await lease('budget', { projectRemainingUsd: .001 });
+  const budgetResult = await throughBifrost(budgetLease.token, 'budget');
+  assert.notEqual(budgetResult.status, 200);
+  assert.equal(hits.budget, 0);
+  assert.equal((await state(budgetLease.id)).receipts.length, 0);
+
+  stage = 'receipt-idempotency';
+  const receipt = jsonState.receipts[0];
+  const ledgerId = container('model-ledger-egress');
+  const replay = JSON.parse(docker(['exec', ledgerId, 'node', '--input-type=module', '-e',
+    `import { EgressLeaseStore } from '/app/gateway/egress-lease-store.js';
+     const s=new EgressLeaseStore('/home/node/data/ledger.sqlite');
+     const result=s.finalizeReceipt(${JSON.stringify(receipt.requestId)},${JSON.stringify({
+       status: receipt.status, costUsd: receipt.costUsd, balanceCostUsd: receipt.balanceCostUsd,
+       inputTokens: receipt.inputTokens, outputTokens: receipt.outputTokens,
+       cacheReadTokens: receipt.cacheReadTokens, rawSha256: receipt.rawSha256, errorCode: receipt.errorCode,
+     })}); console.log(JSON.stringify({delta:result.chargeDeltaUsd,spent:s.getLease(${JSON.stringify(jsonLease.id)}).spentUsd})); s.close();`]).trim());
+  assert.deepEqual(replay, { delta: 0, spent: .012345 });
+  assert.equal(upstreamFailure, undefined, upstreamFailure?.message);
+  console.log('LEDGER_GATE_7_OK intent-before-dispatch full-sync eof-single list-cost-json-sse unknown-lock budget-block receipt-idempotency header-forward network-isolation');
 } catch (error) {
-  console.error(`GATEWAY_DOCKER_FAILED ${stage} ${sanitize(error.message)}`);
+  console.error(`LEDGER_GATE_FAILED ${stage} ${sanitize(error.message)}`);
   if (stage === 'compose-start') {
-    const status = spawnSync('docker', [...composeArgs, 'ps', '-a', '--format', 'json'],
-      { cwd: process.cwd(), env, encoding: 'utf8' });
-    console.error(`GATEWAY_DOCKER_STATUS ${sanitize(status.stdout || status.stderr)}`);
-    const containerId = spawnSync('docker', ['ps', '-a', '--filter', `label=com.docker.compose.project=${project}`,
-      '--filter', 'label=com.docker.compose.service=gateway', '--format', '{{.ID}}'],
-    { cwd: process.cwd(), env, encoding: 'utf8' }).stdout.trim();
-    if (containerId) {
-      const logs = spawnSync('docker', ['logs', '--tail', '50', containerId],
-        { cwd: process.cwd(), env, encoding: 'utf8' });
-      console.error(`GATEWAY_DOCKER_LOGS ${sanitize(logs.stdout + logs.stderr)}`);
+    const status = spawnSync('docker', [...composeArgs, 'ps', '-a'], { env, encoding: 'utf8' });
+    console.error(`LEDGER_GATE_STATUS ${sanitize(status.stdout || status.stderr)}`);
+    for (const service of ['gateway', 'model-ledger-egress']) {
+      const ids = spawnSync('docker', ['ps', '-a', '--filter', `label=com.docker.compose.project=${project}`,
+        '--filter', `label=com.docker.compose.service=${service}`, '--format', '{{.ID}}'], { env, encoding: 'utf8' });
+      if (ids.stdout.trim()) {
+        const logs = spawnSync('docker', ['logs', '--tail', '40', ids.stdout.trim()], { env, encoding: 'utf8' });
+        console.error(`LEDGER_GATE_LOGS_${service} ${sanitize(logs.stdout + logs.stderr)}`);
+      }
     }
   }
   process.exitCode = 1;
 } finally {
   try { docker([...composeArgs, 'down', '-v', '--remove-orphans']); }
-  catch { console.error('GATEWAY_DOCKER_CLEANUP_FAILED'); process.exitCode = 1; }
+  catch { console.error('LEDGER_GATE_CLEANUP_FAILED'); process.exitCode = 1; }
+  fake.closeAllConnections();
   await new Promise(resolve => fake.close(resolve));
   await rm(dir, { recursive: true, force: true });
 }

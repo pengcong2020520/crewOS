@@ -79,24 +79,31 @@ test('the reserved ledger egress target changes only the upstream network addres
   const upstream = ((throughLedger.config.providers as Record<string, { network_config: Record<string, unknown> }>)
     ['opencode-go']!).network_config;
   assert.deepEqual(upstream, { base_url: MODEL_GATEWAY_RELAY_URL, max_retries: 0, allow_private_network: true });
+  const provider = (throughLedger.config.providers as Record<string, { keys: Array<{ value: string }>;
+    send_back_raw_response: boolean }>)['opencode-go']!;
+  assert.equal(provider.keys[0]?.value, 'env.CREWOS_EGRESS_INTERNAL_TOKEN');
+  assert.equal(provider.send_back_raw_response, false);
   assert.deepEqual(throughLedger.modelParameters, direct.modelParameters);
   assert.deepEqual(throughLedger.pricing, direct.pricing);
 });
 
-test('Compose isolates the management token and persists both stores in a dedicated volume', async () => {
+test('Compose gives Bifrost no supplier key or egress network and persists both stores', async () => {
   const compose = YAML.parse(await readFile(path.resolve('deploy/model-gateway.compose.yaml'), 'utf8')) as {
     services: Record<string, { image: string; networks: string[]; ports?: unknown; environment: Record<string, string>;
       volumes: Array<{ type: string; target: string; read_only?: boolean }> }>;
     networks: Record<string, { internal?: boolean }>;
   };
-  assert.deepEqual(Object.keys(compose.services), ['gateway']);
+  assert.deepEqual(Object.keys(compose.services), ['gateway', 'model-ledger-egress']);
   assert.equal(compose.services.gateway?.image, BIFROST_IMAGE);
-  assert.deepEqual(compose.services.gateway?.networks, ['model-internal', 'model-egress']);
+  assert.deepEqual(compose.services.gateway?.networks, ['model-internal']);
+  assert.deepEqual(compose.services['model-ledger-egress']?.networks, ['model-internal', 'model-egress']);
   assert.equal(compose.networks['model-internal']?.internal, true);
   assert.equal(compose.networks['model-egress']?.internal, undefined);
   assert.equal(compose.services.gateway?.ports, undefined);
   assert.deepEqual(Object.keys(compose.services.gateway!.environment).sort(),
-    ['BIFROST_SETUP_TOKEN', 'OPENCODE_GO_API_KEY']);
+    ['BIFROST_SETUP_TOKEN', 'CREWOS_EGRESS_INTERNAL_TOKEN']);
+  assert.deepEqual(Object.keys(compose.services['model-ledger-egress']!.environment).sort(),
+    ['CREWOS_EGRESS_ADMIN_TOKEN', 'CREWOS_EGRESS_DB_PATH', 'CREWOS_EGRESS_INTERNAL_TOKEN', 'OPENCODE_GO_API_KEY']);
   assert.ok(compose.services.gateway!.volumes.some(volume => volume.type === 'volume' && volume.target === '/app/data'));
   assert.ok(compose.services.gateway!.volumes.some(volume => volume.type === 'bind'
     && volume.target === '/gateway-config' && volume.read_only === true));
@@ -105,7 +112,8 @@ test('Compose isolates the management token and persists both stores in a dedica
 test('CLI generation and offline check reject config drift without printing injected secrets', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'crewos-gateway-config-'));
   const env = { PATH: process.env.PATH ?? '', OPENCODE_GO_API_KEY: 'synthetic-supplier-secret',
-    BIFROST_SETUP_TOKEN: 'synthetic-setup-secret' };
+    BIFROST_SETUP_TOKEN: 'synthetic-setup-secret', CREWOS_EGRESS_INTERNAL_TOKEN: 'synthetic-internal-secret',
+    CREWOS_EGRESS_ADMIN_TOKEN: 'synthetic-admin-secret' };
   const run = (script: string, extra: string[]) => spawnSync(process.execPath, [script, ...extra], {
     cwd: process.cwd(), env, encoding: 'utf8',
   });
@@ -113,7 +121,8 @@ test('CLI generation and offline check reject config drift without printing inje
     const generation = run('scripts/gateway-config.mjs', ['--output-dir', dir]);
     assert.equal(generation.status, 0, generation.stderr);
     assert.deepEqual((await readdir(dir)).sort(), ['config.json', 'model-parameters.json', 'pricing.json']);
-    const files = serializeBifrostArtifacts(buildBifrostArtifacts(await readJson(manifestPath), await readJson(pricingPath)));
+    const files = serializeBifrostArtifacts(buildBifrostArtifacts(await readJson(manifestPath),
+      await readJson(pricingPath), { useLedgerEgress: true }));
     for (const [name, expected] of Object.entries(files)) {
       const actual = await readFile(path.join(dir, name), 'utf8');
       assert.equal(actual, expected);

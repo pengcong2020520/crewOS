@@ -9,7 +9,7 @@ export const defaultGatewayConfigDir = path.join(root, 'data/model-gateway/gener
 export async function expectedGatewayFiles(projectRoot = root) {
   const manifest = JSON.parse(await readFile(path.join(projectRoot, 'config/models.json'), 'utf8'));
   const pricing = JSON.parse(await readFile(path.join(projectRoot, 'config/bifrost-pricing.json'), 'utf8'));
-  return serializeBifrostArtifacts(buildBifrostArtifacts(manifest, pricing));
+  return serializeBifrostArtifacts(buildBifrostArtifacts(manifest, pricing, { useLedgerEgress: true }));
 }
 
 export async function writeGatewayConfig(projectRoot = root, outputDir = defaultGatewayConfigDir) {

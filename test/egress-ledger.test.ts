@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { EgressLeaseStore, type LeaseApplication } from '../apps/server/src/gateway/egress-lease-store.js';
+import { parseVendorUsage, startEgressLedgerProxy } from '../apps/server/src/gateway/egress-ledger-proxy.js';
+
+const application = (suffix: string, extra: Partial<LeaseApplication> = {}): LeaseApplication => ({
+  callerType: 'attempt', projectId: 'P-001', nodeId: 'build', attemptId: suffix,
+  projectRemainingUsd: 2, maxRequests: 3, maxOutputTokens: 1024,
+  maxRequestBytes: 4096, allowedModels: ['gpt-6-luna'], ...extra,
+});
+const completed = (costUsd: number) => ({ status: 'completed' as const, costUsd,
+  balanceCostUsd: 0, inputTokens: 17, outputTokens: 4, cacheReadTokens: 2,
+  rawSha256: 'a'.repeat(64), errorCode: null });
+const vendorBody = (costUsd: number) => ({ id: 'resp_synthetic', status: 'completed', model: 'gpt-6-luna',
+  output: [], usage: { input_tokens: 17, output_tokens: 4,
+    input_tokens_details: { cached_tokens: 2 }, cost: 0, opencode: { list_cost: costUsd } } });
+
+test('FULL WAL intent, dispatched CAS, exact charge once and recovery lock', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'crewos-egress-store-'));
+  const file = path.join(dir, 'ledger.sqlite');
+  let store = new EgressLeaseStore(file, .8);
+  try {
+    assert.deepEqual(store.durability(), { journalMode: 'wal', synchronous: 2 });
+    const lease = store.register(application('a', { projectStepLimitUsd: .7, projectRemainingUsd: .6,
+      nodeLimitUsd: .5 }));
+    assert.equal(lease.budgetUsd, .5);
+    assert.equal(lease.token.length, 64);
+    assert.equal(store.getByToken(lease.token)?.attemptId, 'a');
+    const intent = store.beginRequest(lease.id);
+    assert.equal(intent.status, 'started');
+    assert.equal(intent.dispatched, 0);
+    assert.throws(() => store.beginRequest(lease.id), /EGRESS_LEASE_BUSY/);
+    store.markDispatched(intent.requestId);
+    assert.equal(store.getReceipt(intent.requestId)?.dispatched, 1);
+    assert.equal(store.finalizeReceipt(intent.requestId, completed(.012345)).chargeDeltaUsd, .012345);
+    assert.equal(store.finalizeReceipt(intent.requestId, completed(.012345)).chargeDeltaUsd, 0);
+    assert.equal(store.getLease(lease.id)?.spentUsd, .012345);
+    assert.throws(() => store.finalizeReceipt(intent.requestId, completed(.03)), /EGRESS_RECEIPT_CONFLICT/);
+    const incomplete = store.beginRequest(lease.id);
+    store.markDispatched(incomplete.requestId);
+    store.close();
+    store = new EgressLeaseStore(file, .8);
+    assert.equal(store.getReceipt(incomplete.requestId)?.status, 'unknown');
+    assert.equal(store.getLease(lease.id)?.lockedReason, 'EGRESS_RECOVERY_UNKNOWN');
+    assert.throws(() => store.beginRequest(lease.id), /EGRESS_LEASE_BLOCKED/);
+    const low = store.register(application('low', { projectRemainingUsd: .001 }));
+    assert.throws(() => store.beginRequest(low.id), /EGRESS_BUDGET_BLOCKED/);
+    const raised = store.register(application('raised', { projectStepLimitUsd: .9, projectRemainingUsd: 2 }));
+    assert.equal(raised.budgetUsd, .8);
+    const defaultStep = store.register(application('default'));
+    assert.equal(defaultStep.budgetUsd, .45);
+    assert.equal(store.register(application('chat', { callerType: 'chat', nodeId: 'discussion' })).callerType, 'chat');
+    assert.equal(store.register(application('eval', { callerType: 'eval', nodeId: 'job' })).callerType, 'eval');
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('raw JSON and SSE require one completed terminal with exact vendor list cost', () => {
+  const json = Buffer.from(JSON.stringify(vendorBody(.012345)));
+  assert.equal(parseVendorUsage(json, 'application/json').costUsd, .012345);
+  assert.equal(parseVendorUsage(json, 'application/json').balanceCostUsd, 0);
+  const stream = Buffer.from(`event: response.created\ndata: ${JSON.stringify({ type: 'response.created' })}\n\n`
+    + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: vendorBody(.023456) })}\n\n`
+    + 'data: [DONE]\n\n');
+  assert.equal(parseVendorUsage(stream, 'text/event-stream').costUsd, .023456);
+  assert.throws(() => parseVendorUsage(Buffer.from(JSON.stringify({ ...vendorBody(.01),
+    usage: { input_tokens: 17, output_tokens: 4, input_tokens_details: { cached_tokens: 2 }, cost: 0 } })),
+  'application/json'), /EGRESS_USAGE_UNKNOWN/);
+  assert.throws(() => parseVendorUsage(Buffer.from('data: {"type":"response.created"}\n\n'),
+    'text/event-stream'), /EGRESS_VENDOR_INCOMPLETE/);
+});
+
+test('proxy persists completed receipt before response and closes EOF as unknown 502', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'crewos-egress-proxy-'));
+  const store = new EgressLeaseStore(path.join(dir, 'ledger.sqlite'));
+  let hits = 0;
+  const supplier = http.createServer(async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    hits++;
+    if (req.headers['x-synthetic-mode'] === 'eof') { req.socket.destroy(); return; }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(vendorBody(.012345)));
+  });
+  await new Promise<void>(resolve => supplier.listen(0, '127.0.0.1', resolve));
+  const supplierPort = (supplier.address() as { port: number }).port;
+  const key = 'synthetic-supplier-key';
+  const internal = 'synthetic-internal-token-32-bytes';
+  const admin = 'synthetic-admin-token-32-bytes--';
+  const proxy = await startEgressLedgerProxy({ store, apiKey: key, internalToken: internal, adminToken: admin,
+    upstreamBaseUrl: `http://127.0.0.1:${supplierPort}`, port: 0, timeoutMs: 5000,
+    fetchImpl: (url, init) => {
+      const body = JSON.parse(Buffer.from(init?.body as Uint8Array).toString('utf8')) as { input?: string };
+      const headers = new Headers(init?.headers);
+      headers.set('x-synthetic-mode', body.input === 'eof' ? 'eof' : 'ok');
+      return fetch(url, { ...init, headers });
+    } });
+  const register = async (suffix: string) => {
+    const response = await fetch(`${proxy.baseUrl}/admin/leases`, { method: 'POST',
+      headers: { 'x-crewos-admin-token': admin, 'content-type': 'application/json' },
+      body: JSON.stringify(application(suffix)) });
+    assert.equal(response.status, 201);
+    return response.json() as Promise<{ id: string; token: string }>;
+  };
+  const send = (token: string, input: string) => fetch(`${proxy.baseUrl}/v1/responses`, { method: 'POST',
+    headers: { authorization: `Bearer ${internal}`, 'content-type': 'application/json', 'x-crewos-lease': token },
+    body: JSON.stringify({ model: 'gpt-6-luna', input }) });
+  try {
+    const one = await register('success');
+    const answer = await send(one.token, 'ok');
+    assert.equal(answer.status, 200);
+    assert.equal((await answer.json() as { usage: { opencode: { list_cost: number } } }).usage.opencode.list_cost,
+      .012345);
+    assert.equal(store.receipts(one.id)[0]?.status, 'completed');
+    assert.equal(store.getLease(one.id)?.spentUsd, .012345);
+    const two = await register('eof');
+    const failure = await send(two.token, 'eof');
+    assert.equal(failure.status, 502);
+    assert.match(await failure.text(), /EGRESS_VENDOR_INTERRUPTED/);
+    assert.equal(store.receipts(two.id)[0]?.status, 'unknown');
+    const again = await send(two.token, 'ok');
+    assert.equal(again.status, 409);
+    assert.equal(hits, 2);
+  } finally {
+    await proxy.close();
+    supplier.closeAllConnections();
+    await new Promise<void>(resolve => supplier.close(() => resolve()));
+    store.close(); await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -1,6 +1,14 @@
 # 06-model-proxy · 模型路由与熔断
 
-状态：部分：模型清单与离线路由已合入；开发期 Messages、OpenClaw、ACP 和 Pi 仍走既有调用路径。本轮新增不接流量的 Bifrost Compose、配置生成和检查；供应商 failover、账本出口与运行时切换未做。
+状态：部分：模型清单与离线路由已合入；开发期 Messages、OpenClaw、ACP 和 Pi 仍走既有调用路径。本轮构建 Bifrost 后置的独立出口记账件及合成容器门禁，不接付费流量；供应商 failover 与运行时切换未做。
+
+## 出口记账件候选（2026-12-05）
+
+Bifrost v2.4.0 仅接 `model-internal` 网络，用内部令牌向 `model-ledger-egress:8081` 发送请求；出口记账件独占真实 OpenCode Go 密钥，接内部网络与 `model-egress`，并用私有持久 SQLite WAL 账本保存 lease 与逐请求回执。控制面以后在每次 attempt、群聊回合或评测 job 前签发随机 lease；lease 绑定调用方、项目、节点、attempt、有效预算、请求数与模型。Bifrost 的 `x-bf-eh-x-crewos-lease` 透传必须由锁定镜像在 CI 中验证非流式与流式 Responses，未通过不得接入运行时。
+
+账本按「预算预留 → FULL 同步事务写 `started` → 持久标记 dispatched → 唯一外发 → 完整读取原始 JSON/SSE 终态 → FULL 同步事务写回执 → 返回 Bifrost」执行。断连、缺费用、非完成、超时及取消都锁定 lease 为 `unknown`；Bifrost 收到完整 502，同 lease 后续请求被 409 拒绝。原始上游回包只在有界内存中解析并返回，不持久保存正文；账本只保存用量、成本、状态和摘要。预算候选取项目单步上限、剩余项目预算、节点上限与全局护栏的最小值，团队包单步默认值为 $0.45；本轮不改变现有执行器内的 $0.30 限制或其调用路径。
+
+证据分层：离线单测验证状态机与解析；CI 使用锁定 Bifrost 容器和本地假上游验证网络、头透传与七项账本断言；本轮不在 guest 安装服务，也不进行飞书或付费上游现场验收。部署和复现入口见[模型网关部署模板](../reference/model-gateway-deployment.md)。
 
 ## 2026-12-05 统一网关决定与本轮范围
 
@@ -8,7 +16,7 @@
 
 上一轮已引入 `config/models.json`、静态校验和纯函数选模：`routes` 给用途默认模型，显式 `scene` 优先于角色覆盖，角色覆盖再优先于用途默认。现有 `MODEL_BUILDER_NAME` 仅覆盖 `fullstack-builder` 的做法，映射为清单中的 `roleModels.fullstack-builder`；当前服务仍读旧环境变量，直到后续运行时 PR 才切换。清单中的密钥字段只登记环境变量名，不存凭证；本轮新增部署文件也不改变正式 Messages、群聊、评测、OpenClaw、Pi 或 ACP 的调用地址、模型和计费。
 
-本轮部署 PR 在独立 Compose 中锁定 Bifrost v2.4.0 镜像摘要。配置和模型参数由已校验清单生成；本地价格表只作网关估算与断网启动依赖，供应商 `list_cost` 才是后续结算凭证。只保留一个 OpenCode Go key 引用、`max_retries=0`、无 fallback；`send_back_raw_response=true` 供以后从回包提取供应商费用。配置库与日志库使用持久卷，关闭日志内容记录；setup token 与供应商密钥只传网关容器。部署模板不向现有执行器提供 URL 或访问令牌，**本 PR 不启动付费流量**。配置可在后续账本 PR 将上游改指向出口记账件，但当前仍指向清单登记的 OpenCode Go 地址。
+PR #98 在独立 Compose 中锁定 Bifrost v2.4.0 镜像摘要；本轮复用其 `useLedgerEgress` 选项，将 Bifrost 的唯一上游改为内部记账件。配置和模型参数由已校验清单生成，本地价格表只作网关估算与断网启动依赖，供应商 `list_cost` 才是结算凭证。只保留一个 OpenCode Go 路由、`max_retries=0`、无 fallback；账本模式关闭 `send_back_raw_response`，真实密钥只传记账件容器。部署模板不向现有执行器提供 URL 或访问令牌，**本 PR 不启动付费流量**。
 
 付费流量切换前，账本门禁必须证明每次物理外发前持久 intent、逐次 `fsync` 回执、断连不多发、`usage.opencode.list_cost` 可核对；仅靠 Bifrost 的虚拟密钥限额和异步日志不能替代这些保障。网关配置与日志库后续持久化，原始回包只为提取费用凭证而受控留存。本轮的清单单测与 `npm test` 只算离线证据，不等于沙箱、飞书、Docker 或 guest 现场验收。
 
