@@ -168,7 +168,7 @@ function sample(value: string): string {
   return value.length > 400 ? `${value.slice(0, 400)}…` : value;
 }
 
-function evaluateResponse(request: AcceptanceRequest, response: Response, text: string): string | undefined {
+export function evaluateAcceptanceResponse(request: AcceptanceRequest, response: Response, text: string): string | undefined {
   const expectation = request.expect;
   if (expectation.status !== undefined && response.status !== expectation.status) return 'STATUS_MISMATCH';
   if (expectation.statusIn && !expectation.statusIn.includes(response.status)) return 'STATUS_MISMATCH';
@@ -295,7 +295,7 @@ export async function runDeliveryAcceptance(input: AcceptanceRunInput): Promise<
           });
           status = response.status;
           text = await response.text();
-          reason = evaluateResponse(request, response, text);
+          reason = evaluateAcceptanceResponse(request, response, text);
         } catch (error) {
           reason = error instanceof Error && error.name === 'TimeoutError' ? 'REQUEST_TIMEOUT' : 'REQUEST_FAILED';
         }

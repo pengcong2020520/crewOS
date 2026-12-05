@@ -18,8 +18,10 @@
 
 - `apps/server/src/eval/delivery-acceptance.ts`：通用独立行为验收器。必须先显式传入 `trust: 'trusted-local-fixtures'`；复制受信任产物到临时目录，按交付约定启动 `app/server.mjs`（`HOST`/`PORT`/`CREWOS_DATA_DIR`），按 spec 发 HTTP 请求，支持阶段间重启、状态码/JSON 路径/类型/长度/文本/响应头断言；返回逐项 `passed|failed`、`failedRequired`、`infrastructureError` 和重启次数。catch 分支先按已收集的 required 检查决定总 verdict：已有 required 失败时保持 `failed`，只有没有任何 required 失败时才记 `unevaluable`。
 - `apps/server/src/eval/complexity-tiers.ts`：三级任务定义、验收 spec、`evaluateTier`、`summarizeTiers` 与 `eval:tiers` CLI。`TierResult` 分开记录 `deliveryVerdict`（交付应用独立行为验收）与 `endToEndVerdict`（真实模型 + 飞书完整链路）；离线模式后者固定 `unevaluable`、`endToEndReason: LIVE_EVIDENCE_MISSING`。汇总同样分为 `summary.delivery` 与 `summary.endToEnd`，不把两者合并成单一 `passed`。结果固定标注 `executionMode: trusted-local-fixtures`、`proves`、`liveEvidence: unevaluable` 和未测边界。
+- `apps/server/src/eval/container-acceptance.ts`：容器内 HTTP 探针。`eval:probe` 在已批准的预览内部网络中启动固定镜像的受限探针容器，按 `AcceptanceSpec` 发请求并把原始响应交回宿主评估；拒绝未固定镜像、非预览网络、公网/凭据/带路径目标和缺少 `--approved-preview` 的调用。
 - `test/complexity-tiers.test.ts`：真实 `WorkflowRunner` + 真实 `CrewDb` + 本机 Node 进程（非隔离）+ 确定性夹具执行器，跑完三级任务并执行独立验收；另含「坏应用」对照、失败后重启异常仍保持 `failed` 的回归，以及缺少信任声明时拒绝执行的回归。
-- `package.json`：新增 `npm run eval:tiers`。
+- `test/container-acceptance.test.ts`：验证探针脚本、容器安全参数、拒绝不安全目标、重启阶段语义与已知失败保留。
+- `package.json`：新增 `npm run eval:tiers` 与 `npm run eval:probe`。
 
 ```bash
 npm run eval:tiers -- --artifacts /path/to/trusted-fixture/artifacts --tier medium --trusted-local-fixtures
@@ -32,7 +34,8 @@ CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真�
 
 - `eval:tiers` 及 `runDeliveryAcceptance` 会在本机以当前用户身份执行传入的 `app/server.mjs`。这是**受信任本地夹具的执行器，不是沙箱，也不是隔离边界**。
 - 因此执行前必须显式声明 `trust: 'trusted-local-fixtures'`，CLI 必须传 `--trusted-local-fixtures`。缺少声明时直接拒绝，不读取或启动产物。
-- 不要把真实模型/Agent 生成且未经审查的产物指向该 CLI。真实产物应在既有的 Docker 无网、只读、非 root 沙箱或预览容器中运行，并用与 `AcceptanceSpec` 等价的 HTTP 探针从隔离网络内验收；该适配器尚未在本 PR 实现，属于真实实测前需评审的改动。
+- 不要把真实模型/Agent 生成且未经审查的产物指向该 CLI。真实产物应在既有的 Docker 无网、只读、非 root 沙箱或预览容器中运行，再用 `eval:probe` 在隔离网络内验收。探针容器固定镜像、只读根文件系统、非 root、`cap-drop ALL`、无宿主挂载，只发题面声明的 HTTP 请求；它只连接 `crewos-preview-net-<lease>` 内部网络，并强制 `--approved-preview`。
+- `eval:probe` 当前按阶段执行；`restart` 阶段需要宿主受控重启。预览的 tmpfs 数据目录不满足跨重启持久化，相关检查记 `unevaluable`，不能写成 `passed` 或 `failed`。
 - 本页所有 `passed` 都只表示「受信任夹具在该本机执行器下通过独立行为验收」，不表示模型能力、飞书链路或 Docker 隔离已验收。
 
 ## 本次离线结果
@@ -71,10 +74,10 @@ CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真�
 - 真实 Docker 预览：未用 `DockerPreviewManager` 启动交付应用，未验证只读挂载、tmpfs、健康探针和网关路由。
 - 浏览器与前端交互：只检查服务端返回的 HTML 标记与 API，未执行浏览器脚本或视觉验收。
 - 重启持久化只在同一临时数据目录内验证应用层「重启后读回」；Docker 预览的 `/tmp/crewos-data` 为 tmpfs，跨容器重建的持久性未验证。
-- 安全验收器本身不是安全边界：它在临时副本中以当前用户身份运行受信任夹具，仅用于离线评测；真实不可信代码仍须进入 Docker 沙箱。真实 Agent 产物的验收需先实现并评审容器内探针，见下节与实测计划。
+- 安全验收器本身不是安全边界：它在临时副本中以当前用户身份运行受信任夹具，仅用于离线评测；真实不可信代码仍须进入 Docker 沙箱。真实 Agent 产物的 HTTP 验收走 `eval:probe` 的隔离探针容器，见[实测计划](f3-live-model-feishu-plan.md)。
 
 ## 与 F1、F2 的关系
 
-- F1 仍是必需基线：F3 的 medium/complex 用例先断言 F1 8/8 `passed`，再断言 `deliveryVerdict` 通过；`endToEndVerdict` 仍需真实模型与飞书证据。F1 的 `F1-02` 依赖 `agent_tool_call.roleId`；夹具已按 `node→role` 补齐，真实 `ModelToolExecutor`/OpenClaw/ACP 本就携带。
+- F1 是佐证基线，不是普通成功链的默认门槛：离线测试仍可断言夹具的 F1 8/8，但真实窗口只取本轮适用 Case 的 F1 证据。未触发的审计 `BLOCK` 或负责人终审打回记 `unevaluable`，不记 `failed`，也不要求 8/8 才能判成功。`deliveryVerdict` 由该级 `AcceptanceSpec` 决定；`endToEndVerdict` 还需真实模型、飞书与审批证据。F1 的 `F1-02` 依赖 `agent_tool_call.roleId`；夹具已按 `node→role` 补齐，真实 `ModelToolExecutor`/OpenClaw/ACP 本就携带。
 - F2 风险：本 PR 只新增 `apps/server/src/eval/`、`package.json` 脚本、测试和文档，不修改 `engine/workflow.ts`、`agents/`、`gateway/`。如 F2 同时改动 F1 文档或包内工作流，应在合并时以本页的三级口径为准，不改本 PR 的验收 spec。
 - 若后续要把独立验收升级为发布硬门禁，需复评：失败后的返工目标、审计与验收的职责边界、以及外部 Runtime 的产物可见性；这三项属于 F2/F4 的接口范围。

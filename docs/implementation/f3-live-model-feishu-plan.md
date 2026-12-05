@@ -8,60 +8,87 @@
 - 使用已登录的**飞书测试租户**和「ai 团队测试」群；只使用合成数据，不触碰公司租户、P-0018、P-0021 或生产项目。
 - 逐个执行：先 `medium`，完成、取证、确认无残留后再执行 `complex`；不并行发起两个项目。
 - 真实产物只进入既有 Docker 无网、只读、非 root 沙箱或预览容器。禁止把真实 Agent 产物交给 `eval:tiers` 的本机执行器（它要求 `trust: trusted-local-fixtures`，只用于受信任夹具）。
-- 执行窗口前需评审并落地**容器内验收探针**：在预览容器同一隔离网络、无宿主挂载的一次性容器中，按 `AcceptanceSpec` 发同样的 HTTP 请求并输出 JSON。未落地前，真实产物验收记为 `unevaluable`，不得用本机执行器替代。
+- 现场 HTTP 验收使用 [`eval:probe`](#容器内-http-探针)，探针容器必须与已批准的预览容器同处一个 `crewos-preview-net-<lease>` 内部网络。未获批准的容器、公网地址或其他 Docker 网络一律拒绝。
+- 当前预览的数据目录是 tmpfs；进程/容器重启后数据丢失。因此凡带 `restart: true` 的持久化检查，在预览路径上一律记 `unevaluable`，不得判为 `failed` 或 `passed`，除非另获准使用带持久数据卷的受控运行时。
 
 ## 可执行 Case
 
 ### Case M · medium 留言板
 
-- 触发：在「ai 团队测试」群结构化 @Bot 创建项目，使用 `mvp-fullstack-crew`，需求如下（合成数据）：
-  - 单页留言板，字段 `author`、`content`；`POST /api/entries` 成功 201，空必填字段 400，非法 JSON 400。
-  - 同一 `Idempotency-Key` 重放只创建一条；`GET /api/entries` 返回全部留言。
-  - `DELETE /api/entries/:id` 缺少负责人 token 返回 403，带正确 token 返回 200 并立即消失。
+- 触发：在「ai 团队测试」群结构化 @Bot 创建项目，使用 `mvp-fullstack-crew`。题面必须逐项写明下列接口、字段、响应与页面标记（合成数据，token 仅测试用）：
+  - 页面 `GET /` 返回 200，且包含 `id="entry-form"`。
+  - `POST /api/entries`，JSON 字段 `name`、`message`；成功 201，响应 `{"ok":true}`。
+  - 空 `name` 或空 `message` 返回 400，响应 `{"error":"missing_field"}`；非法 JSON 返回 400。
+  - 同一 `Idempotency-Key` 重放：首次 201，重放 200 且响应 `{"duplicate":true}`，不得新增行。
+  - `GET /api/entries` 返回 200，响应 `{"entries":[...]}`；两条留言时长度恰为 2，首条 `entries[0].name` 为 `Ada`。
+  - `DELETE /api/entries` 无 `x-owner-token: owner-secret` 返回 403；带正确 token 返回 200，随后 `GET /api/entries` 的 `entries` 长度为 0。
   - 数据写入 `CREWOS_DATA_DIR`，进程重启后仍能读回；监听 `HOST`/`PORT`，未知路径 404。
-- 必须命中的验收项（`f3-medium-guestbook`）：`page`、`create`、`missing_field`、`invalid_json`、`idempotent_create`、`idempotent_replay`、`list`、`list_first`、`delete_forbidden`、`persisted`、`delete_authorized`、`deleted`。
-- 同时要求 F1 `f1-functional-v1` 8/8 `passed`，飞书交付文档可读回，负责人 `/approve` 后项目 `done`。
+- 必须命中的交付验收项（`f3-medium-guestbook`）：`page`、`create`、`missing_field`、`invalid_json`、`idempotent_create`、`idempotent_replay`、`list`、`list_first`、`delete_forbidden`、`persisted`、`delete_authorized`、`deleted`。
+- 完整链路另需飞书交付文档读回与负责人 `/approve`；F1 结果只作佐证，见[判定口径](#判定口径)。
 
 ### Case C · complex 受约束任务队列
 
-- 触发：同群第二个项目，`mvp-fullstack-crew`，需求如下（合成数据）：
-  - 任务字段 `id`、`title`、`priority`（1–5）、可选 `dependsOn`；`POST /api/tasks` 创建，空标题或越界优先级 400。
-  - 同时最多 2 个 `priority >= 4` 的未完成任务，超出返回 409；低优先级不受此上限影响。
-  - 依赖未完成时完成操作返回 409；依赖完成后可完成；重复完成 409；完成后释放高优先级容量。
-  - 同一 `Idempotency-Key` 重放不重复创建；`GET /api/tasks` 与 `GET /api/tasks/:id` 一致。
-  - 完成/删除需要负责人 token，缺失 403；数据重启后完成状态与任务集合仍在；未知路径 404。
-- 必须命中的验收项（`f3-complex-task-queue`）：`page`、`create_design`、`create_build`、`priority_capacity`、`create_low`、`invalid_title`、`invalid_priority`、`complete_forbidden`、`dependency_block`、`complete_design`、`reuse_capacity`、`complete_build`、`already_done`、`idempotent_create`、`idempotent_replay`、`list`、`persisted_status`、`persisted_list`、`delete_forbidden`、`delete_authorized`、`deleted`、`unknown`。
-- 同样要求 F1 8/8 `passed`、飞书文档读回与负责人审批。
+- 触发：同群第二个项目，`mvp-fullstack-crew`。题面必须逐项写明：
+  - 页面 `GET /` 返回 200，且包含 `id="task-console"`。
+  - `POST /api/tasks`，JSON 字段 `id`、`title`、`priority`（1–5）、可选 `dependsOn`；成功 201，响应 `{"task":{"status":"open",...}}`。
+  - 同时最多 2 个 `priority >= 4` 的未完成任务；第三个返回 409，响应 `{"error":"priority_capacity"}`。低优先级不受此上限影响。
+  - 空标题或越界优先级返回 400。
+  - `PATCH /api/tasks/:id/complete` 无 `x-owner-token: owner-secret` 返回 403；依赖未完成返回 409，响应 `{"error":"dependency_incomplete"}`；依赖完成后返回 200，响应 `{"task":{"status":"done",...}}`；重复完成返回 409，响应 `{"error":"already_done"}`。
+  - `GET /api/tasks` 返回 200，响应 `{"tasks":[...]}`，最终恰好 5 个不同任务；`GET /api/tasks/:id` 返回单个任务。
+  - 同一 `Idempotency-Key` 重放：首次 201，重放 200 且响应 `{"duplicate":true}`。
+  - `DELETE /api/tasks/docs` 无 token 返回 403，带正确 token 返回 200，随后 `GET /api/tasks/docs` 返回 404；未知路径 404。
+  - 数据写入 `CREWOS_DATA_DIR`，重启后完成状态与任务集合仍在。
+- 必须命中的交付验收项（`f3-complex-task-queue`）：`page`、`create_design`、`create_build`、`priority_capacity`、`create_low`、`invalid_title`、`invalid_priority`、`complete_forbidden`、`dependency_block`、`complete_design`、`reuse_capacity`、`complete_build`、`already_done`、`idempotent_create`、`idempotent_replay`、`list`、`persisted_status`、`persisted_list`、`delete_forbidden`、`delete_authorized`、`deleted`、`unknown`。
+- 完整链路同样要求飞书文档读回与负责人审批；F1 只作佐证。
+
+## 容器内 HTTP 探针
+
+`npm run eval:probe` 实现 `runContainerAcceptance`：
+
+```bash
+CREWOS_PROBE_DOCKER_HOST=unix:///path/to/docker.sock npm run eval:probe -- \
+  --tier medium \
+  --network crewos-preview-net-<lease-id> \
+  --target http://<preview-container>:8080 \
+  --approved-preview
+```
+
+- 每次运行一个 `--rm` 探针容器：固定 `node@sha256:...` 镜像、只读根文件系统、非 root `65534:65534`、`--cap-drop ALL`、`no-new-privileges`、pids/内存/CPU 限制、无宿主挂载，只连接指定内部预览网络。
+- 探针只发题面已声明的 HTTP 请求，把状态、响应头和响应体原样返回宿主；断言仍由宿主用同一 `AcceptanceSpec` 评估，不在容器里执行应用代码或测试命令。
+- 缺少 `--approved-preview` 或网络不是 `crewos-preview-net-<lease>` 时拒绝；公网目标、凭据 URL、带路径目标和非固定镜像均拒绝。
+- 当前探针按阶段运行；`restart` 阶段需要宿主提供受控重启。预览的 tmpfs 数据目录不满足跨重启持久化，因此相关项保持 `unevaluable`，不伪造通过。
 
 ## 预算与耗时
 
-参考上一轮真实联调：单条 medium 规模项目登记估算 `$1.0073 / $2.50`。本轮按更大余量设硬上限。
+沿用原测试群项目口径，不自行提高：
 
-| 项目 | 预算硬上限 | 单步上限 | 预期实际 | 预期墙钟 |
-| --- | --- | --- | --- | --- |
-| medium | `$3.00` | `$1.00` | `$1.0–1.8` | 20–35 分钟 |
-| complex | `$5.00` | `$1.50` | `$2.0–3.5` | 35–60 分钟 |
-| 窗口合计 | `$8.00` | — | `$3.0–5.3` | 含准备/取证/清理约 2 小时 |
+| 项目 | 预算硬上限 | 单步上限 | 预期墙钟 |
+| --- | --- | --- | --- |
+| medium | `$2.50` | `$0.45` | 20–35 分钟 |
+| complex | `$2.50` | `$0.45` | 35–60 分钟 |
+| 窗口合计 | `$5.00` | — | 含准备/取证/清理约 2 小时 |
 
-- 达到任一硬上限即停止当前项目并记录 `unevaluable`/`failed` 原因，不追加隐藏预算。
+- 达到硬上限即停止当前项目并记录 `unevaluable`/`failed` 原因，不追加隐藏预算。
 - 仅允许针对基础设施或工具故障的一次受控重试，费用计入同一硬上限；模型能力失败不自动重试。
-- medium 实际费用出来后，若 medium 实际 + complex 预计下限超过 `$8.00`，先向协调者报告再启动 complex。
+- 若 medium 实际费用已使 complex 预计超出合计 `$5.00`，先向协调者报告再启动 complex。
 
 ## 执行顺序
 
 1. 协调者确认窗口；记录开始时间、租户、群、操作者。
 2. 启动 Case M：群内 @Bot、范围确认、`/approve`、研发、审计、交付文档、负责人终审。
-3. 发布后启动隔离预览；在容器内探针执行 `f3-medium-guestbook`；抓取 `projectId`、节点事件、`/budget` 回执、预览容器 ID、验收 JSON、文档链接。
-4. 停止并清理项目，确认无残留进程/容器/群消息副作用。
-5. 启动 Case C，重复步骤 2–4，执行 `f3-complex-task-queue`。
-6. 汇总并更新 `complexity-tier-acceptance.md` 与验收归档；失败项按 `failed` 或 `unevaluable` 原样记录。
+3. 发布并启动隔离预览；取得 lease ID、网络名和预览容器名。
+4. 运行 `eval:probe --tier medium`，抓取 `projectId`、节点事件、`/budget` 回执、预览容器 ID、验收 JSON、文档链接。
+5. 停止并清理项目，确认无残留进程/容器/群消息副作用。
+6. 启动 Case C，重复步骤 2–5，执行 `eval:probe --tier complex`。
+7. 汇总并更新 `complexity-tier-acceptance.md` 与验收归档；失败项按 `failed` 或 `unevaluable` 原样记录。
 
 ## 判定口径
 
-- `deliveryVerdict=passed`：隔离容器中对应 spec 的全部 required 项通过；这是交付应用层结论，不等于完整链路通过。
-- `endToEndVerdict=passed`：在 `deliveryVerdict=passed` 之外，F1 8/8、真实模型、飞书文档读回、负责人审批均有现场证据，且 run ID、pack hash、产品 SHA、费用已回填。
-- `failed`：任一 required 项在隔离容器中失败，或 F1/审批明确失败；保留首个失败项与复现请求。
-- `unevaluable`：窗口未获确认、探针未落地、容器/飞书/模型基础设施异常且无 required 失败证据；必须写明缺失证据，不得折算为 `passed`。
+- `deliveryVerdict=passed`：探针在隔离预览网络中使该 spec 的全部**可执行** required 项通过。带 `restart` 的持久化项如果因 tmpfs 无法执行，必须单列为 `unevaluable`，不能把整个交付验收写成 `passed`。
+- `endToEndVerdict=passed`：在交付验收可判定且通过之外，真实模型、飞书文档读回、负责人审批均有现场证据，且 `runId`、`packHash`、产品 SHA、费用已回填。
+- `failed`：任一可执行 required 项在隔离探针中失败，或飞书/审批明确失败；保留首个失败项与复现请求。
+- `unevaluable`：窗口未获确认、探针不可用、只覆盖部分阶段、预览 tmpfs 无法验证重启持久化，或容器/飞书/模型基础设施异常且无可执行 required 失败证据；必须写明缺失证据，不得折算为 `passed`。
+- **F1 不是普通成功链的默认门槛**：只按本轮适用 Case 取用 F1 证据。审计 `BLOCK` 或负责人终审打回若未触发，对应检查记 `unevaluable`，不得记为 `failed`，也不得要求 8/8 才能判成功。
 - 本窗口结果只覆盖 `medium`、`complex` 两条真实模型链，不自动代表 OpenClaw/ACP、生产租户、跨机器部署或其他复杂度。
 
 ## 现场结果回填字段
@@ -80,12 +107,14 @@
       "deliveryVerdict": "passed|failed|unevaluable",
       "endToEndVerdict": "passed|failed|unevaluable",
       "failedRequired": [],
+      "unevaluableChecks": [],
       "acceptanceRunId": "..."
     },
     "complex": {
       "deliveryVerdict": "passed|failed|unevaluable",
       "endToEndVerdict": "passed|failed|unevaluable",
       "failedRequired": [],
+      "unevaluableChecks": [],
       "acceptanceRunId": "..."
     }
   },
@@ -98,6 +127,6 @@
 - 飞书：群事件、范围书、两道关口决策、`/budget` 回执、交付文档链接与读回结果。
 - 工作流：`runId`、项目 ID、节点状态、审计结论、返工记录、最终 `done`。
 - 包与产物：`packHash`、产品 SHA、发布产物来源。
-- 容器：预览与探针容器 ID、镜像/命令、只读与 tmpfs 挂载、网络策略、非 root 用户。
-- 验收：`AcceptanceSpec` ID、逐项 `passed|failed`、`failedRequired`、`infrastructureError`、重启次数、HTTP 请求/响应摘要、`acceptanceRunId`。
+- 容器：预览与探针容器 ID、镜像/命令、只读与 tmpfs/数据卷挂载、网络策略、非 root 用户。
+- 验收：`AcceptanceSpec` ID、逐项 `passed|failed|unevaluable`、`failedRequired`、`unevaluableChecks`、`infrastructureError`、重启次数、HTTP 请求/响应摘要、`acceptanceRunId`。
 - 模型与费用：provider/model、登记估算与实际费用、停止时的累计值。
