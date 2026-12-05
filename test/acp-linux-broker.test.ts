@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
@@ -136,6 +136,35 @@ test('real local broker persists complete rejected-response bills, withholds the
       assert.equal(a.broker.snapshot().costUsd,.0005);assert.equal((await a.request(body())).status,409);assert.equal(calls,2);
     }finally{await a.broker.close();}
   }
+});
+
+test('F2 audit at the real 4096 output cap settles a non-complete vendor response without publishing it', async () => {
+  // Set CREWOS_F2_AUDIT_PROMPT_FILE to the private P-0023 prompt for the local redline run.
+  // CI uses a synthetic input and never commits the live project text.
+  const prompt = process.env.CREWOS_F2_AUDIT_PROMPT_FILE
+    ? await readFile(process.env.CREWOS_F2_AUDIT_PROMPT_FILE, 'utf8') : 'synthetic independent audit input';
+  const forwarded: Record<string, unknown>[] = [];
+  const a = await setup({ mode: 'native-tools', toolDefinitionHashes: [acpToolDefinitionHash(tool)] }, {
+    maxRequests: 3, maxRequestBytes: 256 * 1024, maxOutputTokens: 4096, budgetUsd: .3,
+    fetchImpl: async (_url: unknown, init?: RequestInit) => { forwarded.push(JSON.parse(String(init?.body))); return new Response(JSON.stringify({ status: 'incomplete',
+      output: [{ type: 'function_call', name: 'write', arguments: 'VERDICT: PASS\nPARTIAL_AUDIT_NOT_FORWARDED' }],
+      usage: { input_tokens: 20510, output_tokens: 4096, input_tokens_details: { cached_tokens: 19334 },
+        opencode: { list_cost: .00238827 } } }), { headers: { 'content-type': 'application/json' } }); },
+  });
+  try {
+    const rejected = await a.request(body({ input: prompt, max_output_tokens: 4096 }));
+    assert.equal(rejected.status, 502, await rejected.clone().text());
+    assert.equal(forwarded[0]!.input, prompt);
+    assert.equal(forwarded[0]!.max_output_tokens, 4096);
+    assert.doesNotMatch(await rejected.text(), /PARTIAL_AUDIT_NOT_FORWARDED/);
+    assert.equal(a.receipts.at(-1)?.errorCode, 'ACP_BROKER_VENDOR_INCOMPLETE');
+    assert.equal(a.receipts.at(-1)?.outputTokens, 4096);
+    assert.equal(a.receipts.at(-1)?.costUsd, .00238827);
+    assert.equal(a.broker.snapshot().unknown, 0);
+    assert.equal((await a.request(body({ input: prompt }))).status, 409);
+    assert.equal(forwarded.length, 1);
+    assert.equal(a.broker.snapshot().costUsd, .00238827);
+  } finally { await a.broker.close(); }
 });
 
 test('UDS broker accepts only capability and fixed local host; mount plan contains no host credentials/socket', async () => {

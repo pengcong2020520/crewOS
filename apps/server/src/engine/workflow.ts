@@ -478,10 +478,11 @@ export class WorkflowRunner {
       const predecessor = this.pack.workflow.nodes.find((item) => item.next === node.id && item.type === 'task');
       const reviewPredecessor = this.pack.workflow.nodes.find((item) => item.onPass === node.id && item.type === 'review');
       const reviewedGate = isReviewedGate(this.pack, node);
-      const feedback = decision === 'reject' && reviewedGate && typeof answers.feedback === 'string'
+      const feedback = decision === 'reject' && typeof answers.feedback === 'string'
         ? answers.feedback.trim() : undefined;
-      if (decision === 'reject' && reviewedGate &&
-        (!feedback || feedback.length > 500 || Object.keys(answers).some((key) => key !== 'feedback'))) {
+      if (decision === 'reject' && ((reviewedGate && !feedback)
+        || ('feedback' in answers && (!feedback || feedback.length > 500))
+        || Object.keys(answers).some((key) => key !== 'feedback'))) {
         throw new Error('GATE_FEEDBACK_REQUIRED');
       }
       const artifactRoot = path.join(this.repoRoot, 'workspace', projectId, 'artifacts');
