@@ -228,7 +228,12 @@ async function login() {
     await writeTokenFile(tokenRecord(payload, appId, identity));
     console.log(JSON.stringify({ authenticated: true, expectedOwnerVerified: true,
       scopes: payload.scope.split(/\s+/).filter(Boolean) }));
-  } finally { server.close(); }
+  } finally {
+    // Browsers may retain the callback connection after the response is sent.
+    // Close it so a completed login does not keep this CLI process alive.
+    server.closeAllConnections();
+    server.close();
+  }
 }
 
 async function send(command, args) {
