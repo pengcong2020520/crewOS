@@ -1,10 +1,10 @@
 # 06-model-proxy · 模型路由与熔断
 
-状态：部分：开发期直接 Messages 适配器支持角色模型覆盖和实际模型/费用记账；供应商 failover 与管理员热调未做。
+状态：部分：开发期直接 Messages 适配器支持角色模型覆盖和实际模型/费用记账；Pi 执行器作为独立候选实现，尚未接入路由或服务准入；供应商 failover 与管理员热调未做。
 
 ## Spec
 
-项目文档写作采用单一维护的[交付规范](../reference/project-document-standard.md)。正式 Messages 节点只针对本节点声明的 `.md` 产物注入有版本的写作摘要，JSON、源码及机器首行契约保持各自格式。摘要随构建复制，缺失或标记不合法时在模型请求前失败；不额外调用模型，不以提示词注入宣称内容或视觉已验收。旧项目产物不自动重写，PR13 适配器接入时需保留同一规范来源。
+项目文档写作采用单一维护的[交付规范](../reference/project-document-standard.md)。正式 Messages 节点只针对本节点声明的 `.md` 产物注入有版本的写作摘要，JSON、源码及机器首行契约保持各自格式。摘要随构建复制，缺失或标记不合法时在模型请求前失败；不额外调用模型，不以提示词注入宣称内容或视觉已验收。旧项目产物不自动重写；Pi 等后续执行器接入时需保留同一规范来源。
 
 - **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L3，里程碑 M1，目标源码 `runtime/model-proxy.ts`。
 - **责任与外部契约**：根据角色能力档选择供应商；429/超时指数退避与有上限的 failover；运行时热调留审计。
@@ -15,6 +15,18 @@
 1. 固定输入输出类型、失败语义和持久化字段，并补对应测试夹具。
 2. 核实 CC Switch 可嵌入接口或明确 HTTP 边界；不嵌入凭证。
 3. 更新本页实测命令、环境和证据，再运行完整 `npm test` 回归。
+
+### Pi PR1 · 独立执行器
+
+从已关闭的 PR #13 提取 Pi 角色执行能力，按当前 `RoleExecutor` 和三参 `RoleToolWorkspace` 契约重新接线。精确锁定 `@earendil-works/pi-coding-agent@1.7.0` 与 `typebox@1.4.3`。每个节点创建内存会话和私有临时目录，只注册 CrewOS 显式工具；`load_skill`、声明输入、当前角色草稿、声明输出及固定测试命令均受本节点围栏约束。模型用量以供应商回执或已核实的 OpenCode Go 价格计算，未知费用阻断，失败与取消保留已知费用；限轮、限工具、限时与预算熔断在执行器内生效。
+
+本 PR 只提供可直接调用的执行器及离线协议测试，不修改运行时路由、服务准入、工作流、持久 attempt 或部署配置。后续 PR2 处理持久 attempt／费用结算，PR3 处理 Pi 显式服务准入与按角色选运行时的接线；本轮通过测试不表示 Pi 已在业务流程中启用，也不表示模型、飞书或 Docker 已现场验收。
+
+PR #93 审核后的修正：Pi 1.7.0 内存设置显式关闭自动压缩、自动重试和缓存预热，避免 `compaction_end`、`entry_appended` 的额外模型费用绕过 `message_end` 计费；真实 SDK 离线用例读取设置断言。所有声明工具标记顺序执行，同轮 `test` 与源码编辑按 Pi 的批次语义测试，防止旧源码测试通过后新源码被误报通过。工具事件每次执行有独立去重 nonce、供应商工具 ID 限长；内部预算熔断会取消在途沙箱测试，取消时等 Pi 会话完成用量回收再卸载监听。
+
+Pi 的独立上下文已覆盖所有 `human_gate` 的返工判定、直接打回后的已发布产物原文字节比较、群聊消息与立项背景、已解析附件来源、同源码沙箱失败诊断，并复用共享 `readGatewayBaseline` 读取返工基线；固定 Docker 测试前执行 `sandbox.preflight`。这仍不是完整 F2 上下文对齐：现有角色上下文实现还包含上轮未发布草稿的返工提示、审计角色的细化证据来源与分轮报告协议，以及 Wiki 检索引用验证，Pi 未逐项复用这些语义。PR2–PR3 接线前需补齐并核验；持久 attempt、预算重启草稿绑定与费用结算归 PR2，本 PR1 移除了执行器的预算重启声明，不以本轮离线用例证明跨 attempt 恢复。
+
+依赖风险：2026-12-05 在本分支执行 `npm audit --omit=dev` 得到 4 条生产依赖告警（3 critical、1 high），main 为 0 条。来源是 Pi 1.7.0 嵌套锁定的 `cross-spawn@7.0.6` 与 `minimatch@11.0.3`；前者的命令／参数注入公告限定 Windows 执行场景（[GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)、[GHSA-m6qr-m48x-3xhh](https://github.com/advisories/GHSA-m6qr-m48x-3xhh)、[GHSA-w3gc-668g-rf8f](https://github.com/advisories/GHSA-w3gc-668g-rf8f)），后者涉及长通配模式的计算／内存耗尽及 `escape()` 匹配偏差（[GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)、[GHSA-hqmv-qgp3-jx75](https://github.com/advisories/GHSA-hqmv-qgp3-jx75)、[GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4)）。Pi 当前未装配到服务，仓库 Linux 常驻路径不触发 Windows 条件；后续接线仍需按实际调用面复核，PR1 不改上游锁定依赖或添加 overrides。
 
 五角色 MVP 先使用显式的角色模型覆盖：`MODEL_NAME` 是默认模型，`MODEL_BUILDER_NAME` 可单独指定研发模型；每次模型请求及费用事件记录实际模型。真实联调表明高上下文研发修复与审计对模型延迟/价格的要求不同，审计超时必须停在原节点，不能自动按另一模型猜测输出或假报完成。供应商 failover、429 指数退避和管理员热调仍属于本模块后续工作。
 
@@ -27,6 +39,8 @@ PR06 开发期 Messages 适配器遵循 [Claude 官方工具往返协议](https:
 **文档交付状态边界**：模型只生成节点声明的产物，不能在产物正文中断言本节点或下游已/未访问、修改、同步或发布飞书及其他外部文档。`syncFeishuDoc` 只表示工作流发布事务完成后由文档投递器尝试同步；同步成功或失败以投递事件与回执为准。需求中的业务边界（例如“首期不接入第三方平台”）仍可正常写入。对于声明同步的 Markdown 产物，模型结束前检查与文档形成近邻谓宾或介宾关系的执行状态自述并给最多 4 次 `edit_file` 返修机会；工作流在正式发布前、产物修订快照准备前用同一高置信规则兜底，违规时不写书签、修订版本或投递意图，也不调用远端。该规则不能穷尽所有自然语言表述，实际同步仍以系统回执和远端读回为准。
 
 ## Harness 验收
+
+2026-12-05 Pi PR1 初版：`npm ci`、清空 `dist/` 后运行 `npm test`，728/728 通过；`npm run build && node --test dist/test/pi-agent-executor.test.js`，13/13 通过。审核修订后清空 `dist/` 再运行 `npm test`，742/742 通过；`npm run build && node --test dist/test/pi-agent-executor.test.js`，27/27 通过。复核又补强单个超长工具 ID、可控取消后用量和裸 API key 脱敏用例，定向 28/28、清空 `dist/` 后完整 `npm test` 743/743 通过；对构建产物临时移除各自守卫时三项定向测试分别失败，随后重新构建恢复。这些是离线协议证据；Pi 仍未装配进路由，也没有真实模型、飞书或 Docker 现场回执。
 
 写作规范接入的自动化覆盖唯一标记、版本与 UTF-8 上限、独立编译目录和 cwd、丢失／损坏标准零模型拒绝及混合 JSON/Markdown 契约；完整回归 373/373。该结果证明提示接线与资产打包，不证明模型内容或视觉已达标，见[本轮证据](../archive/acceptance/2026-12-03-project-document-quality.md)。
 
