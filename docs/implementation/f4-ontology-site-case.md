@@ -1,12 +1,12 @@
 # F4 候选包 · 单项目飞书现场 Case S01
 
-本页是待执行的合成项目验收脚本，实际记录填入[空白证据模板](f4-ontology-site-evidence-template.json)。角色红线和其余对抗题见[Case v1](f4-ontology-eval.md)，已完成的模型与离线证据见[2026-12-05 记录](f4-ontology-run-2026-12-05.md)。候选目录已在 guest 以新 Pack ID 暂存并通过[只读预检](f4-ontology-guest-preflight-2026-12-05.md)；**尚未切群、注册活库或建立飞书项目**，且 guest 编译代码与 PR 基线有差异。
+本页是单项目合成验收脚本；P-0025 的[现场观察](f4-ontology-site-run-2026-12-05.md)与[结构化证据](f4-ontology-site-evidence-2026-12-05.json)单独保存，空白字段参照[证据模板](f4-ontology-site-evidence-template.json)。角色红线和其余对抗题见[Case v1](f4-ontology-eval.md)，模型与离线基线见[2026-12-05 记录](f4-ontology-run-2026-12-05.md)。候选目录在 guest 新 Pack ID 下通过[只读预检](f4-ontology-guest-preflight-2026-12-05.md)；现场曾临时切群并创建唯一合成项目，研发失败后已恢复原默认包。guest 编译代码与 PR 基线有差异，现场结果不得写成纯 PR checkout 的完整链路通过。
 
 ## 冻结条件与预算
 
-- 顺序固定为 F2 释放个人 hcn9 测试租户 → F3 medium/complex 现场结束 → F4 独占窗口。协调者届时核对 PR #89 最终 head、guest 实际运行代码 SHA、已暂存候选目录哈希、旧群默认包与活服务准入；本轮 guest `doctor` 四项已过且独立 SQLite 的注册表加载已过，**尚未调用活服务注册表**。代码未对齐或任何准入/权限检查失败时保留现场缺口，不绕过检查。
+- 顺序固定为 F2 释放个人 hcn9 测试租户 → F3 medium/complex 现场结束 → F4 独占窗口。执行前核对 PR #89 head、guest 实际编译文件 SHA、候选目录哈希、旧群默认包与活服务准入；guest `doctor` 四项、独立 SQLite 注册表加载均已通过。现场管理台切换后活库将候选登记为 `canary`；代码未对齐的归因边界见[现场记录](f4-ontology-site-run-2026-12-05.md)。
 - 候选 `mvp-fullstack-ontology-crew@0.2.8` 的 47 个允许入包文件内容哈希为 `00afe2939f16c858e5a97eab8d5abea8e2be02507042649625983a6a26f820d3`；完整目录运行时哈希为 `33a9c2bccf95a0c86c994e2ab120ec7fde121f376ba749be3d436ea3607fbe05`。两者算法不同，分别核对，不可互换。guest 命令形态：`node dist/packages/cli/src/cli.js doctor crews/mvp-fullstack-ontology-crew <实际宿主清单.json>`；记录四项结果、实际路由能力与快照哈希，而非把样例 JSON 当作服务能力。
-- 协调者通过管理端 CAS 与双重确认，仅把个人测试群默认包临时设为新 Pack ID；只影响随后**一个**新合成项目，既有 P-0023 及旧 `unknown` 项目保持锁定。结束或中途失败后由协调者恢复原默认包并核对回执。全程不重启常驻服务、不改旧包、不使用真实联系人。
+- 通过管理端 CAS 与双重确认，仅把个人测试群默认包临时设为新 Pack ID；只影响随后**一个**新合成项目，既有 P-0023 及旧 `unknown` 项目保持锁定。现场失败后已经管理台双重确认恢复原默认包并核对版本 9 回执；全程未重启常驻服务、改旧包或使用真实联系人。
 - 项目上限 **$2.50**、单步上限 **$0.45**，以包清单与新项目实际锁定值双重核对；逐步记录本地估算与供应商账单可得性。若上限不符、费用未知会使安全续跑无法判断、或下一步预计突破上限，停在当前证据，不补发付费请求。
 
 ## 唯一项目输入与关口
