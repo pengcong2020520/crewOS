@@ -9,7 +9,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-build-assets.mjs",
     "check": "tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/*.test.js",
+    "test": "npm run build && node --test dist/test/*.test.js scripts/feishu-user-test-core.test.mjs",
+    "feishu:test-user": "node scripts/feishu-user-test.mjs",
     "demo": "npm run build && node dist/apps/server/src/cli.js demo",
     "eval:functional": "npm run build && node dist/apps/server/src/eval/functional-baseline.js",
     "feishu:dev": "npm run build && node --env-file=.env.local dist/apps/server/src/feishu-dev.js",
