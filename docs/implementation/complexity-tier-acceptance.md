@@ -65,6 +65,19 @@ CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真�
 
 未把独立验收直接接成发布硬门禁：那会改变发布语义、影响 F2 正在处理的工作流与外部 Runtime，且需要单独定义失败后的返工路径。本 PR 只提供可复用的验收能力和证据，接门禁属于后续经协调者排序的改动。
 
+## 2026-12-05 真实模型 + 飞书现场结果（部分）
+
+本轮用当前 active 包 `studio-native-wiki-20261204` 0.1.0（`pack_hash=d53b0caeeaa0e61f3af962e221c94a04d7c5bbf475fc222b669f5266f245c1a7`）在个人测试租户「ai 团队测试」群执行 `case_set=f3-complexity-v1`。CrewOS 真实模型路由为 `opencode-go` / `gpt-6-luna`；执行者 OpenCode 模型为 `opencode-go/deepseek-v4.1-flash`。`mvp-fullstack-crew` 0.2.7 因 `eval_passed=0` 未采用，结果只代表该 active 包。
+
+| 用例 | 交付应用验收 `deliveryVerdict` | 完整链路 `endToEndVerdict` | 现场观察 |
+| --- | --- | --- | --- |
+| medium | failed | failed | `P-0024` / `e2d63226-0438-4f90-8e7d-cc5af5d4a0be`：范围书与空澄清题已发布，负责人经飞书 UI `/approve P-0024` 通过 `gate_kickoff`；`implement_app` 的模型自带测试硬编码 `/work/outputs/app/server.mjs`，而平台测试沙箱以 `/work` 为根，12/12 测试因模块不存在启动失败。项目费用 `$0.02983792`，无预览租约与容器。 |
+| complex | unevaluable | unevaluable | 未启动。medium 在研发节点失败后按安全停止口径终止本轮付费窗口，不盲目重复。 |
+
+关键证据：`design_contract` 首次因 `GATEWAY_VENDOR_RESPONSE_INCOMPLETE` 失败（`$0.00360186`），按计划做一次受控重试后成功；`implement_app`（acp:codex，`30be517e-2439-4cab-97c8-0543f1ea870c`）产物哈希 `bb9bd43bc4dffe237b602fadc65011ea98e4948aa6680f124cf7a02750849c27`。失败属于模型生成测试的路径错误，不是 Docker/探针基础设施故障，故未记为可重试故障。现场结果详见[真实模型与飞书计划](f3-live-model-feishu-plan.md#2026-12-05-现场执行结果deepseek-v41-flash-接管)。
+
+因此本轮不能用任何 `passed` 更新 `endToEnd`；`delivery` 也没有新的通过项。medium 的失败同时说明：即使团队包结构兼容，模型仍需要明确的“测试沙箱根目录”契约，后续应在包说明或 ACP 角色引导中补齐并用评测固定。
+
 ## 明确未测边界
 
 以下在完整链路中不是 `passed`，`endToEndVerdict` 一律为 `unevaluable`：

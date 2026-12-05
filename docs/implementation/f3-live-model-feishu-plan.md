@@ -1,6 +1,44 @@
 # F3 · 真实模型 + 飞书串行实测计划
 
-状态：**待协调者确认独占窗口后执行**。本页只准备可执行 Case、预算与证据口径；未执行前，F3 的真实模型与飞书部分保持 `unevaluable`，不得据离线夹具结果宣称已验收。
+状态：**2026-12-05 现场执行：medium 在 `implement_app` 因模型生成的沙箱测试硬编码 `/work/outputs` 失败；complex 按安全停止口径未启动**。交付验收与完整链路均未通过，见下节现场结果。
+
+## 2026-12-05 现场执行结果（DeepSeek-V4.1 Flash 接管）
+
+- 执行者与工具：OpenCode worker 实际模型 `opencode-go/deepseek-v4.1-flash`（满足用户“至少 DeepSeek-V4.1 Flash”）。现场为个人测试租户「ai 团队测试」群 `oc_4544b069ed7750afbc44af1563207404`，已登录飞书 pid 699；操作经由 `orca-computer-use` 读取新鲜 UI 并用飞书 UI 完成立项与 `gate_kickoff` 审批。
+- 版本化口径：`case_set=f3-complexity-v1`、`acceptance=deterministic-v1`。本轮锁定包为当前 active 的 `studio-native-wiki-20261204` 0.1.0，`pack_hash=d53b0caeeaa0e61f3af962e221c94a04d7c5bbf475fc222b669f5266f245c1a7`；原计划的 `mvp-fullstack-crew` 0.2.7 为 `eval_passed=0` canary，按协调者裁决未采用。F3 结论只代表该 active 包。
+- 兼容性核对（执行前）：包内五角色齐全；三份应用产物为 `app/server.mjs`、`app/public/index.html`、`tests/server.test.mjs`；预览契约固定 `node /work/app/server.mjs`、`HOST/PORT/CREWOS_DATA_DIR`、源码只读挂载与 tmpfs 数据目录；与 medium/complex 题面的页面标记、JSON 接口和 `CREWOS_DATA_DIR` 持久化要求结构兼容，故未在准入阶段停止。
+- 真实执行模型（CrewOS 侧）：provider `opencode-go`，model `gpt-6-luna`（`MODEL_BASE_URL=https://opencode.ai/inference/go/anthropic`）。guest 代码指纹沿用交接值：`feishu-dev.js` sha256 `a0c6444f40d449baa9be2e71c50d6e811ed49637e3ca527c8271026ab7ed9829`，`admin-dev.js` sha256 `47525f232640445cd998ca6a207c57f953becd80c973b128fd1695c914b1ecdb`；guest rootless Docker 29.10.1，执行前无预览容器、无租约网络、无 `crewos-*` 卷。
+
+### Case M · medium 留言板
+
+- 项目：`P-0024` / `e2d63226-0438-4f90-8e7d-cc5af5d4a0be`，2026-12-05T02:18:02Z 由群主输入框 `/new` 创建；飞书 root `om_x100b7e030b5298a0cf9916c0d61aa84`。范围书与空澄清题已发布，负责人经飞书 UI 在话题内 `/approve P-0024` 通过 `gate_kickoff`。
+- 运行与费用（全部 `cost_known=1`，合计 `$0.02983792`，未超单步 `$0.45` 与项目 `$2.50`）：
+  - `clarify_scope` · openclaw · `718542af-133d-4980-8d3b-485f5b62f046` · settled · `$0.00347414`
+  - `design_contract` 首次 · openclaw · `3476691f-7ca2-45c5-91e9-079c4d616d99` · `GATEWAY_VENDOR_RESPONSE_INCOMPLETE` · `$0.00360186`（基础设施故障，按计划仅一次受控重试）
+  - `design_contract` 重试 · openclaw · `68689477-e525-4291-b9f5-5938b9cd2312` · settled · `$0.00643031`
+  - `implement_app` · acp:codex · `30be517e-2439-4cab-97c8-0543f1ea870c` · settled（产物哈希 `bb9bd43bc4dffe237b602fadc65011ea98e4948aa6680f124cf7a02750849c27`）· `$0.01633161`
+- 失败原因：`implement_app` 的 `sandbox_unit_tests_exit_zero` 返回 `SANDBOX_TEST_FAILED`。模型生成的 `tests/server.test.mjs` 第 11 行把服务路径写死为 `resolve('/work/outputs/app/server.mjs')`；平台测试沙箱以 `/work` 为根只读挂载产物与测试，实际为 `/work/app/server.mjs`，于是 12 个测试全部因 `Cannot find module '/work/outputs/app/server.mjs'` 启动失败。这是模型生成测试的路径错误，不是探针或 Docker 基础设施故障，按计划不自动重试。
+- 结论：`deliveryVerdict=failed`（未进入独立验收：未产出可发布的交付应用，未启动预览），`endToEndVerdict=failed`（真实模型链在研发节点终止；飞书范围关口已真实通过，但审计、交付文档与终审未触发）。`failedRequired=[]` 不成立，因为根本没有进入探针；因此不得写成 `unevaluable` 或 `passed`。
+- 安全停止与残留：项目为 `failed` / `current_node=implement_app`，无 `preview_leases`，无活动 `runtime_attempts`；guest Docker 无容器、无 `crewos-preview-net-*`、无 `crewos-*` 卷。P-0023 与会话未改动，P-0018/P-0021、公司租户与 F4 群路由未触碰。
+
+### Case C · complex 受约束任务队列
+
+- 未启动。按本页“若任一项目失败则安全停止、不连续盲重试”的口径，medium 已因模型生成测试的确定性路径错误终止；在同一 active 包与同一 `gpt-6-luna` 路由下立即再花最多 `$2.50` 启动 complex 属于盲目重复，故确认无残留后停止本轮付费窗口。`complex` 记为 `unevaluable`（未执行），不冒充 `failed` 或 `passed`。
+- 建议后续：在团队包的研发节点说明或平台 ACP 角色引导中明确“测试沙箱以 `/work` 为根、产物在 `/work/<path>`，测试使用相对路径而非 `/work/outputs`”，再经包本体围栏与评测后，由协调者决定是否重跑 medium 与启动 complex。
+
+### 现场交还
+
+- 本轮无在途项目、无预览租约、无费用新增于 P-0023。窗口交还 hcn9，F3 后续归 F4 协调；PR #90 保持 OPEN 未合并，文档与逐项结果随本轮提交更新。
+
+## 2026-12-05 模型升级交接
+
+- 原因：当前会话实际模型为 `opencode/big-pickle`；用户要求后续至少 `DeepSeek-V4.1 Flash`。Orca 结构化会话不能原地换模型，切模型会丢失飞书与付费链上下文，因此本会话不启动新的付费 Case，交还 hcn9 窗口；由协调者新开 `--model opencode-go/deepseek-v4.1-flash`（或更高）的 OpenCode worker 接手同一 worktree。
+- 项目状态：live DB 中无 `F3%` 项目；medium 与 complex 均未从飞书 UI 创建，未发送 `/new`。无 `project_execution_leases`，无活动 `runtime_attempts`；P-0023 仍为 `failed` / `independent_audit` / `$0.10845965`，未触碰。
+- 准入核对（只读）：测试群默认包为 `studio-native-wiki-20261204` 0.1.0，`pack_hash=d53b0caeeaa0e61f3af962e221c94a04d7c5bbf475fc222b669f5266f245c1a7`；快照在 guest `data/pack-snapshots/formal/64c494e1-7309-44a9-9e41-5acce91918fe/crews/studio-native-wiki-20261204`，无 `manifest.json`。`crewpack.lock.json` 报 `packContentHash=e59700336598809576bbad34ef4c00afa19bb950d8edb812025e55f8ee34189c`、`reportSha256=36f3fd9fd3eae9b7b962def2e51915aa1562064007322f84b2c38dd1c6fe076e`；`workflow.yaml` sha256 `6a7fbaf3f9011a1585c681faf967d9e538d5387e422c9b76df19c63b05e8c414`，`crew.yaml` sha256 `e219c8b9b6930e4ec755d67a0cd3c5dcbc90aaae6e344d14c7b7e22c4904e3b6`。五角色齐全（coordinator/spec-architect/fullstack-builder/qa-security-auditor/docs-growth-specialist），entry `clarify_scope`，`maxSteps=36`，`gate_kickoff` 为人工关口。
+- 契约核对：pack 固定交付 `app/server.mjs` + `app/public/index.html`，数据写入 `CREWOS_DATA_DIR`；预览命令为 `node /work/app/server.mjs`，env `HOST/PORT/CREWOS_DATA_DIR`，只读挂载源码卷；与 medium/complex 题面所需结构兼容。计划原写的 `mvp-fullstack-crew` 因 canary `eval_passed=0` 未采用；F3 结论只代表当前 active 包，不能冒称 `mvp-fullstack-crew 0.2.7`。
+- guest 指纹：live DB 是 guest `limactl shell crewos-resident` 内 `/Users/cleverless/Documents/ChatGPT/crewOS/data/crewos.sqlite`（host 同路径为陈旧 Dec 3 副本）；guest `dist/apps/server/src/feishu-dev.js` sha256 `a0c6444f40d449baa9be2e71c50d6e811ed49637e3ca527c8271026ab7ed9829`，`admin-dev.js` sha256 `47525f232640445cd998ca6a207c57f953becd80c973b128fd1695c914b1ecdb`。guest rootless Docker 29.10.1 烟测 simple `4/4`、medium write `9/9`，`persisted` 因 tmpfs 记 `unevaluable`，临时网络/应用已清理。
+- UI 状态：飞书 pid 699，已回到「ai 团队测试」群根会话；输入框 medium 草稿已清空；未发送 `/new`、未改群配置。窗口当前可见但非前台；P-0023 线程未动。
+- 交接动作：交还 hcn9 窗口，本 worker 结束 F3；无在途项目、无预览租约、无费用新增。新 worker 接手后先重新核对 live DB、当前 `pack_hash` 与飞书窗口，再按本页 Case M → Case C 串行执行。
 
 ## 前置条件
 
