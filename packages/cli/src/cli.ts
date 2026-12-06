@@ -5,6 +5,8 @@ import { doctorCheckEnv, doctorCheckExecution, runtimeCapabilities, validatePack
 import { packDraft } from './pack.js';
 import { doctorArchive } from './archive-doctor.js';
 import { doctorCheckEvalDraft, evalCrewPack } from './eval.js';
+import { exportEvalBundle, exportEvalCandidates } from './eval-bundle-export.js';
+import { runEvalBridgeCli } from './eval-bridge.js';
 import { initCrewPack, installCrewPack, packRelease } from './release.js';
 import { PiGatewayClient, piGatewayConfigFromEnv } from '../../../apps/server/src/agents/pi-gateway-client.js';
 
@@ -60,8 +62,35 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(await packDraft(path.resolve(packArg), path.resolve(positional[1])), null, 2));
     return;
   }
+  if (command === 'export-eval-bundle' && packArg && positional[1] && positional.length === 2) {
+    requireFlags(flags, ['--role'], []);
+    console.log(JSON.stringify(await exportEvalBundle({
+      packDir: path.resolve(packArg),
+      outDir: path.resolve(positional[1]),
+      roleId: flags.get('--role'),
+    }), null, 2));
+    return;
+  }
+  if (command === 'eval-bridge' && positional.length === 0) {
+    requireFlags(flags, ['--pack-dir', '--mode'], []);
+    await runEvalBridgeCli({
+      packDir: flags.has('--pack-dir') ? path.resolve(flags.get('--pack-dir')!) : undefined,
+      mode: flags.get('--mode'),
+    });
+    return;
+  }
+  if (command === 'export-eval-candidates' && packArg && positional[1] && positional.length === 2) {
+    requireFlags(flags, ['--limit'], []);
+    const limit = flags.has('--limit') ? Number(flags.get('--limit')) : undefined;
+    console.log(JSON.stringify(await exportEvalCandidates({
+      dbPath: path.resolve(packArg),
+      outPath: path.resolve(positional[1]),
+      ...(limit !== undefined ? { limit } : {}),
+    }), null, 2));
+    return;
+  }
   if (command !== 'doctor' || !packArg || positional.length > 2 || flags.size) {
-    throw new Error('Usage: npm run crewpack -- init|doctor|eval|pack|install ... (see docs/reference/crewpack-cli.md)');
+    throw new Error('Usage: npm run crewpack -- init|doctor|eval|pack|install|export-eval-bundle|eval-bridge|export-eval-candidates ... (see docs/reference/crewpack-cli.md)');
   }
   const hostArg = positional[1];
   if (packArg.endsWith('.zip')) {
