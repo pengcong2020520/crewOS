@@ -26,7 +26,7 @@ export function skillContentIssues(body: string, rel: string): string[] {
 export function runtimeCapabilities(host?: HostEnvironment): ReadonlySet<string> {
   const declared = Array.isArray(host?.runtimeCapabilities)
     ? host.runtimeCapabilities.filter(id => id === 'acp:codex' || id === 'pi') : [];
-  return new Set(['harness', 'messages-tool-use', ...declared]);
+  return new Set(['harness', ...declared]);
 }
 
 export function doctorCheckExecution(pack: CrewPack,

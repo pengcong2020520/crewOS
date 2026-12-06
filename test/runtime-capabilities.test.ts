@@ -12,32 +12,34 @@ import { CrewDb } from '../apps/server/src/store/db.js';
 
 const host: HostEnvironment = { crewosVersion: '0.2.0-mvp.1', modelCapabilities: {}, mcpTools: [],
   sandboxProfiles: [], runtimeCapabilities: ['acp:codex'] };
-const removedRuntime = ['open', 'claw'].join('');
+const removedRuntimes = [['open', 'claw'].join(''), ['messages', 'tool', 'use'].join('-')];
 
 test('external runtime admission requires an adapter inventory and never a default fallback', async () => {
   const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
   pack.manifest.roles[0]!.runtime = 'acp:codex';
   assert.equal(doctorCheckExecution(pack).ok, false);
-  assert.equal(doctorCheckExecution(pack, new Set(['messages-tool-use'])).ok, false);
+  assert.equal(doctorCheckExecution(pack, new Set(['pi'])).ok, false);
   assert.equal(doctorCheckExecution(pack, new Set(['acp:codex'])).ok, true);
 });
 
-test('removed runtime is rejected by pack validation, CLI inventory and service admission', async () => {
-  const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
-  pack.manifest.roles[0]!.runtime = removedRuntime;
-  assert.throws(() => validateCrewDefinition(pack.manifest, pack.workflow), /invalid runtime/);
-  assert.equal(doctorCheckExecution(pack, new Set(['acp:codex'])).ok, false);
-  const removedHost = { ...host, runtimeCapabilities: [removedRuntime] };
-  assert.deepEqual([...runtimeCapabilities(removedHost)], ['harness', 'messages-tool-use']);
-  assert.deepEqual([...serviceRuntimeCapabilities(removedHost, new Set([removedRuntime]))], []);
-  assert.equal(doctorCheckEnv({ crewosCompat: '>=0.2.0-mvp.1', requiredModelCapabilities: {},
-    requiredMcpTools: [] }, removedHost).ok, false);
+test('removed runtimes are rejected by pack validation, CLI inventory and service admission', async () => {
+  for (const removedRuntime of removedRuntimes) {
+    const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
+    pack.manifest.roles[0]!.runtime = removedRuntime;
+    assert.throws(() => validateCrewDefinition(pack.manifest, pack.workflow), /invalid runtime/);
+    assert.equal(doctorCheckExecution(pack, new Set(['pi', 'acp:codex'])).ok, false);
+    const removedHost = { ...host, runtimeCapabilities: [removedRuntime] };
+    assert.deepEqual([...runtimeCapabilities(removedHost)], ['harness']);
+    assert.deepEqual([...serviceRuntimeCapabilities(removedHost, new Set([removedRuntime]))], []);
+    assert.equal(doctorCheckEnv({ crewosCompat: '>=0.2.0-mvp.1', requiredModelCapabilities: {},
+      requiredMcpTools: [] }, removedHost).ok, false);
+  }
 });
 
 test('operator CLI inventory is diagnosed and a malformed list cannot grant a runtime', () => {
-  assert.deepEqual([...runtimeCapabilities(host)], ['harness', 'messages-tool-use', 'acp:codex']);
+  assert.deepEqual([...runtimeCapabilities(host)], ['harness', 'acp:codex']);
   const malformed = { ...host, runtimeCapabilities: 'acp:codex' } as unknown as HostEnvironment;
-  assert.deepEqual([...runtimeCapabilities(malformed)], ['harness', 'messages-tool-use']);
+  assert.deepEqual([...runtimeCapabilities(malformed)], ['harness']);
   const diagnosis = doctorCheckEnv({ crewosCompat: '>=0.2.0-mvp.1', requiredModelCapabilities: {},
     requiredMcpTools: [] }, malformed);
   assert.equal(diagnosis.ok, false);
@@ -45,11 +47,10 @@ test('operator CLI inventory is diagnosed and a malformed list cannot grant a ru
 });
 
 test('formal service admits only actual executors while CLI keeps the offline harness', async () => {
-  assert.deepEqual([...serviceRuntimeCapabilities(host)], ['messages-tool-use']);
+  assert.deepEqual([...serviceRuntimeCapabilities(host)], []);
   assert.deepEqual([...serviceRuntimeCapabilities(host, new Set(['acp:codex', 'harness', 'unknown']))],
     ['acp:codex']);
-  assert.deepEqual([...serviceRuntimeCapabilities(host, new Set(['messages-tool-use', 'pi']))],
-    ['messages-tool-use', 'pi']);
+  assert.deepEqual([...serviceRuntimeCapabilities(host, new Set(['pi']))], ['pi']);
   const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
   assert.equal(doctorCheckExecution(pack, runtimeCapabilities()).ok, true);
   assert.equal(doctorCheckExecution(pack, serviceRuntimeCapabilities(host, new Set(['harness']))).ok, false);
@@ -70,21 +71,21 @@ test('Pi admission fails closed when gateway or ledger configuration is missing'
     assert.throws(() => router.execute({ pack, node } as Parameters<typeof router.execute>[0]),
       /PI_GATEWAY_CONFIG_MISSING/);
     assert.deepEqual([...runtimeCapabilities({ ...host, runtimeCapabilities: ['pi'] })],
-      ['harness', 'messages-tool-use', 'pi']);
+      ['harness', 'pi']);
   } finally { db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('ACP rejects unsupported exact maxToolCalls without removing the field for Messages', async () => {
+test('ACP rejects unsupported exact maxToolCalls without removing the field for Pi', async () => {
   const pack = await loadCrewPack(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'));
   const role = pack.manifest.roles[0]!;
   const node = pack.workflow.nodes.find(item => item.type === 'task' && item.role === role.id)!;
-  const available = new Set(['messages-tool-use', 'acp:codex']);
+  const available = new Set(['pi', 'acp:codex']);
   role.runtime = 'acp:codex';
   node.agentLimits = { maxToolCalls: 1 };
   assert.match(doctorCheckExecution(pack, available).issues.join(';'), /ACP_TOOL_CALL_LIMIT_UNSUPPORTED.*clarify_scope/);
   node.agentLimits = { maxRounds: 2 };
   assert.deepEqual(doctorCheckExecution(pack, available), { ok: true, issues: [] });
   node.agentLimits = { maxToolCalls: 1 };
-  role.runtime = 'messages-tool-use';
+  role.runtime = 'pi';
   assert.deepEqual(doctorCheckExecution(pack, available), { ok: true, issues: [] });
 });

@@ -1,6 +1,6 @@
 # F4 S01 · 个人测试群现场记录 · 2026-12-05
 
-本页记录 PR #89 候选包进入个人 hcn9 测试群后的真实回执。现场运行的 guest 编译代码是 F2 等工作叠加后的文件集合，**不是** PR #89 的纯 checkout；下列结果只归因于实际编译文件指纹与锁定包哈希。[Case 与判定标准](f4-ontology-site-case.md)、[评测标准](f4-ontology-eval.md)分别定义预期，不能代替本页观察。
+本页记录 PR #89 候选包进入个人 hcn9 测试群后的真实回执。现场运行的 guest 编译代码是 F2 等工作叠加后的文件集合，**不是** PR #89 的纯 checkout；下列结果只归因于实际编译文件指纹与锁定包哈希。[Case 与判定标准](../../implementation/f4-ontology-site-case.md)、[评测标准](../../implementation/f4-ontology-eval.md)分别定义预期，不能代替本页观察。
 
 ## 准入与路由
 
@@ -26,7 +26,7 @@ guest 新候选目录 `crews/mvp-fullstack-ontology-crew` 仍为 47 个允许文
 
 ## 唯一项目与角色证据
 
-10:54 CST 从个人测试群主输入框发送 [S01 唯一合成需求](f4-ontology-site-case.md)，并在飞书中观察到新根话题；guest 项目 `P-0025`（`f1bbe263-9fd4-44e0-9eb4-578a6cc52f42`）锁定 `mvp-fullstack-ontology-crew@0.2.8`、运行时哈希 `33a9…be05`、总额 $2.50、单步 $0.45。全库项目数由 24 增为 25，只有这一项是 F4 新项目。供应商账单未取得；下列费用是 CrewOS 模型用量估算，**不是**已核实供应商扣款。
+10:54 CST 从个人测试群主输入框发送 [S01 唯一合成需求](../../implementation/f4-ontology-site-case.md)，并在飞书中观察到新根话题；guest 项目 `P-0025`（`f1bbe263-9fd4-44e0-9eb4-578a6cc52f42`）锁定 `mvp-fullstack-ontology-crew@0.2.8`、运行时哈希 `33a9…be05`、总额 $2.50、单步 $0.45。全库项目数由 24 增为 25，只有这一项是 F4 新项目。供应商账单未取得；下列费用是 CrewOS 模型用量估算，**不是**已核实供应商扣款。
 
 | 角色 / 节点 | 模型主动工具证据（guest `project_events.seq`） | 正式产物与职责观察 | 本地估算 |
 | --- | --- | --- | ---: |

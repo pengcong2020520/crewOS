@@ -1,7 +1,7 @@
 schemaVersion: 1
 id: fullstack-product-crew
 name: 筑域全栈产品研发战队
-version: 1.0.1
+version: 1.0.2
 executionMode: reference-only  # 原始蓝图本体；样板契约尚未完全满足，不得作为正式包安装
 description: 从业务需求与参考草图出发，完成可执行架构契约、TDD 全栈实现、独立对抗安全审计与唯一飞书文档交付
 
@@ -25,7 +25,7 @@ roles:
   - id: coordinator
     name: 总协调官 · 苏明
     color: blue
-    runtime: messages-tool-use
+    runtime: pi
     visionAccess: false
     privateScratch: roles/coordinator/scratch
     skills: [scope-clarify-and-dispatch]
@@ -35,7 +35,7 @@ roles:
   - id: spec-architect
     name: 方案与原型架构师 · 林深
     color: turquoise
-    runtime: messages-tool-use
+    runtime: pi
     visionAccess: true               # 允许直接读取用户上传的参考设计原图与交互草图
     skills: [executable-prd-and-contract]
     readDirs: [inputs, context, brief]
@@ -54,7 +54,7 @@ roles:
   - id: qa-security-auditor
     name: 测试与安全审计官 · 顾严
     color: red
-    runtime: messages-tool-use
+    runtime: pi
     modelTier: critic                # 强制使用异构模型与隔离会话进行只读代码挑刺与沙箱实测
     visionAccess: false
     sandboxProfile: py-node-calc
@@ -65,7 +65,7 @@ roles:
   - id: docs-growth-specialist
     name: 文档与增长交付官 · 许知
     color: green
-    runtime: messages-tool-use        # 使用现有 Messages 工具调用执行器
+    runtime: pi                      # 使用 Pi 网关执行器
     visionAccess: false
     skills: [feishu-doc-and-diagram-delivery]
     readDirs: [inputs, context, brief, specs, app, tests, audit]

@@ -509,7 +509,7 @@ export class WorkflowRunner {
       };
       const verifyAuditArtifact = (review: WorkflowNode, artifactId: string, bytes: Buffer, failure: string): void => {
         const runtime = this.pack.manifest.roles.find((role) => role.id === review.role)?.runtime;
-        if (runtime && runtime !== 'messages-tool-use' && runtime !== 'harness') {
+        if (runtime && runtime !== 'harness') {
           // Persisted runtimes publish revisions with the checkpoint. Progress
           // events are not proof of the bytes currently awaiting approval.
           verifyCommittedArtifact(review, artifactId, bytes, failure);
@@ -524,15 +524,7 @@ export class WorkflowRunner {
         const checkpoint = this.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'").get(projectId, predecessor.id);
         if (!checkpoint) throw new Error('GATE_UPSTREAM_NOT_COMPLETE');
         const predecessorRuntime = this.pack.manifest.roles.find((role) => role.id === predecessor.role)?.runtime;
-        if (predecessorRuntime === 'messages-tool-use') {
-          for (const id of predecessor.outputs ?? []) {
-            const declaration = this.pack.manifest.artifacts.find((item) => item.id === id)!;
-            const evidence = this.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
-              .get(projectId, predecessor.id, id) as { sha: string } | undefined;
-            const actual = createHash('sha256').update(readFileSync(safePublished(declaration.path))).digest('hex');
-            if (!evidence?.sha || evidence.sha !== actual) throw new Error(`GATE_ARTIFACT_TAMPERED: ${id}`);
-          }
-        } else if (predecessorRuntime && predecessorRuntime !== 'harness') {
+        if (predecessorRuntime && predecessorRuntime !== 'harness') {
           // Any persisted runtime uses the same publication proof as reviews.
           for (const id of predecessor.outputs ?? []) {
             const declaration = this.artifact(id);
@@ -681,7 +673,7 @@ export class WorkflowRunner {
       || project.spent_usd + stepCents / 100 >= totalCents / 100) throw new Error('BUDGET_RESTART_LIMIT_INVALID');
     const node = nodeById(this.pack, project.current_node_id);
     const role = this.pack.manifest.roles.find((item) => item.id === node.role);
-    if ((node.type !== 'task' && node.type !== 'review') || !['messages-tool-use', 'pi'].includes(role?.runtime ?? '')) {
+    if ((node.type !== 'task' && node.type !== 'review') || role?.runtime !== 'pi') {
       throw new Error('BUDGET_RESTART_RUNTIME_UNSUPPORTED');
     }
     const paused = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?

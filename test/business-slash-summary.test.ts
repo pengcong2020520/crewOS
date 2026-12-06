@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk';
 import { CrewDb } from '../apps/server/src/store/db.js';
+import { DurableRuntimeExecutor } from '../apps/server/src/agents/durable-runtime-executor.js';
+import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
 import { PackRuntimeRegistry } from '../apps/server/src/engine/pack-runtime-registry.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
@@ -45,20 +48,29 @@ async function fixture(t: TestContext, roleExecute?: RoleDiscussionOptions['exec
     baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'fixture-only', model: 'gpt-6-luna', repoRoot: root,
     execute: (...args) => { roleCalls++; return roleExecute(...args); },
   }) : undefined;
-  const runtimes = new PackRuntimeRegistry(db, root, pack => new WorkflowRunner(db, root, pack, {
-    execute: async input => {
-      calls++; signal = input.signal; started.resolve();
-      await new Promise<void>(resolve => {
-        if (input.signal.aborted) resolve(); else input.signal.addEventListener('abort', () => resolve(), { once: true });
-      });
-      cancelled.resolve();
-      // Model cancellation can settle its already-incurred usage after /stop's
-      // first UI update. Use the real runner to commit that late cost.
-      await billingReleased.promise;
-      throw Object.assign(new Error('MODEL_ABORTED'), { incurredCostUsd: .07, inputTokens: 10,
-        outputTokens: 5, cacheReadTokens: 0, modelUsed: 'fixture-billed-model' });
-    },
-  }, lanes));
+  const runtimes = new PackRuntimeRegistry(db, root, pack => new WorkflowRunner(db, root, pack,
+    new DurableRuntimeExecutor(db, 'pi', {
+      execute: async input => {
+        calls++; signal = input.signal; input.runtimeAttempt!.markDispatched(); started.resolve();
+        await new Promise<void>(resolve => {
+          if (input.signal.aborted) resolve(); else input.signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        cancelled.resolve();
+        // Model cancellation can settle its already-incurred usage after /stop's
+        // first UI update. Use the real runner to commit that late cost.
+        await billingReleased.promise;
+        throw new RuntimeExecutionError('PI_ABORTED', .07, 'gpt-6-luna', 10, 5, 0, {
+          outcome: 'settled',
+          usageProof: {
+            source: 'broker_receipts',
+            requestKey: input.idempotencyKey,
+            receiptSha256: createHash('sha256').update(`cancel:${input.idempotencyKey}`).digest('hex'),
+            settled: true,
+            usageComplete: true,
+          },
+        });
+      },
+    }), lanes), undefined, new Set(['pi']));
   for (const chatId of ['chat', 'other-chat']) runtimes.seedChannel(chatId, 'feishu', '合成测试群', 'mvp-brief-spec-crew', 2, .4);
   const runtime = await runtimes.forChat('chat');
   const configuration = new ChannelConfiguration(db, runtimes, {
@@ -263,7 +275,7 @@ test('Feishu budget reply shows only scoped unsettled runtime totals and keeps z
     '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');
   await f.receive(message('budget-unsettled', '/budget', 'root'));
   const reply = f.sent.at(-1)!;
-  assert.match(reply, /已确认部分，仍待核账：2 次运行时尝试未结算；已知部分 \$0\.0200，其中已入账 \$0\.0200/);
+  assert.match(reply, /已确认部分，仍待核账：3 次运行时尝试未结算；已知部分 \$0\.0200，其中已入账 \$0\.0200/);
   assert.match(reply, /输入／输出 token 尚未完整核定/);
   assert.doesNotMatch(reply, /输入 0、输出 0 token/);
   assert.doesNotMatch(reply, /PRIVATE_|partial|zero/);

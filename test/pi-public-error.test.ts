@@ -20,4 +20,12 @@ test('Pi execution failures keep stable public codes without exposing internal d
   }
   assert.equal(publicFailureSummary('PI_UNLISTED_INTERNAL: private supplier details'),
     'WORKFLOW_FAILED: 处理未完成');
+  assert.equal(publicFailureSummary('MODEL_GATEWAY_RECEIPT_UNKNOWN: internal'),
+    'MODEL_GATEWAY_RECEIPT_UNKNOWN: 模型调用未完成');
+  assert.equal(publicFailureSummary('MODEL_GATEWAY_HTTP_502: internal'),
+    'MODEL_GATEWAY_HTTP_502: 模型调用未完成');
+  for (const retired of ['AGENT_ROUND_LIMIT', 'AGENT_TOOL_CALL_LIMIT', 'AGENT_DRAFT_VALIDATION_LIMIT',
+    'MODEL_TOOL_REQUIRED', 'MODEL_STOP_UNSUPPORTED', 'MODEL_REQUEST_FAILED', 'MODEL_COST_UNKNOWN']) {
+    assert.equal(publicFailureSummary(`${retired}: internal`), 'WORKFLOW_FAILED: 处理未完成');
+  }
 });

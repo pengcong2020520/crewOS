@@ -4,15 +4,16 @@ import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/pr
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { CrewDb } from '../apps/server/src/store/db.js';
-import { ModelToolExecutor } from '../apps/server/src/agents/model-tool-executor.js';
+import { DurableRuntimeExecutor } from '../apps/server/src/agents/durable-runtime-executor.js';
+import { PiAgentExecutor } from '../apps/server/src/agents/pi-agent-executor.js';
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
 import { ingestBusinessMessage, type InboundGroupMessage } from '../apps/server/src/gateway/feishu-ingress.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack, hashPackSync } from '../packages/protocol/src/hash.js';
+import { OfflinePiSession, syntheticSupplierResponse } from './helpers/offline-pi.js';
 
 const scope = '# 范围说明\n\n## 核心目标\n仅做合成数据报名页。\n## 输入清单\n来自测试需求。\n## 默认假设\n一场活动。\n## 明确不做\n不发短信。\n## 验收标准\n重复报名会被拦截。';
-const questions = JSON.stringify({ questions: [] });
 
 async function setup(options: { failFinalValidationOnce?: boolean } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-budget-restart-'));
@@ -31,52 +32,65 @@ async function setup(options: { failFinalValidationOnce?: boolean } = {}) {
   const requests: string[] = [];
   let modelCalls = 0;
   let sandboxCalls = 0;
-  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+  let economicalAttempt = false;
+  const brokerFetchImpl = (async () => {
     modelCalls++;
-    const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: unknown }> };
-    const prompt = String(body.messages[0]!.content);
-    requests.push(prompt);
-    const restarted = prompt.includes('负责人已明确提高预算并要求');
-    const retried = Boolean(db.raw.prepare("SELECT 1 FROM project_events WHERE project_id=? AND kind='project_retry_requested'")
-      .get(project.id));
-    const economicalAttempt = restarted || retried;
-    const completed = body.messages.filter((message) => message.role === 'user' && Array.isArray(message.content)
-      && (message.content as Array<{ type: string; is_error?: boolean }>).some((item) => item.type === 'tool_result' && !item.is_error)).length;
-    const actions = economicalAttempt ? ['load_skill', 'write_file', 'submit_questions', 'test']
-      : ['load_skill', 'write_file', 'submit_questions', 'test', 'edit_file'];
-    const name = actions[completed];
-    const content = name ? [{ type: 'tool_use', id: `call-${modelCalls}`, name,
-      input: name === 'load_skill' ? { skill: 'scope-clarify-and-dispatch' }
-        : name === 'write_file' ? { scope: 'output', artifact_id: 'scope_brief', content: scope }
-          : name === 'submit_questions' ? { questions: [] }
-            : name === 'edit_file' ? { scope: 'output', artifact_id: 'scope_brief', before: '仅做合成数据报名页。', after: '仅做合成数据报名页，先验收。' }
-              : {} }] : [{ type: 'text', text: '完成' }];
-    return new Response(JSON.stringify({ model: 'test-model', stop_reason: name ? 'tool_use' : 'end_turn', content,
-      usage: { input_tokens: 10, output_tokens: 20, cost: economicalAttempt ? .001 : .08 } }), { status: 200 });
+    return syntheticSupplierResponse(economicalAttempt ? .001 : .12, { input: 10, output: 20, cached: 0 });
   }) as typeof fetch;
-  const sandbox = { runTests: async () => {
+  const sandbox = { preflight: async () => {}, runTests: async () => {
     sandboxCalls++;
     const failed = options.failFinalValidationOnce && sandboxCalls === 3;
     return { exitCode: failed ? 1 : 0, timedOut: false,
       output: failed ? 'ℹ tests 1\nℹ pass 0\nℹ fail 1' : 'ℹ tests 1\nℹ pass 1\nℹ fail 0', durationMs: 1, image: 'test-image' };
   } };
-  const runner = new WorkflowRunner(db, root, pack,
-    new ModelToolExecutor(db, { baseUrl: 'https://model.test', apiKey: 'test-only', model: 'test-model', fetchImpl, sandbox }),
-    undefined, sandbox);
+  const pi = new PiAgentExecutor(db, {
+    providerId: 'opencode-go', modelId: 'gpt-6-luna', apiKey: 'fixture-only', brokerFetchImpl, sandbox,
+    createSession: async (factory) => new OfflinePiSession(factory, async (session, prompt) => {
+      requests.push(prompt);
+      const restarted = prompt.includes('负责人已明确提高预算并要求');
+      const retried = Boolean(db.raw.prepare("SELECT 1 FROM project_events WHERE project_id=? AND kind='project_retry_requested'")
+        .get(project.id));
+      economicalAttempt = restarted || retried;
+      const cost = economicalAttempt ? .001 : .12;
+      if (!economicalAttempt) {
+        await session.request(); session.charge(cost);
+        await session.call('load_skill', `s-${modelCalls}`, { skill: 'scope-clarify-and-dispatch' });
+        await session.call('write_file', `w-${modelCalls}`, { scope: 'output', artifact_id: 'scope_brief', content: scope });
+        await session.request(); session.charge(cost);
+        await session.call('submit_questions', `q-${modelCalls}`, { questions: [] });
+        await session.call('test', `t-${modelCalls}`, {});
+        await session.request(); session.charge(cost);
+        await session.call('edit_file', `e-${modelCalls}`, { scope: 'output', artifact_id: 'scope_brief',
+          before: '仅做合成数据报名页。', after: '仅做合成数据报名页，先验收。' });
+        await session.request(); session.charge(cost);
+        return;
+      }
+      await session.request(); session.charge(cost);
+      await session.call('load_skill', `s-${modelCalls}`, { skill: 'scope-clarify-and-dispatch' });
+      await session.request(); session.charge(cost);
+      await session.call('write_file', `w-${modelCalls}`, { scope: 'output', artifact_id: 'scope_brief', content: scope });
+      await session.request(); session.charge(cost);
+      await session.call('submit_questions', `q-${modelCalls}`, { questions: [] });
+      await session.request(); session.charge(cost);
+      await session.call('test', `t-${modelCalls}`, {});
+    }),
+  });
+  const runner = new WorkflowRunner(db, root, pack, new DurableRuntimeExecutor(db, 'pi', pi), undefined, sandbox);
   const stage = path.join(root, 'workspace', project.id, 'roles/coordinator/scratch/.agent-tools/clarify_scope');
   const base: InboundGroupMessage = { domain: 'feishu', chatId: 'chat', chatType: 'group', messageId: 'cmd',
     rootId: 'root', senderUnionId: 'owner', mentionedBusinessBot: false, text: '' };
   const ingress = (message: InboundGroupMessage) => ingestBusinessMessage(db, new Lanes(),
     { allowedGroupChats: new Set(['chat']), pack, packHash: project.pack_hash, runner }, message);
   return { root, db, pack, project, runner, stage, requests, ingress, base,
-    modelCalls: () => modelCalls, sandboxCalls: () => sandboxCalls };
+    modelCalls: () => modelCalls, sandboxCalls: () => sandboxCalls,
+    dispose: async () => { try { db.close(); } catch {} await rm(root, { recursive: true, force: true }); } };
 }
 
 test('owner budget raise starts a new billable attempt with verified drafts and a fresh test', async () => {
   const rig = await setup();
   try {
     assert.equal((await rig.runner.resume(rig.project.id)).status, 'budget_paused');
-    assert.equal(rig.modelCalls(), 6);
+    assert.equal(rig.modelCalls(), 4);
     assert.equal(rig.sandboxCalls(), 1);
     assert.ok(Math.abs(rig.db.getProject(rig.project.id)!.spent_usd - .48) < 1e-9);
     const draft = await readFile(path.join(rig.stage, 'brief/scope-brief.md'), 'utf8');
@@ -100,13 +114,13 @@ test('owner budget raise starts a new billable attempt with verified drafts and 
     if (duplicate.kind === 'slash') assert.equal(duplicate.resumeProjectId, undefined);
     assert.equal(rig.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='budget_attempt_restarted'").get()!.n, 1);
     assert.equal((await rig.runner.resume(rig.project.id)).status, 'waiting_gate');
-    assert.ok(rig.requests.some((prompt) => prompt.includes('前一次尝试') &&
-      prompt.includes('scope_brief') && prompt.includes('read_file scope=output') && prompt.includes('adopt_output')));
+    assert.ok(rig.requests.some((prompt) => prompt.includes('负责人已明确提高预算并要求')
+      && prompt.includes('scope_brief') && prompt.includes('adopt_output')));
     assert.ok(rig.requests.every((prompt) => !prompt.includes('先验收')),
       'an earlier large draft should be read from its stage, not duplicated into the new model request');
     assert.equal(rig.sandboxCalls(), 3); // Prior tool test, new tool test, final workflow verification.
-    assert.ok(Math.abs(rig.db.getProject(rig.project.id)!.spent_usd - .485) < 1e-9);
-  } finally { rig.db.close(); }
+    assert.ok(Math.abs(rig.db.getProject(rig.project.id)!.spent_usd - .484) < 1e-9);
+  } finally { await rig.dispose(); }
 });
 
 test('budget command denies missing confirmation, other actors, crossed threads, reductions and unsafe drafts', async () => {
@@ -157,7 +171,7 @@ test('budget command denies missing confirmation, other actors, crossed threads,
     if (extra.kind === 'slash') assert.match(extra.text, /路径不安全/);
     assert.equal(rig.db.getProject(rig.project.id)?.status, 'budget_paused');
     assert.ok(Math.abs(rig.db.getProject(rig.project.id)!.spent_usd - .48) < 1e-9);
-  } finally { rig.db.close(); }
+  } finally { await rig.dispose(); }
 });
 
 test('changed draft after approved budget command stops before another model request', async () => {
@@ -172,7 +186,7 @@ test('changed draft after approved budget command stops before another model req
     assert.equal(rig.modelCalls(), calls);
     assert.ok(Math.abs(rig.db.getProject(rig.project.id)!.spent_usd - .48) < 1e-9);
     assert.equal(rig.db.raw.prepare('SELECT count(*) AS n FROM step_checkpoints').get()!.n, 0);
-  } finally { rig.db.close(); }
+  } finally { await rig.dispose(); }
 });
 
 test('a failed restarted attempt can be retried after it changed staged drafts', async () => {
@@ -183,15 +197,15 @@ test('a failed restarted attempt can be retried after it changed staged drafts',
     await assert.rejects(rig.runner.resume(rig.project.id), /SANDBOX_TEST_FAILED/);
     assert.equal(rig.db.getProject(rig.project.id)?.status, 'failed');
     assert.equal(await readFile(path.join(rig.stage, 'brief/scope-brief.md'), 'utf8'), scope);
-    assert.ok(Math.abs(rig.db.getProject(rig.project.id)!.spent_usd - .485) < 1e-9);
+    assert.ok(Math.abs(rig.db.getProject(rig.project.id)!.spent_usd - .484) < 1e-9);
     const beforeRetryCalls = rig.modelCalls();
     rig.runner.retryFailed(rig.project.id, 'owner');
     assert.equal((await rig.runner.resume(rig.project.id)).status, 'waiting_gate');
-    assert.equal(rig.modelCalls(), beforeRetryCalls + 5);
+    assert.equal(rig.modelCalls(), beforeRetryCalls + 4);
     assert.equal(rig.sandboxCalls(), 5);
-    assert.ok(!rig.requests[beforeRetryCalls]?.includes('负责人已明确提高预算并要求'));
-    assert.ok(Math.abs(rig.db.getProject(rig.project.id)!.spent_usd - .49) < 1e-9);
-  } finally { rig.db.close(); }
+    assert.ok(!rig.requests.at(-1)?.includes('负责人已明确提高预算并要求'));
+    assert.ok(Math.abs(rig.db.getProject(rig.project.id)!.spent_usd - .488) < 1e-9);
+  } finally { await rig.dispose(); }
 });
 
 test('changed pinned pack content rejects a budget raise before the limits change', async () => {
@@ -212,7 +226,7 @@ test('changed pinned pack content rejects a budget raise before the limits chang
     assert.equal(project.step_limit_usd, .45);
     assert.equal(project.budget_limit_usd, 2.5);
     assert.equal(rig.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='budget_attempt_restarted'").get()!.n, 0);
-  } finally { rig.db.close(); }
+  } finally { await rig.dispose(); }
 });
 
 test('group main budget command requires and routes an explicit project number', async () => {
@@ -227,5 +241,5 @@ test('group main budget command requires and routes an explicit project number',
     const event = rig.db.raw.prepare("SELECT payload_json FROM project_events WHERE kind='budget_attempt_restarted'")
       .get() as { payload_json: string };
     assert.equal((JSON.parse(event.payload_json) as { messageId: string }).messageId, 'main-raise');
-  } finally { rig.db.close(); }
+  } finally { await rig.dispose(); }
 });

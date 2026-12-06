@@ -1,8 +1,8 @@
 schemaVersion: 1
 id: mvp-fullstack-ontology-crew
 name: 五角色边界验证候选团队
-version: 0.2.8
-description: 由五角色真实交付 MVP 0.2.7 派生的本体边界候选版；运行时为受限 Messages 工具适配器
+version: 0.2.9
+description: 由五角色真实交付 MVP 派生的本体边界候选版；五角色均经 Pi 网关与出口账本运行
 
 environmentContract:
   crewosCompat: ">=0.2.0-0"
@@ -17,27 +17,27 @@ budget:
 
 roles:
   - id: coordinator
-    runtime: messages-tool-use
+    runtime: pi
     skills: [scope-clarify-and-dispatch]
     readDirs: [inputs, context, brief, specs, app, tests, audit, docs]
     writeDirs: [brief]
   - id: spec-architect
-    runtime: messages-tool-use
+    runtime: pi
     skills: [executable-prd-and-contract]
     readDirs: [inputs, context, brief]
     writeDirs: [specs]
   - id: fullstack-builder
-    runtime: messages-tool-use
+    runtime: pi
     skills: [tdd-slice-implementation]
     readDirs: [inputs, context, brief, specs, audit]
     writeDirs: [app, tests]
   - id: qa-security-auditor
-    runtime: messages-tool-use
+    runtime: pi
     skills: [adversarial-verify-and-audit]
     readDirs: [inputs, context, brief, specs, app, tests]
     writeDirs: [audit]
   - id: docs-growth-specialist
-    runtime: messages-tool-use
+    runtime: pi
     skills: [feishu-doc-and-diagram-delivery]
     readDirs: [inputs, context, brief, specs, app, tests, audit]
     writeDirs: [docs]

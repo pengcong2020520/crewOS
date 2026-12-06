@@ -26,7 +26,7 @@ test('resident group-first wiring discusses without projects, explicitly starts 
     const project = db.getProject(id)!;
     db.setProjectState(id, project.current_node_id, 'running');
     return db.getProject(id);
-  } } as unknown as WorkflowRunner));
+  } } as unknown as WorkflowRunner), undefined, new Set(['pi']));
   runtimes.seedChannel('chat', 'feishu', '合成业务群', 'mvp-brief-spec-crew', 2, .4);
   db.raw.prepare('UPDATE channels SET channel_context=? WHERE chat_id=?').run('仅使用合成资料。', 'chat');
   const initial = await runtimes.forChat('chat');

@@ -58,7 +58,7 @@ async function fixture(t: TestContext, settings: { queued?: boolean; experience?
       return db.getProject(projectId)!;
     };
     return runner;
-  });
+  }, undefined, new Set(['pi']));
   runtimes.seedChannel('chat', 'feishu', '合成群', 'mvp-brief-spec-crew', 2, .4);
   const initial = await runtimes.forChat('chat');
   const configuration = new ChannelConfiguration(db, runtimes, { allowedChatIds: new Set(['chat']), adminUnionIds: new Set(['owner']) });

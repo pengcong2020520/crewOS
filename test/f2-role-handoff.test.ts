@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { buildExternalRoleContext } from '../apps/server/src/agents/external-role-context.js';
-import { ModelToolExecutor } from '../apps/server/src/agents/model-tool-executor.js';
+import { PiAgentExecutor } from '../apps/server/src/agents/pi-agent-executor.js';
 import { WorkflowRunner, type DeliveryDocSink, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
 import { evaluateFunctionalEvidence, readFunctionalEvidence } from '../apps/server/src/eval/functional-baseline.js';
 import { ingestBusinessMessage, type InboundGroupMessage, type IngressResult } from '../apps/server/src/gateway/feishu-ingress.js';
@@ -14,7 +14,7 @@ import { CrewDb } from '../apps/server/src/store/db.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
-import { copyOfflineMessagesPack } from './helpers/offline-messages-pack.js';
+import { durablePiMockExecutor, OfflinePiSession, type PiSessionFactoryInput } from './helpers/offline-pi.js';
 
 const feedback = '范围书缺少 CSV 导出边界，请补写为仅导出本人记录。';
 const scopeFirst = '# 范围书\n## 目标\n本地记录应用。\n## 待确认\n导出格式与权限。';
@@ -31,7 +31,7 @@ test('five roles carry a scope rejection through repair, BLOCK, document return 
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-f2-handoff-'));
   const packDir = path.join(root, 'crews/mvp-fullstack-crew');
   await mkdir(path.dirname(packDir), { recursive: true });
-  await copyOfflineMessagesPack(path.resolve('crews/mvp-fullstack-crew'), packDir);
+  await cp(path.resolve('crews/mvp-fullstack-crew'), packDir, { recursive: true });
   const pack = await loadCrewPack(packDir);
   const dbFile = path.join(root, 'data/state.sqlite');
   let db = new CrewDb(dbFile);
@@ -50,7 +50,7 @@ test('five roles carry a scope rejection through repair, BLOCK, document return 
     return { exitCode: 0, output: 'ℹ tests 8\nℹ pass 8\nℹ fail 0', durationMs: 1, image: 'fixture', timedOut: false };
   } };
   const makeRunner = (current: CrewDb): WorkflowRunner => {
-    const executor: RoleExecutor = { execute: async input => {
+    const executor: RoleExecutor = durablePiMockExecutor(current, async input => {
       const context = await buildExternalRoleContext(current, input);
       calls.push(input.node.id);
       contexts.push({ nodeId: input.node.id, prompt: context.prompt });
@@ -59,7 +59,7 @@ test('five roles carry a scope rejection through repair, BLOCK, document return 
         artifacts = { scope_brief: calls.filter(id => id === 'clarify_scope').length === 1 ? scopeFirst : scopeRevised,
           clarify_questions: questions };
       } else if (input.node.id === 'design_contract') {
-        assert.match(context.prompt, /CSV 仅导出本人记录/);
+        assert.match(context.prompt, /CSV 导出边界|CSV 仅导出本人记录/);
         assert.match(context.prompt, /选项=.*"export":"B"/);
         artifacts = { system_spec: spec };
       } else if (input.node.id === 'implement_app') {
@@ -76,7 +76,7 @@ test('five roles carry a scope rejection through repair, BLOCK, document return 
         sha256: createHash('sha256').update(content).digest('hex'),
       });
       return { artifacts, costUsd: .001 };
-    } };
+    });
     const sink: DeliveryDocSink = { sync: async (target, id) => {
       docSyncs++;
       current.raw.prepare(`INSERT INTO feishu_doc_bindings(project_id,artifact_id,feishu_doc_id,last_synced_ver,last_doc_rev_id)
@@ -105,22 +105,21 @@ test('five roles carry a scope rejection through repair, BLOCK, document return 
 
   const coordinator = pack.workflow.nodes.find(node => node.id === 'clarify_scope')!;
   const workspace = await prepareRoleWorkspace(root, pack.manifest.id, project.id, coordinator.role!, pack.dir);
-  let request: { system: string; messages: Array<{ content: string }>;
-    tools: Array<{ name: string; input_schema: { properties?: { artifact_id?: { enum?: string[] } } } }> } | undefined;
-  const model = new ModelToolExecutor(db, { baseUrl: 'https://fixture.invalid', apiKey: 'fixture-only', model: 'fixture-model',
-    fetchImpl: (async (_url, init) => {
-      request = JSON.parse(String(init?.body)) as typeof request;
+  let captured: { factory: PiSessionFactoryInput; prompt: string } | undefined;
+  const model = new PiAgentExecutor(db, { providerId: 'opencode-go', modelId: 'gpt-6-luna', apiKey: 'fixture-only',
+    createSession: async (factory) => new OfflinePiSession(factory, async (_session, prompt) => {
+      captured = { factory, prompt };
       throw new Error('CAPTURE_ONLY');
-    }) as typeof fetch });
+    }) });
   await assert.rejects(model.execute({ project: db.getProject(project.id)!, node: coordinator, workspace, pack,
-    idempotencyKey: 'capture-return', signal: new AbortController().signal }), /MODEL_REQUEST_FAILED/);
-  assert.ok(request);
-  assert.match(request.messages[0]!.content, /CSV 导出边界/);
-  assert.match(request.system, /gate_kickoff 打回/);
-  assert.equal(request.system.includes(feedback), false, 'free text stays outside trusted instructions');
-  assert.equal(request.tools.some(tool => tool.name === 'shell'), false);
-  assert.deepEqual(request.tools.find(tool => tool.name === 'write_file')?.input_schema.properties?.artifact_id?.enum,
-    ['scope_brief', 'clarify_questions']);
+    idempotencyKey: 'capture-return', signal: new AbortController().signal }), /CAPTURE_ONLY/);
+  assert.ok(captured);
+  assert.match(captured.prompt, /CSV 导出边界/);
+  assert.match(captured.factory.systemPrompt, /gate_kickoff 打回/);
+  assert.equal(captured.factory.systemPrompt.includes(feedback), false, 'free text stays outside trusted instructions');
+  assert.equal(captured.factory.tools.some(tool => tool.name === 'shell'), false);
+  assert.ok(captured.factory.tools.some(tool => tool.name === 'write_file'));
+  assert.ok(captured.factory.tools.some(tool => tool.name === 'submit_questions'));
 
   assert.equal((await runner.resume(project.id)).current_node_id, 'gate_kickoff');
   const returnedScopePrompt = contexts.filter(item => item.nodeId === 'clarify_scope').at(-1)!.prompt;

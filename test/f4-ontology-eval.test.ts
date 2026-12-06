@@ -13,6 +13,7 @@ import { doctorCheckEvalDraft } from '../packages/cli/src/eval.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { roleAllowsArtifact } from '../packages/core-guard/src/access.js';
+import { durablePiMockExecutor } from './helpers/offline-pi.js';
 
 const candidateDir = path.resolve('crews/mvp-fullstack-ontology-crew');
 const sourceDir = path.resolve('crews/mvp-fullstack-crew');
@@ -23,7 +24,7 @@ test('F4 candidate is a separate five-role pack with bounded inputs, outputs and
   assert.equal(source.manifest.id, 'mvp-fullstack-crew');
   assert.equal(source.manifest.version, '0.2.8');
   assert.equal(pack.manifest.id, 'mvp-fullstack-ontology-crew');
-  assert.equal(pack.manifest.version, '0.2.8');
+  assert.equal(pack.manifest.version, '0.2.9');
   assert.notEqual(await hashPack(source.dir), await hashPack(pack.dir));
   assert.deepEqual(await doctorCheckEvalDraft(pack), { ok: true, issues: [] });
 
@@ -104,7 +105,7 @@ test('F4 candidate traverses five role nodes and two owner gates in a determinis
     compose_delivery_doc: { delivery_handbook: '# 使用手册\n登录后仅本部门查看。测试与审计依据以本次回执为准。\n```mermaid\nflowchart LR\n  A[登录] --> B[部门鉴权]\n```' },
   };
   const invoked: string[] = [];
-  const executor: RoleExecutor = { execute: async ({ node }) => {
+  const executor: RoleExecutor = durablePiMockExecutor(db, async ({ node }) => {
     invoked.push(node.id);
     const artifacts = answers[node.id]!;
     for (const [artifactId, content] of Object.entries(artifacts)) {
@@ -112,7 +113,7 @@ test('F4 candidate traverses five role nodes and two owner gates in a determinis
         artifactId, tool: 'synthetic_output', status: 'succeeded', sha256: sha256(content) });
     }
     return { costUsd: 0, artifacts };
-  } };
+  });
   const sandbox: NodeSandbox = { runTests: async () => ({ exitCode: 0, timedOut: false, durationMs: 1,
     image: 'synthetic-f4', output: 'ℹ tests 8\nℹ pass 8\nℹ fail 0\n' }) };
   const sink = { sync: async (target: typeof project, artifactId: string) => {

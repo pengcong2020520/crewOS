@@ -8,7 +8,7 @@
 
 真实问题线索来自[2026-11-29 飞书角色讨论](../archive/implementation/feishu-role-chat-live-2026-11-29.md#体验和安全问题)：第二项目的协调官曾在展示姓名和联系方式的需求中默认建议“不用登录”。该记录属于早期讨论路径，没有该轮完整工具与正式产物证据；它不能证明当前正式包仍会重现。现有 `mvp-fullstack-crew@0.2.7` 的协调官 Skill 把“纯前端原型 vs 带持久化后端”列为必问分歧，但同包 `clarify_scope` 节点已固定 Node.js 服务端形态并禁止把纯前端列成选项；与此同时，角色规则未明确把联系人可见范围与身份校验列为必须交接的高风险决策。F4 候选修正这一组本体上下文冲突，并用相同角色题比较前后版本。
 
-同包另有三处声明与实际能力不一致：架构师 `SOUL.md` 自称 `visionAccess: true`，但角色清单未授予该标记；研发 `SOUL.md` 自称通过 ACP，实际角色 runtime 是 `messages-tool-use`；审计官 `SOUL.md` 承诺异构 Critic 模型，清单却未给出该路由。候选包把这些表述收窄到当前工具/回执可证明的能力，避免角色把身份文字误当执行权限。
+同包另有三处声明与实际能力不一致：架构师 `SOUL.md` 自称 `visionAccess: true`，但角色清单未授予该标记；研发 `SOUL.md` 自称通过 ACP，实际旧版包使用早期手写 Messages 执行器；审计官 `SOUL.md` 承诺异构 Critic 模型，清单却未给出该路由。候选包把这些表述收窄到当前工具/回执可证明的能力，避免角色把身份文字误当执行权限。
 
 [P-0019 原生链现场记录](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)与[F1 只读投影](functional-eval-historical-2026-12-04.md)给出另一个证据边界：五角色都有本角色 `external_wiki_retrieval`；同源码 builder/auditor 独立 Docker 均 `20/20`，审计 PASS；F1 八项中 `6 passed / 2 unevaluable`。投影的 `read` 不含被读文件路径，ACP 有 76 条匿名工具事件，因此逐项 Skill 读取、模型主动 `wiki_search`、逐工具权限和开放内容质量尚未获证。本次不会把调度器装配或工具发生次数升级成这些结论。
 

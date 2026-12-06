@@ -1,8 +1,12 @@
 # 06-model-proxy · 模型路由与熔断
 
-## Step 4 · 默认 Pi 与群聊／评测网关切换（施工契约）
+## Step 5 · 彻底退场手写 Messages 执行器（施工契约）
 
-正式默认包与 CrewForge 新包声明 `runtime: pi`。业务服务启动时须先取得 Pi 网关和出口账本的健康、持久性准入；缺少配置或服务不可用时明确失败，不回退到 Messages。旧 Messages 执行器暂留源码，退场由下一步处理。
+手写 Messages 角色执行器及其独立实模预检脚本、临时离线测试桥和研发角色模型覆盖环境变量已全部删除。协议、CLI doctor、服务准入与工作流不再接受该旧 runtime；内置团队包与标杆包的角色统一迁至 `pi`（标杆包研发角色保留 `acp:codex` 待 Step 6 退场）。`public-error.ts` 移除旧执行器专属错误码，保留 `PI_*`、`ACP_*` 及讨论/评测使用的通用 `MODEL_*` 诊断码。`model-chat.ts`、`channel-discussion.ts`、`role-discussion.ts` 与 `model-pricing.ts` 继续服务于经网关的群聊与角色讨论，不被删除。`scripts/check-removed-runtimes.mjs` 新增退役守卫，禁止旧执行器标识符回流。
+
+## Step 4 · 默认 Pi 与群聊／评测网关切换（历史实施）
+
+正式默认包与 CrewForge 新包声明 `runtime: pi`。业务服务启动时须先取得 Pi 网关和出口账本的健康、持久性准入；缺少配置或服务不可用时明确失败。
 
 常驻业务与管理员服务运行在宿主机。Docker 对只接 `internal: true` 网络的容器不会实际发布宿主端口，因此用不持凭据的回环入口容器将宿主机 `127.0.0.1:18080` 转发至内部 Bifrost `8080`；出口记账件控制 API 默认发布 `127.0.0.1:18081`。两个端口不得绑定公网地址。Bifrost 仍只接 `model-internal`，不能直接访问供应商公网；入口容器只能将请求转发回 Bifrost，真实供应商密钥仍只在出口记账件。宿主调用须携带短期虚拟密钥和 lease 令牌。Compose 静态检查和 CI 容器检查须核对实际发布的入口端口及 Bifrost 的隔离。
 
@@ -10,7 +14,7 @@
 
 本轮只做本地合成上游和 CI 门禁；Lima guest、真实供应商付费调用及飞书现场验收留待部署步骤。
 
-状态：部分：默认团队包、群聊和正式评测已接 Pi 网关与出口账本，旧 Messages 执行器暂留给历史包。供应商 failover、guest 部署和付费流量现场验证未做。
+状态：部分：手写 Messages 执行器已删除，团队包、群聊和正式评测统一经 Pi 网关与出口账本运行。供应商 failover、ACP 退场与多提供商治理未做。
 
 ## Pi 网关接线与准入（本次实施）
 
@@ -84,7 +88,7 @@ Pi 的独立上下文已覆盖所有 `human_gate` 的返工判定、直接打回
 
 依赖风险：2026-12-05 在本分支执行 `npm audit --omit=dev` 得到 4 条生产依赖告警（3 critical、1 high），main 为 0 条。来源是 Pi 1.7.0 嵌套锁定的 `cross-spawn@7.0.6` 与 `minimatch@11.0.3`；前者的命令／参数注入公告限定 Windows 执行场景（[GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)、[GHSA-m6qr-m48x-3xhh](https://github.com/advisories/GHSA-m6qr-m48x-3xhh)、[GHSA-w3gc-668g-rf8f](https://github.com/advisories/GHSA-w3gc-668g-rf8f)），后者涉及长通配模式的计算／内存耗尽及 `escape()` 匹配偏差（[GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)、[GHSA-hqmv-qgp3-jx75](https://github.com/advisories/GHSA-hqmv-qgp3-jx75)、[GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4)）。Pi 当前未装配到服务，仓库 Linux 常驻路径不触发 Windows 条件；后续接线仍需按实际调用面复核，PR1 不改上游锁定依赖或添加 overrides。
 
-五角色 MVP 先使用显式的角色模型覆盖：`MODEL_NAME` 是默认模型，`MODEL_BUILDER_NAME` 可单独指定研发模型；每次模型请求及费用事件记录实际模型。真实联调表明高上下文研发修复与审计对模型延迟/价格的要求不同，审计超时必须停在原节点，不能自动按另一模型猜测输出或假报完成。供应商 failover、429 指数退避和管理员热调仍属于本模块后续工作。
+早期五角色 MVP 曾使用环境变量做显式角色模型覆盖；每次模型请求及费用事件记录实际模型。真实联调表明高上下文研发修复与审计对模型延迟/价格的要求不同，审计超时必须停在原节点，不能自动按另一模型猜测输出或假报完成。供应商 failover、429 指数退避和管理员热调仍属于本模块后续工作。
 
 本轮计费修复：服务商返回有效 `usage.cost` 或 `usage.opencode.list_cost` 时以其为准。缺失费用时，仅对 OpenCode Go 已核实的精确模型 ID 使用内置每百万 token 单价，按普通输入、输出、缓存读取及缓存写入分别计算；`gpt-6-luna` 按 272K 上下文档位选价。缺 token 用量、未知模型或非 OpenCode Go 端点必须明确阻断并记录未定价风险，绝不记作 0。价格核查日期 2026-11-29，来源：[OpenCode Go 官方模型价格接口](https://opencode.ai/inference/go/v1/models)：`gpt-6-luna` ≤272K 为 input $0.10/output $0.50/cache read $0.01/cache write 30 分钟 $0.125、12 小时 $0.25；>272K 为 $0.20/$0.75/$0.02，cache write 30 分钟 $0.25、12 小时 $0.50；`kimi-k3.1-pro` 为 $2.00/$10.00/$0.20/$2.00。当前 Messages 用量回执未提供缓存写入时效，兜底一律用较高的 12 小时价，避免低估；若服务商回传费用则优先用回传值。此兜底是保守估算，服务商账单仍是最终口径；价格变化须版本化更新与回归。
 
@@ -117,7 +121,7 @@ PR06 定向 harness 覆盖多轮读、写、改、测，越权路径、未声明
 
 2026-11-29 本地回归：`npm test` 85/85 通过；直接工具循环用模拟 Messages 响应和沙箱替身完成失败测试→局部编辑→复测通过，另覆盖遍历、未声明输入、符号链接、任意命令、重复 ID、调用/轮数/时长上限与测试中取消。
 
-真实模型预检运行 `npm run build` 后，使用现有 `MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_NAME` 执行 `node --env-file=/absolute/path/to/.env.local scripts/model-tool-live-preflight.mjs`。脚本在系统临时目录复制两角色包、建立独立 SQLite 与工作区，只跑 `clarify_scope` 到人工关口；要求真实服务商至少两轮调用 `load_skill`、`write_file`、`submit_questions`，账单大于零、双产物与 checkpoint 存在。终端只输出工具名、轮数、模型 ID、费用和产物哈希，删除临时工作区；任何配置缺失、费用未知、模型不调用工具、预算越线或产物/关口缺失均失败。此预检不连接飞书，不能证明飞书体验、ACP 或 Docker 沙箱。
+早期手写执行器的实模预检脚本已随 Step 5 退役删除，历史复跑记录保存在归档目录；当前网关连通性预检改用 `npm run crewpack:preflight` 与出口账本门禁。
 
 
 预检首先暴露 `read_file` 的声明缺口：没有上游产物的 `clarify_scope` 仍向模型展示 `scope=input`，真实模型尝试读取后被守卫以 `TOOL_INPUT_NOT_DECLARED` 拒绝。现按 `dependsOnArtifacts` 生成可用 scope；节点无上游时不展示 input，同时保留执行时的越权拒绝。定向测试核对请求 Schema，真实复跑结果见[预检记录](../archive/implementation/model-tool-loop-live-preflight-2026-11-29.md)。

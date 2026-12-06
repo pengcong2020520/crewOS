@@ -79,7 +79,7 @@ test('built policy is an exact source copy and the installed compiled helper loa
   assert.deepEqual(JSON.parse(child.stdout), { loaded: true, named: true });
 });
 
-test('a broken installed policy blocks the real Messages executor before any model request', async t => {
+test('a broken installed policy blocks the Pi executor before any model session starts', async t => {
   const compiledRoot = fileURLToPath(new URL('../', import.meta.url));
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-writing-fail-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -90,16 +90,20 @@ test('a broken installed policy blocks the real Messages executor before any mod
   const policyPath = path.join(installed, 'docs/reference/project-document-standard.md');
   const module = (relative: string) => JSON.stringify(pathToFileURL(path.join(installed, relative)).href);
   const script = `
-    const {ModelToolExecutor}=await import(${module('apps/server/src/agents/model-tool-executor.js')});
+    const {PiAgentExecutor}=await import(${module('apps/server/src/agents/pi-agent-executor.js')});
     const {CrewDb}=await import(${module('apps/server/src/store/db.js')});
     const {loadCrewPack}=await import(${module('packages/protocol/src/crew.js')});
     const {hashPack}=await import(${module('packages/protocol/src/hash.js')});
+    const {prepareRoleWorkspace}=await import(${module('packages/core-guard/src/access.js')});
     const pack=await loadCrewPack(${JSON.stringify(path.resolve('crews/mvp-brief-spec-crew'))});
     const db=new CrewDb(':memory:'); let calls=0;
     try {
-      const executor=new ModelToolExecutor(db,{baseUrl:'https://fixture.invalid',apiKey:'fixture-only',model:'fixture',
-        fetchImpl:async()=>{calls++;throw new Error('MODEL_CALL_FORBIDDEN')}});
-      await executor.execute({project:{pack_hash:await hashPack(pack.dir)},node:pack.workflow.nodes[0],workspace:{},pack,idempotencyKey:'fixture',signal:new AbortController().signal});
+      const node=pack.workflow.nodes[0];
+      const workspace=await prepareRoleWorkspace(${JSON.stringify(root)},pack.manifest.id,'proj-writing',node.role,pack.dir);
+      const executor=new PiAgentExecutor(db,{providerId:'opencode-go',modelId:'gpt-6-luna',apiKey:'fixture-only',
+        createSession:async()=>{calls++;throw new Error('MODEL_CALL_FORBIDDEN')}});
+      await executor.execute({project:{id:'proj-writing',pack_id:pack.manifest.id,pack_version:pack.manifest.version,pack_hash:await hashPack(pack.dir),budget_limit_usd:2.5,step_limit_usd:.45,spent_usd:0},
+        node,workspace,pack,idempotencyKey:'fixture',signal:new AbortController().signal});
       process.stdout.write(JSON.stringify({calls,code:'UNEXPECTED_SUCCESS'}));
     }catch(error){process.stdout.write(JSON.stringify({calls,code:error.message}));}
     finally{db.close();}`;

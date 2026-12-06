@@ -278,7 +278,7 @@ test('external runtime admission stays consistent across CLI release, archive in
     assert.equal(doctorCheckExecution(unknown,
       runtimeCapabilities({ ...externalHost, runtimeCapabilities: ['acp:invented'] })).ok, false);
     await assert.rejects(evalCrewPack(packDir, externalHost, path.join(dir, 'denied-eval.json'), undefined,
-      { availableRuntimes: new Set(['messages-tool-use']) }), /EVAL_DOCTOR_FAILED/);
+      { availableRuntimes: new Set(['pi']) }), /EVAL_DOCTOR_FAILED/);
     const reportPath = path.join(dir, 'report.json');
     await writeFile(reportPath, JSON.stringify(await fixtureReport(packDir, process.env.CREWOS_EVAL_STATE_DIR)));
     const archivePath = path.join(dir, 'external.crew.zip');
@@ -286,17 +286,17 @@ test('external runtime admission stays consistent across CLI release, archive in
     await packRelease(packDir, reportPath, archivePath, { host: externalHost });
     assert.equal((await doctorArchive(archivePath, host)).ok, false);
     assert.equal((await doctorArchive(archivePath, externalHost)).ok, true);
-    assert.equal((await doctorArchive(archivePath, externalHost, new Set(['messages-tool-use']))).ok, false);
+    assert.equal((await doctorArchive(archivePath, externalHost, new Set(['pi']))).ok, false);
     const installedRoot = path.join(dir, 'installed/crews');
     await assert.rejects(installCrewPack(archivePath, externalHost, installedRoot,
-      new Set(['messages-tool-use'])), /CREWPACK_INSTALL_REJECTED/);
+      new Set(['pi'])), /CREWPACK_INSTALL_REJECTED/);
     assert.equal((await installCrewPack(archivePath, externalHost, installedRoot,
       new Set(['pi', 'acp:codex']))).packId, pack.manifest.id);
 
     const canonical = path.join(dir, 'crews', pack.manifest.id);
     await cp(packDir, canonical, { recursive: true });
     const withoutAdapter = new PackRuntimeRegistry(db, dir, value => value, externalHost,
-      new Set(['messages-tool-use']));
+      new Set(['pi']));
     await assert.rejects(withoutAdapter.forPackId(pack.manifest.id), /PACK_NOT_EXECUTABLE/);
     const withAdapter = new PackRuntimeRegistry(db, dir, value => value, externalHost,
       new Set(['pi', 'acp:codex']));
@@ -365,8 +365,8 @@ test('unsupported external maxToolCalls is rejected by eval, pack, ZIP doctor an
         agentLimits?: { maxToolCalls: number } }> };
       workflow.nodes.find(node => node.id === 'clarify_scope')!.agentLimits = { maxToolCalls: 1 };
       await writeFile(workflowPath, YAML.stringify(workflow));
-      const available = new Set(['messages-tool-use', runtime]);
-      const externalHost = { ...host, runtimeCapabilities: [runtime] };
+      const available = new Set(['pi', runtime]);
+      const externalHost = { ...host, runtimeCapabilities: ['pi', runtime] };
       const pack = await loadCrewPack(packDir);
       assert.ok(doctorCheckExecution(pack, available).issues.some(issue => issue.includes(code)));
       await assert.rejects(evalCrewPack(packDir, externalHost, path.join(dir, 'no-model-report.json'), undefined,

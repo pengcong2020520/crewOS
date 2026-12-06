@@ -52,9 +52,6 @@ async function main(): Promise<void> {
   const external = await createExternalRuntimeAdapters(db, {repoRoot,env:runtimeEnv});
   if (!external.piGatewayReady) throw new Error('PI_GATEWAY_CONFIG_MISSING');
   const configured = new Set(external.availableRuntimeIds);
-  const legacyModel = [process.env.MODEL_BASE_URL, process.env.MODEL_API_KEY, process.env.MODEL_NAME];
-  if (legacyModel.some(Boolean) && !legacyModel.every(Boolean)) throw new Error('MODEL_LEGACY_CONFIG_INCOMPLETE');
-  if (legacyModel.every(Boolean)) configured.add('messages-tool-use');
   console.log(`CrewOS admin admitted runtimes: ${[...serviceRuntimeCapabilities(host,configured)].sort().join(',')}`);
   const forge = new CrewForge(db, repoRoot, createForgeReleaseAdapters(repoRoot, host, configured), unionIds,
     undefined, false, host, configured);
