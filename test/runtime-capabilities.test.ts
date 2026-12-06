@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import path from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { loadCrewPack, validateCrewDefinition } from '../packages/protocol/src/crew.js';
 import { doctorCheckEnv, doctorCheckExecution, runtimeCapabilities, type HostEnvironment } from '../packages/cli/src/doctor.js';
 import { serviceRuntimeCapabilities } from '../apps/server/src/agents/runtime-admission.js';
+import { RuntimeExecutorRouter } from '../apps/server/src/agents/runtime-executor-router.js';
+import { createExternalRuntimeAdapters } from '../apps/server/src/agents/external-runtime-factory.js';
+import { CrewDb } from '../apps/server/src/store/db.js';
 
 const host: HostEnvironment = { crewosVersion: '0.2.0-mvp.1', modelCapabilities: {}, mcpTools: [],
   sandboxProfiles: [], runtimeCapabilities: ['acp:codex'] };
@@ -46,6 +51,25 @@ test('formal service admits only actual executors while CLI keeps the offline ha
   const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
   assert.equal(doctorCheckExecution(pack, runtimeCapabilities()).ok, true);
   assert.equal(doctorCheckExecution(pack, serviceRuntimeCapabilities(host, new Set(['harness']))).ok, false);
+});
+
+test('Pi admission fails closed when gateway or ledger configuration is missing', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'crewos-pi-admission-'));
+  const db = new CrewDb(path.join(dir, 'state.sqlite'));
+  try {
+    await assert.rejects(createExternalRuntimeAdapters(db, { repoRoot: process.cwd(),
+      env: { CREWOS_EXTERNAL_RUNTIMES: 'pi' } }), /PI_GATEWAY_CONFIG_MISSING/);
+    const router = new RuntimeExecutorRouter({ pi: { execute: async () => ({ costUsd: 0, artifacts: {} }) } });
+    assert.deepEqual([...serviceRuntimeCapabilities(undefined, router.availableRuntimeIds())], ['messages-tool-use']);
+    const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
+    pack.manifest.roles[0]!.runtime = 'pi';
+    assert.equal(doctorCheckExecution(pack, serviceRuntimeCapabilities(undefined, router.availableRuntimeIds())).ok, false);
+    const node = pack.workflow.nodes[0]!;
+    assert.throws(() => router.execute({ pack, node } as Parameters<typeof router.execute>[0]),
+      /PI_GATEWAY_CONFIG_MISSING/);
+    assert.deepEqual([...runtimeCapabilities({ ...host, runtimeCapabilities: ['pi'] })],
+      ['harness', 'messages-tool-use', 'pi']);
+  } finally { db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test('ACP rejects unsupported exact maxToolCalls without removing the field for Messages', async () => {

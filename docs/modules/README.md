@@ -9,9 +9,9 @@
 | [03-ontology-fence · 只改团队本体围栏](03-ontology-fence.md) | L5 | M1 | 部分：已实现本体文件路径白名单与符号链接、越界拦截，并有单元验收；补丁事务、审计和回滚未做。 |
 | 04 · 已删除的桥接入口 | L3 | M1 | 已退役；旧链接保留短页，现行路线见运行时精简决策。 |
 | [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、符号链接祖先检查、目录准备和声明产物读写校验已测；OS 级隔离未做。 |
-| [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 部分：真实工具调用、角色模型覆盖、用量费用入账与预算熔断已测；网关级多提供商治理未做。 |
+| [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 部分：Pi 显式网关／出口账本准入与合成回执核对已测；默认包未切换，网关现场部署与多提供商治理未做。 |
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，压力及取消未测。 |
-| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：既有五角色与生成包的真实飞书项目已验。P-0019 的 unknown 人工补记后由负责人另行 /retry、waiting_gate 双 Bot 重启、终审与自动预览已实测；执行中断电、完整多实例、pi-durable 和其它外部 outbox 未验。 |
+| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：既有五角色与生成包的真实飞书项目已验。Pi 的 durable attempt 到出口账本已做离线合成核对；Pi 现场链、执行中断电、完整多实例和其它外部 outbox 未验。 |
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型费用入账、群内 `/budget`、发布前熔断及负责人预算重启后的五角色交付已在测试群实测；服务商账单对账未做。 |
 | [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：既有五角色交付与独立管理员造队已实测。新增群聊/显式立项分离、管理员群设置、独立讨论账本及原位摘要，通过自动化和真实卡片 API；新路由/卡片与常驻升级已在登录飞书网页版连续操作；本轮普通群聊引用的无 @ 投递和独立角色账号未验。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 部分：PDF/Word/Excel/图片在真实飞书原话题完成下载、账本及角色引用验收；图片无视觉 provider 时只入 `needs_vision`。现场故障恢复与生产无网隔离待验。 |

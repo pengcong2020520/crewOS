@@ -50,7 +50,7 @@ async function main(): Promise<void> {
       !Array.isArray(candidate.mcpTools) || candidate.mcpTools.some((item) => typeof item !== 'string') ||
       !Array.isArray(candidate.sandboxProfiles) || candidate.sandboxProfiles.some((item) => typeof item !== 'string') ||
       (candidate.runtimeCapabilities !== undefined && (!Array.isArray(candidate.runtimeCapabilities) ||
-        candidate.runtimeCapabilities.some(id => id !== 'acp:codex')))) {
+        candidate.runtimeCapabilities.some(id => id !== 'acp:codex' && id !== 'pi')))) {
       throw new Error('CREWOS_HOST_ENVIRONMENT_INVALID');
     }
     host = candidate;
@@ -62,8 +62,8 @@ async function main(): Promise<void> {
   const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
   const roleModels = process.env.MODEL_BUILDER_NAME ? { 'fullstack-builder': process.env.MODEL_BUILDER_NAME } : undefined;
   const executor = new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels, sandbox });
-  const external = await createExternalRuntimeAdapters(db, {repoRoot});
-  const router = new RuntimeExecutorRouter({'messages-tool-use':executor,...external.executors});
+  const external = await createExternalRuntimeAdapters(db, {repoRoot,sandbox});
+  const router = new RuntimeExecutorRouter({'messages-tool-use':executor,...external.executors}, external.piGatewayReady);
   const availableRuntimes = serviceRuntimeCapabilities(host,router.availableRuntimeIds());
   const roleDiscussion = new RoleDiscussion(db, { baseUrl, apiKey, model, repoRoot });
   const channelDiscussion = new ChannelDiscussion(db, { baseUrl, apiKey, model, lanes });

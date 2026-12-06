@@ -1,6 +1,6 @@
 # 模型网关部署模板
 
-本页是 Bifrost v2.4.0 与 CrewOS 出口记账件的候选部署契约，**当前未在 guest 安装或接入任何运行时**。模型清单只包含 OpenCode Go 的 `gpt-6-luna`，不配置备用；付费流量须等[逐次账本门禁](../modules/08-durable-workflow.md)与后续现场验收通过后才能切换。现有 Messages、群聊、评测、Pi、ACP 继续走原路径。
+本页是 Bifrost v2.4.0 与 CrewOS 出口记账件的候选部署契约，**当前未在 guest 安装**。模型清单只包含 OpenCode Go 的 `gpt-6-luna`，不配置备用。Pi 已有显式的网关／账本适配器与离线合成测试；默认包、Messages、群聊和评测未切换，付费流量仍须经过 guest 网络、凭据和真实费用现场验收。
 
 ## 组成与边界
 

@@ -1,5 +1,11 @@
 # 08-durable-workflow · 持久化工作流
 
+## Pi 出口账本与持久 attempt（本次实施）
+
+声明 `runtime: pi` 的节点仍先由 `DurableRuntimeExecutor` 原子领取 attempt；只有网关与出口账本配置通过准入，服务路由才可交给 Pi。Pi 的本地 capability broker 先持久化请求意图并将 attempt 标记 `running`，出口记账件再以独立 FULL 同步事务持久化 `started` 和 `dispatched`，之后才向供应商唯一外发。逐次出口回执按 lease 与序号核对到 attempt；只有全部请求有完整费用和用量证明时才可结算并发布产物。已知部分费用在失败、取消和进程中断时保留；缺出口终态保持 `unknown`，不自动重新派发。恢复时可从已持久的 lease 身份读取出口账本补足已完成费用，但不能凭 SDK 估算或无回执请求推定零费用。
+
+本次只开放显式 Pi 角色的准入；现有默认团队包及造队模板不切换。测试用本地合成 Responses 服务验证账本与工作流语义，真实飞书、锁定 Bifrost 容器及 guest 部署另行验收。
+
 ## Pi 发布产物的人工关口校验（本分支，离线实现）
 
 人工审批前，所有通过持久 attempt 发布产物的运行时（现有 Pi 与 ACP）按完成的 `step_checkpoints` 和最新 `artifact_revisions` 校验声明路径、发布角色、工作流节点及当前文件 SHA。审计节点产物也使用同一发布证明；旧 Messages 路径保留其工具事件校验。若前置节点的正式产物被改写，关口以 `GATE_ARTIFACT_TAMPERED` 拦下且不记录审批决定。本分支不改变 Pi 服务准入与工作流路由。

@@ -25,7 +25,7 @@ export function skillContentIssues(body: string, rel: string): string[] {
 
 export function runtimeCapabilities(host?: HostEnvironment): ReadonlySet<string> {
   const declared = Array.isArray(host?.runtimeCapabilities)
-    ? host.runtimeCapabilities.filter(id => id === 'acp:codex') : [];
+    ? host.runtimeCapabilities.filter(id => id === 'acp:codex' || id === 'pi') : [];
   return new Set(['harness', 'messages-tool-use', ...declared]);
 }
 
@@ -48,7 +48,7 @@ export function doctorCheckExecution(pack: CrewPack,
 export function doctorCheckEnv(contract: Record<string, unknown>, host: HostEnvironment): DoctorResult {
   const issues: string[] = [];
   if (host.runtimeCapabilities !== undefined && (!Array.isArray(host.runtimeCapabilities)
-    || host.runtimeCapabilities.some(id => id !== 'acp:codex'))) {
+    || host.runtimeCapabilities.some(id => id !== 'acp:codex' && id !== 'pi'))) {
     issues.push('宿主运行时能力清单无效');
   }
   const compat = String(contract.crewosCompat ?? '');

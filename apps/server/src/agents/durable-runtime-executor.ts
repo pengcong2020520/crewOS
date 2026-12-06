@@ -167,10 +167,13 @@ export class DurableRuntimeExecutor implements RoleExecutor {
       if (claim.active) throw new RuntimeExecutionError('RUNTIME_ATTEMPT_ACTIVE', 0, this.runtime, 0, 0, 0,
         { outcome: 'unknown' });
       let blocked = claim.blocked;
-      if (this.runtime === 'pi' && blocked.state === 'unknown' && blocked.owner_pid !== null
-        && ownerDead(blocked.owner_pid)) {
+      if (this.runtime === 'pi' && blocked.state === 'unknown') {
         const { readPiAttemptKnownUsage } = await import('./pi-attempt-meter.js');
-        const recovered = await readPiAttemptKnownUsage(input.workspace.scratchDir, blocked.attempt_id);
+        const pi = this.inner as RoleExecutor & { recoverKnownUsage?: (input: Input, attemptId: string) =>
+          ReturnType<typeof readPiAttemptKnownUsage> };
+        const recovered = pi.recoverKnownUsage
+          ? await pi.recoverKnownUsage(input, blocked.attempt_id)
+          : await readPiAttemptKnownUsage(input.workspace.scratchDir, blocked.attempt_id);
         if (recovered && (recovered.costUsd > blocked.cost_usd || recovered.inputTokens > blocked.input_tokens
           || recovered.outputTokens > blocked.output_tokens || recovered.cacheReadTokens > blocked.cache_read_tokens)) {
           blocked = this.db.transaction(() => {

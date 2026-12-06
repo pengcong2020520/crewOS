@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import http from 'node:http';
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -11,7 +12,14 @@ import { Type } from 'typebox';
 import type { AgentSession, AgentSessionEvent, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { PiAgentExecutor, createPrivateSession } from '../apps/server/src/agents/pi-agent-executor.js';
 import { PiAttemptMeter, readPiAttemptKnownUsage } from '../apps/server/src/agents/pi-attempt-meter.js';
+import { PiGatewayClient } from '../apps/server/src/agents/pi-gateway-client.js';
+import type { PiGatewayConfig } from '../apps/server/src/agents/pi-gateway-client.js';
 import { DurableRuntimeExecutor, runtimeChargeDelta } from '../apps/server/src/agents/durable-runtime-executor.js';
+import { RuntimeExecutorRouter } from '../apps/server/src/agents/runtime-executor-router.js';
+import { serviceRuntimeCapabilities } from '../apps/server/src/agents/runtime-admission.js';
+import { createExternalRuntimeAdapters } from '../apps/server/src/agents/external-runtime-factory.js';
+import { EgressLeaseStore } from '../apps/server/src/gateway/egress-lease-store.js';
+import { startEgressLedgerProxy } from '../apps/server/src/gateway/egress-ledger-proxy.js';
 import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
 import { WorkflowRunner, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
 import { RoleToolWorkspace } from '../apps/server/src/agents/role-tool-workspace.js';
@@ -75,7 +83,7 @@ class FakePiSession {
 }
 
 async function fixture(options: { run?: (session: FakePiSession) => Promise<void>;
-  supplier?: typeof fetch } = {}) {
+  supplier?: typeof fetch; gateway?: PiGatewayConfig; realSession?: boolean } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-durable-'));
   const packDir = path.join(root, 'crews/harness-crew');
   await cp(path.join(process.cwd(), 'crews/harness-crew'), packDir, { recursive: true });
@@ -95,15 +103,16 @@ async function fixture(options: { run?: (session: FakePiSession) => Promise<void
     signal: new AbortController().signal };
   let sessions = 0;
   const inner = new PiAgentExecutor(db, { providerId: 'opencode-go', modelId: 'gpt-6-luna',
-    apiKey: 'synthetic-parent-only', brokerFetchImpl: options.supplier ?? (async () => supplierResponse()),
-    createSession: async factory => {
+    ...(options.gateway ? { gateway: options.gateway }
+      : { apiKey: 'synthetic-parent-only', brokerFetchImpl: options.supplier ?? (async () => supplierResponse()) }),
+    ...(options.realSession ? {} : { createSession: async (factory: Factory) => {
       sessions++;
       return new FakePiSession(factory, options.run ?? (async session => {
         const response = await session.request(); assert.equal(response.status, 200);
         session.charge();
         await session.tool('write_file', 'write-1', { scope: 'output', artifact_id: 'scope_brief', content: 'Pi verified output' });
       })) as unknown as AgentSession;
-    } });
+    } }) });
   const durable = new DurableRuntimeExecutor(db, 'pi', inner);
   const charge = (attemptId: string | undefined, costUsd: number) => db.transaction(() =>
     db.addCost(project.id, runtimeChargeDelta(db, { projectId: project.id, nodeId: node.id,
@@ -181,6 +190,265 @@ test('Pi requires a durable runtime attempt before using its real session path',
     assert.equal(error.message, 'PI_RUNTIME_ATTEMPT_REQUIRED');
     assert.equal((f.db.raw.prepare('SELECT count(*) AS n FROM runtime_attempts').get() as { n: number }).n, 0);
   } finally { await f.close(); }
+});
+
+async function ledgerFixture(supplier: typeof fetch) {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-ledger-'));
+  const store = new EgressLeaseStore(path.join(root, 'ledger.sqlite'));
+  const vendorKey = 'synthetic-vendor-secret-only-in-egress';
+  const internalToken = 'synthetic-internal-token-32-bytes';
+  const adminToken = 'synthetic-admin-token-32-bytes--';
+  const proxy = await startEgressLedgerProxy({ store, apiKey: vendorKey, internalToken, adminToken,
+    upstreamBaseUrl: 'https://synthetic.example', fetchImpl: supplier, port: 0, timeoutMs: 2000 });
+  const gateway: PiGatewayConfig = { mode: 'direct', gatewayUrl: proxy.baseUrl,
+    ledgerUrl: proxy.baseUrl, gatewayToken: internalToken, ledgerAdminToken: adminToken };
+  return { root, store, proxy, gateway, vendorKey, close: async () => {
+    await proxy.close(); store.close(); await rm(root, { recursive: true, force: true });
+  } };
+}
+
+test('Pi router settles exact JSON and SSE ledger receipts without exposing the vendor key', async () => {
+  for (const stream of [false, true]) {
+    let calls = 0;
+    let ledger: Awaited<ReturnType<typeof ledgerFixture>> | undefined;
+    let f: Awaited<ReturnType<typeof fixture>> | undefined;
+    try {
+      ledger = await ledgerFixture(async (_url, init) => {
+        calls++;
+        assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${ledger!.vendorKey}`);
+        const running = ledger!.store.db.prepare("SELECT status,dispatched FROM egress_receipts").get() as
+          { status: string; dispatched: number };
+        assert.equal(running.status, 'started');
+        assert.equal(running.dispatched, 1);
+        const body = { id: 'resp_synthetic', model: 'gpt-6-luna', ...supplierUsage(.35), output: [] };
+        return stream ? new Response(`event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: body })}\n\n`,
+          { headers: { 'content-type': 'text/event-stream' } })
+          : new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
+      });
+      f = await fixture({ gateway: ledger.gateway, run: async session => {
+        assert.notEqual(session.factory.apiKey, ledger!.vendorKey);
+        const response = await session.request();
+        if (response.status !== 200) throw new Error(`TEST_GATEWAY_HTTP_${response.status}: ${await response.text()}`);
+        session.charge();
+        await session.tool('write_file', 'write-1', { scope: 'output', artifact_id: 'scope_brief',
+          content: 'Pi gateway output' });
+      } });
+      assert.equal(f.inner.options.apiKey, undefined);
+      const router = new RuntimeExecutorRouter({ pi: f.durable }, true);
+      assert.deepEqual([...serviceRuntimeCapabilities(undefined, router.availableRuntimeIds())],
+        ['messages-tool-use', 'pi']);
+      const result = await router.execute(f.input);
+      assert.equal(result.costUsd, .35); // Above the retired $0.30 Pi cap.
+      assert.equal(result.inputTokens, 9);
+      assert.equal(result.usageProof?.source, 'broker_receipts');
+      f.charge(result.attemptId, result.costUsd);
+      assert.equal(f.db.getProject(f.input.project.id)!.spent_usd, .35);
+      const lease = ledger.store.db.prepare('SELECT id FROM egress_leases').get() as { id: string };
+      assert.equal(ledger.store.receipts(lease.id)[0]?.costUsd, .35);
+      assert.equal(ledger.store.receipts(lease.id)[0]?.status, 'completed');
+      assert.equal(calls, 1);
+      const replay = await router.execute(f.input);
+      assert.equal(replay.replayed, true);
+      assert.equal(calls, 1);
+    } finally { await f?.close(); await ledger?.close(); }
+  }
+});
+
+test('Pi Bifrost mode issues an attempt key and forwards the exact lease header and model alias', async () => {
+  const ledger = await ledgerFixture(async () => new Response(JSON.stringify({ id: 'resp_bifrost',
+    model: 'gpt-6-luna', ...supplierUsage(.021), output: [] }),
+  { headers: { 'content-type': 'application/json' } }));
+  const setupToken = 'synthetic-bifrost-setup-token-32-bytes';
+  const virtualKey = 'synthetic-virtual-attempt-key-32-bytes';
+  let keyIssues = 0;
+  let inferences = 0;
+  const gatewayServer = http.createServer(async (req, res) => {
+    if (req.url === '/health') { res.writeHead(200); res.end('ok'); return; }
+    if (req.url === '/api/governance/virtual-keys') {
+      assert.equal(req.headers['x-bifrost-setup-token'], setupToken);
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk as Uint8Array));
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { provider_configs: unknown[] };
+      assert.deepEqual(body.provider_configs, [{ provider: 'opencode-go', allowed_models: ['gpt-6-luna'], key_ids: ['*'] }]);
+      keyIssues++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ virtual_key: { value: virtualKey } })); return;
+    }
+    assert.equal(req.url, '/v1/responses');
+    assert.equal(req.headers.authorization, `Bearer ${virtualKey}`);
+    assert.equal(typeof req.headers['x-bf-eh-x-crewos-lease'], 'string');
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk as Uint8Array));
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { model: string };
+    assert.equal(body.model, 'opencode-go/gpt-6-luna');
+    inferences++;
+    const forwarded = await fetch(`${ledger.proxy.baseUrl}/v1/responses`, { method: 'POST',
+      headers: { authorization: `Bearer ${ledger.gateway.gatewayToken}`, 'content-type': 'application/json',
+        'x-bf-eh-x-crewos-lease': String(req.headers['x-bf-eh-x-crewos-lease']) },
+      body: JSON.stringify({ ...body, model: 'gpt-6-luna' }) });
+    res.writeHead(forwarded.status, { 'content-type': forwarded.headers.get('content-type') ?? 'application/json' });
+    res.end(Buffer.from(await forwarded.arrayBuffer()));
+  });
+  await new Promise<void>(resolve => gatewayServer.listen(0, '127.0.0.1', resolve));
+  const port = (gatewayServer.address() as { port: number }).port;
+  const config: PiGatewayConfig = { mode: 'bifrost', gatewayUrl: `http://127.0.0.1:${port}`,
+    ledgerUrl: ledger.proxy.baseUrl, gatewayToken: setupToken,
+    ledgerAdminToken: ledger.gateway.ledgerAdminToken };
+  const f = await fixture({ gateway: config });
+  try {
+    await new PiGatewayClient(config).preflight();
+    const admitted = await createExternalRuntimeAdapters(f.db, { repoRoot: f.root, env: {
+      CREWOS_EXTERNAL_RUNTIMES: 'pi', CREWOS_PI_GATEWAY_URL: config.gatewayUrl,
+      CREWOS_PI_LEDGER_URL: config.ledgerUrl, BIFROST_SETUP_TOKEN: setupToken,
+      CREWOS_EGRESS_ADMIN_TOKEN: config.ledgerAdminToken,
+    } });
+    assert.equal(admitted.piGatewayReady, true);
+    assert.deepEqual([...serviceRuntimeCapabilities(undefined, admitted.availableRuntimeIds)],
+      ['messages-tool-use', 'pi']);
+    const result = await new RuntimeExecutorRouter({ pi: f.durable }, true).execute(f.input);
+    assert.equal(result.costUsd, .021);
+    assert.equal(keyIssues, 1);
+    assert.equal(inferences, 1);
+    const lease = ledger.store.db.prepare('SELECT id FROM egress_leases').get() as { id: string };
+    assert.equal(ledger.store.receipts(lease.id)[0]?.costUsd, .021);
+  } finally {
+    await f.close();
+    gatewayServer.closeAllConnections();
+    await new Promise<void>(resolve => gatewayServer.close(() => resolve()));
+    await ledger.close();
+  }
+});
+
+test('real Pi SDK completes a tool round through the leased egress proxy', async () => {
+  let calls = 0;
+  const ledger = await ledgerFixture(async () => {
+    calls++;
+    const output = calls === 1
+      ? [{ id: 'fc_write', type: 'function_call', call_id: 'call_write', name: 'write_file',
+        arguments: JSON.stringify({ scope: 'output', artifact_id: 'scope_brief', content: 'Real Pi gateway output' }),
+        status: 'completed' }]
+      : [{ id: 'msg_final', type: 'message', role: 'assistant', status: 'completed',
+        content: [{ type: 'output_text', text: 'Completed.', annotations: [] }] }];
+    const response = { id: `resp_${calls}`, object: 'response', created_at: 1,
+      model: 'gpt-6-luna', status: 'completed', output, usage: supplierUsage(.011).usage };
+    const events = calls === 1
+      ? `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added',
+        output_index: 0, item: { ...output[0], arguments: '' } })}\n\n`
+        + `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done',
+          output_index: 0, item: output[0] })}\n\n` : '';
+    return new Response(events + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response })}\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const f = await fixture({ gateway: ledger.gateway, realSession: true });
+  try {
+    const result = await new RuntimeExecutorRouter({ pi: f.durable }, true).execute(f.input);
+    assert.equal(result.artifacts.scope_brief, 'Real Pi gateway output');
+    assert.equal(result.costUsd, .022);
+    assert.equal(calls, 2);
+    const lease = ledger.store.db.prepare('SELECT id FROM egress_leases').get() as { id: string };
+    assert.deepEqual(ledger.store.receipts(lease.id).map(row => row.costUsd), [.011, .011]);
+  } finally { await f.close(); await ledger.close(); }
+});
+
+test('Pi gateway budget reservation blocks dispatch before a lease or vendor request', async () => {
+  let calls = 0;
+  const ledger = await ledgerFixture(async () => { calls++; return supplierResponse(); });
+  const f = await fixture({ gateway: ledger.gateway });
+  try {
+    f.input.project.step_limit_usd = .01;
+    const error = await failed(() => new RuntimeExecutorRouter({ pi: f.durable }, true).execute(f.input));
+    assert.equal(error.message, 'BUDGET_CIRCUIT_OPEN');
+    assert.equal(error.outcome, 'not_started');
+    assert.equal(calls, 0);
+    assert.equal((ledger.store.db.prepare('SELECT count(*) AS n FROM egress_leases').get() as { n: number }).n, 0);
+  } finally { await f.close(); await ledger.close(); }
+});
+
+test('Pi EOF and upstream 502 remain unknown, preserve prior receipts, and never redispatch', async () => {
+  for (const mode of ['eof', 'upstream-502'] as const) {
+    let calls = 0;
+    const ledger = await ledgerFixture(async () => {
+      calls++;
+      if (mode === 'eof') throw new Error('synthetic EOF');
+      return new Response('synthetic upstream error', { status: 502 });
+    });
+    const f = await fixture({ gateway: ledger.gateway, run: async session => {
+      assert.equal((await session.request()).status, 502);
+    } });
+    try {
+      const router = new RuntimeExecutorRouter({ pi: f.durable }, true);
+      const error = await failed(() => router.execute(f.input));
+      assert.equal(error.outcome, 'unknown');
+      const lease = ledger.store.db.prepare('SELECT id FROM egress_leases').get() as { id: string };
+      assert.equal(ledger.store.receipts(lease.id)[0]?.status, 'unknown');
+      assert.equal(ledger.store.getLease(lease.id)?.lockedReason?.startsWith('EGRESS_'), true);
+      f.db.emitEvent(f.input.project.id, 'project_retry_requested', { nodeId: f.input.node.id });
+      await assert.rejects(router.execute(f.input), /RUNTIME_OUTCOME_UNKNOWN/);
+      assert.equal(calls, 1);
+    } finally { await f.close(); await ledger.close(); }
+  }
+});
+
+test('aborting Pi mid-stream locks the lease and does not treat the request as free', async () => {
+  let arrived!: () => void;
+  const dispatched = new Promise<void>(resolve => { arrived = resolve; });
+  const ledger = await ledgerFixture(async (_url, init) => {
+    arrived();
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('synthetic upstream abort')), { once: true });
+    });
+  });
+  const f = await fixture({ gateway: ledger.gateway, run: async session => {
+    await session.request().catch(() => undefined);
+  } });
+  try {
+    const controller = new AbortController();
+    f.input.signal = controller.signal;
+    const router = new RuntimeExecutorRouter({ pi: f.durable }, true);
+    const pending = router.execute(f.input);
+    await dispatched;
+    controller.abort(new Error('synthetic stop'));
+    const error = await failed(() => pending);
+    assert.equal(error.outcome, 'unknown');
+    const lease = ledger.store.db.prepare('SELECT id FROM egress_leases').get() as { id: string };
+    assert.equal(ledger.store.receipts(lease.id)[0]?.status, 'unknown');
+    assert.equal(ledger.store.getLease(lease.id)?.lockedReason?.startsWith('EGRESS_'), true);
+    await assert.rejects(router.execute(f.input), /RUNTIME_OUTCOME_UNKNOWN|synthetic stop/);
+  } finally { await f.close(); await ledger.close(); }
+});
+
+test('Pi recovery reads a completed ledger receipt even when the local final line was lost', async () => {
+  const ledger = await ledgerFixture(async () => new Response(JSON.stringify({ id: 'resp_recovery',
+    model: 'gpt-6-luna', ...supplierUsage(.025), output: [] }),
+  { headers: { 'content-type': 'application/json' } }));
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-ledger-recovery-'));
+  const scratch = path.join(root, 'scratch');
+  const attemptId = randomUUID();
+  const runDir = path.join(scratch, '.pi-attempts', attemptId, randomUUID());
+  try {
+    await mkdir(runDir, { recursive: true, mode: 0o700 });
+    const client = new PiGatewayClient(ledger.gateway);
+    const lease = await client.createLease({ callerType: 'attempt', projectId: 'P-REC', nodeId: 'build',
+      attemptId, projectStepLimitUsd: .45, projectRemainingUsd: 1, maxRequests: 1,
+      maxOutputTokens: 8192, maxRequestBytes: 256 * 1024, allowedModels: ['gpt-6-luna'] });
+    const response = await fetch(lease.inferenceUrl, { method: 'POST',
+      headers: { authorization: `Bearer ${lease.inferenceToken}`, 'content-type': 'application/json',
+        [lease.leaseHeader]: lease.token }, body: JSON.stringify({ model: 'gpt-6-luna', input: 'synthetic' }) });
+    assert.equal(response.status, 200); await response.body?.cancel();
+    await writeFile(path.join(runDir, 'lease.json'), JSON.stringify({ id: lease.id }), { mode: 0o600 });
+    await writeFile(path.join(runDir, 'receipts.jsonl'), `${JSON.stringify({ requestId: randomUUID(),
+      ordinal: 1, status: 'started', provider: 'opencode-go', model: 'gpt-6-luna' })}\n`, { mode: 0o600 });
+    assert.deepEqual(await readPiAttemptKnownUsage(scratch, attemptId, ledger.gateway,
+      { projectId: 'P-REC', nodeId: 'build' }),
+    { costUsd: .025, inputTokens: 9, outputTokens: 2, cacheReadTokens: 1 });
+    const priorRun = path.join(scratch, '.pi-attempts', attemptId, randomUUID());
+    await mkdir(priorRun, { mode: 0o700 });
+    await writeFile(path.join(priorRun, 'lease.json'), JSON.stringify({ id: lease.id }), { mode: 0o600 });
+    await mkdir(path.join(scratch, '.pi-attempts', attemptId, randomUUID()), { mode: 0o700 });
+    assert.deepEqual(await readPiAttemptKnownUsage(scratch, attemptId, ledger.gateway,
+      { projectId: 'P-REC', nodeId: 'build' }),
+    { costUsd: .025, inputTokens: 9, outputTokens: 2, cacheReadTokens: 1 });
+  } finally { await ledger.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 test('Pi broker rejects a forged tool schema before supplier dispatch', async () => {
