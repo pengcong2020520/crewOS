@@ -1,6 +1,6 @@
 export type RuntimeOutcome = 'not_started' | 'settled' | 'unknown';
 export interface RuntimeUsageProof {
-  source: 'gateway_usage' | 'gateway_broker_receipts' | 'broker_receipts';
+  source: 'broker_receipts';
   requestKey: string;
   receiptSha256: string;
   settled: true;

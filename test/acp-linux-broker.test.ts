@@ -69,9 +69,8 @@ test('node rounds only tighten the host and request-limit diagnostics require th
   finally {await a.broker.close();}
   for(const snapshot of [{attempted:24},{attempted:24,lastRejection:'ACP_BROKER_ATTEMPT_BLOCKED'},
     {attempted:23,lastRejection:'ACP_BROKER_REQUEST_LIMIT'}]) assert.equal(nativeRequestLimitReached(snapshot,24),false);
-  for(const code of ['ACP_REQUEST_LIMIT','GATEWAY_REQUEST_LIMIT']) {
-    assert.equal(publicFailureSummary(code),`${code}: 已达本次执行轮数上限，费用记录保留`);
-  }
+  assert.equal(publicFailureSummary('ACP_REQUEST_LIMIT'),
+    'ACP_REQUEST_LIMIT: 已达本次执行轮数上限，费用记录保留');
   assert.equal(publicFailureSummary('ACP_BROKER_ATTEMPT_BLOCKED'),'WORKFLOW_FAILED: 处理未完成');
 });
 

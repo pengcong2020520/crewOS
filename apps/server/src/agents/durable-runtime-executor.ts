@@ -16,7 +16,7 @@ interface Attempt {
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const money = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
-const sourceFor = (runtime: string): RuntimeUsageProof['source'] => runtime === 'openclaw' ? 'gateway_broker_receipts' : 'broker_receipts';
+const sourceFor = (_runtime: string): RuntimeUsageProof['source'] => 'broker_receipts';
 const callKeyFor = (requestKey: string, attemptId: string) => digest(`${requestKey}\0${attemptId}`);
 
 function usageProof(value: unknown, runtime: string, requestKey: string): RuntimeUsageProof | undefined {
@@ -75,7 +75,7 @@ export function runtimeChargeDelta(db: CrewDb, context: RuntimeChargeContext): n
   const { projectId, nodeId, roleId, runtime, packHash, attemptId, costUsd } = context;
   if (!money(costUsd)) throw new Error('RUNTIME_COST_INVALID');
   if (!attemptId) {
-    if (['openclaw', 'acp:codex', 'pi'].includes(runtime) && costUsd > 0) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
+    if (['acp:codex', 'pi'].includes(runtime) && costUsd > 0) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
     return costUsd;
   }
   const row = db.raw.prepare('SELECT * FROM runtime_attempts WHERE attempt_id=?').get(attemptId) as Attempt | undefined;
@@ -109,7 +109,7 @@ export class DurableRuntimeExecutor implements RoleExecutor {
     return this.runtime === 'pi' ? this.inner.budgetRestartMode : undefined;
   }
   constructor(readonly db: CrewDb, readonly runtime: string, readonly inner: RoleExecutor) {
-    if (!['openclaw', 'acp:codex', 'pi'].includes(runtime)) throw new Error('DURABLE_RUNTIME_UNSUPPORTED');
+    if (!['acp:codex', 'pi'].includes(runtime)) throw new Error('DURABLE_RUNTIME_UNSUPPORTED');
   }
 
   async execute(input: Input): Promise<ExecutionResult> {

@@ -14,6 +14,6 @@
 - `docs/source/` 保存原始附件，不在这里改写需求；解释、差异和新决策放在 `docs/implementation/`。
 - 开发平台内核可以修改 `packages/`、`apps/`。运行时的 CrewForge 和管理员热调必须只写 `crews/<packId>/`，并经过本体围栏、评测和审计。
 - 每个模块先更新其 `docs/modules/<module>.md`，再实现并留下 harness 证据；任何改动后执行 `npm test`。
-- `LocalHarnessExecutor` 是离线测试替身。不得以它的通过结果宣称飞书、OpenClaw、ACP、Docker 或文档同步已在真实环境验收。
+- `LocalHarnessExecutor` 是离线测试替身。不得以它的通过结果宣称飞书、外部运行时、Docker 或文档同步已在真实环境验收。
 - 外部 API 版本精确锁定并在对应测试环境验收；不要将原始规范中的 `any` 示例代码当作可直接运行的契约。
 - 不提交 `.env`、凭证、会话库、工作区草稿或本地导出的 `.crew.zip`。

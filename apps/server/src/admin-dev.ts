@@ -39,7 +39,7 @@ async function main(): Promise<void> {
       !Array.isArray(candidate.sandboxProfiles) || candidate.sandboxProfiles.some((item) => typeof item !== 'string') ||
       (candidate.runtimeCapabilities !== undefined && (!Array.isArray(candidate.runtimeCapabilities) ||
         candidate.runtimeCapabilities.some((id) => typeof id !== 'string' ||
-          !/^(?:openclaw|acp:codex)$/.test(id))))) {
+          id !== 'acp:codex')))) {
       throw new Error('CREWOS_HOST_ENVIRONMENT_INVALID');
     }
     host = candidate;

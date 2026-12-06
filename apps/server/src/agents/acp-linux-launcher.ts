@@ -144,7 +144,7 @@ export class LinuxAcpContainer {
           if(binds.length!==expected.size||binds.some((m:{Destination:string;Source:string;RW:boolean})=>{
             const e=expected.get(m.Destination);return !e||e.source!==m.Source||e.rw!==m.RW;
           })||Object.keys(h.Tmpfs??{}).some(t=>!['/tmp','/home/agent'].includes(t)))throw new Error('ACP_LINUX_OUTER_PROFILE_UNVERIFIED');
-          if(info.Config.Env.some((v:string)=>/^(MODEL_|FEISHU_|OPENCLAW_|DOCKER_HOST=|.*API_KEY=|.*APP_SECRET=|.*HMAC)/.test(v)))throw new Error('ACP_LINUX_OUTER_PROFILE_UNVERIFIED');
+          if(info.Config.Env.some((v:string)=>/^(MODEL_|FEISHU_|DOCKER_HOST=|.*API_KEY=|.*APP_SECRET=|.*HMAC)/.test(v)))throw new Error('ACP_LINUX_OUTER_PROFILE_UNVERIFIED');
           verified = true;
         } catch(error) {
           if (/ACP_LINUX_OUTER_PROFILE_UNVERIFIED/.test(String(error))) throw error;

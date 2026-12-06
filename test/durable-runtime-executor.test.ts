@@ -18,13 +18,12 @@ import { ToolExecutionError } from '../apps/server/src/agents/model-tool-executo
 type Input = Parameters<RoleExecutor['execute']>[0];
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
 function usageProof(input: Input) {
-  const runtime = input.pack.manifest.roles.find(role => role.id === input.node.role)?.runtime;
-  return { source: runtime === 'acp:codex' ? 'broker_receipts' as const : 'gateway_broker_receipts' as const, requestKey: input.idempotencyKey,
+  return { source: 'broker_receipts' as const, requestKey: input.idempotencyKey,
     receiptSha256: sha(`receipt:${input.idempotencyKey}`), settled: true as const, usageComplete: true as const };
 }
 
 test('external review and release gates authenticate committed audit bytes without consuming a tampered approval', async () => {
-  for (const runtime of ['openclaw', 'acp:codex'] as const) for (const topology of ['direct-review', 'release-evidence'] as const) {
+  for (const runtime of ['acp:codex'] as const) for (const topology of ['direct-review', 'release-evidence'] as const) {
     const root = await mkdtemp(path.join(tmpdir(), 'crewos-durable-audit-gate-'));
     const packDir = path.join(root, 'crews/mvp-fullstack-crew');
     let db: CrewDb | undefined;
@@ -113,7 +112,7 @@ test('external review and release gates authenticate committed audit bytes witho
 });
 
 test('external runtime gates verify committed artifact bytes before accepting the owner decision', async () => {
-  for (const runtime of ['openclaw', 'acp:codex']) {
+  for (const runtime of ['acp:codex']) {
     const f = await fixture();
     try {
       f.input.pack.manifest.roles[0]!.runtime = runtime;
@@ -133,7 +132,7 @@ function completed(input: Input, artifacts: Record<string, string>, costUsd = .1
 }
 function chargeContext(input: Input, attemptId: string | undefined, costUsd: number) {
   return { projectId: input.project.id, nodeId: input.node.id, roleId: input.node.role!,
-    runtime: 'openclaw', packHash: input.project.pack_hash, attemptId, costUsd };
+    runtime: 'pi', packHash: input.project.pack_hash, attemptId, costUsd };
 }
 
 async function rejected(call: () => Promise<unknown>): Promise<RuntimeExecutionError> {
@@ -147,7 +146,7 @@ async function fixture() {
   await mkdir(path.dirname(dir), { recursive: true });
   await cp(path.join(process.cwd(), 'crews/harness-crew'), dir, { recursive: true });
   const pack = await loadCrewPack(dir);
-  pack.manifest.roles[0]!.runtime = 'openclaw';
+  pack.manifest.roles[0]!.runtime = 'pi';
   const file = path.join(root, 'data/test.sqlite');
   const db = new CrewDb(file);
   const project = db.createProject({ title: 'durable fixture', demand: 'synthetic', chatId: 'chat', rootId: 'root',
@@ -163,7 +162,7 @@ test('runtime router rejects absent adapter without calling the messages fallbac
   const f = await fixture(); let calls = 0;
   try {
     const router = new RuntimeExecutorRouter({ 'messages-tool-use': { execute: async () => { calls++; return { costUsd: 0, artifacts: {} }; } } });
-    assert.throws(() => router.execute(f.input), /RUNTIME_UNAVAILABLE: openclaw/);
+    assert.throws(() => router.execute(f.input), /RUNTIME_UNAVAILABLE: pi/);
     assert.equal(calls, 0);
   } finally { await f.dispose(); }
 });
@@ -172,13 +171,13 @@ test('persisted result survives reopening and charges once for the same attempt'
   const f = await fixture(); let calls = 0;
   const inner: RoleExecutor = { execute: async input => { calls++; return completed(input, { scope_brief: 'real retained output' }); } };
   try {
-    const first = await new DurableRuntimeExecutor(f.db, 'openclaw', inner).execute(f.input);
+    const first = await new DurableRuntimeExecutor(f.db, 'pi', inner).execute(f.input);
     assert.ok(first.attemptId);
     f.db.transaction(() => f.db.addCost(f.input.project.id, runtimeChargeDelta(f.db,
       chargeContext(f.input, first.attemptId, first.costUsd))));
     const reopened = new CrewDb(f.file);
     try {
-      const restored = await new DurableRuntimeExecutor(reopened, 'openclaw', inner).execute(f.input);
+      const restored = await new DurableRuntimeExecutor(reopened, 'pi', inner).execute(f.input);
       assert.equal(restored.replayed, true);
       assert.equal(restored.attemptId, first.attemptId);
       reopened.transaction(() => reopened.addCost(f.input.project.id, runtimeChargeDelta(reopened,
@@ -192,7 +191,7 @@ test('persisted result survives reopening and charges once for the same attempt'
 test('unknown partial usage is retained and even an explicit retry cannot redispatch', async () => {
   const f = await fixture(); let calls = 0;
   try {
-    const executor = new DurableRuntimeExecutor(f.db, 'openclaw', { execute: async input => {
+    const executor = new DurableRuntimeExecutor(f.db, 'pi', { execute: async input => {
       calls++; input.runtimeAttempt!.markDispatched();
       throw new RuntimeExecutionError('TRANSPORT_LOST', .03, 'fixture', 10, 2, 0, { outcome: 'unknown' });
     } });
@@ -212,7 +211,7 @@ test('unknown partial usage is retained and even an explicit retry cannot redisp
 test('known-dead running owner becomes unknown on a new service instance, without a call', async () => {
   const f = await fixture(); let calls = 0;
   try {
-    const executor = new DurableRuntimeExecutor(f.db, 'openclaw', { execute: async input => {
+    const executor = new DurableRuntimeExecutor(f.db, 'pi', { execute: async input => {
       calls++; return completed(input, { scope_brief: 'retained' }, .01);
     } });
     const result = await executor.execute(f.input);
@@ -222,7 +221,7 @@ test('known-dead running owner becomes unknown on a new service instance, withou
     assert.throws(() => process.kill(absentPid, 0), { code: 'ESRCH' });
     f.db.raw.prepare("UPDATE runtime_attempts SET state='running',owner_pid=?,result_json=NULL,result_sha256=NULL WHERE attempt_id=?")
       .run(absentPid, result.attemptId!);
-    await assert.rejects(() => new DurableRuntimeExecutor(f.db, 'openclaw', { execute: async () => {
+    await assert.rejects(() => new DurableRuntimeExecutor(f.db, 'pi', { execute: async () => {
       calls++; return { costUsd: 0, artifacts: {} };
     } }).execute(f.input), /RUNTIME_OUTCOME_UNKNOWN/);
     assert.equal(f.db.raw.prepare('SELECT state FROM runtime_attempts').get()!.state, 'unknown');
@@ -234,11 +233,11 @@ test('new owner decision creates a fresh attempt while restart alone reuses the 
   const f = await fixture(); let calls = 0;
   try {
     const inner: RoleExecutor = { execute: async input => completed(input, { scope_brief: `version ${++calls}` }, .01) };
-    await new DurableRuntimeExecutor(f.db, 'openclaw', inner).execute(f.input);
-    await new DurableRuntimeExecutor(f.db, 'openclaw', inner).execute(f.input);
+    await new DurableRuntimeExecutor(f.db, 'pi', inner).execute(f.input);
+    await new DurableRuntimeExecutor(f.db, 'pi', inner).execute(f.input);
     assert.equal(calls, 1);
     f.db.emitEvent(f.input.project.id, 'gate_decision', { nodeId: 'gate_kickoff', decision: 'reject', actorId: 'owner', answers: { feedback: 'change' } });
-    const next = await new DurableRuntimeExecutor(f.db, 'openclaw', inner).execute(f.input);
+    const next = await new DurableRuntimeExecutor(f.db, 'pi', inner).execute(f.input);
     assert.equal(next.artifacts.scope_brief, 'version 2'); assert.equal(calls, 2);
   } finally { await f.dispose(); }
 });
@@ -246,7 +245,7 @@ test('new owner decision creates a fresh attempt while restart alone reuses the 
 test('invalid outputs still preserve a fully known provider fee rather than becoming a zero charge', async () => {
   const f = await fixture();
   try {
-    const e = await rejected(() => new DurableRuntimeExecutor(f.db, 'openclaw', { execute: async input =>
+    const e = await rejected(() => new DurableRuntimeExecutor(f.db, 'pi', { execute: async input =>
       completed(input, { wrong_artifact: 'unauthorized output' }, .07) }).execute(f.input));
     assert.equal(e.incurredCostUsd, .07); assert.equal(e.outcome, 'settled');
     assert.equal(f.db.raw.prepare('SELECT cost_usd,cost_known FROM runtime_attempts').get()!.cost_usd, .07);
@@ -281,7 +280,7 @@ test('post-dispatch not_started claim and unconfirmed cancellation stay unknown 
   for (const claimed of ['not_started', 'settled'] as const) {
     const f = await fixture(); let calls = 0;
     try {
-      const executor = new DurableRuntimeExecutor(f.db, 'openclaw', { execute: async input => {
+      const executor = new DurableRuntimeExecutor(f.db, 'pi', { execute: async input => {
         calls++; input.runtimeAttempt!.markDispatched();
         throw new RuntimeExecutionError(claimed === 'settled' ? 'CANCEL_UNCONFIRMED' : 'FALSE_NOT_STARTED',
           .02, 'fixture', 10, 2, 0, { outcome: claimed });
@@ -300,7 +299,7 @@ test('post-dispatch not_started claim and unconfirmed cancellation stay unknown 
 test('zero-fee preflight before dispatch may retry the same attempt; generic known partial fee is retained after dispatch', async () => {
   const f = await fixture(); let calls = 0;
   try {
-    const executor = new DurableRuntimeExecutor(f.db, 'openclaw', { execute: async input => {
+    const executor = new DurableRuntimeExecutor(f.db, 'pi', { execute: async input => {
       calls++;
       if (calls === 1) throw new Error('PREFLIGHT_CONFIG_MISSING');
       return completed(input, { scope_brief: 'real output' }, .01);
@@ -315,7 +314,7 @@ test('zero-fee preflight before dispatch may retry the same attempt; generic kno
 
   const partial = await fixture();
   try {
-    const e = await rejected(() => new DurableRuntimeExecutor(partial.db, 'openclaw', { execute: async input => {
+    const e = await rejected(() => new DurableRuntimeExecutor(partial.db, 'pi', { execute: async input => {
       input.runtimeAttempt!.markDispatched();
       throw new ToolExecutionError('MODEL_REQUEST_FAILED', .031, 9, 1);
     } }).execute(partial.input));
@@ -327,7 +326,7 @@ test('zero-fee preflight before dispatch may retry the same attempt; generic kno
 test('markDispatched joins the adapter transaction; a rollback before RPC leaves a safe zero-fee preflight', async () => {
   const f = await fixture(); let calls = 0;
   try {
-    const executor = new DurableRuntimeExecutor(f.db, 'openclaw', { execute: async input => {
+    const executor = new DurableRuntimeExecutor(f.db, 'pi', { execute: async input => {
       calls++;
       if (calls === 1) f.db.transaction(() => {
         input.runtimeAttempt!.markDispatched();
@@ -347,7 +346,7 @@ test('markDispatched joins the adapter transaction; a rollback before RPC leaves
 test('multi-RPC adapter marks one attempt repeatedly without duplicate dispatch events', async () => {
   const f = await fixture();
   try {
-    const result = await new DurableRuntimeExecutor(f.db, 'openclaw', { execute: async input => {
+    const result = await new DurableRuntimeExecutor(f.db, 'pi', { execute: async input => {
       input.runtimeAttempt!.markDispatched();
       const first = f.db.raw.prepare('SELECT state,dispatched_at FROM runtime_attempts').get() as
         { state: string; dispatched_at: string };
@@ -367,7 +366,7 @@ test('multi-RPC adapter marks one attempt repeatedly without duplicate dispatch 
 test('a rolled-back dispatch can be marked again within the same adapter call', async () => {
   const f = await fixture();
   try {
-    const result = await new DurableRuntimeExecutor(f.db, 'openclaw', { execute: async input => {
+    const result = await new DurableRuntimeExecutor(f.db, 'pi', { execute: async input => {
       assert.throws(() => f.db.transaction(() => {
         input.runtimeAttempt!.markDispatched();
         assert.equal(f.db.raw.prepare('SELECT state FROM runtime_attempts').get()!.state, 'running');
@@ -388,16 +387,15 @@ test('a rolled-back dispatch can be marked again within the same adapter call', 
 });
 
 test('missing or mismatched complete usage proof keeps known cost but never marks a call settled', async () => {
-  for (const variant of ['missing', 'zero-without-proof', 'missing-tokens', 'wrong-source', 'raw-gateway-usage', 'wrong-key', 'wrong-receipt'] as const) {
+  for (const variant of ['missing', 'zero-without-proof', 'missing-tokens', 'wrong-source', 'wrong-key', 'wrong-receipt'] as const) {
     const f = await fixture();
     try {
-      const e = await rejected(() => new DurableRuntimeExecutor(f.db, 'openclaw', { execute: async input => {
+      const e = await rejected(() => new DurableRuntimeExecutor(f.db, 'pi', { execute: async input => {
         const result = completed(input, { scope_brief: 'paid response' }, variant === 'zero-without-proof' ? 0 : .04);
         if (variant === 'missing') return { ...result, usageProof: undefined };
         if (variant === 'zero-without-proof') return { ...result, usageProof: undefined };
         if (variant === 'missing-tokens') return { ...result, inputTokens: undefined };
-        if (variant === 'wrong-source') return { ...result, usageProof: { ...result.usageProof, source: 'broker_receipts' as const } };
-        if (variant === 'raw-gateway-usage') return { ...result, usageProof: { ...result.usageProof, source: 'gateway_usage' as const } };
+        if (variant === 'wrong-source') return { ...result, usageProof: { ...result.usageProof, source: 'untrusted_receipts' as never } };
         if (variant === 'wrong-key') return { ...result, usageProof: { ...result.usageProof, requestKey: 'wrong' } };
         return { ...result, usageProof: { ...result.usageProof, receiptSha256: 'bad' } };
       } }).execute(f.input));
@@ -411,7 +409,7 @@ test('missing or mismatched complete usage proof keeps known cost but never mark
 test('charge rejects a different node, role, pack or unstarted attempt even for the same project and amount', async () => {
   const f = await fixture();
   try {
-    const result = await new DurableRuntimeExecutor(f.db, 'openclaw', { execute: async input =>
+    const result = await new DurableRuntimeExecutor(f.db, 'pi', { execute: async input =>
       completed(input, { scope_brief: 'paid output' }, .05) }).execute(f.input);
     for (const patch of [{ nodeId: 'other_node' }, { roleId: 'other_role' }, { packHash: 'b'.repeat(64) },
       { runtime: 'acp:codex' }]) {
@@ -431,12 +429,12 @@ test('only a reviewed receipt DTO is stored; raw SDK fields never enter cache or
   try {
     const inner: RoleExecutor = { execute: async input => ({ ...completed(input, { scope_brief: 'public' }, .02),
       secret: 'PRIVATE_API_KEY', rawResponse: { headers: { authorization: 'SECRET_TOKEN' } }, replayed: true }) };
-    const executor = new DurableRuntimeExecutor(f.db, 'openclaw', inner);
+    const executor = new DurableRuntimeExecutor(f.db, 'pi', inner);
     const result = await executor.execute(f.input);
     assert.equal('secret' in result, false);
     const row = f.db.raw.prepare('SELECT result_json FROM runtime_attempts').get() as { result_json: string };
     assert.doesNotMatch(row.result_json, /PRIVATE_API_KEY|SECRET_TOKEN|rawResponse|replayed/);
-    const recovered = await new DurableRuntimeExecutor(f.db, 'openclaw', inner).execute(f.input);
+    const recovered = await new DurableRuntimeExecutor(f.db, 'pi', inner).execute(f.input);
     assert.equal(recovered.replayed, true);
     assert.equal('secret' in recovered, false);
   } finally { await f.dispose(); }
@@ -447,7 +445,7 @@ test('a live owner is not converted to unknown by a second executor instance', a
   const started = new Promise<void>(resolve => { signalStarted = resolve; });
   const hold = new Promise<void>(resolve => { release = resolve; });
   try {
-    const first = new DurableRuntimeExecutor(f.db, 'openclaw', { execute: async input => {
+    const first = new DurableRuntimeExecutor(f.db, 'pi', { execute: async input => {
       calls++; input.runtimeAttempt!.markDispatched(); signalStarted(); await hold;
       return { costUsd: .01, artifacts: { scope_brief: 'done' }, modelUsed: 'fixture',
         inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, usageProof: usageProof(input) };
@@ -455,7 +453,7 @@ test('a live owner is not converted to unknown by a second executor instance', a
     await started;
     const secondDb = new CrewDb(f.file);
     try {
-      const second = new DurableRuntimeExecutor(secondDb, 'openclaw', { execute: async () => {
+      const second = new DurableRuntimeExecutor(secondDb, 'pi', { execute: async () => {
         calls++; throw new Error('MUST_NOT_CALL');
       } });
       await assert.rejects(second.execute(f.input), /RUNTIME_ATTEMPT_ACTIVE/);
@@ -475,7 +473,7 @@ test('same Workflow lineage reuses a paid settled result after a publication pre
       calls++; return completed(input, { scope_brief: '# Published after recovery\n真实内容。' });
     } };
     const firstRunner = new WorkflowRunner(f.db, f.root, f.input.pack,
-      new DurableRuntimeExecutor(f.db, 'openclaw', inner));
+      new DurableRuntimeExecutor(f.db, 'pi', inner));
     await assert.rejects(firstRunner.resume(f.input.project.id), /FEISHU_DOC_SINK_NOT_CONFIGURED/);
     assert.equal(calls, 1);
     assert.equal(f.db.getProject(f.input.project.id)!.spent_usd, .12);
@@ -485,7 +483,7 @@ test('same Workflow lineage reuses a paid settled result after a publication pre
     try {
       reopened.setProjectState(f.input.project.id, f.input.node.id, 'queued');
       const runner = new WorkflowRunner(reopened, f.root, f.input.pack,
-        new DurableRuntimeExecutor(reopened, 'openclaw', inner), undefined, undefined,
+        new DurableRuntimeExecutor(reopened, 'pi', inner), undefined, undefined,
         { sync: async () => ({ docId: 'synthetic-doc', url: 'https://example.invalid/doc', revision: 1 }) });
       assert.equal((await runner.resume(f.input.project.id)).status, 'waiting_gate');
       assert.equal(calls, 1, 'provider must not run again for the same lineage');
@@ -506,12 +504,12 @@ test('replayed settled output still runs the declared validator and never bills 
       calls++; return completed(input, { scope_brief: 'TODO: invalid placeholder' }, .09);
     } };
     const runner = new WorkflowRunner(f.db, f.root, f.input.pack,
-      new DurableRuntimeExecutor(f.db, 'openclaw', inner));
+      new DurableRuntimeExecutor(f.db, 'pi', inner));
     await assert.rejects(runner.resume(f.input.project.id), /PLACEHOLDER_CODE/);
     assert.equal(f.db.getProject(f.input.project.id)!.spent_usd, .09);
     f.db.setProjectState(f.input.project.id, f.input.node.id, 'queued');
     const second = new WorkflowRunner(f.db, f.root, f.input.pack,
-      new DurableRuntimeExecutor(f.db, 'openclaw', inner));
+      new DurableRuntimeExecutor(f.db, 'pi', inner));
     await assert.rejects(second.resume(f.input.project.id), /PLACEHOLDER_CODE/);
     assert.equal(calls, 1);
     assert.equal(f.db.getProject(f.input.project.id)!.spent_usd, .09);

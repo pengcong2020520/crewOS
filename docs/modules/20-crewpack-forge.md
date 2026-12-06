@@ -36,13 +36,13 @@ Harness：非管理员、错群、缺 `union_id`、跨会话与旧配对均不�
 
 ### 运行时准入与发布一致性
 
-**Spec**：正式服务的包注册、Web 工坊 doctor/评测/发布及业务群激活只承认实际装配的执行器：内置 `messages-tool-use` 和与真实适配器清单、宿主声明同时匹配的 OpenClaw/ACP；`harness` 只供 CLI 本地离线演练，不能被正式服务注册或选作群默认团队。未知 runtime 直接拒绝。CLI 读取的 host JSON 仅视为操作者提供的离线环境清单，不能据此宣称服务端已接通对应能力；CLI 可独立诊断 `harness`，正式准入仍以服务端执行器集合为准。静态 `doctor` 只证明包声明与当前可见能力集匹配，不代表外部网关联调成功。Harness 须用结构完整、仅把角色 runtime 改为 `harness` 的团队包，验证正式 Registry 和 Web 工坊拒绝，且不登记正式包、不改变业务群配置；CLI 离线演练继续可运行。
+**Spec**：正式服务的包注册、Web 工坊 doctor/评测/发布及业务群激活只承认实际装配的执行器：内置 `messages-tool-use` 和同时匹配真实适配器清单、宿主声明的 ACP；`harness` 只供 CLI 离线演练。未知 runtime 直接拒绝，host JSON 不能独自授权服务端工具。
 
-OpenClaw 受管 Gateway 当前不能对原生文件工具提供精确的 `maxToolCalls` 计数；ACP 容器也不能证明所有内层工具调用的精确总数。因此这两种运行时的 task/review 节点若显式声明 `agentLimits.maxToolCalls`，须在目录 doctor、评测、打包、ZIP doctor/安装和工坊静态检查时一致拒绝，不能把受控模型请求数当作工具调用上限。协议保留该通用字段供 Messages 和离线 harness 使用。运行时兜底分别以 `GATEWAY_MAX_TOOL_CALLS_UNSUPPORTED`、`ACP_TOOL_CALL_LIMIT_UNSUPPORTED` 在任何外部模型派发前拒绝；静态诊断须呈现对应原因。
+ACP 容器不能证明全部内层工具调用的精确总数。ACP task/review 节点若显式声明 `agentLimits.maxToolCalls`，须在 doctor、评测、打包、安装和工坊静态检查时一致拒绝；协议保留通用字段供 Messages 和 harness 使用。
 
 **Plan**：以 `doctor.ts` 的 `HostEnvironment.runtimeCapabilities` 与 `runtimeCapabilities(host)` 解析离线宿主清单；业务服务以 `RuntimeExecutorRouter.availableRuntimeIds()` 取得真实已接通运行时，并与宿主清单取交集后准入。判定须贯穿目录与 ZIP `doctor`、CLI `eval`/`pack`/`install`、CrewForge `clone`/`ready`/`review`/`release`、Web 工坊评测/发布及 `PackRuntimeRegistry`。纯离线操作沿用同一默认边界和未知拒绝规则。
 
-**Harness**：默认状态包含 OpenClaw 或 ACP 声明的包必须被拒；伪造 host JSON 或 manifest 不能扩大服务端真实路由能力。配置实际适配器后，用同一包串联目录、ZIP、评测、发布、安装、工坊与运行时注册，证明门禁无前后矛盾。该验证仅证明配置与流程准入，不能替代真实网关联通及在线执行验收。
+**Harness**：默认状态包含 ACP 声明的包须被拒；伪造 host JSON 或 manifest 不能扩大真实路由能力。配置实际适配器后，串联目录、ZIP、评测、发布、安装、工坊与运行时注册，验证门禁一致。
 
 ## PR10 · 管家造队核心契约
 
@@ -168,7 +168,7 @@ PR10 的线上造队入口、四步交互和管理员审批见[管家与热修�
 
 已发布的 `0.2.0-mvp.1` 仍是 MVP 预发布。`doctor` 的 `crewosCompat: ">=0.1.0"` 应接受高于最低稳定版本的预发布号，同时继续拒绝低于最低版本的预发布号；这只修复环境契约版本比较，不代表 CrewForge 的正式安装门禁完成。
 
-PR1 声明式契约修复：团队包解析阶段核对节点类型、角色运行时、validator 名称及其所需产物声明。`validatorConfig` 显式绑定澄清题、源码、测试下限、审计报告与文档，不允许 validator 在执行时依赖未声明文件或固定产物 ID。最终关口的 `releaseEvidence` 绑定源码、审计和文档证据。解析阶段验证这些引用存在且方向正确，`doctor` 对只供参考的旧包报告 `reference-only`，不得把缺失的 OpenClaw/ACP 宿主能力静默表示为可运行。标杆旧包保留本体原意，但补全其缺失的澄清题和研发产物声明；`docs/source/` 保持原文。
+团队包解析阶段核对节点类型、角色运行时、validator 名称及所需产物声明。最终关口的 `releaseEvidence` 绑定源码、审计与文档；`doctor` 对参考包报告 `reference-only`，不得把缺失的宿主能力表示为可运行。
 
 ## Harness 验收
 

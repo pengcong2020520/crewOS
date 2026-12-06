@@ -106,12 +106,12 @@ test('unknown eval model price fails closed before any paid dispatch', async () 
   } finally { await jobs.shutdown(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-test('Forge paid plan needs actual adapter inventory even when host JSON claims OpenClaw', async () => {
+test('Forge paid plan needs actual adapter inventory even when host JSON claims ACP', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'crewos-forge-runtime-plan-'));
   const db = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
-  const externalHost = { ...host, runtimeCapabilities: ['openclaw'] };
+  const externalHost = { ...host, runtimeCapabilities: ['acp:codex'] };
   const forge = new CrewForge(db, root, {}, new Set([actor.unionId]), undefined, false,
-    externalHost, new Set(['openclaw']));
+    externalHost, new Set(['acp:codex']));
   let calls = 0;
   let observedAvailable: ReadonlySet<string> | undefined;
   const evaluator: typeof evalCrewPack = async (_dir, _host, _report, _diagnostics, options) => {
@@ -119,14 +119,14 @@ test('Forge paid plan needs actual adapter inventory even when host JSON claims 
     throw new Error('SYNTHETIC_NO_MODEL');
   };
   const denied = new ForgeEvalJobs(db, forge, root, externalHost, env, evaluator);
-  const allowed = new ForgeEvalJobs(db, forge, root, externalHost, env, evaluator, new Set(['openclaw']));
+  const allowed = new ForgeEvalJobs(db, forge, root, externalHost, env, evaluator, new Set(['acp:codex']));
   try {
     const session = forge.start(actor, 'runtime-plan-team', '只验证已配置运行时准入', 'runtime-plan-start');
     forge.recordGoalDeconstruction(session.id, actor, proposal, 'runtime-plan-proposal');
     await forge.generateScaffold(session.id, actor);
     const asset = await forge.readScaffoldAssetFull(session.id, actor, 'crew.yaml');
     const manifest = YAML.parse(asset.content) as { roles: Array<{ runtime: string }> };
-    manifest.roles[0]!.runtime = 'openclaw';
+    manifest.roles[0]!.runtime = 'acp:codex';
     const body = YAML.stringify(manifest);
     await forge.applyAssetChange(session.id, actor, { relativePath: 'crew.yaml', beforeSha256: asset.sha256,
       afterSha256: createHash('sha256').update(body).digest('hex'), content: body }, 'runtime-plan-edit');
@@ -152,8 +152,8 @@ test('Forge paid plan needs actual adapter inventory even when host JSON claims 
     };
     const staticDenied = await studioDoctor();
     assert.equal(staticDenied.capabilities.ready, false);
-    assert.ok(staticDenied.doctor.issues.some((issue) => issue.includes('运行时 openclaw 尚未接入')));
-    const staticAllowed = await studioDoctor(new Set(['openclaw']));
+    assert.ok(staticDenied.doctor.issues.some((issue) => issue.includes('运行时 acp:codex 尚未接入')));
+    const staticAllowed = await studioDoctor(new Set(['acp:codex']));
     assert.equal(staticAllowed.doctor.ok, true);
     assert.equal(staticAllowed.capabilities.ready, true);
     const trial = await forge.recordScaffold(session.id, actor);
@@ -166,8 +166,8 @@ test('Forge paid plan needs actual adapter inventory even when host JSON claims 
       Math.max(.5, plan.estimatedMaxCostUsd!));
     for (let i = 0; i < 100 && calls === 0; i++) await delay(5);
     assert.equal(calls, 1);
-    assert.equal(observedAvailable?.has('openclaw'), true);
-    assert.equal(observedAvailable?.has('acp:codex'), false);
+    assert.equal(observedAvailable?.has('acp:codex'), true);
+    assert.equal(observedAvailable?.has('pi'), false);
   } finally { await allowed.shutdown(); await denied.shutdown(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
 

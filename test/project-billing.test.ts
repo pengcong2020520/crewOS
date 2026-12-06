@@ -174,7 +174,7 @@ test('unsettled runtime charges stay project-scoped, do not double count and rem
   const insert = (id: string, projectId: string, state: 'running' | 'unknown', cost: number, charged: number) =>
     db.raw.prepare(`INSERT INTO runtime_attempts(attempt_id,project_id,node_id,role_id,runtime_kind,pack_hash,
       request_key,intent_epoch,owner_instance_id,owner_pid,state,cost_usd,charged_usd,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, projectId, 'build', 'builder', 'openclaw', 'a'.repeat(64),
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, projectId, 'build', 'builder', 'pi', 'a'.repeat(64),
       `PRIVATE_REQUEST_${id}`, 0, 'PRIVATE_OWNER', 123, state, cost, charged, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');
   charge('agent_execution_failed', .02);
   insert('unknown-partial', project.id, 'unknown', .03, .02);
@@ -215,7 +215,7 @@ test('tiny confirmed partial usage is not rendered as zero in the Feishu budget 
   const { db, project } = await fixture(t);
   db.raw.prepare(`INSERT INTO runtime_attempts(attempt_id,project_id,node_id,role_id,runtime_kind,pack_hash,
     request_key,intent_epoch,owner_instance_id,state,cost_usd,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run('tiny', project.id, 'build', 'builder', 'openclaw',
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run('tiny', project.id, 'build', 'builder', 'pi',
       'a'.repeat(64), 'private-request', 0, 'private-owner', 'unknown', .000001,
       '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');
   const text = handleSlash(db, new Lanes(), { text: '/budget', chatId: 'chat', rootId: 'root', actorId: 'owner' }).text!;

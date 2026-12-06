@@ -4,7 +4,7 @@
 
 本页对应业务 `npm run feishu:dev`、管理员 `npm run admin:dev` 与常驻服务入口。当前本机使用 [Linux 原生常驻部署](resident-linux-runtime.md)，保留 macOS 兼容入口。先复制仓库根目录的 `.env.local.example` 为 `.env.local`，填写当前测试应用和模型的值。`.env.local` 被 Git 忽略，常驻安装前须属于当前用户且权限为 `600`。
 
-OpenClaw / ACP 的显式启用、固定依赖与隔离边界单独见[外部运行时配置](external-runtimes.md)。未启用时继续使用原 Messages 执行器。
+ACP 的显式启用、固定依赖与隔离边界见[外部运行时配置](external-runtimes.md)。未启用时继续使用 Messages 执行器。
 
 | 变量 | 默认值 | 必填 | 作用 |
 | --- | --- | --- | --- |

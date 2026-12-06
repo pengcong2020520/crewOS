@@ -40,9 +40,9 @@
     "gateway:config": "npm run build && node scripts/gateway-config.mjs",
     "gateway:check": "npm run build && node scripts/gateway-check.mjs",
     "gateway:compose": "node scripts/gateway-compose.mjs",
-    "extract:source": "node scripts/extract-source.mjs",
     "runtime:reconcile": "node dist/apps/server/src/ops/acp-unknown-reconciliation-cli.js",
-    "db:reset": "npm run build && node scripts/resident-db-reset.mjs"
+    "db:reset": "npm run build && node scripts/resident-db-reset.mjs",
+    "check:clean-runtimes": "node scripts/check-removed-runtimes.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/codex-acp": "2.12.1",
@@ -51,8 +51,6 @@
     "@earendil-works/pi-coding-agent": "1.7.0",
     "@larksuiteoapi/node-sdk": "1.77.0",
     "@openai/codex": "0.172.0",
-    "@openclaw/gateway-client": "2026.11.12",
-    "@openclaw/gateway-protocol": "2026.11.12",
     "@xmldom/xmldom": "0.9.12",
     "fflate": "0.8.3",
     "ipaddr.js": "2.5.0",
@@ -68,10 +66,5 @@
     "@types/semver": "7.7.1",
     "promptfoo": "0.126.0",
     "typescript": "^5.9.3"
-  },
-  "overrides": {
-    "@openclaw/gateway-client": {
-      "ws": "8.23.1"
-    }
   }
 }

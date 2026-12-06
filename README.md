@@ -31,7 +31,7 @@ npm run demo
 
 - **飞书接入与常驻运维**：按[飞书联调手册](docs/implementation/feishu-test-runbook.md)配置测试应用并立项；参数与常驻环境见[配置参考](docs/reference/configuration.md)、[Linux 常驻运维](docs/reference/resident-linux-runtime.md)及[预览运维说明](docs/reference/preview.md)。
 - **使用指南**：业务群与指挥台操作见[飞书业务群与本机指挥台](docs/reference/feishu-business.md)；团队包编辑、评测与发布见[管理员工坊](docs/reference/admin-studio.md)与[CrewPack CLI 指南](docs/reference/crewpack-cli.md)。
-- **架构与接手**：全站索引见[文档导航](docs/README.md)，模块设计与进度见[模块目录](docs/modules/README.md)、[施工总计划](docs/implementation/roadmap.md)及[20 模块施工总账](https://github.com/pengcong2020520/crewOS/issues/1)；开发接手先读[当前交接](docs/implementation/current-handoff.md)与[工程协作约定](AGENTS.md)。
+- **架构与接手**：全站索引见[文档导航](docs/README.md)，模块设计与进度见[模块目录](docs/modules/README.md)、[施工总计划](docs/implementation/roadmap.md)及[20 模块施工总账](https://github.com/pengcong2020520/crewOS/issues/1)；运行时取舍见[精简决策](docs/implementation/runtime-simplification-2026-12-05.md)。开发接手先读[当前交接](docs/implementation/current-handoff.md)与[工程协作约定](AGENTS.md)。
 - **验收证据**：造队与早期预览记录见[造队验收记录](docs/archive/acceptance/2026-11-30-f0003-crewforge-live.md)及[本轮工坊、自动预览与取件验收](docs/archive/acceptance/2026-12-03-preview-studio-live.md)。
 
 ## 仓库结构

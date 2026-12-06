@@ -16,6 +16,7 @@ jobs:
       - name: Install POSIX ACL utilities for SQLite regression
         run: sudo apt-get update && sudo apt-get install -y acl
       - run: npm ci
+      - run: npm run check:clean-runtimes
       - run: npm test
   preview-image:
     runs-on: ubuntu-latest

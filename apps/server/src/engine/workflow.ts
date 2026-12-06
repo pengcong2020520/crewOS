@@ -187,7 +187,7 @@ export class WorkflowRunner {
         project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`, signal,
       }), signal);
       if (!Number.isFinite(result.costUsd) || result.costUsd < 0) throw new Error('INVALID_COST');
-      if (['openclaw', 'acp:codex', 'pi'].includes(role.runtime) && !result.attemptId) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
+      if (['acp:codex', 'pi'].includes(role.runtime) && !result.attemptId) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
     } catch (error) {
       const budgetCircuit = String(error).includes('BUDGET_CIRCUIT_OPEN');
       this.db.transaction(() => {
@@ -495,7 +495,7 @@ export class WorkflowRunner {
       const verifyAuditArtifact = (review: WorkflowNode, artifactId: string, bytes: Buffer, failure: string): void => {
         const runtime = this.pack.manifest.roles.find((role) => role.id === review.role)?.runtime;
         const actual = createHash('sha256').update(bytes).digest('hex');
-        if (runtime === 'openclaw' || runtime?.startsWith('acp:')) {
+        if (runtime?.startsWith('acp:')) {
           // The external executor does not emit ModelToolExecutor tool-call
           // events. The committed revision and checkpoint are its publication
           // proof; bind both to this review node and the declared artifact.
@@ -528,7 +528,7 @@ export class WorkflowRunner {
             const actual = createHash('sha256').update(readFileSync(safePublished(declaration.path))).digest('hex');
             if (!evidence?.sha || evidence.sha !== actual) throw new Error(`GATE_ARTIFACT_TAMPERED: ${id}`);
           }
-        } else if (predecessorRuntime === 'openclaw' || predecessorRuntime?.startsWith('acp:')) {
+        } else if (predecessorRuntime?.startsWith('acp:')) {
           // Revisions commit atomically with the successful checkpoint. SDK
           // progress events alone are not proof of published output bytes.
           for (const id of predecessor.outputs ?? []) {

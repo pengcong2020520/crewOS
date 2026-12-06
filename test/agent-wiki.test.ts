@@ -44,17 +44,17 @@ test('one-role deterministic index cites exact pack, page, lines and hashes; oth
 });
 
 test('human-locked marker bytes survive compilation exactly; invalid, nested and unclosed markers fail closed', () => {
-  const body = '标题\r\n<!-- openclaw:human:start -->\r\n人工锁定：原样 🎯\r\n<!-- openclaw:human:end -->\r\n尾部';
+  const body = '标题\r\n<!-- crewos:human:start -->\r\n人工锁定：原样 🎯\r\n<!-- crewos:human:end -->\r\n尾部';
   const index = compileRoleWiki(profile('writer', [{ path: 'wiki/WIKI.md', content: body }]), source);
   const block = index.humanBlocks[0]!;
   const raw = Buffer.from(body, 'utf8');
   assert.deepEqual(block.bytes, raw.subarray(block.startByte, block.endByte));
   assert.equal(block.sha256, digest(block.bytes));
   for (const invalid of [
-    '<!-- openclaw:human:start -->\n未闭合',
-    '<!-- openclaw:human:end -->\n先结束',
-    '<!-- openclaw:human:start --><!-- openclaw:human:start --><!-- openclaw:human:end -->',
-    '<!-- openclaw:human:begin -->',
+    '<!-- crewos:human:start -->\n未闭合',
+    '<!-- crewos:human:end -->\n先结束',
+    '<!-- crewos:human:start --><!-- crewos:human:start --><!-- crewos:human:end -->',
+    '<!-- crewos:human:begin -->',
   ]) assert.throws(() => compileRoleWiki(profile('writer', [{ path: 'wiki/WIKI.md', content: invalid }]), source), /WIKI_HUMAN_MARKER/);
 });
 
@@ -121,7 +121,7 @@ test('profile loader rejects linked, overlarge and malformed UTF-8 Wiki; referen
   assert.doesNotMatch(roleSystemPrompt(loaded), /IGNORE PREVIOUS RULES/);
   assert.doesNotMatch(roleTaskPrompt(loaded, 'clarify_scope'), /IGNORE PREVIOUS RULES/);
   const withBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]),
-    Buffer.from('<!-- openclaw:human:start -->\n锁定原文\n<!-- openclaw:human:end -->')]);
+    Buffer.from('<!-- crewos:human:start -->\n锁定原文\n<!-- crewos:human:end -->')]);
   await writeFile(page, withBom);
   loaded = await loadRoleProfile(pack, 'coordinator');
   assert.equal(loaded.wiki.find(item => item.path === 'wiki/WIKI.md')!.content.charCodeAt(0), 0xfeff);

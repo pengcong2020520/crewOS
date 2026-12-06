@@ -5,7 +5,7 @@ import path from 'node:path';
 
 /** Parent-owned Responses relay shared by managed external runtimes.
  * Existing ACP_BROKER wire errors, claim contents and user-agent stay fixed for
- * compatibility with durable attempts and the current OpenClaw/ACP clients. */
+ * compatibility with durable attempts and the current ACP client. */
 export type ModelBrokerPolicy = { mode: 'echo' } | {
   mode: 'native-tools';
   protocol?: 'responses' | 'codex-responses-lite' | 'pi-responses';
