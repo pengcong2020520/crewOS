@@ -84,14 +84,14 @@ test('Linux reset keeps real POSIX ACL write on the database and reopened WAL/SH
   const data = path.join(root, 'data');
   const file = path.join(data, 'crewos.sqlite');
   const otherUid = process.getuid!() === 65534 ? 65533 : 65534;
-  const getAcl = (target: string) => spawnSync('getfacl', ['-cp', '--', target], { encoding: 'utf8' });
+  const getAcl = (target: string) => spawnSync('getfacl', ['-cpn', '--', target], { encoding: 'utf8' });
   const setAcl = (target: string, rule: string) => spawnSync('setfacl', ['-m', rule, '--', target], { encoding: 'utf8' });
   const assertWritable = (target: string) => {
     const result = getAcl(target);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, new RegExp(`^user:${otherUid}:rw-\\s*$`, 'm'), target);
     assert.match(result.stdout, /^mask::rw-\s*$/m, target);
-    assert.doesNotMatch(result.stdout, /#effective:r--/, target);
+    assert.doesNotMatch(result.stdout, new RegExp(`^user:${otherUid}:.*#effective:r--`, 'm'), target);
   };
   let db: CrewDb | undefined;
   const previousUmask = process.umask(0o022);

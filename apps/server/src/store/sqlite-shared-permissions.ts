@@ -92,7 +92,7 @@ export function restoreSqlitePermissions(file: string, permissions: SqlitePermis
 
 // SQLite removes WAL/SHM on the last close and recreates them under the directory default ACL.
 export function alignSqliteWalPermissions(file: string, options: SqliteAclOptions = {}): void {
-  if ((options.platform ?? process.platform) !== 'linux') return;
+  if ((options.platform ?? process.platform) !== 'linux' || !regularFile(file)) return;
   const acl = accessAcl(file, options, true);
   if (acl === undefined) return; // Small runtime images need no ACL utilities when files are already usable.
   const expected = entries(acl);
