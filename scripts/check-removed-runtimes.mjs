@@ -22,11 +22,14 @@ const retiredRuntimes = [{
     /GATEWAY_REQUEST_LIMIT/i, /GATEWAY_MANAGED_/i,
   ],
   // The startup migration and cold-reset evidence must name retired data.
-  // Match only these complete lines; scripts/resident-db-reset.mjs itself uses
-  // generic old-table discovery, so it remains fully scanned with no waiver.
+  // The reset tool also identifies retired runtime text in old pack snapshots.
+  // Match only these complete lines; no whole-file waiver is granted.
   allowedLines: new Map([
     ['apps/server/src/store/db.ts', [
       "    this.raw.exec('DROP TABLE IF EXISTS runtime_sessions');",
+    ]],
+    ['scripts/resident-db-reset.mjs', [
+      "  return ['openclaw', 'messages-tool-use', 'acp:'].filter((term) => term === 'acp:'",
     ]],
     ['test/resident-db-reset.test.ts', [
       "    for (const role of obsoleteManifest.roles) role.runtime = 'openclaw';",
