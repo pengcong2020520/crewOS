@@ -3,7 +3,13 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+const modelNamePattern = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
+const isValidModelName = (value: unknown): value is string =>
+  typeof value === 'string' && modelNamePattern.test(value);
+
 export type EgressCaller = 'attempt' | 'chat' | 'eval';
+export type EgressCostSource = 'vendor_receipt' | 'configured_rate' | 'unpriced_tokens';
+
 export interface LeaseApplication {
   callerType: EgressCaller;
   projectId: string;
@@ -42,15 +48,20 @@ export interface EgressReceipt {
   dispatched: number;
   costUsd: number | null;
   balanceCostUsd: number | null;
+  costSource?: EgressCostSource | null;
   inputTokens: number | null;
   outputTokens: number | null;
   cacheReadTokens: number | null;
+  finishReason?: string | null;
+  incompleteReason?: string | null;
   rawSha256: string | null;
   errorCode: string | null;
 }
 export type FinalReceipt = Pick<EgressReceipt, 'status' | 'costUsd' | 'balanceCostUsd' | 'inputTokens' |
-  'outputTokens' | 'cacheReadTokens' | 'rawSha256' | 'errorCode'>;
+  'outputTokens' | 'cacheReadTokens' | 'rawSha256' | 'errorCode'>
+  & Partial<Pick<EgressReceipt, 'costSource' | 'finishReason' | 'incompleteReason'>>;
 
+const costSources = new Set<EgressCostSource>(['vendor_receipt', 'configured_rate', 'unpriced_tokens']);
 const money = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
 const positive = (n: unknown): n is number => money(n) && n > 0;
 const integer = (n: unknown, low: number, high: number): n is number =>
@@ -82,17 +93,34 @@ export class EgressLeaseStore {
         request_id TEXT PRIMARY KEY, lease_id TEXT NOT NULL REFERENCES egress_leases(id),
         ordinal INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('started','completed','unknown')),
         dispatched INTEGER NOT NULL DEFAULT 0, cost_usd REAL, balance_cost_usd REAL,
+        cost_source TEXT,
         input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+        finish_reason TEXT, incomplete_reason TEXT,
         raw_sha256 TEXT, error_code TEXT, created_at INTEGER NOT NULL, completed_at INTEGER,
         UNIQUE(lease_id, ordinal)
       );
       CREATE INDEX IF NOT EXISTS egress_receipts_lease ON egress_receipts(lease_id);
     `);
+    this.ensureReceiptColumns();
     // A process death cannot prove whether an old started request reached the vendor.
     this.transaction(() => {
       this.db.prepare("UPDATE egress_leases SET locked_reason='EGRESS_RECOVERY_UNKNOWN' WHERE id IN (SELECT lease_id FROM egress_receipts WHERE status='started') AND locked_reason IS NULL").run();
       this.db.prepare("UPDATE egress_receipts SET status='unknown', error_code='EGRESS_RECOVERY_UNKNOWN', completed_at=? WHERE status='started'").run(Date.now());
     });
+  }
+
+  private ensureReceiptColumns(): void {
+    const columns = new Set(
+      (this.db.prepare('PRAGMA table_info(egress_receipts)').all() as Array<{ name: string }>)
+        .map((row) => row.name),
+    );
+    for (const [name, ddl] of [
+      ['cost_source', 'ALTER TABLE egress_receipts ADD COLUMN cost_source TEXT'],
+      ['finish_reason', 'ALTER TABLE egress_receipts ADD COLUMN finish_reason TEXT'],
+      ['incomplete_reason', 'ALTER TABLE egress_receipts ADD COLUMN incomplete_reason TEXT'],
+    ] as const) {
+      if (!columns.has(name)) this.db.exec(ddl);
+    }
   }
 
   durability(): { journalMode: string; synchronous: number } {
@@ -119,8 +147,9 @@ export class EgressLeaseStore {
       && integer(input.maxRequests, 1, input.callerType === 'eval' ? 50 : 24)
       && integer(input.maxOutputTokens, 1, 8192)
       && (input.maxRequestBytes === undefined || integer(input.maxRequestBytes, 1, 256 * 1024))
-      && Array.isArray(input.allowedModels) && input.allowedModels.length === 1
-      && input.allowedModels[0] === 'gpt-6-luna'
+      && Array.isArray(input.allowedModels) && input.allowedModels.length >= 1 && input.allowedModels.length <= 8
+      && input.allowedModels.every(isValidModelName)
+      && new Set(input.allowedModels).size === input.allowedModels.length
       && (input.ttlSeconds === undefined || integer(input.ttlSeconds, 1, 86_400)), 'EGRESS_LEASE_INVALID');
     const maxRequestBytes = input.maxRequestBytes ?? 256 * 1024;
     // One UTF-8 byte can represent at most one token. Reviewed high-context rates
@@ -196,9 +225,12 @@ export class EgressLeaseStore {
       status: row.status as EgressReceipt['status'], dispatched: Number(row.dispatched),
       costUsd: row.cost_usd === null ? null : Number(row.cost_usd),
       balanceCostUsd: row.balance_cost_usd === null ? null : Number(row.balance_cost_usd),
+      costSource: row.cost_source === null || row.cost_source === undefined ? null : String(row.cost_source) as EgressCostSource,
       inputTokens: row.input_tokens === null ? null : Number(row.input_tokens),
       outputTokens: row.output_tokens === null ? null : Number(row.output_tokens),
       cacheReadTokens: row.cache_read_tokens === null ? null : Number(row.cache_read_tokens),
+      finishReason: row.finish_reason === null || row.finish_reason === undefined ? null : String(row.finish_reason),
+      incompleteReason: row.incomplete_reason === null || row.incomplete_reason === undefined ? null : String(row.incomplete_reason),
       rawSha256: row.raw_sha256 === null ? null : String(row.raw_sha256),
       errorCode: row.error_code === null ? null : String(row.error_code) };
   }
@@ -227,6 +259,9 @@ export class EgressLeaseStore {
   }
   finalizeReceipt(requestId: string, final: FinalReceipt): { chargeDeltaUsd: number; receipt: EgressReceipt } {
     required(final.status === 'completed' || final.status === 'unknown', 'EGRESS_RECEIPT_INVALID');
+    if (final.costSource !== undefined && final.costSource !== null) {
+      required(costSources.has(final.costSource), 'EGRESS_RECEIPT_INVALID');
+    }
     if (final.status === 'completed') required(money(final.costUsd) && integer(final.inputTokens, 0, 1e12)
       && integer(final.outputTokens, 0, 1e12) && integer(final.cacheReadTokens, 0, 1e12)
       && final.cacheReadTokens <= final.inputTokens && /^[a-f0-9]{64}$/.test(final.rawSha256 ?? ''),
@@ -235,17 +270,23 @@ export class EgressLeaseStore {
       const old = this.getReceipt(requestId);
       required(old, 'EGRESS_RECEIPT_MISSING');
       if (old.status !== 'started') {
-        required(JSON.stringify([old.status, old.costUsd, old.balanceCostUsd, old.inputTokens,
-          old.outputTokens, old.cacheReadTokens, old.rawSha256, old.errorCode]) ===
-          JSON.stringify([final.status, final.costUsd, final.balanceCostUsd, final.inputTokens,
-            final.outputTokens, final.cacheReadTokens, final.rawSha256, final.errorCode]), 'EGRESS_RECEIPT_CONFLICT');
+        const expectedCostSource = final.costSource === undefined ? old.costSource : final.costSource;
+        const expectedFinishReason = final.finishReason === undefined ? old.finishReason : final.finishReason;
+        const expectedIncompleteReason = final.incompleteReason === undefined ? old.incompleteReason : final.incompleteReason;
+        required(JSON.stringify([old.status, old.costUsd, old.balanceCostUsd, old.costSource, old.inputTokens,
+          old.outputTokens, old.cacheReadTokens, old.finishReason, old.incompleteReason, old.rawSha256, old.errorCode]) ===
+          JSON.stringify([final.status, final.costUsd, final.balanceCostUsd, expectedCostSource, final.inputTokens,
+            final.outputTokens, final.cacheReadTokens, expectedFinishReason, expectedIncompleteReason, final.rawSha256, final.errorCode]),
+        'EGRESS_RECEIPT_CONFLICT');
         return { chargeDeltaUsd: 0, receipt: old };
       }
       required(old.dispatched === 1 || final.status === 'unknown', 'EGRESS_RECEIPT_NOT_DISPATCHED');
-      this.db.prepare(`UPDATE egress_receipts SET status=?,cost_usd=?,balance_cost_usd=?,input_tokens=?,
-        output_tokens=?,cache_read_tokens=?,raw_sha256=?,error_code=?,completed_at=? WHERE request_id=? AND status='started'`)
-        .run(final.status, final.costUsd, final.balanceCostUsd, final.inputTokens,
-          final.outputTokens, final.cacheReadTokens, final.rawSha256, final.errorCode, Date.now(), requestId);
+      this.db.prepare(`UPDATE egress_receipts SET status=?,cost_usd=?,balance_cost_usd=?,cost_source=?,input_tokens=?,
+        output_tokens=?,cache_read_tokens=?,finish_reason=?,incomplete_reason=?,raw_sha256=?,error_code=?,completed_at=?
+        WHERE request_id=? AND status='started'`)
+        .run(final.status, final.costUsd, final.balanceCostUsd, final.costSource ?? null, final.inputTokens,
+          final.outputTokens, final.cacheReadTokens, final.finishReason ?? null, final.incompleteReason ?? null,
+          final.rawSha256, final.errorCode, Date.now(), requestId);
       const chargeDeltaUsd = final.status === 'completed' ? final.costUsd! : 0;
       if (final.status === 'unknown') this.db.prepare('UPDATE egress_leases SET locked_reason=? WHERE id=?')
         .run(final.errorCode ?? 'EGRESS_UNKNOWN', old.leaseId);

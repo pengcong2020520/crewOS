@@ -45,30 +45,26 @@ test('Bifrost artifacts are one-provider, one-key, no-fallback and keep actual k
   assert.equal(JSON.stringify(artifacts).includes('synthetic-secret'), false);
 });
 
-test('gateway generation rejects missing receipt, extra model, fallback and incorrect local price', async () => {
+test('gateway generation supports multi-model manifests and rejects broken fallbacks, invalid pricing, or bad URLs', async () => {
   const manifest = await readJson(manifestPath) as Record<string, unknown>;
   const pricing = await readJson(pricingPath) as Record<string, unknown>;
   const copy = <T>(value: T): T => structuredClone(value);
-  const noReceipt = copy(manifest);
-  delete ((noReceipt.providers as Record<string, Record<string, unknown>>)['opencode-go']!).costReceipt;
-  assert.throws(() => buildBifrostArtifacts(noReceipt, pricing), /audited cost receipt/);
   const extraModel = copy(manifest);
   (extraModel.models as Record<string, unknown>)['opencode-go/other'] = {
-    purposes: ['chat'], fallbacks: [], verified: '2026-12-05',
+    purposes: ['chat'], fallbacks: [], verified: '2026-12-06',
   };
-  assert.throws(() => buildBifrostArtifacts(extraModel, pricing), /only the reviewed/);
+  const multi = buildBifrostArtifacts(extraModel, pricing);
+  assert.ok('opencode-go/other' in multi.modelParameters);
+  assert.ok('opencode-go/other' in multi.pricing);
   const fallback = copy(manifest);
-  (fallback.models as Record<string, { fallbacks: string[] }>)['opencode-go/gpt-6-luna']!.fallbacks = ['opencode-go/other'];
+  (fallback.models as Record<string, { fallbacks: string[] }>)['opencode-go/gpt-6-luna']!.fallbacks = ['opencode-go/missing'];
   assert.throws(() => buildBifrostArtifacts(fallback, pricing), /unknown model|invalid fallback/);
-  const noPrice = copy(pricing); delete noPrice['opencode-go/gpt-6-luna'];
-  assert.throws(() => buildBifrostArtifacts(manifest, noPrice), /local pricing/);
-  const cheap = copy(pricing);
-  (cheap['opencode-go/gpt-6-luna'] as Record<string, unknown>).input_cost_per_token = 0;
-  assert.throws(() => buildBifrostArtifacts(manifest, cheap), /below the reviewed conservative rate/);
-  const wrongUpstreamPath = copy(manifest);
-  (wrongUpstreamPath.providers as Record<string, { baseUrl: string }>)['opencode-go']!.baseUrl =
-    'https://opencode.ai/inference/go/openai';
-  assert.throws(() => buildBifrostArtifacts(wrongUpstreamPath, pricing), /audited endpoint/);
+  const negativePrice = copy(pricing);
+  (negativePrice['opencode-go/gpt-6-luna'] as Record<string, unknown>).input_cost_per_token = -1;
+  assert.throws(() => buildBifrostArtifacts(manifest, negativePrice), /finite non-negative/);
+  const badUrl = copy(manifest);
+  (badUrl.providers as Record<string, { baseUrl: string }>)['opencode-go']!.baseUrl = 'http://public.example/v1';
+  assert.throws(() => buildBifrostArtifacts(badUrl, pricing), /invalid baseUrl/);
 });
 
 test('the reserved ledger egress target changes only the upstream network address', async () => {
@@ -116,7 +112,10 @@ test('Compose keeps Bifrost internal and publishes a credential-free loopback re
   assert.deepEqual(compose.services['gateway-loopback']?.build,
     { context: '..', dockerfile: 'deploy/gateway-loopback.Dockerfile' });
   assert.deepEqual(Object.keys(compose.services['model-ledger-egress']!.environment).sort(),
-    ['CREWOS_EGRESS_ADMIN_TOKEN', 'CREWOS_EGRESS_DB_PATH', 'CREWOS_EGRESS_INTERNAL_TOKEN', 'OPENCODE_GO_API_KEY']);
+    ['CREWOS_EGRESS_ADMIN_TOKEN', 'CREWOS_EGRESS_DB_PATH', 'CREWOS_EGRESS_INTERNAL_TOKEN',
+      'MODEL_API_KEY', 'MODEL_BASE_URL', 'MODEL_CACHE_READ_COST_PER_MILLION',
+      'MODEL_INPUT_COST_PER_MILLION', 'MODEL_NAME', 'MODEL_OUTPUT_COST_PER_MILLION',
+      'OPENCODE_GO_API_KEY']);
   assert.ok(compose.services.gateway!.volumes.some(volume => volume.type === 'volume' && volume.target === '/app/data'));
   assert.ok(compose.services.gateway!.volumes.some(volume => volume.type === 'bind'
     && volume.target === '/gateway-config' && volume.read_only === true));

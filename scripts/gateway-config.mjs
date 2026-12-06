@@ -1,19 +1,26 @@
 import { readFile, mkdir, writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveThreeTupleModelConfig, selectModel } from '../dist/packages/protocol/src/model-manifest.js';
 import { buildBifrostArtifacts, serializeBifrostArtifacts } from '../dist/packages/protocol/src/model-gateway-config.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const defaultGatewayConfigDir = path.join(root, 'data/model-gateway/generated');
 
-export async function expectedGatewayFiles(projectRoot = root) {
-  const manifest = JSON.parse(await readFile(path.join(projectRoot, 'config/models.json'), 'utf8'));
-  const pricing = JSON.parse(await readFile(path.join(projectRoot, 'config/bifrost-pricing.json'), 'utf8'));
-  return serializeBifrostArtifacts(buildBifrostArtifacts(manifest, pricing, { useLedgerEgress: true }));
+export async function resolveGatewayManifest(projectRoot = root, env = process.env) {
+  const fileManifest = JSON.parse(await readFile(path.join(projectRoot, 'config/models.json'), 'utf8'));
+  return resolveThreeTupleModelConfig(env, fileManifest);
 }
 
-export async function writeGatewayConfig(projectRoot = root, outputDir = defaultGatewayConfigDir) {
-  const files = await expectedGatewayFiles(projectRoot);
+export async function expectedGatewayFiles(projectRoot = root, env = process.env) {
+  const resolved = await resolveGatewayManifest(projectRoot, env);
+  const pricing = JSON.parse(await readFile(path.join(projectRoot, 'config/bifrost-pricing.json'), 'utf8'));
+  return serializeBifrostArtifacts(buildBifrostArtifacts(resolved.manifest, pricing, { useLedgerEgress: true }));
+}
+
+export async function writeGatewayConfig(projectRoot = root, outputDir = defaultGatewayConfigDir, env = process.env) {
+  const resolved = await resolveGatewayManifest(projectRoot, env);
+  const files = await expectedGatewayFiles(projectRoot, env);
   await mkdir(outputDir, { recursive: true, mode: 0o755 });
   for (const [name, content] of Object.entries(files)) {
     const target = path.join(outputDir, name);
@@ -21,7 +28,7 @@ export async function writeGatewayConfig(projectRoot = root, outputDir = default
     await writeFile(temporary, content, { mode: 0o644, flag: 'wx' });
     await rename(temporary, target);
   }
-  return { outputDir, model: 'opencode-go/gpt-6-luna' };
+  return { outputDir, model: selectModel(resolved.manifest, { purpose: 'chat' }).id };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

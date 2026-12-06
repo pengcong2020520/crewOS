@@ -66,21 +66,46 @@ test('FULL WAL intent, dispatched CAS, exact charge once and recovery lock', asy
   } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('raw JSON and SSE require one completed terminal with exact vendor list cost', () => {
+test('raw JSON and SSE settle 3-tier cost honestly while failing closed on malformed or incomplete frames', () => {
   const json = Buffer.from(JSON.stringify(vendorBody(.012345)));
   assert.equal(parseVendorUsage(json, 'application/json').costUsd, .012345);
+  assert.equal(parseVendorUsage(json, 'application/json').costSource, 'vendor_receipt');
   assert.equal(parseVendorUsage(json, 'application/json').balanceCostUsd, 0);
   const stream = Buffer.from(`event: response.created\ndata: ${JSON.stringify({ type: 'response.created' })}\n\n`
     + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: vendorBody(.023456) })}\n\n`
     + 'data: [DONE]\n\n');
   assert.equal(parseVendorUsage(stream, 'text/event-stream').costUsd, .023456);
+  // Malformed opencode receipt fails closed
   assert.throws(() => parseVendorUsage(Buffer.from(JSON.stringify({ ...vendorBody(.01),
-    usage: { input_tokens: 17, output_tokens: 4, input_tokens_details: { cached_tokens: 2 }, cost: 0 } })),
+    usage: { input_tokens: 17, output_tokens: 4, input_tokens_details: { cached_tokens: 2 }, cost: 0, opencode: {} } })),
   'application/json'), /EGRESS_USAGE_UNKNOWN/);
+  // Standard OpenAI usage without opencode settles honestly as unpriced_tokens ($0) or configured_rate
+  const standardJson = Buffer.from(JSON.stringify({
+    id: 'resp_std', status: 'completed', model: 'qwen3:8b-local', output: [],
+    usage: { input_tokens: 1000, output_tokens: 500 },
+  }));
+  const unpriced = parseVendorUsage(standardJson, 'application/json');
+  assert.equal(unpriced.costUsd, 0);
+  assert.equal(unpriced.costSource, 'unpriced_tokens');
+  assert.equal(unpriced.inputTokens, 1000);
+  assert.equal(unpriced.outputTokens, 500);
+  const rated = parseVendorUsage(standardJson, 'application/json', {
+    rates: { inputCostPerMillion: 2, outputCostPerMillion: 6 },
+  });
+  assert.equal(rated.costUsd, 0.005);
+  assert.equal(rated.costSource, 'configured_rate');
+  // Missing terminal frame or non-max_output_tokens incomplete still fails closed
   assert.throws(() => parseVendorUsage(Buffer.from('data: {"type":"response.created"}\n\n'),
     'text/event-stream'), /EGRESS_VENDOR_INCOMPLETE/);
   assert.throws(() => parseVendorUsage(Buffer.from(JSON.stringify({ ...vendorBody(.01), status: 'incomplete' })),
     'application/json'), /EGRESS_VENDOR_INCOMPLETE/);
+  // Clean max_output_tokens truncation settles with finishReason='length' and incompleteReason='max_output_tokens'
+  const truncated = parseVendorUsage(Buffer.from(JSON.stringify({
+    ...vendorBody(.01), status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+  })), 'application/json');
+  assert.equal(truncated.finishReason, 'length');
+  assert.equal(truncated.incompleteReason, 'max_output_tokens');
+  assert.equal(truncated.costUsd, .01);
 });
 
 test('proxy persists completed receipt before response and closes EOF as unknown 502', async () => {

@@ -115,7 +115,9 @@ test('formal eval configuration admits only real network provider, complete case
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<Record<string, unknown>>)[0]!.providerOutput = 'PASS'; }), safeEnv), /EVAL_CASE_UNSAFE_FIELD/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ assert: unknown[] }>)[0]!.assert = [{ type: 'javascript', value: 'true' }]; }), safeEnv), /EVAL_ASSERTION_INVALID/);
   assert.throws(() => validateEvalConfig(mutate((config) => { (config.tests as Array<{ assert: unknown[] }>)[0]!.assert = [{ type: 'is-json', value: { $ref: 'local-schema.json' } }]; }), safeEnv), /EVAL_ASSERTION_INVALID/);
-  assert.throws(() => validateEvalConfig(validEvalConfig(), { ...safeEnv, MODEL_BASE_URL: 'https://example.com/v1' }), /EVAL_PROVIDER_URL_INVALID/);
+  assert.throws(() => validateEvalConfig(validEvalConfig(), { ...safeEnv, MODEL_BASE_URL: 'http://public-insecure.example/v1' }), /EVAL_PROVIDER_URL_INVALID/);
+  assert.throws(() => validateEvalConfig(validEvalConfig(), { ...safeEnv, MODEL_BASE_URL: 'https://user:pass@example.com/v1' }), /EVAL_PROVIDER_URL_INVALID/);
+  assert.doesNotThrow(() => validateEvalConfig(validEvalConfig(), { ...safeEnv, MODEL_BASE_URL: 'http://127.0.0.1:11434/v1', MODEL_NAME: 'qwen3:8b-local' }));
   assert.throws(() => validateEvalConfig(mutate((config) => { config.prompts = ['{{ env.FEISHU_APP_SECRET }} {{question}}']; }),
     { ...safeEnv, FEISHU_APP_SECRET: 'synthetic-canary' }), /EVAL_ENV_TEMPLATE_FORBIDDEN/);
   assert.throws(() => validateEvalConfig(mutate((config) => { config.prompts = ['{% include "private.txt" %} {{question}}']; }), safeEnv), /EVAL_TEMPLATE_FORBIDDEN/);

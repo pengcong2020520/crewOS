@@ -16,7 +16,7 @@ import { ProjectExecutionLease } from './project-execution-lease.js';
 import { inspectBudgetRestartDraft } from '../agents/budget-restart-draft.js';
 import { commitArtifactRevisions, discardOrphanRevisionSnapshots, discardUncommittedSnapshots, prepareArtifactRevisions,
   type PreparedArtifactRevision } from './artifact-revisions.js';
-import type { NodeSandbox } from '../sandbox/docker-node.js';
+import { redactSandboxFailureExcerpt, type NodeSandbox } from '../sandbox/docker-node.js';
 import { runtimeChargeDelta } from '../agents/durable-runtime-executor.js';
 import type { RuntimeUsageProof } from '../agents/runtime-error.js';
 
@@ -178,7 +178,11 @@ export class WorkflowRunner {
         const command = sourceNode.validatorConfig?.sandbox_unit_tests_exit_zero?.testCommand;
         const tested = await this.sandbox.runTests(workspace.artifactsDir, command, signal);
         signal.throwIfAborted();
-        this.db.emitEvent(project.id, 'audit_sandbox_test', { nodeId: node.id, sourceHash, ...tested });
+        this.db.emitEvent(project.id, 'audit_sandbox_test', {
+          nodeId: node.id, sourceHash, ...tested,
+          ...(tested.exitCode !== 0 || tested.timedOut
+            ? { failureExcerpt: redactSandboxFailureExcerpt(tested.output) } : {}),
+        });
         if (tested.exitCode !== 0 || tested.timedOut) throw new Error(`AUDIT_SANDBOX_TEST_FAILED: ${sandboxFailureSummary(tested.output, tested.timedOut)}`);
       }
       const lane = role.runtime === 'codex' ? 'heavy' : 'standard';
@@ -416,7 +420,11 @@ export class WorkflowRunner {
         const sourceHash = await this.codeSourceHash(stageDir, this.sourceArtifacts(node, name));
         const tested = await this.sandbox.runTests(stageDir, node.validatorConfig?.[name]?.testCommand, signal);
         signal.throwIfAborted();
-        this.db.emitEvent(project.id, 'sandbox_test', { nodeId: node.id, sourceHash, ...tested });
+        this.db.emitEvent(project.id, 'sandbox_test', {
+          nodeId: node.id, sourceHash, ...tested,
+          ...(tested.exitCode !== 0 || tested.timedOut
+            ? { failureExcerpt: redactSandboxFailureExcerpt(tested.output) } : {}),
+        });
         if (tested.exitCode !== 0 || tested.timedOut) throw new Error(`SANDBOX_TEST_FAILED: ${sandboxFailureSummary(tested.output, tested.timedOut)}`);
         const minTests = node.validatorConfig?.[name]?.minTests;
         if (minTests !== undefined) {

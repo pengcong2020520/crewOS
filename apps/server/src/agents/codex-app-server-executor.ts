@@ -8,8 +8,9 @@ import { contentValidationFailure, docDeliveryClaimFailure,
 import type { ArtifactDefinition } from '../../../../packages/protocol/src/crew.js';
 import { hashPackSync } from '../../../../packages/protocol/src/hash.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
+import { selectModelForRole, type ModelManifest } from '../../../../packages/protocol/src/model-manifest.js';
 import type { ExecutionResult, RoleExecutor } from '../engine/workflow.js';
-import type { NodeSandbox } from '../sandbox/docker-node.js';
+import { redactSandboxFailureExcerpt, type NodeSandbox } from '../sandbox/docker-node.js';
 import type { CrewDb } from '../store/db.js';
 import { CodexAttemptMeter, codexRequestReserveUsd, readCodexAttemptKnownUsage } from './codex-attempt-meter.js';
 import { CodexJsonRpcClient, resolveCodexBinary } from './codex-jsonrpc-client.js';
@@ -196,7 +197,9 @@ export function buildCodexServerArgs(modelId: string, gatewayBaseUrl: string): s
 
 export interface CodexAppServerExecutorOptions {
   gateway?: PiGatewayConfig;
+  providerId?: string;
   modelId?: string;
+  manifest?: ModelManifest;
   sandbox?: NodeSandbox;
   /** Offline harness override only; production defaults to the pinned @openai/codex binary. */
   command?: string;
@@ -210,10 +213,12 @@ export interface CodexAppServerExecutorOptions {
 
 /** Heavy-lane direct `@openai/codex` App Server JSON-RPC 2.0 executor wired to Bifrost + Egress Ledger. */
 export class CodexAppServerExecutor implements RoleExecutor {
-  private readonly modelId: string;
+  private readonly defaultProviderId: string;
+  private readonly defaultModelId: string;
 
   constructor(readonly db: CrewDb, readonly options: CodexAppServerExecutorOptions = {}) {
-    this.modelId = options.modelId ?? 'gpt-6-luna';
+    this.defaultProviderId = options.providerId ?? options.gateway?.providerId ?? 'opencode-go';
+    this.defaultModelId = options.modelId ?? 'gpt-6-luna';
   }
 
   recoverKnownUsage(input: ExecuteInput, attemptId: string) {
@@ -262,10 +267,21 @@ export class CodexAppServerExecutor implements RoleExecutor {
       throw new Error('BUDGET_CIRCUIT_OPEN');
     }
 
+    const selected = this.options.manifest
+      ? selectModelForRole(this.options.manifest, {
+        roleId: role.id,
+        nodeType: node.type,
+        visionAccess: role.visionAccess === true,
+      })
+      : undefined;
+    const resolvedProviderId = selected?.providerId ?? this.defaultProviderId;
+    const resolvedModelId = selected?.modelId ?? this.defaultModelId;
+
     const context = await buildExternalRoleContext(this.db, input, {
       wikiContext: this.options.wikiContext ?? createExternalRoleWiki(this.db),
       runtimeInstructions: '当前为 CrewOS 重型 Codex 工作区：只读目录为 inputs/、skills/、wiki/，仅可将声明产物写入 outputs/<声明路径>，临时文件写入 scratch/。不得越出当前工作区、创建符号链接、写入未声明输出或联网。',
       outputPathForArtifact: (artifact) => `outputs/${artifact.path}`,
+      maxOutputTokens: 8192,
     });
     const toolWorkspace = new RoleToolWorkspace(workspace, pack, node);
     const executionNonce = randomUUID();
@@ -288,7 +304,7 @@ export class CodexAppServerExecutor implements RoleExecutor {
       const outputTokens = Math.max(totals?.outputTokens ?? 0, reconciledUsage?.outputTokens ?? 0);
       const cacheReadTokens = Math.max(totals?.cacheReadTokens ?? 0, reconciledUsage?.cacheReadTokens ?? 0);
       const outcome = proof ? 'settled' : snap?.attempted ? 'unknown' : 'not_started';
-      return new RuntimeExecutionError(code, costUsd, this.modelId, inputTokens, outputTokens, cacheReadTokens, {
+      return new RuntimeExecutionError(code, costUsd, resolvedModelId, inputTokens, outputTokens, cacheReadTokens, {
         outcome,
         ...(proof ? { usageProof: proof } : {}),
       });
@@ -359,6 +375,8 @@ export class CodexAppServerExecutor implements RoleExecutor {
         attemptId: input.runtimeAttempt.attemptId,
         requestKey: input.idempotencyKey,
         gateway: this.options.gateway,
+        providerId: resolvedProviderId,
+        modelId: resolvedModelId,
         projectId: project.id,
         nodeId: node.id,
         projectStepLimitUsd: project.step_limit_usd,
@@ -376,7 +394,7 @@ export class CodexAppServerExecutor implements RoleExecutor {
         gatewayBaseUrl: meter.baseUrl,
         attemptApiKey: meter.capability,
       });
-      const args = this.options.args ?? buildCodexServerArgs(this.modelId, meter.baseUrl);
+      const args = this.options.args ?? buildCodexServerArgs(resolvedModelId, meter.baseUrl);
 
       let resolveTurn: ((turn: Record<string, unknown>) => void) | undefined;
       let rejectTurn: ((error: Error) => void) | undefined;
@@ -452,7 +470,7 @@ export class CodexAppServerExecutor implements RoleExecutor {
         await client.open();
         const startedThread = await client.request<Record<string, unknown>>('thread/start', {
           cwd: workDir,
-          model: this.modelId,
+          model: resolvedModelId,
           modelProvider: 'crewos_gateway',
           approvalPolicy: 'never',
           sandbox: 'workspace-write',
@@ -477,7 +495,7 @@ export class CodexAppServerExecutor implements RoleExecutor {
           turnDone.catch(() => {});
           const started = await client!.request<Record<string, unknown>>('turn/start', {
             threadId: threadId!,
-            model: this.modelId,
+            model: resolvedModelId,
             cwd: workDir,
             approvalPolicy: 'never',
             clientUserMessageId: `${project.id}:${node.id}:${rounds}`,
@@ -553,6 +571,11 @@ export class CodexAppServerExecutor implements RoleExecutor {
               throw new Error('CODEX_TEST_SANDBOX_UNAVAILABLE');
             }
             if (tested.timedOut) {
+              const failureExcerpt = redactSandboxFailureExcerpt(tested.output, secrets);
+              this.db.emitEvent(project.id, 'agent_tool_call', {
+                nodeId: node.id, roleId: role.id, tool: 'codex_sandbox_test',
+                status: 'failed', exitCode: tested.exitCode, timedOut: true, failureExcerpt,
+              });
               const diag = safePiTimeoutDiagnostic(tested);
               if (!diag) throw new Error('CODEX_TEST_TIMEOUT_UNDIAGNOSED');
               if (++repairAttempts > maxRepairTurns) throw new Error('CODEX_TEST_TIMEOUT');
@@ -574,6 +597,11 @@ export class CodexAppServerExecutor implements RoleExecutor {
               }
             }
             if (!passed) {
+              const failureExcerpt = redactSandboxFailureExcerpt(tested.output, secrets);
+              this.db.emitEvent(project.id, 'agent_tool_call', {
+                nodeId: node.id, roleId: role.id, tool: 'codex_sandbox_test',
+                status: 'failed', exitCode: tested.exitCode, timedOut: false, failureExcerpt,
+              });
               if (++repairAttempts > maxRepairTurns) {
                 throw new Error(`CODEX_SANDBOX_TEST_FAILED: ${failureReason}`);
               }
@@ -621,15 +649,15 @@ export class CodexAppServerExecutor implements RoleExecutor {
         });
       }
       this.db.emitEvent(project.id, 'agent_execution', {
-        nodeId: node.id, roleId: role.id, runtime: 'codex', model: this.modelId,
+        nodeId: node.id, roleId: role.id, runtime: 'codex', model: resolvedModelId,
         inputTokens: totals.inputTokens, outputTokens: totals.outputTokens,
         cacheReadTokens: totals.cacheReadTokens, costUsd: totals.costUsd,
-        rounds, usageSource: 'vendor_list_cost',
+        rounds, usageSource: meter.lastCostSource() ?? 'vendor_receipt',
       });
       return {
         artifacts,
         costUsd: totals.costUsd,
-        modelUsed: this.modelId,
+        modelUsed: resolvedModelId,
         inputTokens: totals.inputTokens,
         outputTokens: totals.outputTokens,
         cacheReadTokens: totals.cacheReadTokens,

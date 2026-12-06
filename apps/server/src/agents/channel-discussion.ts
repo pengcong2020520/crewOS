@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isValidModelName } from '../../../../packages/protocol/src/model-manifest.js';
 import type { CrewPack } from '../../../../packages/protocol/src/crew.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { Lanes } from '../engine/lanes.js';
@@ -220,7 +221,7 @@ export class ChannelDiscussion {
     while (bytes(body()) > MAX_BODY_BYTES && turns.length > 1) turns.splice(0, 2);
     const requestBody = body();
     if (bytes(requestBody) > MAX_BODY_BYTES) fail('CHANNEL_CHAT_CONTEXT_TOO_LARGE');
-    if (this.options.gateway ? this.options.model !== 'gpt-6-luna' || this.reserveUsd < .005
+    if (this.options.gateway ? !isValidModelName(this.options.model) || this.reserveUsd < .005
       : !this.options.apiKey || !this.options.baseUrl ||
         worstCost(this.options.baseUrl, this.options.model, bytes(requestBody)) > this.reserveUsd) {
       fail('CHANNEL_CHAT_RESERVE_INSUFFICIENT');
@@ -259,7 +260,7 @@ export class ChannelDiscussion {
             nodeId: 'discussion', attemptId: hash(input.messageId),
             projectRemainingUsd: this.reserveUsd, nodeLimitUsd: this.reserveUsd,
             maxRequests: 1, maxOutputTokens: MAX_OUTPUT_TOKENS,
-            maxRequestBytes: 20 * 1024, allowedModels: ['gpt-6-luna'] } } }
+            maxRequestBytes: 20 * 1024, allowedModels: [this.options.model] } } }
           : { baseUrl: this.options.baseUrl, apiKey: this.options.apiKey, fetchImpl: boundedFetch }),
         model: this.options.model, signal: requestSignal, systemPrompt: system,
         maxOutputTokens: MAX_OUTPUT_TOKENS, timeoutMs: TIMEOUT_MS,

@@ -1,6 +1,6 @@
 # 模型网关部署模板
 
-本页是 Bifrost v2.4.0 与 CrewOS 出口记账件的候选部署契约，**当前未在 guest 安装**。模型清单只包含 OpenCode Go 的 `gpt-6-luna`，不配置备用。默认包、群聊、角色讨论和正式评测已在代码中切至 Pi 网关与出口账本；旧 Messages 执行器暂留给历史包。付费流量仍须经过 guest 网络、凭据和真实费用现场验收。
+本页是 Bifrost v2.4.0 与 CrewOS 出口记账件的部署契约。自 Phase 1 · PR-1 起，模型清单与网关模板已解除单供应商/单模型锁定，可通过 `MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_NAME`（及可选角色覆盖与单价变量）接入任意 OpenAI 兼容上游（含宿主机本地 Ollama `http://host.docker.internal:11434/v1`、vLLM、DashScope、DeepSeek、OpenCode Go 等）；本地开发亦可使用 `CREWOS_PI_GATEWAY_MODE=direct` 直连轻量出口记账件。默认包、群聊、角色讨论和正式评测统一经网关与出口账本运行。付费流量仍须经过 guest 网络、凭据和真实费用现场验收。
 
 ## 组成与边界
 
@@ -19,7 +19,7 @@
 
 清单中的 OpenCode Go 地址以 `/v1` 结尾；配置生成时 Bifrost 的上游改用记账件服务根地址，因为 Bifrost v2.4.0 转发 Responses 时会自行追加 `/v1/responses`。记账件再向固定的 OpenCode Go `/v1/responses` 发送一次 HTTPS 请求。
 
-出口记账件独占 `OPENCODE_GO_API_KEY` 与 `CREWOS_EGRESS_ADMIN_TOKEN`；Bifrost 只持 `CREWOS_EGRESS_INTERNAL_TOKEN` 与 `BIFROST_SETUP_TOKEN`，没有真实供应商密钥。控制 API 用独立管理员令牌签发、查询或取消随机 lease；推理路径还要求内部令牌与经 Bifrost 透传的 lease 令牌。Bifrost 关闭内容日志及 raw response 回显；记账件最多读取有界原始 JSON/SSE 到内存，提取 `usage.opencode.list_cost` 后只持久保存状态、用量、费用和 SHA-256 摘要，原始正文保留期仅为请求处理期间。Bifrost 的估算金额和异步日志不作为 CrewOS 结算凭证。
+出口记账件独占 `MODEL_API_KEY`（兼容 `OPENCODE_GO_API_KEY`）与 `CREWOS_EGRESS_ADMIN_TOKEN`，并配置 `extra_hosts: ["host.docker.internal:host-gateway"]` 以便容器访问宿主机/Lima 本地模型服务（如 Ollama）；Bifrost 只持 `CREWOS_EGRESS_INTERNAL_TOKEN` 与 `BIFROST_SETUP_TOKEN`，不持任何真实供应商密钥。控制 API 用独立管理员令牌签发、查询或取消随机 lease；推理路径同时支持 `POST /v1/chat/completions` 与 `POST /v1/responses`，并要求内部令牌与 lease 令牌。Bifrost 关闭内容日志及 raw response 回显；记账件在有界内存中解析完整 JSON/SSE 终态，按 `vendor_receipt` → `configured_rate` → `unpriced_tokens` 三级诚实结算，并持久保存状态、用量、费用、`cost_source`、`finish_reason`、`incomplete_reason` 与 SHA-256 摘要，原始正文不落盘。Bifrost 的估算金额和异步日志不作为 CrewOS 结算凭证。
 
 ## 操作与验收边界
 

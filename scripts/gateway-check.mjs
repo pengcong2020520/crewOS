@@ -4,16 +4,17 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
+import { selectModel } from '../dist/packages/protocol/src/model-manifest.js';
 import { BIFROST_IMAGE, MODEL_GATEWAY_FILES } from '../dist/packages/protocol/src/model-gateway-config.js';
-import { defaultGatewayConfigDir, expectedGatewayFiles } from './gateway-config.mjs';
+import { defaultGatewayConfigDir, expectedGatewayFiles, resolveGatewayManifest } from './gateway-config.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const composeFile = path.join(root, 'deploy/model-gateway.compose.yaml');
 function required(condition, code) { if (!condition) throw new Error(code); }
 function sha(bytes) { return createHash('sha256').update(bytes).digest('hex'); }
 
-export async function checkGatewayFiles(projectRoot = root, configDir = defaultGatewayConfigDir) {
-  const expected = await expectedGatewayFiles(projectRoot);
+export async function checkGatewayFiles(projectRoot = root, configDir = defaultGatewayConfigDir, env = process.env) {
+  const expected = await expectedGatewayFiles(projectRoot, env);
   for (const name of MODEL_GATEWAY_FILES) {
     let actual;
     try { actual = await readFile(path.join(configDir, name), 'utf8'); }
@@ -22,6 +23,19 @@ export async function checkGatewayFiles(projectRoot = root, configDir = defaultG
   }
   return expected;
 }
+
+const allowedLedgerEnvKeys = [
+  'CREWOS_EGRESS_ADMIN_TOKEN',
+  'CREWOS_EGRESS_DB_PATH',
+  'CREWOS_EGRESS_INTERNAL_TOKEN',
+  'MODEL_API_KEY',
+  'MODEL_BASE_URL',
+  'MODEL_CACHE_READ_COST_PER_MILLION',
+  'MODEL_INPUT_COST_PER_MILLION',
+  'MODEL_NAME',
+  'MODEL_OUTPUT_COST_PER_MILLION',
+  'OPENCODE_GO_API_KEY',
+].join(',');
 
 export async function checkGatewayCompose(file = composeFile) {
   const compose = YAML.parse(await readFile(file, 'utf8'));
@@ -47,9 +61,8 @@ export async function checkGatewayCompose(file = composeFile) {
   required(Object.keys(compose.services.gateway.environment).sort().join(',') === 'BIFROST_SETUP_TOKEN,CREWOS_EGRESS_INTERNAL_TOKEN'
     && Object.keys(compose.services['gateway-loopback'].environment ?? {}).length === 0
     && compose.services['gateway-loopback'].volumes === undefined
-    && Object.keys(compose.services['model-ledger-egress'].environment).sort().join(',') ===
-      'CREWOS_EGRESS_ADMIN_TOKEN,CREWOS_EGRESS_DB_PATH,CREWOS_EGRESS_INTERNAL_TOKEN,OPENCODE_GO_API_KEY',
-    'GATEWAY_SECRET_SCOPE_DRIFT');
+    && Object.keys(compose.services['model-ledger-egress'].environment).sort().join(',') === allowedLedgerEnvKeys,
+  'GATEWAY_SECRET_SCOPE_DRIFT');
   required(compose.services['gateway-loopback'].read_only === true
     && compose.services['gateway-loopback'].build?.dockerfile === 'deploy/gateway-loopback.Dockerfile'
     && compose.services['gateway-loopback'].build?.context === '..', 'GATEWAY_LOOPBACK_DRIFT');
@@ -85,7 +98,7 @@ export async function checkLiveGateway(expected, project = 'crewos-model-gateway
   required(runDocker(['network', 'inspect', '--format', '{{.Internal}}', `${project}_model-internal`]).trim() === 'true',
     'GATEWAY_INTERNAL_NETWORK_DRIFT');
   const gatewayEnv = JSON.parse(runDocker(['inspect', '--format', '{{json .Config.Env}}', id]));
-  required(!gatewayEnv.some(value => value.startsWith('OPENCODE_GO_API_KEY=')), 'GATEWAY_REAL_KEY_EXPOSED');
+  required(!gatewayEnv.some(value => /^(OPENCODE_GO_API_KEY|MODEL_API_KEY)=/.test(value)), 'GATEWAY_REAL_KEY_EXPOSED');
   const ingressIds = runDocker(['ps', '--filter', `label=com.docker.compose.project=${project}`,
     '--filter', 'label=com.docker.compose.service=gateway-loopback', '--format', '{{.ID}}']).trim().split('\n').filter(Boolean);
   required(ingressIds.length === 1, 'GATEWAY_LOOPBACK_NOT_UNIQUE');
@@ -101,7 +114,7 @@ export async function checkLiveGateway(expected, project = 'crewos-model-gateway
   required(ingressNetworks.length === 2 && ingressNetworks.includes(`${project}_model-internal`)
     && ingressNetworks.includes(`${project}_model-ingress`), 'GATEWAY_LOOPBACK_NETWORK_DRIFT');
   const ingressEnv = JSON.parse(runDocker(['inspect', '--format', '{{json .Config.Env}}', ingressId]));
-  required(!ingressEnv.some(value => /^(OPENCODE_GO_API_KEY|BIFROST_SETUP_TOKEN|CREWOS_EGRESS_)/.test(value)),
+  required(!ingressEnv.some(value => /^(OPENCODE_GO_API_KEY|MODEL_API_KEY|BIFROST_SETUP_TOKEN|CREWOS_EGRESS_)/.test(value)),
     'GATEWAY_LOOPBACK_SECRET_EXPOSED');
   const ledgerIds = runDocker(['ps', '--filter', `label=com.docker.compose.project=${project}`,
     '--filter', 'label=com.docker.compose.service=model-ledger-egress', '--format', '{{.ID}}']).trim().split('\n').filter(Boolean);
@@ -127,9 +140,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       else throw new Error('GATEWAY_CHECK_ARGUMENTS_INVALID');
     }
     await checkGatewayCompose();
+    const resolved = await resolveGatewayManifest(root);
     const expected = await checkGatewayFiles(root, configDir);
     if (!offline) await checkLiveGateway(expected, project);
-    console.log(`GATEWAY_CHECK_OK ${offline ? 'offline' : 'live'} opencode-go/gpt-6-luna`);
+    const primary = selectModel(resolved.manifest, { purpose: 'chat' }).id;
+    console.log(`GATEWAY_CHECK_OK ${offline ? 'offline' : 'live'} ${primary}`);
   } catch (error) {
     console.error(error.message?.startsWith('GATEWAY_') || error.message?.startsWith('INVALID_')
       ? error.message : 'GATEWAY_CHECK_FAILED');

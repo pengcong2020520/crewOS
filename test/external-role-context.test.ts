@@ -94,7 +94,9 @@ test('independent audit receives a bounded, staged verdict plan without dropping
     assert(review.prompt.includes(file), `audit input or declared report path missing: ${file}`);
   }
   assert.match(review.prompt, /独立审计分轮输出协议/);
-  assert.match(review.prompt, /单次模型回复上限 4096/);
+  assert.match(review.prompt, /单次模型回复上限 8192/);
+  const customCap = await buildExternalRoleContext(f.db, await f.input('independent_audit'), { maxOutputTokens: 2048 });
+  assert.match(customCap.prompt, /单次模型回复上限 2048/);
   assert.match(review.prompt, /VERDICT: PASS.*VERDICT: BLOCK/s);
   assert.match(review.prompt, /先核对全部声明输入与独立沙箱回执/);
   assert.match(review.prompt, /短而完整的首版报告/);

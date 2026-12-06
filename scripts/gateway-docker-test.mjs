@@ -52,7 +52,7 @@ function vendorBody(cost) {
     usage: { input_tokens: 17, output_tokens: 4, total_tokens: 21,
       input_tokens_details: { cached_tokens: 2 }, cost: 0, opencode: { list_cost: cost } } };
 }
-const hits = { json: 0, stream: 0, eof: 0, missing: 0, budget: 0 };
+const hits = { json: 0, stream: 0, eof: 0, missing: 0, unpriced: 0, budget: 0 };
 let upstreamFailure;
 let ledgerBase = '';
 let gatewayBase = '';
@@ -87,7 +87,8 @@ const fake = http.createServer(async (request, response) => {
       return;
     }
     const result = vendorBody(.012345);
-    if (mode === 'missing') delete result.usage.opencode;
+    if (mode === 'missing') result.usage.opencode = {};
+    if (mode === 'unpriced') { delete result.usage.opencode; delete result.usage.cost; }
     response.writeHead(200, { 'content-type': 'application/json' });
     response.end(JSON.stringify(result));
   } catch (error) {
@@ -211,6 +212,15 @@ try {
   const missingResult = await throughBifrost(missingLease.token, 'missing');
   assert.notEqual(missingResult.status, 200);
   assert.equal((await state(missingLease.id)).receipts[0].status, 'unknown');
+
+  stage = 'unpriced-standard-openai';
+  const unpricedLease = await lease('unpriced');
+  const unpricedResult = await throughBifrost(unpricedLease.token, 'unpriced');
+  assert.equal(unpricedResult.status, 200, sanitize(unpricedResult.body));
+  const unpricedState = await state(unpricedLease.id);
+  assert.equal(unpricedState.receipts[0].status, 'completed');
+  assert.equal(unpricedState.receipts[0].costUsd, 0);
+  assert.equal(unpricedState.receipts[0].costSource, 'unpriced_tokens');
 
   stage = 'budget-hard-stop';
   const budgetLease = await lease('budget', { projectRemainingUsd: .001 });
