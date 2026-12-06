@@ -27,7 +27,10 @@ export async function checkGatewayCompose(file = composeFile) {
   const compose = YAML.parse(await readFile(file, 'utf8'));
   required(compose?.services?.gateway?.image === BIFROST_IMAGE, 'GATEWAY_IMAGE_DRIFT');
   required(Object.keys(compose.services).sort().join(',') === 'gateway,model-ledger-egress', 'GATEWAY_SERVICE_DRIFT');
-  required(compose.services.gateway.ports === undefined, 'GATEWAY_HOST_PORT_FORBIDDEN');
+  required(Array.isArray(compose.services.gateway.ports) && compose.services.gateway.ports.length === 1
+    && String(compose.services.gateway.ports[0]).startsWith('127.0.0.1:')
+    && String(compose.services.gateway.ports[0]).endsWith(':8080'),
+  'GATEWAY_HOST_PORT_DRIFT');
   required(JSON.stringify(compose.services.gateway.networks) === JSON.stringify(['model-internal'])
     && JSON.stringify(compose.services['model-ledger-egress'].networks) === JSON.stringify(['model-internal', 'model-egress'])
     && compose.networks?.['model-internal']?.internal === true
@@ -62,6 +65,11 @@ export async function checkLiveGateway(expected, project = 'crewos-model-gateway
   required(runDocker(['inspect', '--format', '{{.Config.Image}}', id]).trim() === BIFROST_IMAGE, 'GATEWAY_RUNNING_IMAGE_DRIFT');
   required(runDocker(['inspect', '--format', '{{.State.Health.Status}}', id]).trim() === 'healthy', 'GATEWAY_UNHEALTHY');
   runDocker(['exec', id, 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:8080/health']);
+  const published = JSON.parse(runDocker(['inspect', '--format', '{{json .NetworkSettings.Ports}}', id]));
+  const boundPorts = Object.entries(published).filter(([, bindings]) => Array.isArray(bindings) && bindings.length > 0);
+  required(boundPorts.length === 1 && published['8080/tcp']?.length === 1
+    && published['8080/tcp'][0].HostIp === '127.0.0.1'
+    && /^[0-9]+$/.test(published['8080/tcp'][0].HostPort), 'GATEWAY_RUNNING_HOST_PORT_DRIFT');
   const mounts = JSON.parse(runDocker(['inspect', '--format', '{{json .Mounts}}', id]));
   required(mounts.some(mount => mount.Destination === '/app/data' && mount.Type === 'volume')
     && mounts.some(mount => mount.Destination === '/gateway-config' && mount.Type === 'bind' && mount.RW === false),

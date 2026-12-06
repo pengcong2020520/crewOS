@@ -89,7 +89,7 @@ test('the reserved ledger egress target changes only the upstream network addres
 
 test('Compose gives Bifrost no supplier key or egress network and persists both stores', async () => {
   const compose = YAML.parse(await readFile(path.resolve('deploy/model-gateway.compose.yaml'), 'utf8')) as {
-    services: Record<string, { image: string; networks: string[]; ports?: unknown; environment: Record<string, string>;
+    services: Record<string, { image: string; networks: string[]; ports?: string[]; environment: Record<string, string>;
       volumes: Array<{ type: string; target: string; read_only?: boolean }> }>;
     networks: Record<string, { internal?: boolean }>;
   };
@@ -99,7 +99,11 @@ test('Compose gives Bifrost no supplier key or egress network and persists both 
   assert.deepEqual(compose.services['model-ledger-egress']?.networks, ['model-internal', 'model-egress']);
   assert.equal(compose.networks['model-internal']?.internal, true);
   assert.equal(compose.networks['model-egress']?.internal, undefined);
-  assert.equal(compose.services.gateway?.ports, undefined);
+  assert.equal(compose.services.gateway?.ports?.length, 1);
+  assert.match(compose.services.gateway!.ports![0]!, /^127\.0\.0\.1:/);
+  assert.deepEqual(compose.services.gateway?.ports, ['127.0.0.1:${CREWOS_GATEWAY_PORT:-18080}:8080']);
+  assert.equal(compose.services['model-ledger-egress']?.ports?.length, 1);
+  assert.match(compose.services['model-ledger-egress']!.ports![0]!, /^127\.0\.0\.1:/);
   assert.deepEqual(Object.keys(compose.services.gateway!.environment).sort(),
     ['BIFROST_SETUP_TOKEN', 'CREWOS_EGRESS_INTERNAL_TOKEN']);
   assert.deepEqual(Object.keys(compose.services['model-ledger-egress']!.environment).sort(),
@@ -107,6 +111,24 @@ test('Compose gives Bifrost no supplier key or egress network and persists both 
   assert.ok(compose.services.gateway!.volumes.some(volume => volume.type === 'volume' && volume.target === '/app/data'));
   assert.ok(compose.services.gateway!.volumes.some(volume => volume.type === 'bind'
     && volume.target === '/gateway-config' && volume.read_only === true));
+});
+
+test('gateway Compose checker rejects missing or non-loopback host binds', async () => {
+  const modulePath = path.resolve('scripts/gateway-check.mjs');
+  const { checkGatewayCompose } = await import(modulePath) as { checkGatewayCompose: (file?: string) => Promise<void> };
+  const source = await readFile(path.resolve('deploy/model-gateway.compose.yaml'), 'utf8');
+  const bind = '    ports:\n      - 127.0.0.1:${CREWOS_GATEWAY_PORT:-18080}:8080\n';
+  assert.ok(source.includes(bind));
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'crewos-gateway-bind-'));
+  const file = path.join(dir, 'model-gateway.compose.yaml');
+  try {
+    await checkGatewayCompose();
+    for (const replacement of ['', bind.replace('127.0.0.1', '0.0.0.0'),
+      bind.replace('127.0.0.1', '192.168.1.10')]) {
+      await writeFile(file, source.replace(bind, replacement));
+      await assert.rejects(checkGatewayCompose(file), /GATEWAY_HOST_PORT_DRIFT/);
+    }
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test('CLI generation and offline check reject config drift without printing injected secrets', async () => {

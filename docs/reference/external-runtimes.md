@@ -26,7 +26,7 @@ ACP 当前仅支持既有同一供应商 Go 配置（其他供应商不转发凭
 
 Pi 的配置变量、是否必填及作用以[配置参考](configuration.md)为准。Pi attempt、讨论回合与正式评测分别申请绑定身份、模型、请求上限和预算的出口 lease，再用 `BIFROST_SETUP_TOKEN` 签发只允许 `gpt-6-luna` 的短期虚拟密钥。父进程 broker 把 Pi 的模型请求改写为 Bifrost 清单中的 `opencode-go/gpt-6-luna`，携带 `x-bf-eh-x-crewos-lease`；评测子进程只见本机回环适配器的临时令牌。Bifrost 用内部令牌及透传 lease 转发给出口记账件。费用和 token 逐次以记账件的 FULL 同步回执核对，不能从 Bifrost 估算或 Pi SDK 的 `message_end` 扣费。直接连接记账件只在离线测试夹具使用。
 
-当前 Compose 不给 Bifrost 发布宿主端口；运行 Pi 的业务进程必须能从私有网络访问 `CREWOS_PI_GATEWAY_URL`，并能访问同一记账件的控制 API。现有 host 进程未完成这一路由部署，因此本次代码准入和合成测试不等于 guest 上可切流。
+Compose 把 Bifrost 和记账件分别发布在宿主机回环地址 `127.0.0.1:18080` 与 `127.0.0.1:18081`；运行 Pi 的业务与管理员进程通过这两个地址访问同一网关和账本。Bifrost 容器仍只接不能出公网的 `model-internal` 网络。代码准入和合成测试不等于 guest 上已完成部署或可切付费流量。
 
 ## 配置运行时依赖与固定镜像
 

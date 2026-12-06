@@ -18,6 +18,8 @@ services:
       - /bin/sh
       - -ec
       - cp /gateway-config/config.json /gateway-config/model-parameters.json /gateway-config/pricing.json /app/data/; exec /app/docker-entrypoint.sh /app/main
+    ports:
+      - 127.0.0.1:${CREWOS_GATEWAY_PORT:-18080}:8080
     networks: [model-internal]
     depends_on:
       model-ledger-egress:
