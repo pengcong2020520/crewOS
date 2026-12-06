@@ -29,7 +29,7 @@ test('removed runtime is rejected by pack validation, CLI inventory and service 
   assert.equal(doctorCheckExecution(pack, new Set(['acp:codex'])).ok, false);
   const removedHost = { ...host, runtimeCapabilities: [removedRuntime] };
   assert.deepEqual([...runtimeCapabilities(removedHost)], ['harness', 'messages-tool-use']);
-  assert.deepEqual([...serviceRuntimeCapabilities(removedHost, new Set([removedRuntime]))], ['messages-tool-use']);
+  assert.deepEqual([...serviceRuntimeCapabilities(removedHost, new Set([removedRuntime]))], []);
   assert.equal(doctorCheckEnv({ crewosCompat: '>=0.2.0-mvp.1', requiredModelCapabilities: {},
     requiredMcpTools: [] }, removedHost).ok, false);
 });
@@ -47,7 +47,9 @@ test('operator CLI inventory is diagnosed and a malformed list cannot grant a ru
 test('formal service admits only actual executors while CLI keeps the offline harness', async () => {
   assert.deepEqual([...serviceRuntimeCapabilities(host)], ['messages-tool-use']);
   assert.deepEqual([...serviceRuntimeCapabilities(host, new Set(['acp:codex', 'harness', 'unknown']))],
-    ['messages-tool-use', 'acp:codex']);
+    ['acp:codex']);
+  assert.deepEqual([...serviceRuntimeCapabilities(host, new Set(['messages-tool-use', 'pi']))],
+    ['messages-tool-use', 'pi']);
   const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
   assert.equal(doctorCheckExecution(pack, runtimeCapabilities()).ok, true);
   assert.equal(doctorCheckExecution(pack, serviceRuntimeCapabilities(host, new Set(['harness']))).ok, false);
@@ -60,7 +62,7 @@ test('Pi admission fails closed when gateway or ledger configuration is missing'
     await assert.rejects(createExternalRuntimeAdapters(db, { repoRoot: process.cwd(),
       env: { CREWOS_EXTERNAL_RUNTIMES: 'pi' } }), /PI_GATEWAY_CONFIG_MISSING/);
     const router = new RuntimeExecutorRouter({ pi: { execute: async () => ({ costUsd: 0, artifacts: {} }) } });
-    assert.deepEqual([...serviceRuntimeCapabilities(undefined, router.availableRuntimeIds())], ['messages-tool-use']);
+    assert.deepEqual([...serviceRuntimeCapabilities(undefined, router.availableRuntimeIds())], []);
     const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
     pack.manifest.roles[0]!.runtime = 'pi';
     assert.equal(doctorCheckExecution(pack, serviceRuntimeCapabilities(undefined, router.availableRuntimeIds())).ok, false);

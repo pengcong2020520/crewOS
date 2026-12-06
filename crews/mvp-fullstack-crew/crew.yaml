@@ -1,8 +1,8 @@
 schemaVersion: 1
 id: mvp-fullstack-crew
 name: 五角色真实交付 MVP
-version: 0.2.7
-description: 从原五角色标杆本体裁出的可执行 Web 交付路线；运行时为受限 Messages 工具适配器，ACP 尚未成为默认运行时
+version: 0.2.8
+description: 从原五角色标杆本体裁出的可执行 Web 交付路线；五角色均经 Pi 网关与出口账本运行
 
 environmentContract:
   crewosCompat: ">=0.2.0-0"
@@ -17,27 +17,27 @@ budget:
 
 roles:
   - id: coordinator
-    runtime: messages-tool-use
+    runtime: pi
     skills: [scope-clarify-and-dispatch]
     readDirs: [inputs, context, brief, specs, app, tests, audit, docs]
     writeDirs: [brief]
   - id: spec-architect
-    runtime: messages-tool-use
+    runtime: pi
     skills: [executable-prd-and-contract]
     readDirs: [inputs, context, brief]
     writeDirs: [specs]
   - id: fullstack-builder
-    runtime: messages-tool-use
+    runtime: pi
     skills: [tdd-slice-implementation]
     readDirs: [inputs, context, brief, specs, audit]
     writeDirs: [app, tests]
   - id: qa-security-auditor
-    runtime: messages-tool-use
+    runtime: pi
     skills: [adversarial-verify-and-audit]
     readDirs: [inputs, context, brief, specs, app, tests]
     writeDirs: [audit]
   - id: docs-growth-specialist
-    runtime: messages-tool-use
+    runtime: pi
     skills: [feishu-doc-and-diagram-delivery]
     readDirs: [inputs, context, brief, specs, app, tests, audit]
     writeDirs: [docs]

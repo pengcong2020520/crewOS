@@ -11,6 +11,9 @@ import { loadCrewPack, type CrewPack } from '../../protocol/src/crew.js';
 import { collectPackFiles, packContentHash, sha256 } from './pack.js';
 import { doctorCheckEnv, doctorCheckExecution, runtimeCapabilities, validatePackAssets, type DoctorResult, type HostEnvironment } from './doctor.js';
 import { runPackHarness, type NodeEvidence, type PackHarnessResult } from './pack-harness.js';
+import { PiGatewayClient, piGatewayConfigFromEnv, type PiGatewayConfig } from '../../../apps/server/src/agents/pi-gateway-client.js';
+import type { LeaseApplication, EgressReceipt } from '../../../apps/server/src/gateway/egress-lease-store.js';
+import { startEvalGatewayBridge } from './eval-gateway-bridge.js';
 
 const run = promisify(execFile);
 const promptfooVersion = '0.126.0';
@@ -30,13 +33,19 @@ export interface EvalReport {
   packHash: string; configHash: string; providerId: string; providerType: string; cases: EvalCase[];
   harnessVersion: 1; harnessHash: string; nodeEvidence: NodeEvidence[]; successPath: string[];
   total: number; passed: number; failures: 0; errors: 0; cached: 0; evaluatedAt: string;
-  outputHash: string; modelRequests: ModelRequestUsage; signature: string;
+  outputHash: string; modelRequests: ModelRequestUsage; gatewayEvidence?: GatewayEvalEvidence; signature: string;
 }
+export interface GatewayEvalEvidence { leaseId: string; costUsd: number;
+  receipts: Array<{ requestId: string; rawSha256: string; costUsd: number }> }
 export interface EvalResult { reportPath: string; packHash: string; providerId: string; passed: number; harnessHash: string; evaluatedNodes: number;
-  evaluationScope: typeof evaluationScope; modelRequests: ModelRequestUsage }
+  evaluationScope: typeof evaluationScope; modelRequests: ModelRequestUsage; gatewayEvidence?: GatewayEvalEvidence }
 export interface EvalAttemptLedger { dispatched: number; usage: Array<{ sequence: number; inputTokens: number;
-  outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }>; unknownAttempts: number }
+  outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number;
+  costUsd?: number; requestId?: string; rawSha256?: string }>; unknownAttempts: number;
+  source?: 'gateway' | 'offline-test'; leaseId?: string }
 export interface EvalRunOptions { signal?: AbortSignal; usagePath?: string;
+  gateway?: { config: PiGatewayConfig; application: LeaseApplication };
+  maxCostUsd?: number;
   /** Resident callers pass only the configured adapter inventory, never the pack's own declaration. */
   availableRuntimes?: ReadonlySet<string>;
   expected?: { packHash: string; providerId: string; caseCount: number; maxOutputTokens: number; baseUrl: string } }
@@ -347,11 +356,23 @@ export async function verifyEvalReport(report: EvalReport, requireFresh = true):
     (!report.modelRequests || typeof report.modelRequests !== 'object' || Array.isArray(report.modelRequests) ||
       !Number.isSafeInteger(report.modelRequests.dispatched) ||
       report.modelRequests.dispatched !== report.total || report.modelRequests.limit !== report.total) ||
+    (report.gatewayEvidence !== undefined && (!/^[a-f0-9-]{36}$/.test(report.gatewayEvidence.leaseId)
+      || !Number.isFinite(report.gatewayEvidence.costUsd) || report.gatewayEvidence.costUsd < 0
+      || !Array.isArray(report.gatewayEvidence.receipts)
+      || report.gatewayEvidence.receipts.length !== report.total
+      || report.gatewayEvidence.receipts.some(row => !/^[a-f0-9-]{36}$/.test(row.requestId)
+        || !/^[a-f0-9]{64}$/.test(row.rawSha256) || !Number.isFinite(row.costUsd) || row.costUsd < 0)
+      || Math.abs(report.gatewayEvidence.costUsd - report.gatewayEvidence.receipts.reduce((sum, row) => sum + row.costUsd, 0)) > 1e-9)) ||
     [...categories].some((category) => !report.cases.some((item) => item.category === category))) throw new Error('EVAL_REPORT_INVALID');
 }
 
 async function runPromptfoo(parsed: EvalConfig, cwd: string,
-  diagnosticsPath?: string, options: EvalRunOptions = {}): Promise<{ total: number; passed: number; outputHash: string; modelRequests: ModelRequestUsage }> {
+  diagnosticsPath?: string, options: EvalRunOptions = {}): Promise<{ total: number; passed: number; outputHash: string;
+    modelRequests: ModelRequestUsage; gatewayEvidence?: GatewayEvalEvidence }> {
+  if (!options.gateway) throw new Error('EVAL_GATEWAY_REQUIRED');
+  if (parsed.providerType !== 'anthropic-messages') {
+    throw new Error('EVAL_GATEWAY_PROVIDER_UNSUPPORTED');
+  }
   const packagePath = path.resolve(path.dirname(createRequire(import.meta.url).resolve('promptfoo')), '../../package.json');
   const packageInfo = JSON.parse(await readFile(packagePath, 'utf8')) as { version: string; bin: { promptfoo: string } };
   if (packageInfo.version !== promptfooVersion) throw new Error('EVAL_TOOL_VERSION_MISMATCH');
@@ -359,23 +380,39 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string,
   const maxOutputTokens = providerConfig?.max_tokens ?? providerConfig?.max_completion_tokens;
   if (!Number.isSafeInteger(maxOutputTokens) || (maxOutputTokens as number) < 1 ||
     (maxOutputTokens as number) > 4096) throw new Error('EVAL_OUTPUT_LIMIT_MISSING');
-  const baseUrl = parsed.providerType === 'anthropic-messages'
+  let baseUrl = parsed.providerType === 'anthropic-messages'
     ? parsed.childEnv.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com/v1'
     : parsed.childEnv.OPENAI_API_BASE_URL ?? 'https://api.openai.com/v1';
   const guard = fileURLToPath(new URL('./eval-request-guard.js', import.meta.url));
   const temp = await mkdtemp(path.join(tmpdir(), 'crewos-promptfoo-'));
   const usageDir = path.join(temp, 'request-audit');
+  const client = options.gateway ? new PiGatewayClient(options.gateway.config) : undefined;
+  let lease: Awaited<ReturnType<PiGatewayClient['createLease']>> | undefined;
+  let bridge: Awaited<ReturnType<typeof startEvalGatewayBridge>> | undefined;
   try {
     const resolvedPath = path.join(temp, 'config.yaml');
     const outputPath = path.join(temp, 'results.json');
     await mkdir(usageDir, { mode: 0o700 });
-    await writeFile(resolvedPath, YAML.stringify(parsed.resolved), { mode: 0o600 });
+    let childEnv = parsed.childEnv;
+    let resolved = parsed.resolved;
+    if (client && options.gateway) {
+      await client.preflight();
+      lease = await client.createLease(options.gateway.application);
+      if (lease.budgetUsd + 1e-12 < lease.requestReserveUsd) throw new Error('EVAL_GATEWAY_BUDGET_BLOCKED');
+      bridge = await startEvalGatewayBridge(client, lease, options.gateway.application, options.signal);
+      baseUrl = bridge.baseUrl;
+      childEnv = { ...parsed.childEnv, ANTHROPIC_API_KEY: bridge.token, ANTHROPIC_BASE_URL: baseUrl };
+      resolved = { ...parsed.resolved, providers: [{ id: parsed.providerId,
+        config: { ...providerConfig, apiBaseUrl: baseUrl, maxRetries: 0 } }] };
+    }
+    await writeFile(resolvedPath, YAML.stringify(resolved), { mode: 0o600 });
     let exitCode = 0;
     try {
       await run(process.execPath, ['--import', guard, path.join(path.dirname(packagePath), packageInfo.bin.promptfoo), 'eval', '-c', resolvedPath,
         '-o', outputPath, '--no-cache', '--no-share', '--safe-mode', '--no-progress-bar', '--no-table', '--max-concurrency', '1'],
-      { cwd, env: { ...parsed.childEnv, PROMPTFOO_CONFIG_DIR: path.join(temp, 'state'),
+      { cwd, env: { ...childEnv, PROMPTFOO_CONFIG_DIR: path.join(temp, 'state'),
         CREWOS_EVAL_GUARD_BASE_URL: baseUrl, CREWOS_EVAL_GUARD_MAX_REQUESTS: String(parsed.cases.length),
+        CREWOS_EVAL_GUARD_LOCAL_GATEWAY: bridge ? '1' : '0',
         CREWOS_EVAL_GUARD_MAX_OUTPUT_TOKENS: String(maxOutputTokens),
         CREWOS_EVAL_GUARD_USAGE_DIR: usageDir }, timeout: 300_000, maxBuffer: 1_000_000,
         signal: options.signal });
@@ -394,8 +431,20 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string,
       const result = validatePromptfooOutput(JSON.parse(output.toString('utf8')) as unknown, parsed);
       if (exitCode !== 0) throw new Error(`PROMPTFOO_EVAL_EXIT_${exitCode}`);
       if (JSON.stringify(auditFiles) !== JSON.stringify(expectedFiles)) throw new Error('EVAL_REQUEST_AUDIT_MISMATCH');
+      let gatewayEvidence: GatewayEvalEvidence | undefined;
+      if (client && lease && options.gateway) {
+        const receipts = await client.receipts(lease.id, options.gateway.application);
+        if (receipts.length !== parsed.cases.length || receipts.some(row => row.status !== 'completed'
+          || row.dispatched !== 1 || row.costUsd === null || !row.rawSha256)) {
+          throw new Error('EVAL_GATEWAY_RECEIPTS_INCOMPLETE');
+        }
+        gatewayEvidence = { leaseId: lease.id,
+          costUsd: receipts.reduce((sum, row) => sum + row.costUsd!, 0),
+          receipts: receipts.map(row => ({ requestId: row.requestId, rawSha256: row.rawSha256!, costUsd: row.costUsd! })) };
+      }
       return { total: result.total, passed: result.passed, outputHash: sha256(output),
-        modelRequests: { dispatched: auditFiles.length, limit: parsed.cases.length } };
+        modelRequests: { dispatched: auditFiles.length, limit: parsed.cases.length },
+        ...(gatewayEvidence ? { gatewayEvidence } : {}) };
     } catch (error) {
       if (diagnosticsPath && !options.signal?.aborted) {
         let raw: unknown;
@@ -412,7 +461,21 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string,
         const names = await readdir(usageDir).catch(() => [] as string[]);
         const dispatched = names.filter((name) => /^request-\d{3}\.json$/.test(name)).length;
         const usage: EvalAttemptLedger['usage'] = [];
-        for (const name of names.filter((item) => /^response-\d{3}\.json$/.test(item))) {
+        if (client && lease && options.gateway) {
+          let receipts: EgressReceipt[] = [];
+          try { receipts = await client.receipts(lease.id, options.gateway.application); }
+          catch { /* An unavailable ledger leaves all attempted requests unknown. */ }
+          for (const row of receipts) if (row.status === 'completed' && row.costUsd !== null
+            && row.inputTokens !== null && row.outputTokens !== null && row.cacheReadTokens !== null
+            && row.rawSha256) usage.push({ sequence: row.ordinal, inputTokens: row.inputTokens,
+              outputTokens: row.outputTokens, cacheReadTokens: row.cacheReadTokens,
+              cacheWriteTokens: 0, costUsd: row.costUsd, requestId: row.requestId, rawSha256: row.rawSha256 });
+          const ledger: EvalAttemptLedger = { source: 'gateway', leaseId: lease.id,
+            dispatched: Math.max(dispatched, receipts.filter(row => row.dispatched === 1).length), usage,
+            unknownAttempts: Math.max(0, Math.max(dispatched, receipts.length) - usage.length) };
+          await mkdir(path.dirname(options.usagePath), { recursive: true, mode: 0o700 });
+          await writeFile(options.usagePath, JSON.stringify(ledger), { flag: 'wx', mode: 0o600 });
+        } else for (const name of names.filter((item) => /^response-\d{3}\.json$/.test(item))) {
           try {
             const item = JSON.parse(await readFile(path.join(usageDir, name), 'utf8')) as {
               sequence: number; usage?: EvalAttemptLedger['usage'][number] | null };
@@ -423,18 +486,26 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string,
             }
           } catch { /* Missing usage remains explicitly unknown. */ }
         }
-        const ledger: EvalAttemptLedger = { dispatched, usage,
-          unknownAttempts: Math.max(0, dispatched - usage.length) };
-        await mkdir(path.dirname(options.usagePath), { recursive: true, mode: 0o700 });
-        await writeFile(options.usagePath, JSON.stringify(ledger), { flag: 'wx', mode: 0o600 });
+        if (!client) {
+          const ledger: EvalAttemptLedger = { source: 'offline-test', dispatched, usage,
+            unknownAttempts: Math.max(0, dispatched - usage.length) };
+          await mkdir(path.dirname(options.usagePath), { recursive: true, mode: 0o700 });
+          await writeFile(options.usagePath, JSON.stringify(ledger), { flag: 'wx', mode: 0o600 });
+        }
       }
-    } finally { await rm(temp, { recursive: true, force: true }); }
+    } finally { await bridge?.close(); await rm(temp, { recursive: true, force: true }); }
   }
 }
 
 export async function runConnectivityPreflight(raw: unknown, env: NodeJS.ProcessEnv = process.env): Promise<{ kind: 'connectivity-preflight'; providerId: string; passed: number }> {
-  const parsed = validateEvalConfig(raw, env);
-  const result = await runPromptfoo(parsed, process.cwd());
+  const parsed = validateEvalConfig(raw, { ...env, MODEL_NAME: 'gpt-6-luna',
+    MODEL_BASE_URL: 'https://opencode.ai/inference/go/anthropic', MODEL_API_KEY: 'gateway-preflight-placeholder' });
+  const maxOutputTokens = Number((parsed.resolved.providers as Array<{ config: { max_tokens: number } }>)[0]?.config.max_tokens);
+  const result = await runPromptfoo(parsed, process.cwd(), undefined, { gateway: {
+    config: piGatewayConfigFromEnv(env), application: { callerType: 'eval', projectId: 'connectivity',
+      nodeId: 'preflight', attemptId: randomUUID(), projectStepLimitUsd: 5, projectRemainingUsd: 5,
+      maxRequests: parsed.cases.length, maxOutputTokens, maxRequestBytes: 100_000,
+      allowedModels: ['gpt-6-luna'] } } });
   return { kind: 'connectivity-preflight', providerId: parsed.providerId, passed: result.passed };
 }
 
@@ -463,7 +534,9 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
   if (!configFile) throw new Error('EVAL_CONFIG_MISSING');
   const configHash = configFile.sha256;
   const packHash = packContentHash(files);
-  const parsed = bindPackCases(validateEvalConfig(YAML.parse(Buffer.from(configFile.bytes).toString('utf8'))), harness);
+  const parsed = bindPackCases(validateEvalConfig(YAML.parse(Buffer.from(configFile.bytes).toString('utf8')),
+    { ...process.env, MODEL_NAME: 'gpt-6-luna',
+      MODEL_BASE_URL: 'https://opencode.ai/inference/go/anthropic', MODEL_API_KEY: 'gateway-eval-placeholder' }), harness);
   if (options.expected) {
     const expected = options.expected;
     const provider = (parsed.resolved.providers as Array<{ config: Record<string, unknown> }>)[0]!;
@@ -475,7 +548,18 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
       || Number(provider.config.max_tokens ?? provider.config.max_completion_tokens) !== expected.maxOutputTokens
       || new URL(baseUrl).href !== new URL(expected.baseUrl).href) throw new Error('EVAL_APPROVED_PLAN_CHANGED');
   }
-  const result = await runPromptfoo(parsed, pack.dir, diagnosticDestination, options);
+  let runOptions = options;
+  if (!options.gateway) {
+    const limit = options.maxCostUsd ?? Number(process.env.CREWOS_EVAL_MAX_COST_USD ?? 5);
+    if (!Number.isFinite(limit) || limit <= 0 || limit > 10) throw new Error('EVAL_BUDGET_INVALID');
+    const provider = (parsed.resolved.providers as Array<{ config: { max_tokens: number } }>)[0]!;
+    runOptions = { ...options, gateway: { config: piGatewayConfigFromEnv(process.env),
+      application: { callerType: 'eval', projectId: pack.manifest.id, nodeId: 'cli-eval',
+        attemptId: randomUUID(), projectStepLimitUsd: limit, projectRemainingUsd: limit,
+        maxRequests: parsed.cases.length, maxOutputTokens: provider.config.max_tokens,
+        maxRequestBytes: 100_000, allowedModels: ['gpt-6-luna'] } } };
+  }
+  const result = await runPromptfoo(parsed, pack.dir, diagnosticDestination, runOptions);
   if (options.signal?.aborted) throw new Error('EVAL_CANCELLED');
   // The pack is mutable while provider requests run. Never sign results for changed bytes.
   if (packContentHash(await collectPackFiles(pack.dir)) !== packHash) throw new Error('EVAL_PACK_CHANGED_DURING_RUN');
@@ -486,7 +570,7 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
     harnessVersion: 1, harnessHash: harness.harnessHash, nodeEvidence: harness.nodes, successPath: harness.successPath,
     total: result.total, passed: result.passed, failures: 0, errors: 0, cached: 0,
     evaluatedAt: new Date().toISOString(), outputHash: result.outputHash,
-    modelRequests: result.modelRequests });
+    modelRequests: result.modelRequests, ...(result.gatewayEvidence ? { gatewayEvidence: result.gatewayEvidence } : {}) });
   if (options.signal?.aborted) throw new Error('EVAL_CANCELLED');
   await mkdir(path.dirname(destination), { recursive: true });
   await writeFile(destination, JSON.stringify(report, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
@@ -496,5 +580,5 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
   }
   return { reportPath: destination, packHash, providerId: parsed.providerId, passed: result.passed,
     harnessHash: harness.harnessHash, evaluatedNodes: harness.nodes.length, evaluationScope,
-    modelRequests: result.modelRequests };
+    modelRequests: result.modelRequests, ...(result.gatewayEvidence ? { gatewayEvidence: result.gatewayEvidence } : {}) };
 }

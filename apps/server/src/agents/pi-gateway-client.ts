@@ -88,7 +88,7 @@ export class PiGatewayClient {
       || !Number.isSafeInteger(issued.expiresAt) || issued.expiresAt <= Date.now()
       || issued.spentUsd !== 0 || issued.lockedReason !== null
       || issued.projectId !== application.projectId || issued.nodeId !== application.nodeId
-      || issued.attemptId !== application.attemptId || issued.callerType !== 'attempt'
+      || issued.attemptId !== application.attemptId || issued.callerType !== application.callerType
       || issued.maxRequests !== application.maxRequests || issued.maxOutputTokens !== application.maxOutputTokens
       || issued.maxRequestBytes !== application.maxRequestBytes
       || JSON.stringify(issued.allowedModels) !== JSON.stringify(application.allowedModels)) {
@@ -99,7 +99,7 @@ export class PiGatewayClient {
       const response = await json<Record<string, unknown>>(await this.fetcher(
         `${this.config.gatewayUrl}/api/governance/virtual-keys`, { method: 'POST', redirect: 'error',
           headers: { 'x-bifrost-setup-token': this.config.gatewayToken, 'content-type': 'application/json' },
-          body: JSON.stringify({ name: `pi-${issued.id}`,
+          body: JSON.stringify({ name: `${application.callerType}-${issued.id}`,
             provider_configs: [{ provider: 'opencode-go', allowed_models: ['gpt-6-luna'], key_ids: ['*'] }],
             is_active: true, expires_at: new Date(Math.min(issued.expiresAt, Date.now() + 1800_000)).toISOString() }),
           signal: AbortSignal.timeout(5000) }), 'PI_GATEWAY_KEY_FAILED');
@@ -116,14 +116,14 @@ export class PiGatewayClient {
       leaseHeader: this.config.mode === 'bifrost' ? 'x-bf-eh-x-crewos-lease' : 'x-crewos-lease' };
   }
 
-  async receipts(leaseId: string, expected?: { projectId: string; nodeId: string; attemptId: string }): Promise<EgressReceipt[]> {
+  async receipts(leaseId: string, expected?: Pick<LeaseApplication, 'callerType' | 'projectId' | 'nodeId' | 'attemptId'>): Promise<EgressReceipt[]> {
     if (!/^[a-f0-9-]{36}$/.test(leaseId)) throw new Error('PI_LEDGER_LEASE_INVALID');
     const state = await json<EgressLease & { receipts: EgressReceipt[] }>(await this.fetcher(
       `${this.config.ledgerUrl}/admin/leases/${leaseId}`, { redirect: 'error', signal: AbortSignal.timeout(5000),
         headers: { 'x-crewos-admin-token': this.config.ledgerAdminToken } }), 'PI_LEDGER_QUERY_FAILED');
     if (state.id !== leaseId || expected && (state.projectId !== expected.projectId
-      || state.nodeId !== expected.nodeId || state.attemptId !== expected.attemptId || state.callerType !== 'attempt')
-      || !Array.isArray(state.receipts) || state.receipts.length > 24) {
+      || state.nodeId !== expected.nodeId || state.attemptId !== expected.attemptId || state.callerType !== expected.callerType)
+      || !Array.isArray(state.receipts) || state.receipts.length > (expected?.callerType === 'eval' ? 50 : 24)) {
       throw new Error('PI_LEDGER_RECEIPTS_INVALID');
     }
     for (const [index, row] of state.receipts.entries()) {

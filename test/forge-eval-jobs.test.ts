@@ -7,11 +7,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import YAML from 'yaml';
 import { CrewDb } from '../apps/server/src/store/db.js';
-import { CrewForge, type ForgeGoalProposal } from '../apps/server/src/ops/crew-forge.js';
+import { type ForgeGoalProposal } from '../apps/server/src/ops/crew-forge.js';
+import { OfflineCrewForge as CrewForge } from './helpers/offline-forge.js';
 import { ForgeEvalJobs } from '../apps/server/src/ops/forge-eval-jobs.js';
 import { ConsoleSessions } from '../apps/server/src/web/console-sessions.js';
 import { startForgeStudioServer } from '../apps/server/src/web/forge-studio-server.js';
-import { evaluationScope, type evalCrewPack } from '../packages/cli/src/eval.js';
+import { evaluationScope, evalCrewPack } from '../packages/cli/src/eval.js';
 
 const actor = { unionId: 'admin-union', chatId: 'ops-chat' };
 const proposal: ForgeGoalProposal = {
@@ -26,7 +27,7 @@ const proposal: ForgeGoalProposal = {
     requiredModelCapabilities: { default: ['tool_use'] }, requiredMcpTools: [], sandboxProfile: 'py-node-calc' },
 };
 const host = { crewosVersion: '0.2.0-mvp.1', modelCapabilities: { default: ['tool_use'] },
-  mcpTools: [] as string[], sandboxProfiles: ['py-node-calc'] };
+  mcpTools: [] as string[], sandboxProfiles: ['py-node-calc'], runtimeCapabilities: ['pi'] };
 const env = { MODEL_BASE_URL: 'https://opencode.ai/inference/go/v1', MODEL_API_KEY: 'synthetic-never-sent',
   MODEL_NAME: 'gpt-6-luna' };
 
@@ -41,12 +42,16 @@ test('paid Forge eval is one active job, cancelable, and never retried after res
       options?.signal?.addEventListener('abort', () => reject(new Error('EVAL_CANCELLED')), { once: true });
     });
   };
-  const jobs = new ForgeEvalJobs(db, forge, root, host, env, fakeEvaluator);
+  const jobs = new ForgeEvalJobs(db, forge, root, host, env, fakeEvaluator, new Set(['pi']));
   try {
     const session = forge.start(actor, 'eval-job-team', '建立可验收的多角色交付团队', 'eval-job-start');
     forge.recordGoalDeconstruction(session.id, actor, proposal, 'eval-job-proposal');
     await forge.generateScaffold(session.id, actor);
     const trial = await forge.recordScaffold(session.id, actor);
+    const withoutGateway = new ForgeEvalJobs(db, forge, root, host, env, evalCrewPack, new Set(['pi']));
+    assert.equal((await withoutGateway.plan(session.id, actor)).reason, 'FORGE_EVAL_GATEWAY_REQUIRED');
+    await assert.rejects(withoutGateway.start(session.id, actor, 'no-gateway-job', trial.pack_hash!, 1),
+      /FORGE_EVAL_GATEWAY_REQUIRED/);
     const plan = await jobs.plan(session.id, actor);
     assert.equal(plan.available, true);
     assert.ok((plan.estimatedMaxCostUsd ?? 0) > 0);
@@ -91,7 +96,7 @@ test('unknown eval model price fails closed before any paid dispatch', async () 
   const forge = new CrewForge(db, root, {}, new Set([actor.unionId]));
   let calls = 0;
   const fakeEvaluator: typeof evalCrewPack = async () => { calls++; throw new Error('MUST_NOT_RUN'); };
-  const jobs = new ForgeEvalJobs(db, forge, root, host, { ...env, MODEL_NAME: 'unknown-price-model' }, fakeEvaluator);
+  const jobs = new ForgeEvalJobs(db, forge, root, host, { ...env, MODEL_NAME: 'unknown-price-model' }, fakeEvaluator, new Set(['pi']));
   try {
     const session = forge.start(actor, 'unknown-price-team', '建立可验收的多角色交付团队', 'unknown-price-start');
     forge.recordGoalDeconstruction(session.id, actor, proposal, 'unknown-price-proposal');
@@ -118,8 +123,8 @@ test('Forge paid plan needs actual adapter inventory even when host JSON claims 
     calls++; observedAvailable = options?.availableRuntimes;
     throw new Error('SYNTHETIC_NO_MODEL');
   };
-  const denied = new ForgeEvalJobs(db, forge, root, externalHost, env, evaluator);
-  const allowed = new ForgeEvalJobs(db, forge, root, externalHost, env, evaluator, new Set(['acp:codex']));
+  const denied = new ForgeEvalJobs(db, forge, root, externalHost, env, evaluator, new Set(['pi']));
+  const allowed = new ForgeEvalJobs(db, forge, root, externalHost, env, evaluator, new Set(['pi', 'acp:codex']));
   try {
     const session = forge.start(actor, 'runtime-plan-team', '只验证已配置运行时准入', 'runtime-plan-start');
     forge.recordGoalDeconstruction(session.id, actor, proposal, 'runtime-plan-proposal');
@@ -153,7 +158,7 @@ test('Forge paid plan needs actual adapter inventory even when host JSON claims 
     const staticDenied = await studioDoctor();
     assert.equal(staticDenied.capabilities.ready, false);
     assert.ok(staticDenied.doctor.issues.some((issue) => issue.includes('运行时 acp:codex 尚未接入')));
-    const staticAllowed = await studioDoctor(new Set(['acp:codex']));
+    const staticAllowed = await studioDoctor(new Set(['pi', 'acp:codex']));
     assert.equal(staticAllowed.doctor.ok, true);
     assert.equal(staticAllowed.capabilities.ready, true);
     const trial = await forge.recordScaffold(session.id, actor);
@@ -167,7 +172,7 @@ test('Forge paid plan needs actual adapter inventory even when host JSON claims 
     for (let i = 0; i < 100 && calls === 0; i++) await delay(5);
     assert.equal(calls, 1);
     assert.equal(observedAvailable?.has('acp:codex'), true);
-    assert.equal(observedAvailable?.has('pi'), false);
+    assert.equal(observedAvailable?.has('pi'), true);
   } finally { await allowed.shutdown(); await denied.shutdown(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -188,7 +193,7 @@ test('late cancel during signed report import leaves one successful review and a
   const fakeEvaluator: typeof evalCrewPack = async (_dir, _host, reportPath) => ({ reportPath, packHash,
     providerId: 'anthropic:messages:gpt-6-luna', passed: 6, harnessHash: 'b'.repeat(64),
     evaluatedNodes: 3, evaluationScope, modelRequests: { dispatched: 6, limit: 6 } });
-  const jobs = new ForgeEvalJobs(db, forge, root, host, env, fakeEvaluator);
+  const jobs = new ForgeEvalJobs(db, forge, root, host, env, fakeEvaluator, new Set(['pi']));
   try {
     const session = forge.start(actor, 'finalize-job-team', '建立可验收的多角色交付团队', 'finalize-job-start');
     forge.recordGoalDeconstruction(session.id, actor, proposal, 'finalize-job-proposal');
@@ -233,7 +238,7 @@ test('new candidate output cap is quoted and failed paid jobs keep safe case fee
         cacheReadTokens: 0, cacheWriteTokens: 0 })), unknownAttempts: 0 }));
     throw new Error('EVAL_NOT_ALL_PASS: case 0');
   };
-  const jobs = new ForgeEvalJobs(db, forge, root, host, env, fakeEvaluator);
+  const jobs = new ForgeEvalJobs(db, forge, root, host, env, fakeEvaluator, new Set(['pi']));
   try {
     const session = forge.start(actor, 'diagnostic-team', '验证失败诊断与预算', 'diagnostic-start');
     forge.recordGoalDeconstruction(session.id, actor, proposal, 'diagnostic-proposal');

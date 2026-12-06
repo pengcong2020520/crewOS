@@ -8,6 +8,8 @@ export interface EvalRequestLimit {
   maxRequests: number;
   maxOutputTokens: number;
   maxBodyBytes?: number;
+  /** Only the parent-owned loopback adapter may use HTTP. */
+  localGateway?: boolean;
   onDispatch?: (sequence: number) => void;
   onResponse?: (sequence: number, usage: EvalResponseUsage | null) => void;
 }
@@ -56,7 +58,8 @@ async function responseUsage(response: Response): Promise<EvalResponseUsage | nu
 
 export function boundedEvalFetch(send: typeof fetch, limit: EvalRequestLimit): typeof fetch {
   const base = new URL(limit.baseUrl);
-  if (base.protocol !== 'https:' || !Number.isSafeInteger(limit.maxRequests) || limit.maxRequests < 1 ||
+  if (!(base.protocol === 'https:' || limit.localGateway === true && base.protocol === 'http:'
+      && base.hostname === '127.0.0.1') || !Number.isSafeInteger(limit.maxRequests) || limit.maxRequests < 1 ||
     limit.maxRequests > 50 || !Number.isSafeInteger(limit.maxOutputTokens) || limit.maxOutputTokens < 1 ||
     limit.maxOutputTokens > 4096) throw new Error('EVAL_REQUEST_GUARD_CONFIG_INVALID');
   const maxBodyBytes = limit.maxBodyBytes ?? 100_000;
@@ -104,6 +107,7 @@ if (process.env.CREWOS_EVAL_GUARD_BASE_URL || process.env.CREWOS_EVAL_GUARD_MAX_
     baseUrl,
     maxRequests: Number(process.env.CREWOS_EVAL_GUARD_MAX_REQUESTS),
     maxOutputTokens: Number(process.env.CREWOS_EVAL_GUARD_MAX_OUTPUT_TOKENS),
+    localGateway: process.env.CREWOS_EVAL_GUARD_LOCAL_GATEWAY === '1',
     onDispatch: (sequence) => writeFileSync(path.join(usageDir, `request-${String(sequence).padStart(3, '0')}.json`),
       JSON.stringify({ sequence }), { flag: 'wx', mode: 0o600 }),
     onResponse: (sequence, usage) => writeFileSync(path.join(usageDir, `response-${String(sequence).padStart(3, '0')}.json`),

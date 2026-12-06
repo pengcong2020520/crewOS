@@ -14,6 +14,7 @@ import { CrewDb } from '../apps/server/src/store/db.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
+import { copyOfflineMessagesPack } from './helpers/offline-messages-pack.js';
 
 const feedback = '范围书缺少 CSV 导出边界，请补写为仅导出本人记录。';
 const scopeFirst = '# 范围书\n## 目标\n本地记录应用。\n## 待确认\n导出格式与权限。';
@@ -30,7 +31,7 @@ test('five roles carry a scope rejection through repair, BLOCK, document return 
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-f2-handoff-'));
   const packDir = path.join(root, 'crews/mvp-fullstack-crew');
   await mkdir(path.dirname(packDir), { recursive: true });
-  await cp(path.resolve('crews/mvp-fullstack-crew'), packDir, { recursive: true });
+  await copyOfflineMessagesPack(path.resolve('crews/mvp-fullstack-crew'), packDir);
   const pack = await loadCrewPack(packDir);
   const dbFile = path.join(root, 'data/state.sqlite');
   let db = new CrewDb(dbFile);

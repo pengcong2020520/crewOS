@@ -17,7 +17,7 @@ const reportPath = path.join(temp, 'report.json');
 const archivePath = path.join(temp, 'validated.crew.zip');
 const installRoot = path.join(temp, 'installed', 'crews');
 const host = { crewosVersion: '0.2.0-mvp.1', modelCapabilities: { default: ['tool_use', 'structured_output'] },
-  mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'] };
+  mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'], runtimeCapabilities: ['pi'] };
 const cases = [
   { nodeId: 'clarify_scope', category: 'normal', description: 'coordinator output contract',
     question: '请从当前工作流节点的声明中找出必须交付的两个产物 ID。只列出产物 ID，不要解释。',
@@ -49,7 +49,7 @@ try {
   const evaluated = await evalCrewPack(packDir, host, reportPath);
   assert.equal(evaluated.passed, 5);
   assert.equal(evaluated.evaluatedNodes, 5);
-  const archive = await packRelease(packDir, reportPath, archivePath);
+  const archive = await packRelease(packDir, reportPath, archivePath, { host });
   assert.equal(archive.evalPassed, true);
   const examined = await doctorArchive(archivePath, host);
   assert.equal(examined.ok, true);
@@ -63,6 +63,6 @@ try {
 } catch (error) {
   const message = error instanceof Error ? error.message : '';
   console.error(JSON.stringify({ status: 'crewpack_pack_acceptance_failed', error:
-    /^(?:EVAL_|PACK_|ARCHIVE_|CREWPACK_|PROMPTFOO_)/.test(message) ? message : 'CREWPACK_UNEXPECTED_ERROR', tempDirectory: temp }));
+    /^(?:EVAL_|PACK_|ARCHIVE_|CREWPACK_|PROMPTFOO_|PI_)/.test(message) ? message : 'CREWPACK_UNEXPECTED_ERROR', tempDirectory: temp }));
   process.exitCode = 1;
 }

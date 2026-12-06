@@ -14,6 +14,7 @@ import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { RoleToolWorkspace } from '../apps/server/src/agents/role-tool-workspace.js';
+import { copyOfflineMessagesPack } from './helpers/offline-messages-pack.js';
 
 interface CapturedRequest {
   system: string;
@@ -23,7 +24,7 @@ interface CapturedRequest {
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-fullstack-reject-'));
-  await cp(path.resolve('crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
+  await copyOfflineMessagesPack(path.resolve('crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'));
   const pack = await loadCrewPack(path.join(root, 'crews/mvp-fullstack-crew'));
   const gate = pack.workflow.nodes.find(node => node.id === 'gate_release_accept')!;
   assert.ok(gate.releaseEvidence);

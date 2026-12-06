@@ -14,6 +14,7 @@ import { DurableRuntimeExecutor, runtimeChargeDelta } from '../apps/server/src/a
 import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
 import { RuntimeExecutorRouter } from '../apps/server/src/agents/runtime-executor-router.js';
 import { ToolExecutionError } from '../apps/server/src/agents/model-tool-executor.js';
+import { copyOfflineMessagesPack } from './helpers/offline-messages-pack.js';
 
 type Input = Parameters<RoleExecutor['execute']>[0];
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -28,7 +29,7 @@ test('external review and release gates authenticate committed audit bytes witho
     const packDir = path.join(root, 'crews/mvp-fullstack-crew');
     let db: CrewDb | undefined;
     try {
-      await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), packDir, { recursive: true });
+      await copyOfflineMessagesPack(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), packDir);
       const pack = await loadCrewPack(packDir);
       const review = pack.workflow.nodes.find(node => node.id === 'independent_audit')!;
       const gate = pack.workflow.nodes.find(node => node.id === 'gate_release_accept')!;

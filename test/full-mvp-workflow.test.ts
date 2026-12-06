@@ -12,6 +12,7 @@ import { ingestBusinessMessage, type InboundGroupMessage } from '../apps/server/
 import type { NodeSandbox } from '../apps/server/src/sandbox/docker-node.js';
 import { loadCrewPack, type CrewManifest, type WorkflowDefinition } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
+import { copyOfflineMessagesPack } from './helpers/offline-messages-pack.js';
 
 const scope = '# 范围确认书\n## 核心目标\n报名页。\n## 输入清单\n自然语言需求。\n## 默认假设\n本地持久化。\n## 明确不做\n不发短信。\n## 验收标准\n重复提交不重复保存。';
 const questions = JSON.stringify([{ id: 'delivery', question: '交付形态？', reason: '决定持久化范围。',
@@ -25,7 +26,7 @@ const doc = '# 交付说明\n## 1. 结论\n五角色交付。\n```mermaid\nflowc
 async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-full-mvp-'));
   await mkdir(path.join(root, 'crews'), { recursive: true });
-  await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
+  await copyOfflineMessagesPack(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'));
   const pack = await loadCrewPack(path.join(root, 'crews/mvp-fullstack-crew'));
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
   const project = db.createProject({ title: '报名页', demand: '做带后端报名页', chatId: 'chat', rootId: 'root', ownerId: 'owner',
@@ -203,6 +204,8 @@ test('renamed YAML nodes, artifact IDs and paths still pass sandbox, audit and r
   const manifest = YAML.parse(await readFile(path.join(packDir, 'crew.yaml'), 'utf8')) as CrewManifest;
   const workflow = YAML.parse(await readFile(path.join(packDir, 'workflow.yaml'), 'utf8')) as WorkflowDefinition;
   manifest.id = 'renamed-crew';
+  // This variant exercises the legacy executor with an offline synthetic model.
+  for (const role of manifest.roles) role.runtime = 'messages-tool-use';
   const artifactIds: Record<string, string> = {
     scope_brief: 'scope_note', clarify_questions: 'decisions', system_spec: 'architecture',
     app_server: 'backend', app_html: 'frontend', app_tests: 'checks',

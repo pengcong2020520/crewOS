@@ -21,7 +21,7 @@ const sha256 = (value: string): string => createHash('sha256').update(value).dig
 test('F4 candidate is a separate five-role pack with bounded inputs, outputs and case coverage', async () => {
   const [source, pack] = await Promise.all([loadCrewPack(sourceDir), loadCrewPack(candidateDir)]);
   assert.equal(source.manifest.id, 'mvp-fullstack-crew');
-  assert.equal(source.manifest.version, '0.2.7');
+  assert.equal(source.manifest.version, '0.2.8');
   assert.equal(pack.manifest.id, 'mvp-fullstack-ontology-crew');
   assert.equal(pack.manifest.version, '0.2.8');
   assert.notEqual(await hashPack(source.dir), await hashPack(pack.dir));

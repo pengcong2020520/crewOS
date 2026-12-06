@@ -22,7 +22,8 @@ import { collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/p
 import { packRelease } from '../packages/cli/src/release.js';
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { authorizeAdminCard, authorizeAdminMessage } from '../apps/server/src/gateway/admin-policy.js';
-import { CrewForge, forgeLabel, type ForgeGoalProposal, type ForgeProposal, type VerifiedEval } from '../apps/server/src/ops/crew-forge.js';
+import { forgeLabel, type ForgeGoalProposal, type ForgeProposal, type VerifiedEval } from '../apps/server/src/ops/crew-forge.js';
+import { OfflineCrewForge as CrewForge } from './helpers/offline-forge.js';
 import { AdminIncidentPump, connectAdminChannel, renderForgeReviewCard, renderForgeStageCard,
   renderIncidentCard } from '../apps/server/src/gateway/admin-channel.js';
 import { IncidentHealer } from '../apps/server/src/ops/incident-healer.js';
@@ -399,10 +400,11 @@ test('one proposal generates three complete roles, workflow, wiki and candidate 
     const packDir = path.join(root, 'crews/generated-smoke-team');
     const pack = await loadCrewPack(packDir);
     assert.equal(pack.manifest.roles.length, 3);
+    assert.ok(pack.manifest.roles.every(role => role.runtime === 'pi'));
     assert.deepEqual(pack.workflow.nodes.map((node) => node.id), template!.workflow.nodes);
     assert.equal(pack.workflow.nodes.find((node) => node.type === 'review')?.role, 'auditor');
     assert.equal((await validatePackAssets(pack)).ok, true);
-    assert.equal(doctorCheckExecution(pack).ok, true);
+    assert.equal(doctorCheckExecution(pack, new Set(['pi'])).ok, true);
     const host = JSON.parse(await readFile(path.resolve('docs/reference/host-environment.example.json'), 'utf8'));
     assert.equal(doctorCheckEnv(pack.manifest.environmentContract, host).ok, true);
     assert.equal(doctorCheckEnv(pack.manifest.environmentContract,
@@ -431,7 +433,7 @@ test('one proposal generates three complete roles, workflow, wiki and candidate 
     assert.ok(files.some((file) => file.relativePath === 'roles/builder/wiki/topic-01.md'));
     assert.equal((db.raw.prepare("SELECT count(*) AS n FROM ontology_tuning_commits WHERE pack_id='generated-smoke-team'").get() as { n: number }).n, 1);
     assert.equal((db.raw.prepare("SELECT count(*) AS n FROM admin_action_receipts WHERE action_kind='forge_asset_write'").get() as { n: number }).n, 0);
-    const registry = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host);
+    const registry = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host, new Set(['pi']));
     registry.seedChannel('generated-business-chat', 'feishu', '合成业务群', 'generated-smoke-team', 2, 0.4);
     await assert.rejects(registry.forChat('generated-business-chat'), /PACK_FORGE_DRAFT_UNRELEASED/);
     const samples = forge.samplePrompts(session.id, actor);
@@ -1025,7 +1027,7 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
       signature: createHmac('sha256', key).update(JSON.stringify(body)).digest('hex') };
     const reportPath = path.join(reports, 'formal.json');
     await writeFile(reportPath, JSON.stringify(report));
-    const adapters = createForgeReleaseAdapters(root);
+    const adapters = createForgeReleaseAdapters(root, undefined, new Set(['pi']));
     const verified = await adapters.verifyEval(reportPath);
     assert.equal(verified.packHash, body.packHash);
     assert.equal(verified.costUsd, null);
@@ -1038,7 +1040,7 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     await assert.rejects(adapters.publish(packDir, reportPath, '00000000-0000-4000-8000-000000000001',
       { expectedReportSha256: verified.reportSha256 }), /FORGE_REPORT_CHANGED/);
     await assert.rejects(packRelease(packDir, reportPath, path.join(root, 'swapped.crew.zip'),
-      { expectedReportSha256: verified.reportSha256 }), /FORGE_REPORT_CHANGED/);
+      { expectedReportSha256: verified.reportSha256, availableRuntimes: new Set(['pi']) }), /FORGE_REPORT_CHANGED/);
     await writeFile(reportPath, JSON.stringify(report));
     assert.notEqual(body.packHash, await hashPack(packDir), 'PR09 report hash differs from the runtime directory hash');
     await assert.rejects(adapters.verifyEval(path.join(root, 'outside.json')), /UNSAFE_PATH/);
@@ -1089,9 +1091,9 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     assert.equal(archive.evalPassed, true);
     assert.equal(sha256(unzipSync(await readFile(archive.archivePath))['crewpack.eval.json']!), verified.reportSha256);
     const host = { crewosVersion: '0.2.0', modelCapabilities: { default: ['tool_use', 'structured_output'] },
-      mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'] };
+      mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'], runtimeCapabilities: ['pi'] };
     assert.equal((await doctorArchive(archive.archivePath, host)).ok, true);
-    const registry = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host);
+    const registry = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host, new Set(['pi']));
     registry.seedChannel('formal-business-chat', 'feishu', 'Formal team', pack.manifest.id, 3, 0.5);
     const approved = await registry.forChat('formal-business-chat');
     const snapshotDir = path.join(root, 'data/pack-snapshots/formal', session.id, 'crews', pack.manifest.id);
@@ -1151,7 +1153,7 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     await assert.rejects(registry.forChat('formal-business-chat'), /PACK_RELEASE_SNAPSHOT_MISMATCH/);
     await rm(extraDirectory, { recursive: true });
     db.raw.prepare('DELETE FROM crew_packs WHERE pack_id=? AND pack_hash=?').run(pack.manifest.id, approved.packHash);
-    const recovered = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host);
+    const recovered = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host, new Set(['pi']));
     assert.equal((await recovered.forChat('formal-business-chat')).packHash, approved.packHash,
       'a crash after installing the approved snapshot can register the same bytes once');
     assert.equal((await recovered.forChat('formal-business-chat')).packHash, approved.packHash);

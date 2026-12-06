@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import YAML from 'yaml';
 import { strToU8, zipSync } from 'fflate';
 import { CrewDb } from '../apps/server/src/store/db.js';
-import { CrewForge } from '../apps/server/src/ops/crew-forge.js';
+import { OfflineCrewForge as CrewForge } from './helpers/offline-forge.js';
 import { ForgeEvalJobs } from '../apps/server/src/ops/forge-eval-jobs.js';
 import { ConsoleSessions } from '../apps/server/src/web/console-sessions.js';
 import { resolveForgeStudioPort, startForgeStudioServer } from '../apps/server/src/web/forge-studio-server.js';
@@ -156,7 +156,7 @@ test('registered no-eval tuple clone gets reviewable node cases, reaches ready, 
     const jobs = new ForgeEvalJobs(db, forge, root);
     studio = await startForgeStudioServer({ db, forge, jobs, sessions,
       repoRoot: root, adminUnionIds: new Set([actor.unionId]), opsChatIds: new Set([actor.chatId]),
-      businessChatIds: new Set(), port: 0,
+      businessChatIds: new Set(), configuredAdapters: new Set(['pi']), port: 0,
       hostEnvironment: { crewosVersion: '0.2.0-mvp.1',
         modelCapabilities: { default: ['tool_use', 'structured_output'] },
         mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: [] } });

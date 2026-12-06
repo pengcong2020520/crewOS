@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { access, chmod, cp, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
+import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -215,6 +216,17 @@ test('startup checks actual admitted crew needs and leaves document-only crews i
 
 test('business startup fails its actual workspace probe before transport or any model request', async t => {
   const dir = await root(); t.after(() => rm(dir, { recursive: true, force: true }));
+  const gateway = createServer((request, response) => {
+    if (request.url === '/health') { response.writeHead(200).end(); return; }
+    if (request.url === '/admin/durability') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ journalMode: 'wal', synchronous: 2 }));
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  await new Promise<void>(resolve => gateway.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => gateway.close(() => resolve())));
+  const gatewayUrl = `http://127.0.0.1:${(gateway.address() as { port: number }).port}`;
   await cp(path.resolve('crews/mvp-fullstack-crew'), path.join(dir, 'crews/mvp-fullstack-crew'), { recursive: true });
   const docker = path.join(dir, 'docker.cjs');
   await writeFile(docker, '#!/usr/bin/env node\nif(process.argv[2]!=="rm"){process.stderr.write("Cannot connect to the Docker daemon");process.exit(125)}\n');
@@ -223,7 +235,10 @@ test('business startup fails its actual workspace probe before transport or any 
   await assert.rejects(exec(process.execPath, [entry], { cwd: dir, timeout: 5000,
     env: { PATH: process.env.PATH, HOME: dir, FEISHU_APP_ID: 'fixture-app', FEISHU_APP_SECRET: 'fixture-only',
       FEISHU_TEST_CHAT_ID: 'fixture-chat', MODEL_BASE_URL: 'https://fixture.invalid', MODEL_API_KEY: 'fixture-only',
-      MODEL_NAME: 'fixture-model', CREWOS_DOCKER_BIN: docker } }), error => {
+      MODEL_NAME: 'fixture-model', CREWOS_DOCKER_BIN: docker,
+      CREWOS_PI_GATEWAY_URL: gatewayUrl, CREWOS_PI_LEDGER_URL: gatewayUrl,
+      BIFROST_SETUP_TOKEN: 'synthetic-bifrost-token-for-preflight',
+      CREWOS_EGRESS_ADMIN_TOKEN: 'synthetic-ledger-token-for-preflight' } }), error => {
     const result = error as Error & { code?: number; stderr?: string; stdout?: string };
     assert.equal(result.code, 1); assert.match(result.stderr ?? '', /DOCKER_UNAVAILABLE/);
     assert.doesNotMatch(`${result.stdout ?? ''}${result.stderr ?? ''}`, /workflow connected|websocket|fixture-only/);

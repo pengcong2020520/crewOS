@@ -1,5 +1,9 @@
 # 20-crewpack-forge · 团队包与造队生态
 
+## Step 4 · Pi 新包与评测出口（施工契约）
+
+工坊生成器、工坊初始化模板及 `crewpack init` 默认声明 `runtime: pi`。doctor 的正式服务能力只来自已通过网关预检且实际装配的 Pi 适配器；主机 JSON 或本地离线 harness 声明本身不能授权。生成包试跑和既有评测配置保持角色／节点覆盖、静态资产校验、顺序请求上限与签名规则；付费模型请求经 `eval` lease、Bifrost Responses 和出口记账件，由供应商 `list_cost` 回执决定 job 费用与报告能否发布。旧无网替身仍用于结构和工作流检查，并标为离线证据。
+
 状态：部分。`init → doctor → eval → pack → install` 本机路径和隔离飞书管理员四步造队已有验收；独立管理员 Web 工坊又在真实浏览器完成已登记版本克隆、新 Pack ID 的完整文件编辑与 CAS 冲突、doctor、多轮真实模型评测返工后 8/8 签名、固定 ZIP 发布下载及准入群独立激活。正式包只用于新项目，新正式包项目的完整交付、自动预览和负责人停止已另行实测。隔离群热修卡只验到批准进入待评测发布；自动语义造队、完整热修发布、跨机器签名信任与卸载尚未完成。上述 Web 链路已合入主线，真实证据见[本轮验收](../archive/acceptance/2026-12-03-preview-studio-live.md)。
 
 ## 测试常驻库换库时的团队包保留规则
@@ -36,7 +40,7 @@ Harness：非管理员、错群、缺 `union_id`、跨会话与旧配对均不�
 
 ### 运行时准入与发布一致性
 
-**Spec**：正式服务的包注册、Web 工坊 doctor/评测/发布及业务群激活只承认实际装配的执行器：内置 `messages-tool-use` 和同时匹配真实适配器清单、宿主声明的 ACP；`harness` 只供 CLI 离线演练。未知 runtime 直接拒绝，host JSON 不能独自授权服务端工具。
+**Spec**：正式服务的包注册、Web 工坊 doctor/评测/发布及业务群激活只承认实际装配的执行器：默认 `pi` 须先通过网关与账本预检；旧 `messages-tool-use` 仍保留给历史包；ACP 须同时匹配真实适配器清单与宿主声明。`harness` 只供 CLI 离线演练。未知 runtime 直接拒绝，host JSON 不能独自授权服务端工具。
 
 ACP 容器不能证明全部内层工具调用的精确总数。ACP task/review 节点若显式声明 `agentLimits.maxToolCalls`，须在 doctor、评测、打包、安装和工坊静态检查时一致拒绝；协议保留通用字段供 Messages 和 harness 使用。
 

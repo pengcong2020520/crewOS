@@ -2,9 +2,9 @@
 
 个人测试租户的后台飞书用户指令使用独立的[用户身份测试 CLI 配置](feishu-user-test-cli.md)；它不读取业务 Bot 的 `FEISHU_APP_ID` 或 `FEISHU_APP_SECRET`。
 
-本页对应业务 `npm run feishu:dev`、管理员 `npm run admin:dev` 与常驻服务入口。当前本机使用 [Linux 原生常驻部署](resident-linux-runtime.md)，保留 macOS 兼容入口。先复制仓库根目录的 `.env.local.example` 为 `.env.local`，填写当前测试应用和模型的值。`.env.local` 被 Git 忽略，常驻安装前须属于当前用户且权限为 `600`。
+本页对应业务 `npm run feishu:dev`、管理员 `npm run admin:dev` 与常驻服务入口。当前本机使用 [Linux 原生常驻部署](resident-linux-runtime.md)，保留 macOS 兼容入口。先复制仓库根目录的 `.env.local.example` 为 `.env.local`，填写当前测试应用和 Pi 网关的值。`.env.local` 被 Git 忽略，常驻安装前须属于当前用户且权限为 `600`。
 
-ACP 与 Pi 的显式启用、固定依赖及网关接线见[外部运行时配置](external-runtimes.md)。未启用时继续使用 Messages 执行器。
+ACP 与 Pi 的固定依赖及网关接线见[外部运行时配置](external-runtimes.md)。业务与管理员入口未设置外部运行时列表时默认启用 Pi；显式列表不含 Pi 会因讨论和评测网关缺失而拒绝启动。旧 Messages 团队包可在提供完整旧模型三项时继续运行。
 
 | 变量 | 默认值 | 必填 | 作用 |
 | --- | --- | --- | --- |
@@ -13,9 +13,9 @@ ACP 与 Pi 的显式启用、固定依赖及网关接线见[外部运行时配�
 | `FEISHU_TEST_CHAT_ID` | 无 | 与复数变量二选一 | 单个准入群 ID。 |
 | `FEISHU_TEST_CHAT_IDS` | 无 | 与单数变量二选一 | 逗号分隔的准入群 ID；设置时优先于单数变量。服务会去重。 |
 | `FEISHU_DOMAIN` | `feishu` | 否 | `feishu` 或 `lark`；必须与已登记群的域名一致。 |
-| `MODEL_BASE_URL` | 无 | 是 | Anthropic 兼容模型服务基址；运行时请求其 `/v1/messages`。 |
-| `MODEL_API_KEY` | 无 | 是 | 模型服务密钥。 |
-| `MODEL_NAME` | 无 | 是 | 默认工具调用模型名称。 |
+| `MODEL_BASE_URL` | 无 | 仅运行旧 Messages 团队包时是 | 旧 Anthropic 兼容模型服务基址；其执行器请求 `/v1/messages`。 |
+| `MODEL_API_KEY` | 无 | 仅运行旧 Messages 团队包时是 | 旧执行器使用的模型服务密钥。默认 Pi、讨论和正式评测不读取它。 |
+| `MODEL_NAME` | 无 | 仅运行旧 Messages 团队包时是 | 旧执行器的工具调用模型名称。 |
 | `MODEL_BUILDER_NAME` | `MODEL_NAME` | 否 | 仅覆盖 Messages 执行器的 `fullstack-builder` 角色模型；外部运行时按其固定配置选择。 |
 | `CREWOS_DEFAULT_PACK_ID` | `mvp-fullstack-crew` | 否 | 新准入群首次写入 `channels` 时的团队包 ID。已有群按表中 `default_pack_id` 运行，不受重启时此变量变更影响。 |
 | `CREWOS_PACK_DIR` | 无 | 否 | 旧配置兼容项；未设 `CREWOS_DEFAULT_PACK_ID` 时取目录名作为初始包 ID，实际包仍从仓库 `crews/<ID>/` 读取。 |
@@ -23,11 +23,11 @@ ACP 与 Pi 的显式启用、固定依赖及网关接线见[外部运行时配�
 | `CREWOS_EVAL_STATE_DIR` | `~/.crewos` | 跨进程正式包激活时是 | 本机评测签名状态目录。管家签发报告与业务服务校验正式 ZIP 必须使用同一目录及其本机签名密钥；不能将密钥提交仓库。 |
 | `CREWOS_DB_PATH` | `data/crewos.sqlite` | 否 | SQLite 文件路径；相对路径按仓库工作目录解析。 |
 | `CREWOS_SANDBOX_IMAGE` | 源码锁定的 `node@sha256` 镜像 | 否 | 无网 Node 沙箱镜像，必须写完整 SHA256 引用。 |
-| `CREWOS_EXTERNAL_RUNTIMES` | 空 | 否 | 逗号分隔的显式外部运行时，可选 `pi`、`acp:codex`；只有实际适配器通过预检才准入。默认团队包仍使用 Messages。 |
+| `CREWOS_EXTERNAL_RUNTIMES` | `pi`（业务／管理员入口） | 否 | 逗号分隔的运行时，可选 `pi`、`acp:codex`；只有实际适配器通过预检才准入。默认团队包使用 Pi。 |
 | `CREWOS_PI_GATEWAY_URL` | 无 | 启用 `pi` 时是 | Bifrost 私有 HTTP 根地址，须能从业务服务访问；当前 Compose 不发布宿主端口。 |
 | `CREWOS_PI_LEDGER_URL` | 无 | 启用 `pi` 时是 | 出口记账件控制 API 的私有 HTTP 根地址；须与 Bifrost 所用记账件相同。 |
-| `BIFROST_SETUP_TOKEN` | 无 | 启用 `pi` 时是 | 为每个 Pi attempt 创建短期 Bifrost 虚拟密钥；不交给 Pi SDK。 |
-| `CREWOS_EGRESS_ADMIN_TOKEN` | 无 | 启用 `pi` 时是 | 注册、查询及取消出口 lease；只留在父进程，不交给 Pi SDK。 |
+| `BIFROST_SETUP_TOKEN` | 无 | 启用 `pi` 时是 | 为 Pi attempt、讨论回合和评测 job 创建短期 Bifrost 虚拟密钥；不交给 Pi SDK。 |
+| `CREWOS_EGRESS_ADMIN_TOKEN` | 无 | 启用 `pi` 时是 | 注册、查询及取消出口 lease；只留在父进程，不交给 Pi SDK 或评测子进程。 |
 | `CREWOS_DOCKER_BIN` | `docker` | 否 | Docker CLI 路径；macOS 服务安装脚本会写入找到的绝对路径。 |
 | `CREWOS_INGRESS_TRACE` | 关闭 | 否 | 设为 `1` 时输出 SDK 入站、白名单/话题过滤、装包与入库阶段的元数据，不输出消息正文或 ID；用于联调定位早退。 |
 | `CREWOS_CONSOLE_ENABLED` | 关闭 | 否 | 仅显式设为 `1` 才启动本机 `127.0.0.1` 指挥台；未配对只读，写操作须由可信飞书身份配对后授权。不是生产 SSO，不能绑定公网。 |
@@ -37,7 +37,7 @@ ACP 与 Pi 的显式启用、固定依赖及网关接线见[外部运行时配�
 
 同一飞书应用在联调和常驻运行期间应只有一个长连接消费者。启动前检查原服务是否仍加载、是否配置自动重启；切换应用时先停原服务并禁用其自动重启，再启动 CrewOS。双消费者会分流或抢收群消息，表现为 `/new` 和普通群消息偶发无回执；这不是群消息权限的替代配置。当前本机检查记录见[服务路由验收记录](../implementation/service-guard-pack-routing-acceptance.md)。
 
-模型需支持 Anthropic `tool_use`。费用优先取响应中的 `usage.opencode.list_cost` 或 `usage.cost`；缺少费用时，只有已收录单价且返回有效 token 用量的 OpenCode Go 模型可按内置表估算，其余请求以 `MODEL_COST_UNKNOWN` 阻断。查看项目预算用飞书 `/budget 项目ID`；预算暂停后的负责人重启命令和额度上限见[预算模块](../modules/09-budget-telemetry.md)。实际费用以模型供应商账单为准。
+默认 Pi 模型需支持工具调用。Pi attempt、群聊、角色讨论与正式评测均按出口账本中完整供应商 `usage.opencode.list_cost` 回执结算；缺费用或缺终态时保持未知并阻断自动完成。旧 Messages 包仍按其原有模型用量逻辑处理。查看项目预算用飞书 `/budget 项目ID`；预算暂停后的负责人重启命令和额度上限见[预算模块](../modules/09-budget-telemetry.md)。真实供应商账单仍须现场对账。
 
 独立预览的专用 daemon socket、运行目录和 Docker CLI 变量，以及启动与回收命令，见[独立预览部署](preview.md)。这些变量只用于 `npm run preview:compose` 与 `npm run preview`，不属于飞书长连接入口。
 

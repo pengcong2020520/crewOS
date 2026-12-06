@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { CrewDb } from './store/db.js';
 import { Lanes } from './engine/lanes.js';
 import { WorkflowRunner } from './engine/workflow.js';
+import type { RoleExecutor } from './engine/workflow.js';
 import { ModelToolExecutor } from './agents/model-tool-executor.js';
 import { createExternalRuntimeAdapters } from './agents/external-runtime-factory.js';
 import { RuntimeExecutorRouter } from './agents/runtime-executor-router.js';
@@ -19,6 +20,7 @@ import { RoleDiscussion } from './agents/role-discussion.js';
 import { resolveConsolePort, startConsoleServer, type ConsoleHandle } from './web/console-server.js';
 import { IntakeParser } from './gateway/intake/intake-parser.js';
 import { ChannelDiscussion } from './agents/channel-discussion.js';
+import { PiGatewayClient, piGatewayConfigFromEnv } from './agents/pi-gateway-client.js';
 import { ChannelConfiguration } from './gateway/channel-configuration.js';
 import { BusinessActions } from './gateway/business-actions.js';
 import { BusinessExperience } from './gateway/business-experience.js';
@@ -38,7 +40,9 @@ async function main(): Promise<void> {
   const baseUrl = process.env.MODEL_BASE_URL;
   const apiKey = process.env.MODEL_API_KEY;
   const model = process.env.MODEL_NAME;
-  if (!baseUrl || !apiKey || !model) throw new Error('MODEL_BASE_URL, MODEL_API_KEY and MODEL_NAME are required for the real workflow');
+  if ([baseUrl, apiKey, model].some(Boolean) && ![baseUrl, apiKey, model].every(Boolean)) {
+    throw new Error('MODEL_LEGACY_CONFIG_INCOMPLETE');
+  }
   const repoRoot = process.cwd();
   const hostFile = process.env.CREWOS_HOST_ENVIRONMENT_FILE?.trim();
   let host: HostEnvironment | undefined;
@@ -58,20 +62,24 @@ async function main(): Promise<void> {
   const defaultPackId = process.env.CREWOS_DEFAULT_PACK_ID ?? path.basename(process.env.CREWOS_PACK_DIR ?? 'crews/mvp-fullstack-crew');
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
   startupDb = db;
+  if (!/^[a-z][a-z0-9-]*$/.test(defaultPackId)) throw new Error('CREWOS_DEFAULT_PACK_ID_INVALID');
   const lanes = new Lanes();
   const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
   const roleModels = process.env.MODEL_BUILDER_NAME ? { 'fullstack-builder': process.env.MODEL_BUILDER_NAME } : undefined;
-  const executor = new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels, sandbox });
-  const external = await createExternalRuntimeAdapters(db, {repoRoot,sandbox});
-  const router = new RuntimeExecutorRouter({'messages-tool-use':executor,...external.executors}, external.piGatewayReady);
+  const legacy: Record<string, RoleExecutor> = baseUrl && apiKey && model
+    ? { 'messages-tool-use': new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels, sandbox }) } : {};
+  const runtimeEnv = { ...process.env, CREWOS_EXTERNAL_RUNTIMES: process.env.CREWOS_EXTERNAL_RUNTIMES ?? 'pi' };
+  const external = await createExternalRuntimeAdapters(db, {repoRoot,sandbox,env:runtimeEnv});
+  const router = new RuntimeExecutorRouter({...legacy,...external.executors}, external.piGatewayReady);
   const availableRuntimes = serviceRuntimeCapabilities(host,router.availableRuntimeIds());
-  const roleDiscussion = new RoleDiscussion(db, { baseUrl, apiKey, model, repoRoot });
-  const channelDiscussion = new ChannelDiscussion(db, { baseUrl, apiKey, model, lanes });
+  if (!external.piGatewayReady) throw new Error('PI_GATEWAY_CONFIG_MISSING');
+  const chatGateway = new PiGatewayClient(piGatewayConfigFromEnv(runtimeEnv));
+  const roleDiscussion = new RoleDiscussion(db, { gateway: chatGateway, model: 'gpt-6-luna', repoRoot });
+  const channelDiscussion = new ChannelDiscussion(db, { gateway: chatGateway, model: 'gpt-6-luna', lanes });
   const intake = new IntakeParser(db, { snapshotRoot: path.join(repoRoot, 'data', 'intake') });
   const docSink = new FeishuDocSink(db, appId, appSecret, domain);
   const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, router, lanes, sandbox, docSink),
     host, availableRuntimes);
-  if (!/^[a-z][a-z0-9-]*$/.test(defaultPackId)) throw new Error('CREWOS_DEFAULT_PACK_ID_INVALID');
   const unconfigured = chatIds.filter((chatId) => !db.raw.prepare('SELECT 1 FROM channels WHERE chat_id=?').get(chatId));
   if (unconfigured.length) {
     const seedPack = (await runtimes.forPackId(defaultPackId)).pack;

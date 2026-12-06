@@ -19,6 +19,7 @@ import type { ForgeProposal } from '../apps/server/src/ops/crew-forge.js';
 import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
+import { markOfflineMessagesPack } from './helpers/offline-messages-pack.js';
 
 const goal = '为合成活动交付范围说明、执行方案和独立审阅';
 const proposal: ForgeProposal = {
@@ -92,6 +93,7 @@ async function setup(verdict: 'pass' | 'block', twoGates = false) {
     await mkdir(path.dirname(file), { recursive: true });
     await writeFile(file, content);
   }
+  await markOfflineMessagesPack(packDir);
   const pack = await loadCrewPack(packDir);
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
   const project = db.createProject({ title: '合成文档审阅', demand: verdict === 'pass'
