@@ -22,14 +22,13 @@ const retiredRuntimes = [{
     /GATEWAY_REQUEST_LIMIT/i, /GATEWAY_MANAGED_/i,
   ],
   // The startup migration and cold-reset evidence must name retired data.
-  // The reset tool also identifies retired runtime text in old pack snapshots.
   // Match only these complete lines; no whole-file waiver is granted.
   allowedLines: new Map([
     ['apps/server/src/store/db.ts', [
       "    this.raw.exec('DROP TABLE IF EXISTS runtime_sessions');",
     ]],
     ['scripts/resident-db-reset.mjs', [
-      "  return ['openclaw', 'messages-tool-use', 'acp:'].filter((term) => term === 'acp:'",
+      "  return ['openclaw', 'messages-tool-use', 'acp:'].filter((term) => !admitted.has(term));",
     ]],
     ['test/resident-db-reset.test.ts', [
       "    for (const role of obsoleteManifest.roles) role.runtime = 'openclaw';",
@@ -57,7 +56,7 @@ const retiredRuntimes = [{
   ],
   allowedLines: new Map([
     ['scripts/resident-db-reset.mjs', [
-      "  return ['openclaw', 'messages-tool-use', 'acp:'].filter((term) => term === 'acp:'",
+      "  return ['openclaw', 'messages-tool-use', 'acp:'].filter((term) => !admitted.has(term));",
     ]],
     ['test/resident-db-reset.test.ts', [
       "    assert.ok(mention?.locations.every((location) => !location.terms.includes('messages-tool-use')));",
@@ -68,6 +67,20 @@ const retiredRuntimes = [{
     'scripts/model-tool-live-preflight.mjs',
     'test/model-agent-loop.test.ts',
     'test/helpers/offline-messages-pack.ts',
+  ],
+}, {
+  name: 'ACP',
+  fileNames: [/acp-uds-bridge/i, /codex-acp/i, /acp-executor/i, /acp-runtime/i],
+  text: [
+    /@agentclientprotocol/i, /codex-acp/i, /acp:codex/i, /\bacp:[a-z0-9-]+/i, /acp-uds-bridge/i,
+    /CREWOS_ACP_/, /ACP_REQUEST_LIMIT/, /ACP_TOOL_CALL_LIMIT_UNSUPPORTED/,
+  ],
+  absent: [
+    'apps/server/src/agents/acp-codex-executor.ts',
+    'scripts/acp-uds-bridge.mjs',
+    'scripts/acp-linux-preflight.mjs',
+    'test/acp-settlement.test.ts',
+    'apps/server/src/ops/acp-unknown-reconciliation.ts',
   ],
 }];
 

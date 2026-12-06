@@ -1,6 +1,8 @@
-# 12-acp-adapters · ACP 特种角色插槽
+# 12-acp-adapters · ACP 特种角色插槽（已退役）
 
-状态：部分。固定 Codex ACP 已在 P-0019 真实任务生成并发布三文件，builder/audit 对同一源码各完成 `20/20` fresh Docker；P-0022 活动 builder 尝试由负责人真实 `/stop` 后 `ACP_ABORTED`，已知费用只结算一次且资源清理。外层 UID65534、无网、只读围栏保持；原生 child、跨机恢复和其它 ACP 宿主未验。见[原生链验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。
+> 归档说明（2026-12-06）：本模块描述的运行时已随 Step 6 从源码、脚本、依赖与配置中整体删除，本文只保留当时的施工记录，不再对应现行代码。当前状态见[运行时精简决策](../../implementation/runtime-simplification-2026-12-05.md)。
+
+状态：部分。固定 Codex ACP 已在 P-0019 真实任务生成并发布三文件，builder/audit 对同一源码各完成 `20/20` fresh Docker；P-0022 活动 builder 尝试由负责人真实 `/stop` 后 `ACP_ABORTED`，已知费用只结算一次且资源清理。外层 UID65534、无网、只读围栏保持；原生 child、跨机恢复和其它 ACP 宿主未验。见[原生链验收](../acceptance/2026-12-04-native-agent-wiki-acp-live.md)。
 
 现行父进程模型中转位于 `apps/server/src/agents/model-response-broker.ts`。ACP 执行器、协议、错误码、回执与结算来源仍按本模块契约执行。
 
@@ -18,7 +20,7 @@
 
 ## 1. 规范（目标态与共享契约）
 
-- **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L3，里程碑 M2；原规范目标 `runtime/acp-adapters.ts`。
+- **来源**：[技术架构第 2.2 节](../../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L3，里程碑 M2；原规范目标 `runtime/acp-adapters.ts`。
 
 ### 1.1 外层 Attempt、幂等与 UsageProof
 
@@ -116,7 +118,7 @@ P-0019 的 `implement_app` 又有两次真实 ACP 尝试以外层 `ACP_BROKER_RE
 
 17:32 的真实 `/retry` 已让 ACP 使用三文件工具并完成 17 条供应商请求；第 18 条在 300 秒本地期限后留下 `started/unknown`，原 attempt 和本地回执须原样保留。官方 OpenCode 控制台同会话筛选显示恰好 18 条请求；第 17 条原始 JSON 的精确费用 `$0.00050667`、输出 107 token、缓存读取 36,924 token 与本地完整回执一致。第 18 条是最后一条，官方原始 JSON 记录 `cancelled/inference_failed`、精确费用 `$0.00047561`，在本地终止后结束；该供应商日志没有本地 request ID，因此以会话推导、唯一缺口、时间顺序和第 17 条锚点组成可审计对应关系，不能称逐请求 ID 直接匹配。
 
-该证据只可用于 [持久工作流的人工核账契约](08-durable-workflow.md#未知费用的人工核账契约已实现p-0019-已一次性补记)：另记供应商终账和费用，不把原 `unknown` 或私有回执改成 broker `settled`。以上为当时待办；随后核账 CLI、一次性真实补记、负责人飞书 `/retry` 与五角色链均已完成，见[原生链验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)和[ACP 急停/核账](../archive/acceptance/2026-12-04-acp-live-stop.md)。供应商 JSON 仍不得放入公开事件、仓库或 Web 展示。
+该证据只可用于 [持久工作流的人工核账契约](../../modules/08-durable-workflow.md#未知费用的人工核账契约已实现p-0019-已一次性补记)：另记供应商终账和费用，不把原 `unknown` 或私有回执改成 broker `settled`。以上为当时待办；随后核账 CLI、一次性真实补记、负责人飞书 `/retry` 与五角色链均已完成，见[原生链验收](../acceptance/2026-12-04-native-agent-wiki-acp-live.md)和[ACP 急停/核账](../acceptance/2026-12-04-acp-live-stop.md)。供应商 JSON 仍不得放入公开事件、仓库或 Web 展示。
 
 ### 零供应商预检与正式 bridge 一致性
 

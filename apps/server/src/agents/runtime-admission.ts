@@ -4,5 +4,5 @@ import { runtimeCapabilities, type HostEnvironment } from '../../../../packages/
 export function serviceRuntimeCapabilities(host?: HostEnvironment,
   configuredAdapters?: ReadonlySet<string>): ReadonlySet<string> {
   const declared = runtimeCapabilities(host);
-  return new Set([...(configuredAdapters ?? [])].filter(id => (id === 'acp:codex' && declared.has(id)) || id === 'pi'));
+  return new Set([...(configuredAdapters ?? [])].filter(id => id === 'pi'));
 }

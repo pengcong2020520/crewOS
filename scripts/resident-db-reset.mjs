@@ -55,8 +55,7 @@ function rows(db, name, names) {
 // The service's admitted runtimes decide which legacy names matter in retained text.
 // Keep this export as the one source for a later repository guard to consume.
 export function retiredRuntimeTerms(admitted) {
-  return ['openclaw', 'messages-tool-use', 'acp:'].filter((term) => term === 'acp:'
-    ? ![...admitted].some((runtime) => runtime.startsWith(term)) : !admitted.has(term));
+  return ['openclaw', 'messages-tool-use', 'acp:'].filter((term) => !admitted.has(term));
 }
 
 async function retiredRuntimeMentions(row, admitted) {

@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { CrewDb } from '../store/db.js';
 import type { ExecutionResult, RoleExecutor } from '../engine/workflow.js';
 import { RuntimeExecutionError, type RuntimeOutcome, type RuntimeUsageProof } from './runtime-error.js';
-import { isAcpUnknownReconciled } from '../ops/acp-unknown-reconciliation.js';
 
 type Input = Parameters<RoleExecutor['execute']>[0];
 interface Attempt {
@@ -75,7 +74,7 @@ export function runtimeChargeDelta(db: CrewDb, context: RuntimeChargeContext): n
   const { projectId, nodeId, roleId, runtime, packHash, attemptId, costUsd } = context;
   if (!money(costUsd)) throw new Error('RUNTIME_COST_INVALID');
   if (!attemptId) {
-    if (['acp:codex', 'pi'].includes(runtime) && costUsd > 0) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
+    if (runtime === 'pi' && costUsd > 0) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
     return costUsd;
   }
   const row = db.raw.prepare('SELECT * FROM runtime_attempts WHERE attempt_id=?').get(attemptId) as Attempt | undefined;
@@ -109,7 +108,7 @@ export class DurableRuntimeExecutor implements RoleExecutor {
     return this.runtime === 'pi' ? this.inner.budgetRestartMode : undefined;
   }
   constructor(readonly db: CrewDb, readonly runtime: string, readonly inner: RoleExecutor) {
-    if (!['acp:codex', 'pi'].includes(runtime)) throw new Error('DURABLE_RUNTIME_UNSUPPORTED');
+    if (runtime !== 'pi') throw new Error('DURABLE_RUNTIME_UNSUPPORTED');
   }
 
   async execute(input: Input): Promise<ExecutionResult> {
@@ -125,7 +124,7 @@ export class DurableRuntimeExecutor implements RoleExecutor {
       const key = digest(`${input.idempotencyKey}\0${epoch.seq}\0${this.runtime}`);
       const blocked = (this.db.raw.prepare(`SELECT * FROM runtime_attempts WHERE project_id=? AND node_id=?
         AND state IN ('running','unknown') ORDER BY created_at`).all(input.project.id, input.node.id) as unknown as Attempt[])
-        .find(attempt => attempt.state === 'running' || !isAcpUnknownReconciled(this.db, attempt));
+        .find(attempt => attempt.state === 'running' || attempt.state === 'unknown');
       if (blocked) {
         if (blocked.state === 'running' && ownerDead(blocked.owner_pid)) {
           this.db.raw.prepare("UPDATE runtime_attempts SET state='unknown',error_code='RUNTIME_INTERRUPTED',updated_at=? WHERE attempt_id=?")

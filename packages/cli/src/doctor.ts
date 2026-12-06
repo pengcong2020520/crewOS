@@ -25,7 +25,7 @@ export function skillContentIssues(body: string, rel: string): string[] {
 
 export function runtimeCapabilities(host?: HostEnvironment): ReadonlySet<string> {
   const declared = Array.isArray(host?.runtimeCapabilities)
-    ? host.runtimeCapabilities.filter(id => id === 'acp:codex' || id === 'pi') : [];
+    ? host.runtimeCapabilities.filter(id => id === 'pi') : [];
   return new Set(['harness', ...declared]);
 }
 
@@ -36,19 +36,13 @@ export function doctorCheckExecution(pack: CrewPack,
   for (const role of pack.manifest.roles) {
     if (!available.has(role.runtime)) issues.push(`${role.id} 运行时 ${role.runtime} 尚未接入当前 CrewOS`);
   }
-  const runtimes = new Map(pack.manifest.roles.map(role => [role.id, role.runtime]));
-  for (const node of pack.workflow.nodes) {
-    if ((node.type !== 'task' && node.type !== 'review') || node.agentLimits?.maxToolCalls === undefined) continue;
-    const runtime = runtimes.get(node.role ?? '');
-    if (runtime === 'acp:codex') issues.push(`ACP_TOOL_CALL_LIMIT_UNSUPPORTED: ${node.id} 无法精确限制内层工具调用次数`);
-  }
   return { ok: issues.length === 0, issues };
 }
 
 export function doctorCheckEnv(contract: Record<string, unknown>, host: HostEnvironment): DoctorResult {
   const issues: string[] = [];
   if (host.runtimeCapabilities !== undefined && (!Array.isArray(host.runtimeCapabilities)
-    || host.runtimeCapabilities.some(id => id !== 'acp:codex' && id !== 'pi'))) {
+    || host.runtimeCapabilities.some(id => id !== 'pi'))) {
     issues.push('宿主运行时能力清单无效');
   }
   const compat = String(contract.crewosCompat ?? '');

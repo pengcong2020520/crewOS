@@ -2,7 +2,7 @@
 
 ## Step 5 · 彻底退场手写 Messages 执行器（施工契约）
 
-手写 Messages 角色执行器及其独立实模预检脚本、临时离线测试桥和研发角色模型覆盖环境变量已全部删除。协议、CLI doctor、服务准入与工作流不再接受该旧 runtime；内置团队包与标杆包的角色统一迁至 `pi`（标杆包研发角色保留 `acp:codex` 待 Step 6 退场）。`public-error.ts` 移除旧执行器专属错误码，保留 `PI_*`、`ACP_*` 及讨论/评测使用的通用 `MODEL_*` 诊断码。`model-chat.ts`、`channel-discussion.ts`、`role-discussion.ts` 与 `model-pricing.ts` 继续服务于经网关的群聊与角色讨论，不被删除。`scripts/check-removed-runtimes.mjs` 新增退役守卫，禁止旧执行器标识符回流。
+手写 Messages 角色执行器及其独立实模预检脚本、临时离线测试桥和研发角色模型覆盖环境变量已全部删除。协议、CLI doctor、服务准入与工作流不再接受该旧 runtime；内置团队包与标杆包的角色统一迁至 `pi`（标杆包研发角色随后在 Step 6 迁至 `pi`）。`public-error.ts` 移除旧执行器专属错误码，保留 `PI_*` 及讨论/评测使用的通用 `MODEL_*` 诊断码。`model-chat.ts`、`channel-discussion.ts`、`role-discussion.ts` 与 `model-pricing.ts` 继续服务于经网关的群聊与角色讨论，不被删除。`scripts/check-removed-runtimes.mjs` 新增退役守卫，禁止旧执行器标识符回流。
 
 ## Step 4 · 默认 Pi 与群聊／评测网关切换（历史实施）
 
@@ -14,7 +14,7 @@
 
 本轮只做本地合成上游和 CI 门禁；Lima guest、真实供应商付费调用及飞书现场验收留待部署步骤。
 
-状态：部分：手写 Messages 执行器已删除，团队包、群聊和正式评测统一经 Pi 网关与出口账本运行。供应商 failover、ACP 退场与多提供商治理未做。
+状态：部分：手写 Messages 执行器与原生编码桥均已删除，团队包、群聊和正式评测统一经 Pi 网关与出口账本运行。供应商 failover 与多提供商治理未做。
 
 ## Pi 网关接线与准入（本次实施）
 
@@ -60,13 +60,13 @@ PR #98 在独立 Compose 中锁定 Bifrost v2.4.0 镜像摘要；本轮复用其
 - **责任与外部契约**：根据角色/场景选择已登记模型；以后如启用有上限的重试、failover 或运行时热调，须先通过逐次记账门禁并留审计；首版无备用。
 - **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
 
-当前 ACP 使用父进程 `apps/server/src/agents/model-response-broker.ts`，固定转发至受控供应商地址；密钥留在父进程。每次外发先持久化 intent，再由适配器持久化回执并核验费用。缺完整用量时保持 `unknown`，不得自动重派。
+当前 Pi 使用父进程 `apps/server/src/agents/model-response-broker.ts`，经 Bifrost 与出口记账件转发；密钥只在出口记账件。每次外发先持久化 intent，再由适配器持久化回执并核验费用。缺完整用量时保持 `unknown`，不得自动重派。
 
 ## Plan / Tasks
 
 1. 清单 PR 已校验费用凭证声明、用途/备用链一致性及角色/场景解析；不接运行时。
 2. PR #98 部署锁版本 Bifrost 模板与持久配置/日志库；本轮在其后加入独立持久出口账本并通过 CI 合成容器检验逐次门禁。两轮均不接现有运行时；真实现场部署与切流另行验收。
-3. 各运行时逐个迁移并分别做离线和现场验收，最后删除 ACP、旧中转与套接字桥。
+3. 各运行时逐个迁移并分别做离线和现场验收；原生编码桥及其套接字桥已于 2026-12-06（Step 6）删除，父进程 broker 继续服务 Pi，其中 `ACP_BROKER_*` 结算拒绝码作为已落盘回执与 attempt 的线上标识保持不变。
 
 ### 既有 Pi 与 Messages 实施记录
 

@@ -37,7 +37,7 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
     const projects = db.listActiveProjects(input.chatId);
     const laneState = lanes.snapshot();
     const overview = projects.slice(0, 5).map((project) => `${db.projectLabel(project)} · ${statusLabel[project.status] ?? project.status}`).join('\n');
-    return { handled: true, text: `${projects.length} 个活动项目${overview ? `\n${overview}` : ''}${projects.length > 5 ? '\n…其余项目请在对应话题查看' : ''}\n队列：控制 ${laneState.control.active}/${laneState.control.capacity}，标准 ${laneState.standard.active}/${laneState.standard.capacity}，重型 ${laneState.heavy_acp.active}/${laneState.heavy_acp.capacity}` };
+    return { handled: true, text: `${projects.length} 个活动项目${overview ? `\n${overview}` : ''}${projects.length > 5 ? '\n…其余项目请在对应话题查看' : ''}\n队列：控制 ${laneState.control.active}/${laneState.control.capacity}，标准 ${laneState.standard.active}/${laneState.standard.capacity}，重型 ${laneState.heavy.active}/${laneState.heavy.capacity}` };
   }
   if (cmd === 'budget') {
     const args = match[2]?.trim() ?? '';

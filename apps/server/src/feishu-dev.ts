@@ -46,7 +46,7 @@ async function main(): Promise<void> {
       !Array.isArray(candidate.mcpTools) || candidate.mcpTools.some((item) => typeof item !== 'string') ||
       !Array.isArray(candidate.sandboxProfiles) || candidate.sandboxProfiles.some((item) => typeof item !== 'string') ||
       (candidate.runtimeCapabilities !== undefined && (!Array.isArray(candidate.runtimeCapabilities) ||
-        candidate.runtimeCapabilities.some(id => id !== 'acp:codex' && id !== 'pi')))) {
+        candidate.runtimeCapabilities.some(id => id !== 'pi')))) {
       throw new Error('CREWOS_HOST_ENVIRONMENT_INVALID');
     }
     host = candidate;
@@ -58,7 +58,7 @@ async function main(): Promise<void> {
   const lanes = new Lanes();
   const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
   const runtimeEnv = { ...process.env, CREWOS_EXTERNAL_RUNTIMES: process.env.CREWOS_EXTERNAL_RUNTIMES ?? 'pi' };
-  const external = await createExternalRuntimeAdapters(db, {repoRoot,sandbox,env:runtimeEnv});
+  const external = await createExternalRuntimeAdapters(db, {sandbox,env:runtimeEnv});
   const router = new RuntimeExecutorRouter(external.executors, external.piGatewayReady);
   const availableRuntimes = serviceRuntimeCapabilities(host,router.availableRuntimeIds());
   if (!external.piGatewayReady) throw new Error('PI_GATEWAY_CONFIG_MISSING');

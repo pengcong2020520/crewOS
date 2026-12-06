@@ -11,15 +11,16 @@ import { createExternalRuntimeAdapters } from '../apps/server/src/agents/externa
 import { CrewDb } from '../apps/server/src/store/db.js';
 
 const host: HostEnvironment = { crewosVersion: '0.2.0-mvp.1', modelCapabilities: {}, mcpTools: [],
-  sandboxProfiles: [], runtimeCapabilities: ['acp:codex'] };
-const removedRuntimes = [['open', 'claw'].join(''), ['messages', 'tool', 'use'].join('-')];
+  sandboxProfiles: [], runtimeCapabilities: ['pi'] };
+const retiredRuntime = ['a', 'cp', 'codex'].join(':');
+const removedRuntimes = [['open', 'claw'].join(''), ['messages', 'tool', 'use'].join('-'), retiredRuntime];
 
 test('external runtime admission requires an adapter inventory and never a default fallback', async () => {
   const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
-  pack.manifest.roles[0]!.runtime = 'acp:codex';
+  pack.manifest.roles[0]!.runtime = 'pi';
   assert.equal(doctorCheckExecution(pack).ok, false);
-  assert.equal(doctorCheckExecution(pack, new Set(['pi'])).ok, false);
-  assert.equal(doctorCheckExecution(pack, new Set(['acp:codex'])).ok, true);
+  assert.equal(doctorCheckExecution(pack, new Set(['pi'])).ok, true);
+  assert.equal(doctorCheckExecution(pack, new Set<string>()).ok, false);
 });
 
 test('removed runtimes are rejected by pack validation, CLI inventory and service admission', async () => {
@@ -27,7 +28,7 @@ test('removed runtimes are rejected by pack validation, CLI inventory and servic
     const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
     pack.manifest.roles[0]!.runtime = removedRuntime;
     assert.throws(() => validateCrewDefinition(pack.manifest, pack.workflow), /invalid runtime/);
-    assert.equal(doctorCheckExecution(pack, new Set(['pi', 'acp:codex'])).ok, false);
+    assert.equal(doctorCheckExecution(pack, new Set(['pi'])).ok, false);
     const removedHost = { ...host, runtimeCapabilities: [removedRuntime] };
     assert.deepEqual([...runtimeCapabilities(removedHost)], ['harness']);
     assert.deepEqual([...serviceRuntimeCapabilities(removedHost, new Set([removedRuntime]))], []);
@@ -37,8 +38,8 @@ test('removed runtimes are rejected by pack validation, CLI inventory and servic
 });
 
 test('operator CLI inventory is diagnosed and a malformed list cannot grant a runtime', () => {
-  assert.deepEqual([...runtimeCapabilities(host)], ['harness', 'acp:codex']);
-  const malformed = { ...host, runtimeCapabilities: 'acp:codex' } as unknown as HostEnvironment;
+  assert.deepEqual([...runtimeCapabilities(host)], ['harness', 'pi']);
+  const malformed = { ...host, runtimeCapabilities: 'pi' } as unknown as HostEnvironment;
   assert.deepEqual([...runtimeCapabilities(malformed)], ['harness']);
   const diagnosis = doctorCheckEnv({ crewosCompat: '>=0.2.0-mvp.1', requiredModelCapabilities: {},
     requiredMcpTools: [] }, malformed);
@@ -48,8 +49,8 @@ test('operator CLI inventory is diagnosed and a malformed list cannot grant a ru
 
 test('formal service admits only actual executors while CLI keeps the offline harness', async () => {
   assert.deepEqual([...serviceRuntimeCapabilities(host)], []);
-  assert.deepEqual([...serviceRuntimeCapabilities(host, new Set(['acp:codex', 'harness', 'unknown']))],
-    ['acp:codex']);
+  assert.deepEqual([...serviceRuntimeCapabilities(host, new Set(['pi', 'harness', 'unknown']))],
+    ['pi']);
   assert.deepEqual([...serviceRuntimeCapabilities(host, new Set(['pi']))], ['pi']);
   const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
   assert.equal(doctorCheckExecution(pack, runtimeCapabilities()).ok, true);
@@ -60,7 +61,7 @@ test('Pi admission fails closed when gateway or ledger configuration is missing'
   const dir = await mkdtemp(path.join(tmpdir(), 'crewos-pi-admission-'));
   const db = new CrewDb(path.join(dir, 'state.sqlite'));
   try {
-    await assert.rejects(createExternalRuntimeAdapters(db, { repoRoot: process.cwd(),
+    await assert.rejects(createExternalRuntimeAdapters(db, {
       env: { CREWOS_EXTERNAL_RUNTIMES: 'pi' } }), /PI_GATEWAY_CONFIG_MISSING/);
     const router = new RuntimeExecutorRouter({ pi: { execute: async () => ({ costUsd: 0, artifacts: {} }) } });
     assert.deepEqual([...serviceRuntimeCapabilities(undefined, router.availableRuntimeIds())], []);
@@ -75,17 +76,18 @@ test('Pi admission fails closed when gateway or ledger configuration is missing'
   } finally { db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('ACP rejects unsupported exact maxToolCalls without removing the field for Pi', async () => {
+test('Pi keeps the generic maxToolCalls field and the retired runtime is rejected everywhere', async () => {
   const pack = await loadCrewPack(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'));
   const role = pack.manifest.roles[0]!;
   const node = pack.workflow.nodes.find(item => item.type === 'task' && item.role === role.id)!;
-  const available = new Set(['pi', 'acp:codex']);
-  role.runtime = 'acp:codex';
+  assert.equal(role.runtime, 'pi');
   node.agentLimits = { maxToolCalls: 1 };
-  assert.match(doctorCheckExecution(pack, available).issues.join(';'), /ACP_TOOL_CALL_LIMIT_UNSUPPORTED.*clarify_scope/);
-  node.agentLimits = { maxRounds: 2 };
-  assert.deepEqual(doctorCheckExecution(pack, available), { ok: true, issues: [] });
-  node.agentLimits = { maxToolCalls: 1 };
-  role.runtime = 'pi';
-  assert.deepEqual(doctorCheckExecution(pack, available), { ok: true, issues: [] });
+  assert.deepEqual(doctorCheckExecution(pack, new Set(['pi'])), { ok: true, issues: [] });
+  role.runtime = retiredRuntime;
+  assert.throws(() => validateCrewDefinition(pack.manifest, pack.workflow), /invalid runtime/);
+  assert.deepEqual([...runtimeCapabilities({ ...host, runtimeCapabilities: [retiredRuntime] })], ['harness']);
+  assert.deepEqual([...serviceRuntimeCapabilities({ ...host, runtimeCapabilities: [retiredRuntime] },
+    new Set([retiredRuntime]))], []);
+  assert.equal(doctorCheckEnv({ crewosCompat: '>=0.2.0-mvp.1', requiredModelCapabilities: {},
+    requiredMcpTools: [] }, { ...host, runtimeCapabilities: [retiredRuntime] }).ok, false);
 });

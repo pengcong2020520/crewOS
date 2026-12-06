@@ -416,34 +416,3 @@ CREATE TABLE IF NOT EXISTS runtime_attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_runtime_attempt_unsettled ON runtime_attempts(project_id,node_id,state);
 
--- An operator-reviewed supplier bill closes one ACP fee gap without changing
--- the original unknown attempt or manufacturing a broker usage proof.
-CREATE TABLE IF NOT EXISTS runtime_attempt_reconciliations (
-  attempt_id TEXT PRIMARY KEY REFERENCES runtime_attempts(attempt_id),
-  project_id TEXT NOT NULL REFERENCES projects(id),
-  provider_request_id TEXT NOT NULL UNIQUE,
-  anchor_request_id TEXT NOT NULL UNIQUE,
-  session_id TEXT NOT NULL,
-  attempt_sha256 TEXT NOT NULL,
-  receipt_sha256 TEXT NOT NULL,
-  receipt_path TEXT NOT NULL,
-  anchor_json_sha256 TEXT NOT NULL,
-  anchor_json_path TEXT NOT NULL,
-  final_json_sha256 TEXT NOT NULL,
-  final_json_path TEXT NOT NULL,
-  observation_sha256 TEXT NOT NULL,
-  observation_path TEXT NOT NULL,
-  prior_cost_usd REAL NOT NULL CHECK(prior_cost_usd>=0),
-  prior_charged_usd REAL NOT NULL CHECK(prior_charged_usd>=0),
-  supplemental_cost_usd REAL NOT NULL CHECK(supplemental_cost_usd>=0),
-  input_tokens INTEGER NOT NULL CHECK(input_tokens>=0),
-  output_tokens INTEGER NOT NULL CHECK(output_tokens>=0),
-  cache_read_tokens INTEGER NOT NULL CHECK(cache_read_tokens>=0),
-  provider_input_tokens INTEGER NOT NULL CHECK(provider_input_tokens>=0),
-  cache_write_tokens INTEGER NOT NULL CHECK(cache_write_tokens>=0),
-  attested_session_count INTEGER NOT NULL CHECK(attested_session_count>=2),
-  attested_by TEXT NOT NULL,
-  operator_uid INTEGER NOT NULL,
-  plan_sha256 TEXT NOT NULL,
-  reconciled_at TEXT NOT NULL
-);

@@ -1,10 +1,10 @@
-export type LaneName = 'control' | 'standard' | 'heavy_acp';
-const capacities: Record<LaneName, number> = { control: 20, standard: 10, heavy_acp: 3 };
+export type LaneName = 'control' | 'standard' | 'heavy';
+const capacities: Record<LaneName, number> = { control: 20, standard: 10, heavy: 3 };
 interface Waiter { resolve(): void; reject(error: unknown): void; signal?: AbortSignal; onAbort?: () => void }
 
 export class Lanes {
-  private active: Record<LaneName, number> = { control: 0, standard: 0, heavy_acp: 0 };
-  private waiting: Record<LaneName, Waiter[]> = { control: [], standard: [], heavy_acp: [] };
+  private active: Record<LaneName, number> = { control: 0, standard: 0, heavy: 0 };
+  private waiting: Record<LaneName, Waiter[]> = { control: [], standard: [], heavy: [] };
   private readonly listeners = new Set<() => void>();
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
