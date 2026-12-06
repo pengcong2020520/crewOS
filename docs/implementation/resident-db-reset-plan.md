@@ -22,7 +22,7 @@
 
 | 路径 | 处理 | 理由 |
 | --- | --- | --- |
-| `data/crewos.sqlite`、`-wal`、`-shm` | 整组移入冷备 | WAL 中可能仍有未 checkpoint 的已提交数据；文件组必须在停服后一起移动。 |
+| `data/crewos.sqlite`、`-wal`、`-shm` | 整组移入冷备；新库继承旧主库模式与访问 ACL | WAL 中可能仍有未 checkpoint 的已提交数据；文件组必须在停服后一起移动。Linux 双账户共享库的具名 user/group 权限及 mask 也必须保留，不能只看 ACL 条目上的 `rw-` 而忽略 `#effective:r--`。 |
 | `data/pack-snapshots/` | 整目录冷备，再按保留登记版本复制哈希一致的快照 | 旧版本的不可变本体只在冷备中保留。 |
 | `data/forge-releases/` | 整目录冷备，再复制保留版本的已发布 ZIP | `installPublished()` 依赖固定 ZIP、报告与锁的完整字节。 |
 | `workspace/`、`data/external-runtimes/`、`data/agent-homes/`、`data/intake/`、`data/archives/`、`data/incidents/` | 整目录冷备，不回填 | 项目草稿、外部运行时状态、素材和诊断都对应旧项目。 |
@@ -31,3 +31,5 @@
 | `data/model-gateway/` 与 `.env*` | 不触碰 | 模型网关和私密配置不属于本次 CrewOS 业务库换库。 |
 
 工具只读核查旧库并逐项打印迁移和跳过行数；`skippedPacks` 说明每条未保留登记行的原因。它按当前代码的 `serviceRuntimeCapabilities()` 与 `doctorCheckExecution()` 判断包是否可执行。dry-run 与 apply 均列出保留版本的清单或角色文件中仍提及、但当前服务未准入的运行时名称及文件位置；此项只报告，不改写快照，以免破坏哈希。`--apply` 前确认业务、管理员、预览服务已停止，且旧库没有进程持有者。冷备目录与业务根须在同一文件系统，失败时停止并保留/恢复旧数据，不能直接重启服务。离线合成库与 CI 仅证明脚本行为；guest 操作和真实飞书链由维护者另行执行。
+
+Linux 共享库在移走旧文件前读取主库模式与 `getfacl` 访问 ACL。新库建好后恢复到主库和当时存在的 WAL/SHM，保持原 mask，并逐个核对旧库有效 `rw` 的具名 user/group 条目；失败即回滚。关闭换库连接会清理 sidecar，因此后续 `CrewDb` 每次打开 WAL 后按主库扩展访问 ACL 对齐重新生成的 WAL/SHM。Ubuntu CI 用真实 `setfacl`/`getfacl` 和 `umask 0022` 覆盖换库及重新打开；不支持 POSIX ACL 的开发环境以确定性单元替身验证权限逻辑，不能据此宣称完成 guest 现场验收。

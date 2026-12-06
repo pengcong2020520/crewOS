@@ -131,12 +131,12 @@ Mac 控制仓库根（`RUNTIME_ROOT`）已启用 `.crewos-linux-runtime.json`，
    npm run db:reset -- --root "$RUNTIME_ROOT" --backup-dir "$COLD_BACKUP"
    ```
    若业务库不在默认 `data/crewos.sqlite`，两个命令都加 `--db data/<实际库名>.sqlite`。核对输出中 `oldCounts`、`migrated`、`skipped`、`skippedPacks`、`defaultPackFallbacks`、`retiredRuntimeMentions`、快照和 ZIP 路径。`crew_packs` 仅保留默认包或已发布会话指向的版本，以及每个包最新登记的可用版本；内置包登记以当前 `crews/` 的内容为准。旧版本应在 `skippedPacks` 中标为 `historical_version`；`retiredRuntimeMentions` 逐包列出保留版本中仍提及未准入运行时的文件位置，供维护者检查，不会改写文件。dry-run 不创建冷备目录，也不移动活文件。
-3. **执行并检查本地结果。** 停服状态保持不变，用同一个冷备目录执行：
+3. **执行并检查本地结果。** 停服状态保持不变，先记录旧主库的 `stat -c '%a %n' data/crewos.sqlite` 与 `getfacl -cp data/crewos.sqlite` 输出，特别确认 `user:crewpreview`、`mask::` 和 `#effective`；用同一个冷备目录执行：
    ```sh
    npm run db:reset -- --root "$RUNTIME_ROOT" --backup-dir "$COLD_BACKUP" --apply
    ```
-   输出 `mode: applied` 和 `coldBackup` 绝对路径后，确认 `PRAGMA foreign_key_check` 为空、`integrity_check=ok`；脚本已执行两项检查。复核 `retiredRuntimeMentions` 与 dry-run 一致，并用只读 SQLite 核对 `channels`、`crew_packs`、`crewforge_sessions` 与 `projects`、`runtime_attempts`、`project_events`、`source_ledger` 行数。保留冷备原位，不把它移入 Git 或发到飞书。
-4. **启动与现场核对。** 在相应账户执行第 4 节的 `systemctl --user enable --now` 恢复 business/admin/preview；检查两个 Bot 连接 ready、`4871/healthz` 及 `4872`/`4873` 端口。用测试群检查群名、背景、预算、默认团队和管理员已发布团队；旧项目列表应为空。再由维护者决定是否新建最小项目验证新账单与快照路径。离线合成库测试和 CI 不能替代本步 guest 与飞书现场验收。
+   输出 `mode: applied` 和 `coldBackup` 绝对路径后，确认 `PRAGMA foreign_key_check` 为空、`integrity_check=ok`；脚本已执行两项检查，并恢复旧主库模式、访问 ACL 和 mask 到新主库及当时存在的 WAL/SHM。旧库中有效可读写的具名 user/group 条目若在新文件上变为 `#effective:r--`，脚本会报错并回滚。复核 `retiredRuntimeMentions` 与 dry-run 一致，并用只读 SQLite 核对 `channels`、`crew_packs`、`crewforge_sessions` 与 `projects`、`runtime_attempts`、`project_events`、`source_ledger` 行数。保留冷备原位，不把它移入 Git 或发到飞书。
+4. **启动与现场核对。** 先恢复 business/admin，使其重新打开 WAL，然后在 guest 业务根执行 `getfacl -cp data/crewos.sqlite data/crewos.sqlite-wal data/crewos.sqlite-shm`：三者的 `user:crewpreview` 均须有有效 `rw`，`mask::` 须含 `w`，不能出现该条目 `#effective:r--`。`CrewDb` 会在打开 WAL 后按主库 ACL 对齐重建的 sidecar。再恢复 preview，并按第 4 节核对三个 unit 状态；检查两个 Bot 连接 ready、`4871/healthz` 及 `4872`/`4873` 端口。用测试群检查群名、背景、预算、默认团队和管理员已发布团队；旧项目列表应为空。再由维护者决定是否新建最小项目验证新账单与快照路径。离线合成库测试和 CI 不能替代本步 guest 与飞书现场验收。
 
 ### 换库回滚
 

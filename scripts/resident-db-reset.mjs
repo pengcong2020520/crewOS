@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { unzipSync } from 'fflate';
 import YAML from 'yaml';
 import { CrewDb } from '../dist/apps/server/src/store/db.js';
+import { captureSqlitePermissions, restoreSqlitePermissions } from '../dist/apps/server/src/store/sqlite-shared-permissions.js';
 import { ChannelConfiguration, channelConfigSnapshot } from '../dist/apps/server/src/gateway/channel-configuration.js';
 import { serviceRuntimeCapabilities } from '../dist/apps/server/src/agents/runtime-admission.js';
 import { doctorCheckExecution, validatePackAssets } from '../dist/packages/cli/src/doctor.js';
@@ -290,6 +291,7 @@ async function futureRealpath(target) {
 async function perform(root, dbFile, backupDir, plan) {
   const moved = [];
   let fresh;
+  const oldPermissions = captureSqlitePermissions(dbFile);
   const relativeDb = path.relative(root, dbFile);
   const sourcePaths = [relativeDb, `${relativeDb}-wal`, `${relativeDb}-shm`,
     `${relativeDb}-journal`, 'workspace', ...dataDirs.map((name) => `data/${name}`)];
@@ -307,6 +309,7 @@ async function perform(root, dbFile, backupDir, plan) {
       moved.push(relative);
     }
     fresh = new CrewDb(dbFile);
+    restoreSqlitePermissions(dbFile, oldPermissions);
     new ChannelConfiguration(fresh, null, { allowedChatIds: new Set(), adminUnionIds: new Set() });
     const migrated = {};
     fresh.transaction(() => {
@@ -353,6 +356,7 @@ async function perform(root, dbFile, backupDir, plan) {
         Number(fresh.raw.prepare(`SELECT COUNT(*) AS n FROM ${identifier(name)}`).get().n)) fail('RESET_HISTORY_NOT_EMPTY', name);
     }
     fresh.close(); fresh = undefined;
+    restoreSqlitePermissions(dbFile, oldPermissions);
     return { migrated, moved };
   } catch (error) {
     if (fresh) { fresh.close(); fresh = undefined; }

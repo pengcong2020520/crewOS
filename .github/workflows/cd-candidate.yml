@@ -17,6 +17,8 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      - name: Install POSIX ACL utilities for SQLite regression
+        run: sudo apt-get update && sudo apt-get install -y acl
       - run: npm ci
       - run: npm test
       - name: Build and verify release candidate
