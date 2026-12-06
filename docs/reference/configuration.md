@@ -24,7 +24,7 @@ ACP 与 Pi 的固定依赖及网关接线见[外部运行时配置](external-run
 | `CREWOS_DB_PATH` | `data/crewos.sqlite` | 否 | SQLite 文件路径；相对路径按仓库工作目录解析。 |
 | `CREWOS_SANDBOX_IMAGE` | 源码锁定的 `node@sha256` 镜像 | 否 | 无网 Node 沙箱镜像，必须写完整 SHA256 引用。 |
 | `CREWOS_EXTERNAL_RUNTIMES` | `pi`（业务／管理员入口） | 否 | 逗号分隔的运行时，可选 `pi`、`acp:codex`；只有实际适配器通过预检才准入。默认团队包使用 Pi。 |
-| `CREWOS_PI_GATEWAY_URL` | 无；本机模板为 `http://127.0.0.1:18080` | 启用 `pi` 时是 | Bifrost HTTP 根地址；常驻业务／管理员服务从宿主机回环端口访问。 |
+| `CREWOS_PI_GATEWAY_URL` | 无；本机模板为 `http://127.0.0.1:18080` | 启用 `pi` 时是 | Bifrost HTTP 根地址；常驻业务／管理员服务经宿主机回环入口转发至内部 Bifrost。 |
 | `CREWOS_PI_LEDGER_URL` | 无；本机模板为 `http://127.0.0.1:18081` | 启用 `pi` 时是 | 出口记账件控制 API 根地址；须与 Bifrost 所用记账件相同。 |
 | `BIFROST_SETUP_TOKEN` | 无 | 启用 `pi` 时是 | 为 Pi attempt、讨论回合和评测 job 创建短期 Bifrost 虚拟密钥；不交给 Pi SDK。 |
 | `CREWOS_EGRESS_ADMIN_TOKEN` | 无 | 启用 `pi` 时是 | 注册、查询及取消出口 lease；只留在父进程，不交给 Pi SDK 或评测子进程。 |

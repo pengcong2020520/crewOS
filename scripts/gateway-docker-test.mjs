@@ -134,7 +134,7 @@ try {
   const publicProbe = spawnSync('docker', ['exec', gatewayId, 'wget', '-T', '2', '-q', '-O', '/dev/null', 'http://1.1.1.1/'],
     { env, encoding: 'utf8', timeout: 5000 });
   assert.notEqual(publicProbe.status, 0, 'Bifrost container reached public IP');
-  const gatewayAddress = docker([...composeArgs, 'port', 'gateway', '8080']).trim();
+  const gatewayAddress = docker([...composeArgs, 'port', 'gateway-loopback', '8080']).trim();
   assert.match(gatewayAddress, /^127\.0\.0\.1:[0-9]+$/, 'Bifrost must publish only on host loopback');
   gatewayBase = `http://${gatewayAddress}`;
   assert.equal((await fetch(`${gatewayBase}/health`)).status, 200, 'host cannot reach Bifrost health');
@@ -232,7 +232,7 @@ try {
      })}); console.log(JSON.stringify({delta:result.chargeDeltaUsd,spent:s.getLease(${JSON.stringify(jsonLease.id)}).spentUsd})); s.close();`]).trim());
   assert.deepEqual(replay, { delta: 0, spent: .012345 });
   assert.equal(upstreamFailure, undefined, upstreamFailure?.message);
-  for (const service of ['gateway', 'model-ledger-egress']) {
+  for (const service of ['gateway', 'gateway-loopback', 'model-ledger-egress']) {
     const result = spawnSync('docker', ['logs', container(service)], { env, encoding: 'utf8', maxBuffer: 4_000_000 });
     assert.equal(result.status, 0);
     const logs = result.stdout + result.stderr;
@@ -245,7 +245,7 @@ try {
   if (stage !== 'startup') {
     const status = spawnSync('docker', [...composeArgs, 'ps', '-a'], { env, encoding: 'utf8' });
     console.error(`LEDGER_GATE_STATUS ${sanitize(status.stdout || status.stderr)}`);
-    for (const service of ['gateway', 'model-ledger-egress']) {
+    for (const service of ['gateway', 'gateway-loopback', 'model-ledger-egress']) {
       const ids = spawnSync('docker', ['ps', '-a', '--filter', `label=com.docker.compose.project=${project}`,
         '--filter', `label=com.docker.compose.service=${service}`, '--format', '{{.ID}}'], { env, encoding: 'utf8' });
       if (ids.stdout.trim()) {

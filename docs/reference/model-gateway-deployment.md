@@ -10,11 +10,12 @@
 | [`config/bifrost-pricing.json`](../../config/bifrost-pricing.json) | 本地 Bifrost 估算表；采用 [OpenCode Go 官方价格](https://opencode.ai/inference/go/v1/models)在 2026-12-05 核对的高上下文档位和 12 小时缓存写入价，不能替代供应商 `list_cost` |
 | [`scripts/gateway-config.mjs`](../../scripts/gateway-config.mjs) | 生成无真实密钥的 `config.json`、`model-parameters.json`、`pricing.json` |
 | [`deploy/model-gateway.compose.yaml`](../../deploy/model-gateway.compose.yaml) | 锁定 Bifrost 镜像、独立记账件、两个持久卷和单向网络隔离 |
+| [`deploy/gateway-loopback.Dockerfile`](../../deploy/gateway-loopback.Dockerfile)、[`scripts/gateway-loopback-proxy.mjs`](../../scripts/gateway-loopback-proxy.mjs) | 不持凭据的宿主机回环入口，固定转发至内部 Bifrost |
 | [`deploy/egress-ledger.Dockerfile`](../../deploy/egress-ledger.Dockerfile) | 用已构建的 Node 24 产物运行记账件 |
 | [`scripts/gateway-check.mjs`](../../scripts/gateway-check.mjs) | 核对清单与文件、运行镜像、健康、网络、挂载和容器内配置 |
 | [`deploy/resident-model-gateway.service`](../../deploy/resident-model-gateway.service) | Linux rootless Docker 用户的候选 systemd 用户服务；本 PR 不安装 |
 
-`model-internal` 是 Docker 内部网络；Bifrost 只接该网络，没有公网路由。Compose 将 Bifrost `8080` 发布到宿主机 `127.0.0.1:${CREWOS_GATEWAY_PORT:-18080}`，让 Docker 外的业务和管理员 systemd 用户服务访问；出口记账件同时接内部网与 `model-egress`，独占真实上游密钥，其控制 API 仅发布到 `127.0.0.1:${CREWOS_EGRESS_PORT:-18081}`。两个端口都只能绑定宿主机回环地址，Bifrost 仍不能直连公网。后续模型容器只可接 `crewos-model-gateway_model-internal`，不能接 `model-egress` 或默认可出网网络。配置生成目录默认是 `data/model-gateway/generated/`，只含环境变量引用和本地价格；Bifrost 与记账件分别使用持久卷。`gateway-compose down` 不删卷。
+`model-internal` 是 Docker 内部网络；Bifrost 只接该网络，没有公网路由。Docker 对只接内部网络的容器不会实际发布端口，因此不持凭据的 `gateway-loopback` 同时接内部网络和独立的 `model-ingress` 网络，把宿主机 `127.0.0.1:${CREWOS_GATEWAY_PORT:-18080}` 固定转发到 Bifrost `8080`。出口记账件同时接内部网与 `model-egress`，独占真实上游密钥，其控制 API 仅发布到 `127.0.0.1:${CREWOS_EGRESS_PORT:-18081}`。两个宿主端口都只绑定回环地址，Bifrost 仍不能直连公网。后续模型容器只可接 `crewos-model-gateway_model-internal`，不能接 `model-egress` 或默认可出网网络。配置生成目录默认是 `data/model-gateway/generated/`，只含环境变量引用和本地价格；Bifrost 与记账件分别使用持久卷。`gateway-compose down` 不删卷。Docker 的内部网络端口限制见 [Moby 维护者说明](https://github.com/moby/moby/discussions/53256)。
 
 清单中的 OpenCode Go 地址以 `/v1` 结尾；配置生成时 Bifrost 的上游改用记账件服务根地址，因为 Bifrost v2.4.0 转发 Responses 时会自行追加 `/v1/responses`。记账件再向固定的 OpenCode Go `/v1/responses` 发送一次 HTTPS 请求。
 
