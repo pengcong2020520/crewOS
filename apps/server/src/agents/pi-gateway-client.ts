@@ -142,4 +142,14 @@ export class PiGatewayClient {
     }
     return state.receipts;
   }
+
+  async cancelLease(leaseId: string): Promise<void> {
+    if (!/^[a-f0-9-]{36}$/.test(leaseId)) throw new Error('PI_LEDGER_LEASE_INVALID');
+    const response = await this.fetcher(`${this.config.ledgerUrl}/admin/leases/${leaseId}/cancel`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+      headers: { 'x-crewos-admin-token': this.config.ledgerAdminToken },
+    });
+    await response.body?.cancel();
+    if (!response.ok) throw new Error('PI_LEDGER_CANCEL_FAILED');
+  }
 }

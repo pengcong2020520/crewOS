@@ -97,7 +97,7 @@ export function validateCrewDefinition(manifest: CrewManifest, workflow: Workflo
     required(idPattern.test(role.id) && !roles.has(role.id), `invalid/duplicate role ${role.id}`);
     required(Array.isArray(role.readDirs) && Array.isArray(role.writeDirs), `missing directory contract for ${role.id}`);
     required(role.visionAccess === undefined || typeof role.visionAccess === 'boolean', `invalid visionAccess for ${role.id}`);
-    required(typeof role.runtime === 'string' && /^(?:harness|pi)$/.test(role.runtime), `invalid runtime for ${role.id}`);
+    required(typeof role.runtime === 'string' && /^(?:harness|pi|codex)$/.test(role.runtime), `invalid runtime for ${role.id}`);
     roles.add(role.id);
   }
   required(roles.has(workflow.coordinator), 'coordinator is not a role');

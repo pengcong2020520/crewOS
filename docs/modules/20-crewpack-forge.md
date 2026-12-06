@@ -40,7 +40,9 @@ Harness：非管理员、错群、缺 `union_id`、跨会话与旧配对均不�
 
 ### 运行时准入与发布一致性
 
-**Spec**：正式服务的包注册、Web 工坊 doctor/评测/发布及业务群激活只承认实际装配的执行器：默认 `pi` 须先通过网关与账本预检。`harness` 只供 CLI 离线演练。已退役的旧执行器与未知 runtime 均直接拒绝，host JSON 不能独自授权服务端工具。
+**Spec**：正式服务的包注册、Web 工坊 doctor/评测/发布及业务群激活只承认实际装配的执行器：默认 `pi` 须先通过网关与账本预检；按需启用 `codex` 时须额外通过本地锁定 `@openai/codex@0.172.0` 二进制无网可用性检查并复用同一网关预检。`harness` 只供 CLI 离线演练。已退役的旧执行器与未知 runtime 均直接拒绝，host JSON 不能独自授权服务端工具。
+
+2026-12-06（Step 7）：协议白名单扩展为 `harness | pi | codex`；`runtimeCapabilities`、宿主清单校验、`externalRuntimeSelection` 与 `serviceRuntimeCapabilities` 承认 `pi` 与 `codex`（服务准入按已装配适配器与宿主声明交集生效，默认服务仍仅启用 `pi`）。由于 Codex App Server 仅在轮次/请求层而不是内部 shell 子调用层计数，`doctorCheckExecution` 与 `CodexAppServerExecutor` 对 `role.runtime === 'codex'` 且声明 `node.agentLimits.maxToolCalls` 的节点统一以 `CODEX_TOOL_CALL_LIMIT_UNSUPPORTED` 拒绝（`pi` 与 `harness` 继续支持该字段）。标杆包 `fullstack-product-crew@1.0.4`（保持 `reference-only`）将 `fullstack-builder` 设为 `runtime: codex`，默认线上包 `mvp-fullstack-crew` 保持全员 `pi`。
 
 2026-12-06（Step 6）：原生编码桥运行时已删除，随之删除的还有它专属的 `agentLimits.maxToolCalls` 静态拒绝规则；协议继续保留该通用字段供 Pi 和 harness 使用。`runtimeCapabilities`、宿主清单校验与 `serviceRuntimeCapabilities` 只承认 `pi`（另加离线 `harness`）。标杆包 `fullstack-product-crew@1.0.3` 的研发角色改为 `pi`。
 

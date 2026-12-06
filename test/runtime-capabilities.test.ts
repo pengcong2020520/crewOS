@@ -73,6 +73,10 @@ test('Pi admission fails closed when gateway or ledger configuration is missing'
       /PI_GATEWAY_CONFIG_MISSING/);
     assert.deepEqual([...runtimeCapabilities({ ...host, runtimeCapabilities: ['pi'] })],
       ['harness', 'pi']);
+    assert.deepEqual([...runtimeCapabilities({ ...host, runtimeCapabilities: ['pi', 'codex'] })],
+      ['harness', 'pi', 'codex']);
+    const codexRouter = new RuntimeExecutorRouter({ codex: { execute: async () => ({ costUsd: 0, artifacts: {} }) } });
+    assert.deepEqual([...serviceRuntimeCapabilities({ ...host, runtimeCapabilities: ['pi', 'codex'] }, codexRouter.availableRuntimeIds())], []);
   } finally { db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 

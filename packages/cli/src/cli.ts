@@ -77,7 +77,7 @@ async function main(): Promise<void> {
   const execution = doctorCheckExecution(pack, runtimeCapabilities(host));
   const evaluation = await doctorCheckEvalDraft(pack);
   let gateway: { ok: boolean; issues: string[] } = { ok: true, issues: [] };
-  if (pack.manifest.roles.some(role => role.runtime === 'pi')) {
+  if (pack.manifest.roles.some(role => role.runtime === 'pi' || role.runtime === 'codex')) {
     try { await new PiGatewayClient(piGatewayConfigFromEnv(process.env)).preflight(); }
     catch (error) { gateway = { ok: false, issues: [error instanceof Error ? error.message : 'PI_GATEWAY_UNAVAILABLE'] }; }
   }

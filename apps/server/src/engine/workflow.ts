@@ -181,11 +181,12 @@ export class WorkflowRunner {
         this.db.emitEvent(project.id, 'audit_sandbox_test', { nodeId: node.id, sourceHash, ...tested });
         if (tested.exitCode !== 0 || tested.timedOut) throw new Error(`AUDIT_SANDBOX_TEST_FAILED: ${sandboxFailureSummary(tested.output, tested.timedOut)}`);
       }
-      result = await this.lanes.runInLane('standard', () => this.executor.execute({
+      const lane = role.runtime === 'codex' ? 'heavy' : 'standard';
+      result = await this.lanes.runInLane(lane, () => this.executor.execute({
         project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`, signal,
       }), signal);
       if (!Number.isFinite(result.costUsd) || result.costUsd < 0) throw new Error('INVALID_COST');
-      if (role.runtime === 'pi' && !result.attemptId) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
+      if ((role.runtime === 'pi' || role.runtime === 'codex') && !result.attemptId) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
     } catch (error) {
       const budgetCircuit = String(error).includes('BUDGET_CIRCUIT_OPEN');
       this.db.transaction(() => {

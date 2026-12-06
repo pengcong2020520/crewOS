@@ -74,7 +74,7 @@ export function runtimeChargeDelta(db: CrewDb, context: RuntimeChargeContext): n
   const { projectId, nodeId, roleId, runtime, packHash, attemptId, costUsd } = context;
   if (!money(costUsd)) throw new Error('RUNTIME_COST_INVALID');
   if (!attemptId) {
-    if (runtime === 'pi' && costUsd > 0) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
+    if ((runtime === 'pi' || runtime === 'codex') && costUsd > 0) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
     return costUsd;
   }
   const row = db.raw.prepare('SELECT * FROM runtime_attempts WHERE attempt_id=?').get(attemptId) as Attempt | undefined;
@@ -108,7 +108,7 @@ export class DurableRuntimeExecutor implements RoleExecutor {
     return this.runtime === 'pi' ? this.inner.budgetRestartMode : undefined;
   }
   constructor(readonly db: CrewDb, readonly runtime: string, readonly inner: RoleExecutor) {
-    if (runtime !== 'pi') throw new Error('DURABLE_RUNTIME_UNSUPPORTED');
+    if (runtime !== 'pi' && runtime !== 'codex') throw new Error('DURABLE_RUNTIME_UNSUPPORTED');
   }
 
   async execute(input: Input): Promise<ExecutionResult> {
@@ -166,13 +166,14 @@ export class DurableRuntimeExecutor implements RoleExecutor {
       if (claim.active) throw new RuntimeExecutionError('RUNTIME_ATTEMPT_ACTIVE', 0, this.runtime, 0, 0, 0,
         { outcome: 'unknown' });
       let blocked = claim.blocked;
-      if (this.runtime === 'pi' && blocked.state === 'unknown') {
-        const { readPiAttemptKnownUsage } = await import('./pi-attempt-meter.js');
-        const pi = this.inner as RoleExecutor & { recoverKnownUsage?: (input: Input, attemptId: string) =>
-          ReturnType<typeof readPiAttemptKnownUsage> };
-        const recovered = pi.recoverKnownUsage
-          ? await pi.recoverKnownUsage(input, blocked.attempt_id)
-          : await readPiAttemptKnownUsage(input.workspace.scratchDir, blocked.attempt_id);
+      if ((this.runtime === 'pi' || this.runtime === 'codex') && blocked.state === 'unknown') {
+        const recoverable = this.inner as RoleExecutor & { recoverKnownUsage?: (input: Input, attemptId: string) =>
+          Promise<{ costUsd: number; inputTokens: number; outputTokens: number; cacheReadTokens: number } | undefined> };
+        const recovered = recoverable.recoverKnownUsage
+          ? await recoverable.recoverKnownUsage(input, blocked.attempt_id)
+          : this.runtime === 'pi'
+            ? await (await import('./pi-attempt-meter.js')).readPiAttemptKnownUsage(input.workspace.scratchDir, blocked.attempt_id)
+            : await (await import('./codex-attempt-meter.js')).readCodexAttemptKnownUsage(input.workspace.scratchDir, blocked.attempt_id);
         if (recovered && (recovered.costUsd > blocked.cost_usd || recovered.inputTokens > blocked.input_tokens
           || recovered.outputTokens > blocked.output_tokens || recovered.cacheReadTokens > blocked.cache_read_tokens)) {
           blocked = this.db.transaction(() => {
@@ -186,8 +187,9 @@ export class DurableRuntimeExecutor implements RoleExecutor {
               .run(costUsd, inputTokens, outputTokens,
                 cacheReadTokens, new Date().toISOString(), blocked.attempt_id, blocked.cost_usd,
                 blocked.input_tokens, blocked.output_tokens, blocked.cache_read_tokens);
-            if (update.changes === 1) this.db.emitEvent(input.project.id, 'pi_attempt_known_usage_recovered', {
-              attemptId: blocked.attempt_id, nodeId: input.node.id, knownCostUsd: costUsd });
+            if (update.changes === 1) this.db.emitEvent(input.project.id,
+              this.runtime === 'codex' ? 'codex_attempt_known_usage_recovered' : 'pi_attempt_known_usage_recovered', {
+                attemptId: blocked.attempt_id, nodeId: input.node.id, knownCostUsd: costUsd });
             return this.db.raw.prepare('SELECT * FROM runtime_attempts WHERE attempt_id=?').get(blocked.attempt_id) as unknown as Attempt;
           });
         }
