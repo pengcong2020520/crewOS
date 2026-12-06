@@ -285,11 +285,11 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
       .includes('0.0.1'), true);
 
     fresh = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
-    for (const table of ['projects', 'project_events', 'runtime_attempts', 'runtime_attempt_reconciliations',
-      'source_ledger', 'step_checkpoints', 'forge_eval_jobs']) {
+    for (const table of ['projects', 'project_events', 'runtime_attempts', 'source_ledger', 'step_checkpoints', 'forge_eval_jobs']) {
       assert.equal(Number(fresh.raw.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n), 0, table);
     }
     assert.equal(fresh.raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='runtime_sessions'").get(), undefined);
+    assert.equal(fresh.raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='runtime_attempt_reconciliations'").get(), undefined);
     assert.deepEqual(fresh.raw.prepare('PRAGMA foreign_key_check').all(), []);
     assert.equal(fresh.raw.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
     assert.equal(fresh.raw.prepare('SELECT channel_context FROM channels WHERE chat_id=?').get('chat-live')!.channel_context,

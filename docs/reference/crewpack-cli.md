@@ -33,7 +33,7 @@ npm run crewpack -- doctor ./my-team.crew.zip ./host-environment.json
 npm run crewpack -- install ./my-team.crew.zip --host ./host-environment.json --into ./crews
 ```
 
-`--max-cost-usd` 给本次 CLI 评测设置不超过 $10 的 lease 总预算；省略时默认 $5。`--host` 的 `runtimeCapabilities` 必须列出团队声明的 Pi 或 ACP；当前 Pi 默认包打包时也须带实际宿主能力文件。此文件只是 CLI 的静态宿主清单，不能证明常驻服务已配置外部适配器；业务服务还会按实际路由能力重新核验。
+`--max-cost-usd` 给本次 CLI 评测设置不超过 $10 的 lease 总预算；省略时默认 $5。`--host` 的 `runtimeCapabilities` 必须列出团队声明的 `pi`；当前 Pi 默认包打包时也须带实际宿主能力文件。此文件只是 CLI 的静态宿主清单，不能证明常驻服务已配置外部适配器；业务服务还会按实际路由能力重新核验。
 
 `eval` 先离线加载角色本体、技能与 Wiki，遍历可达节点和成功路径；再把每题绑定到对应节点上下文，使用固定的 `promptfoo@0.126.0` 逐次请求本机回环适配器。适配器通过 Bifrost Responses 与出口账本使用一个 `eval` lease；子进程和 SDK 的重试不能超过 lease 的题数、请求体及输出上限。任一节点缺题、题目失败、跳过、超时或出口费用回执不完整都不生成报告。签名报告记录包与配置哈希、逐题类别、外发次数、lease ID 和每次供应商费用回执摘要。`pack` 重新计算这些证据，只接受 24 小时内本机 `eval` 签发的全绿报告；`doctor` 和 `install` 校验压缩包、签名、文件哈希、资产与宿主能力。已存在的 `crews/<packId>` 不会被覆盖。签名密钥保存在本机 `~/.crewos/eval-signing-key`（文件权限 600）；在另一台机器安装时须重新评测和打包。
 
@@ -43,7 +43,7 @@ CrewForge 管家生成的多角色包也使用此评测器。生成时的 `evals
 
 团队的 Promptfoo 配置必须在 `evals/promptfooconfig.yaml`。正式网关评测只接受 `init` 生成的固定 prompt、单个 `anthropic:messages:gpt-6-luna` provider、五到五十道具名题，以及 `contains`、`not-contains`、`equals`、`regex`、`is-json` 断言；`is-json` 只检查语法，不接受外部 schema 值。每题的 `vars.question` 至少 20 字符，`metadata.nodeId` 指向当前工作流节点；系统注入 `packContext`，不能由题目覆盖。配置与角色资料中的 Nunjucks 模板语法被拒绝；Promptfoo 子进程仅获得必要运行环境和本机回环令牌，并禁用环境变量模板。配置任意字段中的 `file://` 或脚本引用（包括 `vars` 和断言）、`providerOutput`、跳题和手工 `evalPassed` 不进入正式门禁。旧 `fullstack-product-crew` 的 `automated-mock` 文件是原始参考材料，不能直接评测发布。
 
-可用 `npm run pack:draft -- crews/my-team ./my-team-draft.crew.zip` 备份草稿；它始终标为 `evalPassed:false`，不可安装。正式报告和 CLI 返回的 `evaluationScope` 为 `pack-declared-model-cases-and-offline-ontology-workflow-graph`。`evalPassed:true` 仅表示团队包**自行声明的模型场景题**通过，且本体加载和工作流图离线检查通过；不证明模型实际遵循所有技能规则，也不代表在飞书、Docker、ACP 或完整工作流中端到端验收。这些外部能力仍需独立 harness。
+可用 `npm run pack:draft -- crews/my-team ./my-team-draft.crew.zip` 备份草稿；它始终标为 `evalPassed:false`，不可安装。正式报告和 CLI 返回的 `evaluationScope` 为 `pack-declared-model-cases-and-offline-ontology-workflow-graph`。`evalPassed:true` 仅表示团队包**自行声明的模型场景题**通过，且本体加载和工作流图离线检查通过；不证明模型实际遵循所有技能规则，也不代表在飞书、Docker 或完整工作流中端到端验收。这些外部能力仍需独立 harness。
 
 ## 故障定位
 

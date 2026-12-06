@@ -1,7 +1,7 @@
 schemaVersion: 1
 id: fullstack-product-crew
 name: 筑域全栈产品研发战队
-version: 1.0.2
+version: 1.0.3
 executionMode: reference-only  # 原始蓝图本体；样板契约尚未完全满足，不得作为正式包安装
 description: 从业务需求与参考草图出发，完成可执行架构契约、TDD 全栈实现、独立对抗安全审计与唯一飞书文档交付
 
@@ -44,7 +44,7 @@ roles:
   - id: fullstack-builder
     name: 全栈研发工程师 · 陈默
     color: purple
-    runtime: acp:codex               # 由已装配的 ACP 编码角色执行多文件工程构建
+    runtime: pi                      # 由 Pi 执行多文件工程构建；后续版本计划为重型研发角色引入独立 Codex 运行时
     visionAccess: false
     sandboxProfile: py-node-calc
     skills: [tdd-slice-implementation]

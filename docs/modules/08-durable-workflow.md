@@ -18,13 +18,13 @@
 
 ## Pi 发布产物的人工关口校验（本分支，离线实现）
 
-人工审批前，所有通过持久 attempt 发布产物的运行时（现有 Pi 与 ACP）按完成的 `step_checkpoints` 和最新 `artifact_revisions` 校验声明路径、发布角色、工作流节点及当前文件 SHA。审计节点产物也使用同一发布证明；旧 Messages 路径保留其工具事件校验。若前置节点的正式产物被改写，关口以 `GATE_ARTIFACT_TAMPERED` 拦下且不记录审批决定。本分支不改变 Pi 服务准入与工作流路由。
+人工审批前，所有通过持久 attempt 发布产物的运行时（现有 Pi）按完成的 `step_checkpoints` 和最新 `artifact_revisions` 校验声明路径、发布角色、工作流节点及当前文件 SHA。审计节点产物也使用同一发布证明；旧 Messages 路径保留其工具事件校验。若前置节点的正式产物被改写，关口以 `GATE_ARTIFACT_TAMPERED` 拦下且不记录审批决定。本分支不改变 Pi 服务准入与工作流路由。
 
-离线 harness：`test/durable-runtime-executor.test.ts` 分别用 Pi 与 ACP 的持久发布路径验证前置 task 和审计产物被改写后，审批保持等待且不写关口决定；在本地 macOS 完整 `npm test` 为 738 通过、1 项仅限 Linux POSIX ACL 测试跳过。此结果不代表飞书审批或正式服务现场验证。
+离线 harness：`test/durable-runtime-executor.test.ts` 用 Pi 的持久发布路径验证前置 task 和审计产物被改写后，审批保持等待且不写关口决定；在本地 macOS 完整 `npm test` 为 738 通过、1 项仅限 Linux POSIX ACL 测试跳过。此结果不代表飞书审批或正式服务现场验证。
 
 ## Bifrost 出口账本门禁（2026-12-05）
 
-本轮在独立部署模板中加入常驻出口记账件，不将任何 Messages、群聊、评测、Pi 或 ACP 请求切往网关，也不改变既有 attempt 账本。Bifrost 的异步日志不能作为逐次外发前的 durable intent 或回执；独立 SQLite WAL 账本采用 `synchronous=FULL`，每次 intent、dispatched 与终态回执在事务提交后才推进网络步骤。Bifrost 的内容日志与 raw response 回显关闭；出口记账件只在有界内存读取原始回包以提取费用与用量，不保存正文。
+本轮在独立部署模板中加入常驻出口记账件，不将任何 Messages、群聊、评测、Pi 或原生编码桥请求切往网关，也不改变既有 attempt 账本。Bifrost 的异步日志不能作为逐次外发前的 durable intent 或回执；独立 SQLite WAL 账本采用 `synchronous=FULL`，每次 intent、dispatched 与终态回执在事务提交后才推进网络步骤。Bifrost 的内容日志与 raw response 回显关闭；出口记账件只在有界内存读取原始回包以提取费用与用量，不保存正文。
 
 七项 CI 合成容器断言须实证每次物理外发前持久 intent、逐次 FULL 同步回执、断连时物理外发仅一次、流式与非流式 `list_cost`、unknown 不自动重派、预算硬阻断与重复回执不双扣。断连先写 unknown 再向 Bifrost 返回完整 502，后续同 lease 409。旧模板在 `max_retries=0` 下的直接 TCP 断连曾出现 3 次上游命中，故此处必须测完整链路。lease 的新预算由 `min(项目单步上限, 项目剩余预算, 节点上限, 全局护栏)` 确定；本 PR 不改旧执行器的 `$0.30` 门禁，团队包默认单步 `$0.45` 只在新 lease 申请中生效。门禁通过前任何运行时都不得使用本轮网关处理付费流量。
 
@@ -74,7 +74,7 @@ Harness 用可控 SQLite 夹具验证缺项、跳步、角色越权和重复关�
 - **责任与外部契约**：按 crew workflow DAG 运行节点、纯校验、人工关口与书签；重启后按输入血缘续跑，不重复已提交节点。
 - **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
 
-## 运行时持久调用契约（ACP 与 Pi）
+## 运行时持久调用契约（Pi）
 
 状态：持久调用账本及外部 Runtime 装配已入主线；P-0019 的计费、负责人重试与等待关口重启，以及 P-0022 的在途停止见[真实记录](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。下述离线夹具与旧基线保留当时证据边界。
 
@@ -82,7 +82,7 @@ Harness 用可控 SQLite 夹具验证缺项、跳步、角色越权和重复关�
 
 - **代码基线与既有语义隔离**：扩展前 `main`（`ffc54a81`）正式路径仅包含早期直接 Messages 执行器；旧 PR13 属于包含独立 Gateway/ACP 与未完成硬门禁的未合并候选，不得视为已合入或已验收基线。本契约**为持久运行时提供统一的 durable executor 包装**；早期手写 Messages 执行器已于 Step 5 删除。
 - **声明式路由显式拒绝**：当工作流或节点声明的运行时路由缺少对应适配器时，必须在调度前明确拒绝并报错，严禁静默降级或用直接 Messages 冒充外部运行时执行。
-- **需求与版本锁定**：原始 `source` 需求保持不改；所有引入的外部运行时、Gateway 与 ACP 依赖必须在配置与锁文件中精确锁定真实版本，不得使用浮动版本。
+- **需求与版本锁定**：原始 `source` 需求保持不改；所有引入的外部运行时、Gateway 与 Pi 依赖必须在配置与锁文件中精确锁定真实版本，不得使用浮动版本。
 - **宿主机与环境边界**：真实运行与容器沙箱宿主为原生 Linux（双 UID / rootless Docker），Mac 仅作控制端使用；严禁沿用 Mac sandbox 的测试或运行证据冒充 Linux 宿主验收。
 - **演进优先级与合入纪律**：按分 PR 接线；动线上路径的 PR 须在 CI/CD 和真实飞书验证通过后方可 merge，再受控升级常驻 Bot。
 
@@ -123,7 +123,7 @@ Harness 用可控 SQLite 夹具验证缺项、跳步、角色越权和重复关�
 - **至多一次入账**：费用结算与账本 `charge` 标记必须在**同一个 SQLite 事务**中完成，保证单次 attempt 至多入账一次；任何中断、失败或取消场景下，已获得的已知部分费用均须保留在账本中。
 - **前置与外发后状态严格分离**：未实际发出外部调用的记录保持 `not_started`；一旦外发即进入 `running`，终态只能落为 `settled` 或 `unknown`，不得混用。
 - **派发标记的提交顺序**：适配器在每条可能收费或产生副作用的远端 RPC 前，同步调用 `runtimeAttempt.markDispatched()`，并确认承载该标记的 SQLite 事务已提交后才调用远端。回调首次只对本 attempt 执行 `not_started → running` 的条件更新；同一 owner、PID 与已落库时间戳的后续调用幂等且不重记事件。若外层事务回滚，以持久账本状态而非进程内布尔值判断并允许重新标记。未标记却返回产物或费用时保守进入 `unknown`。
-- **用量证明**：ACP 使用父进程 `model-response-broker` 的固定路由、请求门禁和逐次 intent/receipt；适配器持久化并读回回执，保留 `fsync` 与 unknown 止损。结算声明须附来源为 `broker_receipts` 且绑定本次请求键的 `RuntimeUsageProof` 和完整 token 用量。缺证结果不能因 `costUsd=0` 被标为已结算。
+- **用量证明**：Pi 使用父进程 `model-response-broker` 的固定路由、请求门禁和逐次 intent/receipt；适配器持久化并读回回执，保留 `fsync` 与 unknown 止损。结算声明须附来源为 `broker_receipts` 且绑定本次请求键的 `RuntimeUsageProof` 和完整 token 用量。缺证结果不能因 `costUsd=0` 被标为已结算。
 - **恢复与扣费绑定**：恢复缓存只取白名单中的声明产物、用量与回执字段；不保存 SDK 原始响应或调试字段。扣费前核对 attempt 与项目、节点、角色、运行时、包哈希及 `settled`/`unknown` 状态，并与项目费用写入共用事务。确未派发且零费用的 `not_started` 失败允许再次预检，但不能借其他 attempt 的收费标记。
 - **活动所有者保守判定**：同一项目节点的 `running` attempt 只有确认原进程 PID 不存在（`ESRCH`）才降为 `unknown`；PID 复用或权限导致无法证明死亡时只阻止第二派发。此处不声称具备跨主机租约或远端主动查询能力。
 - **负责人重试的未决边界**：`/retry` 与旧摘要卡回调共用的 `retryFailed`，须在同一 SQLite 事务内先检查本项目是否仍有 `running` 或无可复核 reconciliation 的 `unknown` `runtime_attempts`。存在未决尝试时返回可读的费用待核对原因，不改变项目状态、`intent epoch`、`project_retry_requested` 事件或已入账费用；同一已拒绝飞书消息重投也不得在结清后变成新的付费意图，仅允许另发新消息。可保存受限拒绝收据，但它不属于执行意图。结清后仍按原负责人、失败状态与预算门禁处理。此检查不能替代外部回执核账。
@@ -133,7 +133,7 @@ Harness 用可控 SQLite 夹具验证缺项、跳步、角色越权和重复关�
 
 从已持久化的 attempt 缓存恢复输出，**仅代表外部调用产物已取回**，绝不意味着该产物已通过质量、安全或流程验收。以下既有门禁必须全部保持且按原约束执行：
 
-1. **产物校验与角色约束**：仍须通过节点声明的 `validatorConfig` 纯校验与声明输出完整性检查；恢复结果不能跳过校验。 Gateway/ACP 的人审关口，包括直接审计终审和隔文档节点的发布关口，须以与书签同事务提交的 `artifact_revisions` 核对本项目、声明路径、产出角色和原文字节 SHA；直接 Messages 继续核 `agent_tool_call`，不能只依据 SDK 进度事件或缓存结果接受审批。篡改或缺失审计证据时，批准不得消费关口。
+1. **产物校验与角色约束**：仍须通过节点声明的 `validatorConfig` 纯校验与声明输出完整性检查；恢复结果不能跳过校验。 人审关口，包括直接审计终审和隔文档节点的发布关口，须以与书签同事务提交的 `artifact_revisions` 核对本项目、声明路径、产出角色和原文字节 SHA；直接 Messages 继续核 `agent_tool_call`，不能只依据 SDK 进度事件或缓存结果接受审批。篡改或缺失审计证据时，批准不得消费关口。
 2. **独立 Docker 沙箱复测**：具有相应声明的研发和审计节点仍须由独立无网 Linux Docker 沙箱复跑声明测试并记入 `audit_sandbox_test` 与 `v2:<sha256>` 源码哈希。
 3. **人工关口、预算与终审流**：既有 `budget_paused` 限额检查、两道人工关口（`gate_decision`）、Docx outbox 幂等投递与确认、终审预览以及负责人 `/stop` 急停机制均不放宽。
 4. **打回真实变更核验**：负责人打回后的直接返工节点仍执行原字节基线比对，必须存在至少一份声明产物发生字节变化；是否满足意见仍由后续审阅与人工关口确认。不得因恢复旧 attempt 缓存输出而绕过返工修改要求。
@@ -149,7 +149,7 @@ Harness 用可控 SQLite 夹具验证缺项、跳步、角色越权和重复关�
    - 注入 `running`、`unknown`、缺完整费用证据及取消未确认收束场景：确认无法发起新派发或自动重试；缺费用记录明确为未知而非 `0`；已知部分费用保留且账本留有可追溯 `receipt`；取消仅在收束确认与账本均完整时标为 `settled`。
    - 缓存输出恢复场景下，依次验证纯校验、独立沙箱测试、预算检查、打回真实变更核验与 Docx outbox 仍被严格触发。
 2. **原生 Linux 真实环境与飞书全链验收**
-   - **真实运行时与工具链**：在原生 Linux 双 UID / rootless Docker 宿主机使用锁定版本 ACP 执行器完成节点产物生成；离线 harness 不能代替现场验证。
+   - **真实运行时与工具链**：在原生 Linux 双 UID / rootless Docker 宿主机使用锁定版本 Pi 执行器完成节点产物生成；离线 harness 不能代替现场验证。
    - **角色 Wiki 检索**：真实执行中观测到角色从锁定快照检索 Wiki 并在输出中带有可核对的 Wiki 来源引用。
    - **活动急停与重启一致性**：真实运行活动节点期间触发 `/stop` 与进程/服务重启，日志与账本可观测到远端/容器收束核验（未确认则停在 `unknown`）、无重复外部派发且无双计费。
    - **飞书端到端全链**：真实飞书群内跑通两道人工关口批准/打回返工、Docx 投递与确认、终审预览及预览负责人停止；PR 分阶段 merge 并升级常驻 Bot 后，留存 Agent 自行发送测试消息并完成全链响应的在线证据。
@@ -244,15 +244,14 @@ PR04 另验：两个群选择不同默认包；改默认后旧项目续跑仍命
 ## 外部运行时服务装配契约（已实现，仍按场景验收）
 
 ### 1. 基线与正式链保留
-当前服务保留 Messages 路径、独立 Docker 测试和人工关口，同时按已配置库存启用 `DurableRuntimeExecutor` 与 ACP 适配器。旧 PR13 仍为冻结 Draft，不能整包采纳。
+当前服务保留独立 Docker 测试和人工关口，并按已配置库存启用 `DurableRuntimeExecutor` 与 Pi 适配器（手写 Messages 路径与原生编码桥已分别于 Step 5、Step 6 删除）。旧 PR13 仍为冻结 Draft，不能整包采纳。
 
 ### 2. 准入配置与拒绝规则
-运行拓扑限定为 Linux 常驻双 UID / rootless Docker，Mac 仅作控制端。外部 factory 仅接入已配置并通过路径、版本、无模型预检的 ACP SDK `2.12.0`、`codex-acp` `2.12.1` 与 Codex `0.172.0`。factory inventory 与宿主声明取交集；未知或缺配置的运行时一律拒绝。
+运行拓扑为 Linux 常驻双 UID / rootless Docker，Mac 仅作控制端。外部 factory 仅接入已配置并通过网关与出口账本预检的 Pi 适配器；未知或缺配置的运行时一律拒绝。原生编码桥的路径、版本与 Docker 预检已随其删除。
 
 ### 3. 启动约束、隔离与上下文契约
-工厂构造及管理员启动不发供应商请求，不启动任务会话；启用时仅做无模型 Docker/rootless/镜像/版本预检。
-- **ACP**：运行于无网、只读 root、UID `65534`、`capDropALL`/NNP 独立 Linux 容器，`inputs`/`skills` 只读、`outputs`/`scratch` 可写，仅连本次 UDS broker；策略固定 schema，拒绝 `permission`/`elicitation`。原生工具目录与内层工具须实际预检确认，未确认不入生产。
+工厂构造及管理员启动不发供应商请求，不启动任务会话；启用时仅做无模型网关与账本预检。
 - **Shared external context**：按项目锁定 `packHash` 读取身份/`skills`、最新需求、负责人关口、上游产物与返工；Wiki 仅角色静态检索命中并保留 path/source SHA，属低信任参考，不全文塞库，不当附件 `source_ledger`。
 
 ### 4. 验收边界与方案差异
-零供应商 planner 仅证明协议与隔离；既有 ACP 现场链证据见[历史验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。新运行时接线与线上切换须另做现场验收。
+原生编码桥的既有现场链证据见[历史验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。新运行时接线与线上切换须另做现场验收。

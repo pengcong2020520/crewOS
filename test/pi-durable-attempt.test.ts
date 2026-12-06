@@ -326,7 +326,7 @@ test('Pi Bifrost mode issues an attempt key and forwards the exact lease header 
   const f = await fixture({ gateway: config });
   try {
     await new PiGatewayClient(config).preflight();
-    const admitted = await createExternalRuntimeAdapters(f.db, { repoRoot: f.root, env: {
+    const admitted = await createExternalRuntimeAdapters(f.db, { env: {
       CREWOS_EXTERNAL_RUNTIMES: 'pi', CREWOS_PI_GATEWAY_URL: config.gatewayUrl,
       CREWOS_PI_LEDGER_URL: config.ledgerUrl, BIFROST_SETUP_TOKEN: setupToken,
       CREWOS_EGRESS_ADMIN_TOKEN: config.ledgerAdminToken,

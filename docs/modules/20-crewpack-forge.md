@@ -40,13 +40,13 @@ Harness：非管理员、错群、缺 `union_id`、跨会话与旧配对均不�
 
 ### 运行时准入与发布一致性
 
-**Spec**：正式服务的包注册、Web 工坊 doctor/评测/发布及业务群激活只承认实际装配的执行器：默认 `pi` 须先通过网关与账本预检；ACP 须同时匹配真实适配器清单与宿主声明。`harness` 只供 CLI 离线演练。已退役的旧执行器与未知 runtime 均直接拒绝，host JSON 不能独自授权服务端工具。
+**Spec**：正式服务的包注册、Web 工坊 doctor/评测/发布及业务群激活只承认实际装配的执行器：默认 `pi` 须先通过网关与账本预检。`harness` 只供 CLI 离线演练。已退役的旧执行器与未知 runtime 均直接拒绝，host JSON 不能独自授权服务端工具。
 
-ACP 容器不能证明全部内层工具调用的精确总数。ACP task/review 节点若显式声明 `agentLimits.maxToolCalls`，须在 doctor、评测、打包、安装和工坊静态检查时一致拒绝；协议保留通用字段供 Pi 和 harness 使用。
+2026-12-06（Step 6）：原生编码桥运行时已删除，随之删除的还有它专属的 `agentLimits.maxToolCalls` 静态拒绝规则；协议继续保留该通用字段供 Pi 和 harness 使用。`runtimeCapabilities`、宿主清单校验与 `serviceRuntimeCapabilities` 只承认 `pi`（另加离线 `harness`）。标杆包 `fullstack-product-crew@1.0.3` 的研发角色改为 `pi`。
 
 **Plan**：以 `doctor.ts` 的 `HostEnvironment.runtimeCapabilities` 与 `runtimeCapabilities(host)` 解析离线宿主清单；业务服务以 `RuntimeExecutorRouter.availableRuntimeIds()` 取得真实已接通运行时，并与宿主清单取交集后准入。判定须贯穿目录与 ZIP `doctor`、CLI `eval`/`pack`/`install`、CrewForge `clone`/`ready`/`review`/`release`、Web 工坊评测/发布及 `PackRuntimeRegistry`。纯离线操作沿用同一默认边界和未知拒绝规则。
 
-**Harness**：默认状态包含 ACP 声明的包须被拒；伪造 host JSON 或 manifest 不能扩大真实路由能力。配置实际适配器后，串联目录、ZIP、评测、发布、安装、工坊与运行时注册，验证门禁一致。
+**Harness**：默认状态包含未准入运行时声明的包须被拒；伪造 host JSON 或 manifest 不能扩大真实路由能力。配置实际适配器后，串联目录、ZIP、评测、发布、安装、工坊与运行时注册，验证门禁一致。
 
 ## PR10 · 管家造队核心契约
 

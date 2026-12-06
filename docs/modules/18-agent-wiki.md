@@ -27,7 +27,7 @@ Pi 执行前使用 `compileRoleWiki` 对当前角色锁定团队包中的 Wiki �
 ### 模块定位与架构边界
 
 - **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L4，里程碑 M3，目标源码 `memory/agent-wiki.ts`；机制参考[旧项目 Wiki 机制调研](../archive/implementation/legacy-agent-handoff.md)。
-- **核心接口目标**：导出本地、只读、确定性的单角色编译与检索接口（`compileRoleWiki` / 角色配置编译结果 + `searchRoleWiki`），保持接口边界清晰以便后续对接 Gateway / ACP 适配器。
+- **核心接口目标**：导出本地、只读、确定性的单角色编译与检索接口（`compileRoleWiki` / 角色配置编译结果 + `searchRoleWiki`），保持接口边界清晰以便后续对接后续外部运行时（如 Codex Harness）。
 - **依赖边界**：正式项目沿用上游 `PackRuntimeRegistry` 的锁定包校验；编译接口接受调用方授权的包与预期哈希，并在读取前后复核整包。第一阶段不写回源 Wiki、不写编译产物或持久化 Vault、不发外部网络请求、不需要数据库迁移。静态索引按 `(pack_id, version, pack_hash, role)` 元组确定性重建；后续适配器可按该元组缓存，本阶段不声明已有缓存。
 
 ### 第一阶段 PR 编译与诊断契约
@@ -81,7 +81,7 @@ Pi 执行前使用 `compileRoleWiki` 对当前角色锁定团队包中的 Wiki �
    - 将角色任务提示词、`roleSystemPrompt` 与 `ChannelDiscussion` 中的全量/系统级 Wiki 拼接替换为基于统一检索服务的有界低信任摘录，维持 `SKILL.md` 必读门禁、既有预算、工具上限、fresh test、owner return、人工门禁及 PR08 `scratch` 隔离语义。
 4. **补齐离线自动化 Harness 并留待联调**：
    - 在不修改原始团队包资产的前提下编写单元与集成测试夹具，覆盖本页全部离线断言并运行完整本地回归。
-   - 后续阶段再依次推进：Gateway / ACP 适配、`data/agent-homes` 持久化 Vault 与项目/协作层扩展、`hotInjectHumanRule` 与 `wiki_lint` UI，以及文档级 Wiki 引用校验（若第一阶段暂缓）。
+   - 后续阶段再依次推进：外部运行时适配、`data/agent-homes` 持久化 Vault 与项目/协作层扩展、`hotInjectHumanRule` 与 `wiki_lint` UI，以及文档级 Wiki 引用校验（若第一阶段暂缓）。
 
 ## Harness 验收
 

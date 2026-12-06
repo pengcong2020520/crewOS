@@ -234,7 +234,7 @@ function renderLanes(projects) {
   if (state.snapshot.lanes) {
     const container = $('lane-summary');
     container.replaceChildren();
-    for (const [key, label] of [['control', 'Control / Chat'], ['standard', 'Standard'], ['heavy_acp', 'Heavy ACP']]) {
+    for (const [key, label] of [['control', 'Control / Chat'], ['standard', 'Standard'], ['heavy', 'Heavy']]) {
       const value = state.snapshot.lanes[key];
       if (!value) continue;
       const item = element('span', 'lane');

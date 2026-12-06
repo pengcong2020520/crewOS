@@ -5,7 +5,7 @@
 ## Spec
 
 - **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L2，里程碑 M1，目标源码 `engine/lane-triage.ts`。
-- **责任与外部契约**：Control/Chat 20、Standard 10、Heavy ACP 3 的独立限额；管控命令不排进 Heavy 队列。
+- **责任与外部契约**：Control/Chat 20、Standard 10、Heavy 3 的独立限额；重型车道名称为中性 `heavy`，当前已准入的 Pi 角色走 Standard，`heavy` 留给后续重型工程运行时；管控命令不排进 Heavy 队列。
 - **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
 
 ## Plan / Tasks

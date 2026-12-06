@@ -22,7 +22,7 @@ function usageProof(input: Input) {
 }
 
 test('external review and release gates authenticate committed audit bytes without consuming a tampered approval', async () => {
-  for (const runtime of ['acp:codex', 'pi'] as const) for (const topology of ['direct-review', 'release-evidence'] as const) {
+  for (const runtime of ['pi'] as const) for (const topology of ['direct-review', 'release-evidence'] as const) {
     const root = await mkdtemp(path.join(tmpdir(), 'crewos-durable-audit-gate-'));
     const packDir = path.join(root, 'crews/mvp-fullstack-crew');
     let db: CrewDb | undefined;
@@ -112,7 +112,7 @@ test('external review and release gates authenticate committed audit bytes witho
 });
 
 test('external runtime gates verify committed artifact bytes before accepting the owner decision', async () => {
-  for (const runtime of ['acp:codex', 'pi'] as const) {
+  for (const runtime of ['pi'] as const) {
     const f = await fixture();
     try {
       f.input.pack.manifest.roles[0]!.runtime = runtime;
@@ -161,7 +161,7 @@ async function fixture() {
 test('runtime router rejects absent adapter without calling another runtime', async () => {
   const f = await fixture(); let calls = 0;
   try {
-    const router = new RuntimeExecutorRouter({ 'acp:codex': { execute: async () => { calls++; return { costUsd: 0, artifacts: {} }; } } });
+    const router = new RuntimeExecutorRouter({ harness: { execute: async () => { calls++; return { costUsd: 0, artifacts: {} }; } } });
     assert.throws(() => router.execute(f.input), /RUNTIME_UNAVAILABLE: pi/);
     assert.equal(calls, 0);
   } finally { await f.dispose(); }
@@ -252,12 +252,11 @@ test('invalid outputs still preserve a fully known provider fee rather than beco
   } finally { await f.dispose(); }
 });
 
-test('a settled ACP broker refusal keeps its exact code and fee across a database reopen', async () => {
+test('a settled parent broker refusal keeps its exact code and fee across a database reopen', async () => {
   const f = await fixture();
   try {
-    f.input.pack.manifest.roles[0]!.runtime = 'acp:codex';
     const code = 'ACP_BROKER_BODY_TOO_LARGE';
-    const executor = new DurableRuntimeExecutor(f.db, 'acp:codex', { execute: async input => {
+    const executor = new DurableRuntimeExecutor(f.db, 'pi', { execute: async input => {
       input.runtimeAttempt!.markDispatched();
       throw new RuntimeExecutionError(code, .006, 'gpt-6-luna', 100, 10, 0,
         { outcome: 'settled', usageProof: usageProof(input) });
@@ -412,7 +411,7 @@ test('charge rejects a different node, role, pack or unstarted attempt even for 
     const result = await new DurableRuntimeExecutor(f.db, 'pi', { execute: async input =>
       completed(input, { scope_brief: 'paid output' }, .05) }).execute(f.input);
     for (const patch of [{ nodeId: 'other_node' }, { roleId: 'other_role' }, { packHash: 'b'.repeat(64) },
-      { runtime: 'acp:codex' }]) {
+      { runtime: 'harness' }]) {
       assert.throws(() => f.db.transaction(() => runtimeChargeDelta(f.db,
         { ...chargeContext(f.input, result.attemptId, .05), ...patch })), /RUNTIME_CHARGE_UNVERIFIED/);
     }

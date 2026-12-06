@@ -1,5 +1,4 @@
 import type { CrewDb, ProjectRow } from '../store/db.js';
-import { isAcpUnknownReconciled } from '../ops/acp-unknown-reconciliation.js';
 
 // Current usage markers and the legacy charged reply format. Execution/reply
 // echoes and budget restart references must not be counted a second time.
@@ -55,9 +54,11 @@ function identifier(value: string | null): string | null {
 
 /** Project-scoped aggregate only; request keys, receipts and owner identities stay in the private ledger. */
 export function readUnsettledRuntimeBilling(db: CrewDb, projectId: string): ProjectBilling['unsettledRuntime'] {
-  const rows = db.raw.prepare("SELECT * FROM runtime_attempts WHERE project_id=? AND state IN ('running','unknown')")
-    .all(projectId) as Array<Parameters<typeof isAcpUnknownReconciled>[1]>;
-  const pending = rows.filter(attempt => attempt.state === 'running' || !isAcpUnknownReconciled(db, attempt));
+  // The retired runtime's cost top-up records no longer settle an attempt; every
+  // unsettled attempt is reported with the cost already known for it.
+  const pending = db.raw.prepare(`SELECT cost_usd,charged_usd FROM runtime_attempts
+    WHERE project_id=? AND state IN ('running','unknown')`).all(projectId) as
+    Array<{ cost_usd: number; charged_usd: number }>;
   const row = { attempts: pending.length, known_partial_usd: pending.reduce((n, a) => n + a.cost_usd, 0),
     charged_partial_usd: pending.reduce((n, a) => n + a.charged_usd, 0) };
   if (!Number.isSafeInteger(row.attempts) || row.attempts < 0 || !Number.isFinite(row.known_partial_usd)

@@ -40,7 +40,7 @@ async function main(): Promise<void> {
       !Array.isArray(candidate.sandboxProfiles) || candidate.sandboxProfiles.some((item) => typeof item !== 'string') ||
       (candidate.runtimeCapabilities !== undefined && (!Array.isArray(candidate.runtimeCapabilities) ||
         candidate.runtimeCapabilities.some((id) => typeof id !== 'string' ||
-          id !== 'acp:codex' && id !== 'pi')))) {
+          id !== 'pi')))) {
       throw new Error('CREWOS_HOST_ENVIRONMENT_INVALID');
     }
     host = candidate;
@@ -49,7 +49,7 @@ async function main(): Promise<void> {
   startupDb = db;
   // Inventory probes do not open a native agent or make a supplier request.
   const runtimeEnv = { ...process.env, CREWOS_EXTERNAL_RUNTIMES: process.env.CREWOS_EXTERNAL_RUNTIMES ?? 'pi' };
-  const external = await createExternalRuntimeAdapters(db, {repoRoot,env:runtimeEnv});
+  const external = await createExternalRuntimeAdapters(db, {env:runtimeEnv});
   if (!external.piGatewayReady) throw new Error('PI_GATEWAY_CONFIG_MISSING');
   const configured = new Set(external.availableRuntimeIds);
   console.log(`CrewOS admin admitted runtimes: ${[...serviceRuntimeCapabilities(host,configured)].sort().join(',')}`);

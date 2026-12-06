@@ -12,7 +12,6 @@ const publicCodes = new Set([
   'SCHEMA_REQUIRED', 'MERMAID_REQUIRED', 'SANDBOX_TEST_FAILED', 'SANDBOX_COVERAGE_INSUFFICIENT',
   'AUDIT_RETRY_EXHAUSTED', 'BUDGET_CIRCUIT_OPEN', 'PACK_PIN_MISMATCH',
   'SOURCE_PARSE_CACHE_UNAVAILABLE',
-  'ACP_REQUEST_LIMIT',
   'PI_ROUND_LIMIT', 'PI_TOOL_CALL_LIMIT', 'PI_TOOL_REJECTION_LIMIT',
   'PI_TIME_LIMIT', 'PI_TEST_TIMEOUT', 'PI_TEST_TIMEOUT_UNDIAGNOSED',
   'PI_TEST_REPAIR_LIMIT', 'PI_TEST_SANDBOX_UNAVAILABLE', 'PI_TEST_SANDBOX_NOT_CONFIGURED',
@@ -31,8 +30,7 @@ export function publicFailureSummary(error: unknown): string {
   const candidate = raw.replace(/^(?:(?:Error|SandboxInfrastructureError):\s*)+/, '').match(/^([A-Z][A-Z0-9_]{2,63})(?=[:\s]|$)/)?.[1];
   const code = candidate && (publicCodes.has(candidate) || /^MODEL_(?:GATEWAY_)?HTTP_[1-5]\d\d$/.test(candidate))
     ? candidate : 'WORKFLOW_FAILED';
-  const hint = code === 'ACP_REQUEST_LIMIT' ? '已达本次执行轮数上限，费用记录保留'
-    : code === 'PI_ROUND_LIMIT' ? '角色已达执行轮数上限'
+  const hint = code === 'PI_ROUND_LIMIT' ? '角色已达执行轮数上限'
     : code === 'PI_TOOL_CALL_LIMIT' || code === 'PI_TOOL_REJECTION_LIMIT' ? '角色已达工具调用上限'
     : code === 'PI_TIME_LIMIT' || code.startsWith('PI_TEST_TIMEOUT') ? '角色执行超时'
     : code === 'PI_ABORTED' ? '角色执行已取消'

@@ -18,7 +18,6 @@ import { commitArtifactRevisions, discardOrphanRevisionSnapshots, discardUncommi
   type PreparedArtifactRevision } from './artifact-revisions.js';
 import type { NodeSandbox } from '../sandbox/docker-node.js';
 import { runtimeChargeDelta } from '../agents/durable-runtime-executor.js';
-import { isAcpUnknownReconciled } from '../ops/acp-unknown-reconciliation.js';
 import type { RuntimeUsageProof } from '../agents/runtime-error.js';
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
@@ -169,7 +168,6 @@ export class WorkflowRunner {
       this.db.setProjectState(project.id, next, 'queued');
       return;
     }
-    const lane = role.runtime.startsWith('acp:') ? 'heavy_acp' : 'standard';
     const started = performance.now();
     let result: ExecutionResult;
     try {
@@ -183,11 +181,11 @@ export class WorkflowRunner {
         this.db.emitEvent(project.id, 'audit_sandbox_test', { nodeId: node.id, sourceHash, ...tested });
         if (tested.exitCode !== 0 || tested.timedOut) throw new Error(`AUDIT_SANDBOX_TEST_FAILED: ${sandboxFailureSummary(tested.output, tested.timedOut)}`);
       }
-      result = await this.lanes.runInLane(lane, () => this.executor.execute({
+      result = await this.lanes.runInLane('standard', () => this.executor.execute({
         project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`, signal,
       }), signal);
       if (!Number.isFinite(result.costUsd) || result.costUsd < 0) throw new Error('INVALID_COST');
-      if (['acp:codex', 'pi'].includes(role.runtime) && !result.attemptId) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
+      if (role.runtime === 'pi' && !result.attemptId) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
     } catch (error) {
       const budgetCircuit = String(error).includes('BUDGET_CIRCUIT_OPEN');
       this.db.transaction(() => {
@@ -618,9 +616,11 @@ export class WorkflowRunner {
       if (!project) throw new Error('PROJECT_NOT_FOUND');
       if (project.owner_union_id !== actorId) throw new Error('RETRY_FORBIDDEN');
       if (project.status !== 'failed') throw new Error('RETRY_NOT_FAILED');
-      const openAttempts = this.db.raw.prepare("SELECT * FROM runtime_attempts WHERE project_id=? AND state IN ('running','unknown')")
-        .all(projectId) as Array<Parameters<typeof isAcpUnknownReconciled>[1]>;
-      if (openAttempts.some(attempt => attempt.state === 'running' || !isAcpUnknownReconciled(this.db, attempt))) {
+      // Cost top-up reconciliation for the retired runtime was removed with it; any attempt
+      // whose outcome is not settled keeps blocking a manual retry.
+      const openAttempts = this.db.raw.prepare("SELECT 1 FROM runtime_attempts WHERE project_id=? AND state IN ('running','unknown')")
+        .all(projectId);
+      if (openAttempts.length) {
         throw new Error('RETRY_RUNTIME_UNSETTLED');
       }
       if (project.spent_usd >= project.budget_limit_usd) throw new Error('RETRY_BUDGET_EXHAUSTED');
