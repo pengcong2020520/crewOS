@@ -1,9 +1,71 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { configuredRatesFromEnv, isAllowedModelBaseUrl, isLocalLoopbackOrHostUrl, resolveOpenAiEndpoint,
-  type ConfiguredModelRates } from '../../../../packages/protocol/src/model-manifest.js';
 import { EgressLeaseStore, type EgressCostSource, type EgressReceipt, type FinalReceipt, type LeaseApplication } from './egress-lease-store.js';
+
+export interface EgressConfiguredRates {
+  inputCostPerMillion: number;
+  outputCostPerMillion: number;
+  cacheReadCostPerMillion?: number;
+}
+
+function isLocalLoopbackOrHostUrl(value: string): boolean {
+  let url: URL;
+  try { url = new URL(value); } catch { return false; }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  if (url.username || url.password || url.search || url.hash) return false;
+  const host = url.hostname.toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
+    || host === 'host.docker.internal' || host === 'host.lima.internal';
+}
+
+function isPrivateOrLocalHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
+    || host === 'host.docker.internal' || host === 'host.lima.internal'
+    || host === 'gateway' || host === 'model-ledger-egress'
+    || /^10\.(?:\d{1,3}\.){2}\d{1,3}$/.test(host)
+    || /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)
+    || /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
+function isAllowedModelBaseUrl(value: unknown, allowAnyHttp = false): value is string {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  let url: URL;
+  try { url = new URL(value); } catch { return false; }
+  if (url.username || url.password || url.search || url.hash) return false;
+  if (url.protocol === 'https:') return true;
+  if (url.protocol === 'http:') return allowAnyHttp || isPrivateOrLocalHost(url.hostname);
+  return false;
+}
+
+function resolveOpenAiEndpoint(baseUrl: string, route: '/v1/responses' | '/v1/chat/completions'): string {
+  const trimmed = baseUrl.replace(/\/+$/, '');
+  const suffix = route.slice(3);
+  if (/\/v\d+(?:[a-z0-9._-]*)?$/i.test(trimmed)) return `${trimmed}${suffix}`;
+  return `${trimmed}${route}`;
+}
+
+function configuredRatesFromEnv(env: NodeJS.ProcessEnv = process.env): EgressConfiguredRates | undefined {
+  const rawInput = env.MODEL_INPUT_COST_PER_MILLION?.trim();
+  const rawOutput = env.MODEL_OUTPUT_COST_PER_MILLION?.trim();
+  if (!rawInput && !rawOutput) return undefined;
+  if (!rawInput || !rawOutput) throw new Error('EGRESS_CONFIG_INVALID');
+  const inputCostPerMillion = Number(rawInput);
+  const outputCostPerMillion = Number(rawOutput);
+  const rawCache = env.MODEL_CACHE_READ_COST_PER_MILLION?.trim();
+  const cacheReadCostPerMillion = rawCache ? Number(rawCache) : undefined;
+  if (!Number.isFinite(inputCostPerMillion) || inputCostPerMillion < 0
+    || !Number.isFinite(outputCostPerMillion) || outputCostPerMillion < 0
+    || (cacheReadCostPerMillion !== undefined && (!Number.isFinite(cacheReadCostPerMillion) || cacheReadCostPerMillion < 0))) {
+    throw new Error('EGRESS_CONFIG_INVALID');
+  }
+  return {
+    inputCostPerMillion,
+    outputCostPerMillion,
+    ...(cacheReadCostPerMillion !== undefined ? { cacheReadCostPerMillion } : {}),
+  };
+}
 
 const productionUpstream = 'https://opencode.ai/inference/go/openai';
 const maxResponseBytes = 8 * 1024 * 1024;
@@ -60,7 +122,7 @@ export interface ParsedVendorUsage {
 
 export interface ParseVendorUsageOptions {
   route?: '/v1/responses' | '/v1/chat/completions';
-  rates?: ConfiguredModelRates;
+  rates?: EgressConfiguredRates;
 }
 
 function settleThreeTierCost(
@@ -68,7 +130,7 @@ function settleThreeTierCost(
   inputTokens: number,
   outputTokens: number,
   cacheReadTokens: number,
-  rates?: ConfiguredModelRates,
+  rates?: EgressConfiguredRates,
 ): { costUsd: number; balanceCostUsd: number | null; costSource: EgressCostSource } {
   // Tier 1: vendor_receipt
   if (usage && 'opencode' in usage && usage.opencode !== undefined) {
@@ -124,7 +186,7 @@ function extractChatTokens(usage: Record<string, unknown> | undefined): {
   return { inputTokens, outputTokens, cacheReadTokens: rawCached ?? 0 };
 }
 
-function parseChatCompletionsUsage(bytes: Uint8Array, contentType: string, rates?: ConfiguredModelRates): ParsedVendorUsage {
+function parseChatCompletionsUsage(bytes: Uint8Array, contentType: string, rates?: EgressConfiguredRates): ParsedVendorUsage {
   let finishReason: string | null = null;
   let usage: Record<string, unknown> | undefined;
   if (contentType.toLowerCase().includes('text/event-stream')) {
@@ -258,7 +320,7 @@ export interface EgressProxyOptions {
   internalToken: string;
   adminToken: string;
   upstreamBaseUrl?: string;
-  configuredRates?: ConfiguredModelRates;
+  configuredRates?: EgressConfiguredRates;
   fetchImpl?: typeof fetch;
   host?: string;
   port?: number;

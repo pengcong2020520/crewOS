@@ -2,7 +2,10 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { isValidModelName } from '../../../../packages/protocol/src/model-manifest.js';
+
+const modelNamePattern = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
+const isValidModelName = (value: unknown): value is string =>
+  typeof value === 'string' && modelNamePattern.test(value);
 
 export type EgressCaller = 'attempt' | 'chat' | 'eval';
 export type EgressCostSource = 'vendor_receipt' | 'configured_rate' | 'unpriced_tokens';
