@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import YAML from 'yaml';
 import { loadCrewPack, type CrewPack } from '../../protocol/src/crew.js';
+import { isAllowedModelBaseUrl, isValidModelName } from '../../protocol/src/model-manifest.js';
 import { collectPackFiles, packContentHash, sha256 } from './pack.js';
 import { doctorCheckEnv, doctorCheckExecution, runtimeCapabilities, validatePackAssets, type DoctorResult, type HostEnvironment } from './doctor.js';
 import { runPackHarness, type NodeEvidence, type PackHarnessResult } from './pack-harness.js';
@@ -72,19 +73,13 @@ function hasExternalReference(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(hasExternalReference);
   return Boolean(value && typeof value === 'object' && Object.values(value).some(hasExternalReference));
 }
-function publicBaseUrl(value: unknown, providerType: EvalConfig['providerType']): string {
-  if (typeof value !== 'string') throw new Error('EVAL_PROVIDER_URL_INVALID');
-  let url: URL;
-  try { url = new URL(value); } catch { throw new Error('EVAL_PROVIDER_URL_INVALID'); }
-  const allowed = providerType === 'anthropic-messages' ? ['api.anthropic.com', 'opencode.ai'] : ['api.openai.com'];
-  if (url.protocol !== 'https:' || url.username || url.password || !allowed.includes(url.hostname) || url.port || url.search || url.hash) {
-    throw new Error('EVAL_PROVIDER_URL_INVALID');
-  }
+function publicBaseUrl(value: unknown, _providerType: EvalConfig['providerType']): string {
+  if (!isAllowedModelBaseUrl(value)) throw new Error('EVAL_PROVIDER_URL_INVALID');
   return value.replace(/\/+$/, '');
 }
 function modelId(id: string, env: NodeJS.ProcessEnv): string {
-  const model = id.endsWith(':MODEL_NAME') ? env.MODEL_NAME : id.split(':').slice(2).join(':');
-  if (!model || !/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,100}$/.test(model) || /mock|fake|echo/i.test(model)) {
+  const model = id.endsWith(':MODEL_NAME') ? env.MODEL_NAME?.trim() : id.split(':').slice(2).join(':');
+  if (!model || !isValidModelName(model) || /mock|fake|echo/i.test(model)) {
     throw new Error('EVAL_MODEL_INVALID');
   }
   return id.replace(/:MODEL_NAME$/, `:${model}`);
@@ -104,7 +99,7 @@ export function validateEvalConfig(raw: unknown, env: NodeJS.ProcessEnv = proces
   if (!Array.isArray(config.providers) || config.providers.length !== 1) throw new Error('EVAL_PROVIDER_COUNT_INVALID');
   const provider = object(config.providers[0], 'EVAL_PROVIDER_INVALID');
   onlyKeys(provider, ['id', 'config'], 'EVAL_PROVIDER_UNSAFE_FIELD');
-  if (typeof provider.id !== 'string' || !/^(?:anthropic:messages|openai:chat):[a-zA-Z0-9][a-zA-Z0-9._/-]{0,100}$/.test(provider.id)) {
+  if (typeof provider.id !== 'string' || !/^(?:anthropic:messages|openai:chat):[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,127}$/.test(provider.id)) {
     throw new Error('EVAL_PROVIDER_INVALID');
   }
   const providerType = provider.id.startsWith('anthropic:messages:') ? 'anthropic-messages' : 'openai-chat';
@@ -498,14 +493,17 @@ async function runPromptfoo(parsed: EvalConfig, cwd: string,
 }
 
 export async function runConnectivityPreflight(raw: unknown, env: NodeJS.ProcessEnv = process.env): Promise<{ kind: 'connectivity-preflight'; providerId: string; passed: number }> {
-  const parsed = validateEvalConfig(raw, { ...env, MODEL_NAME: 'gpt-6-luna',
-    MODEL_BASE_URL: 'https://opencode.ai/inference/go/anthropic', MODEL_API_KEY: 'gateway-preflight-placeholder' });
+  const activeModel = env.MODEL_NAME?.trim() || 'gpt-6-luna';
+  const activeBaseUrl = env.MODEL_BASE_URL?.trim() || 'https://opencode.ai/inference/go/anthropic';
+  const parsed = validateEvalConfig(raw, { ...env, MODEL_NAME: activeModel,
+    MODEL_BASE_URL: activeBaseUrl, MODEL_API_KEY: 'gateway-preflight-placeholder' });
   const maxOutputTokens = Number((parsed.resolved.providers as Array<{ config: { max_tokens: number } }>)[0]?.config.max_tokens);
+  const model = parsed.providerId.split(':').slice(2).join(':');
   const result = await runPromptfoo(parsed, process.cwd(), undefined, { gateway: {
     config: piGatewayConfigFromEnv(env), application: { callerType: 'eval', projectId: 'connectivity',
       nodeId: 'preflight', attemptId: randomUUID(), projectStepLimitUsd: 5, projectRemainingUsd: 5,
       maxRequests: parsed.cases.length, maxOutputTokens, maxRequestBytes: 100_000,
-      allowedModels: ['gpt-6-luna'] } } });
+      allowedModels: [model] } } });
   return { kind: 'connectivity-preflight', providerId: parsed.providerId, passed: result.passed };
 }
 
@@ -534,9 +532,11 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
   if (!configFile) throw new Error('EVAL_CONFIG_MISSING');
   const configHash = configFile.sha256;
   const packHash = packContentHash(files);
+  const activeModel = options.gateway?.application.allowedModels[0] ?? process.env.MODEL_NAME?.trim() ?? 'gpt-6-luna';
+  const activeBaseUrl = process.env.MODEL_BASE_URL?.trim() || 'https://opencode.ai/inference/go/anthropic';
   const parsed = bindPackCases(validateEvalConfig(YAML.parse(Buffer.from(configFile.bytes).toString('utf8')),
-    { ...process.env, MODEL_NAME: 'gpt-6-luna',
-      MODEL_BASE_URL: 'https://opencode.ai/inference/go/anthropic', MODEL_API_KEY: 'gateway-eval-placeholder' }), harness);
+    { ...process.env, MODEL_NAME: activeModel,
+      MODEL_BASE_URL: activeBaseUrl, MODEL_API_KEY: 'gateway-eval-placeholder' }), harness);
   if (options.expected) {
     const expected = options.expected;
     const provider = (parsed.resolved.providers as Array<{ config: Record<string, unknown> }>)[0]!;
@@ -553,11 +553,12 @@ export async function evalCrewPack(packDir: string, host: HostEnvironment, repor
     const limit = options.maxCostUsd ?? Number(process.env.CREWOS_EVAL_MAX_COST_USD ?? 5);
     if (!Number.isFinite(limit) || limit <= 0 || limit > 10) throw new Error('EVAL_BUDGET_INVALID');
     const provider = (parsed.resolved.providers as Array<{ config: { max_tokens: number } }>)[0]!;
+    const model = parsed.providerId.split(':').slice(2).join(':');
     runOptions = { ...options, gateway: { config: piGatewayConfigFromEnv(process.env),
       application: { callerType: 'eval', projectId: pack.manifest.id, nodeId: 'cli-eval',
         attemptId: randomUUID(), projectStepLimitUsd: limit, projectRemainingUsd: limit,
         maxRequests: parsed.cases.length, maxOutputTokens: provider.config.max_tokens,
-        maxRequestBytes: 100_000, allowedModels: ['gpt-6-luna'] } } };
+        maxRequestBytes: 100_000, allowedModels: [model] } } };
   }
   const result = await runPromptfoo(parsed, pack.dir, diagnosticDestination, runOptions);
   if (options.signal?.aborted) throw new Error('EVAL_CANCELLED');

@@ -1,7 +1,9 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { EgressLeaseStore, type EgressReceipt, type FinalReceipt, type LeaseApplication } from './egress-lease-store.js';
+import { configuredRatesFromEnv, isAllowedModelBaseUrl, isLocalLoopbackOrHostUrl, resolveOpenAiEndpoint,
+  type ConfiguredModelRates } from '../../../../packages/protocol/src/model-manifest.js';
+import { EgressLeaseStore, type EgressCostSource, type EgressReceipt, type FinalReceipt, type LeaseApplication } from './egress-lease-store.js';
 
 const productionUpstream = 'https://opencode.ai/inference/go/openai';
 const maxResponseBytes = 8 * 1024 * 1024;
@@ -10,6 +12,7 @@ const object = (value: unknown): value is Record<string, unknown> =>
 const amount = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const count = (value: unknown): value is number => amount(value) && Number.isSafeInteger(value);
 const sha = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
+
 function hasRemoteInput(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(hasRemoteInput);
   if (!object(value)) return false;
@@ -43,11 +46,148 @@ async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-/** Exactly one completed Responses result is required, including for SSE. */
-export function parseVendorUsage(bytes: Uint8Array, contentType: string): {
-  costUsd: number; balanceCostUsd: number | null; inputTokens: number; outputTokens: number;
-  cacheReadTokens: number; rawSha256: string;
+export interface ParsedVendorUsage {
+  costUsd: number;
+  balanceCostUsd: number | null;
+  costSource: EgressCostSource;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  finishReason: string | null;
+  incompleteReason: string | null;
+  rawSha256: string;
+}
+
+export interface ParseVendorUsageOptions {
+  route?: '/v1/responses' | '/v1/chat/completions';
+  rates?: ConfiguredModelRates;
+}
+
+function settleThreeTierCost(
+  usage: Record<string, unknown> | undefined,
+  inputTokens: number,
+  outputTokens: number,
+  cacheReadTokens: number,
+  rates?: ConfiguredModelRates,
+): { costUsd: number; balanceCostUsd: number | null; costSource: EgressCostSource } {
+  // Tier 1: vendor_receipt
+  if (usage && 'opencode' in usage && usage.opencode !== undefined) {
+    // OpenCode payloads explicitly carry usage.opencode; if list_cost is absent/invalid, fail closed.
+    const vendor = object(usage.opencode) ? usage.opencode : undefined;
+    if (!amount(vendor?.list_cost)) throw new Error('EGRESS_USAGE_UNKNOWN');
+    return {
+      costUsd: vendor.list_cost,
+      balanceCostUsd: amount(usage.cost) ? usage.cost : null,
+      costSource: 'vendor_receipt',
+    };
+  }
+  if (usage && 'cost' in usage && usage.cost !== undefined && usage.cost !== null) {
+    if (!amount(usage.cost)) throw new Error('EGRESS_USAGE_UNKNOWN');
+    return {
+      costUsd: usage.cost,
+      balanceCostUsd: usage.cost,
+      costSource: 'vendor_receipt',
+    };
+  }
+  // Tier 2: configured_rate
+  if (rates) {
+    if (!usage) throw new Error('EGRESS_USAGE_UNKNOWN');
+    const uncachedInput = inputTokens - cacheReadTokens;
+    const cacheRate = rates.cacheReadCostPerMillion ?? rates.inputCostPerMillion;
+    const rawCost = (uncachedInput * rates.inputCostPerMillion
+      + cacheReadTokens * cacheRate
+      + outputTokens * rates.outputCostPerMillion) / 1_000_000;
+    const costUsd = Math.round(rawCost * 1e12) / 1e12;
+    return { costUsd, balanceCostUsd: null, costSource: 'configured_rate' };
+  }
+  // Tier 3: unpriced_tokens
+  return { costUsd: 0, balanceCostUsd: null, costSource: 'unpriced_tokens' };
+}
+
+function extractChatTokens(usage: Record<string, unknown> | undefined): {
+  inputTokens: number; outputTokens: number; cacheReadTokens: number;
 } {
+  if (!usage) return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
+  const rawIn = usage.prompt_tokens ?? usage.input_tokens;
+  const rawOut = usage.completion_tokens ?? usage.output_tokens;
+  if (rawIn !== undefined && !count(rawIn)) throw new Error('EGRESS_USAGE_UNKNOWN');
+  if (rawOut !== undefined && !count(rawOut)) throw new Error('EGRESS_USAGE_UNKNOWN');
+  const inputTokens = rawIn ?? 0;
+  const outputTokens = rawOut ?? 0;
+  const promptDetails = object(usage.prompt_tokens_details) ? usage.prompt_tokens_details : undefined;
+  const inputDetails = object(usage.input_tokens_details) ? usage.input_tokens_details : undefined;
+  const rawCached = promptDetails?.cached_tokens ?? inputDetails?.cached_tokens
+    ?? usage.prompt_cache_hit_tokens ?? usage.cached_tokens;
+  if (rawCached !== undefined && (!count(rawCached) || rawCached > inputTokens)) {
+    throw new Error('EGRESS_USAGE_UNKNOWN');
+  }
+  return { inputTokens, outputTokens, cacheReadTokens: rawCached ?? 0 };
+}
+
+function parseChatCompletionsUsage(bytes: Uint8Array, contentType: string, rates?: ConfiguredModelRates): ParsedVendorUsage {
+  let finishReason: string | null = null;
+  let usage: Record<string, unknown> | undefined;
+  if (contentType.toLowerCase().includes('text/event-stream')) {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    for (const block of text.split(/\r?\n\r?\n/)) {
+      const data = block.split(/\r?\n/).filter(line => line.startsWith('data:'))
+        .map(line => line.slice(5).trimStart()).join('\n');
+      if (!data || data === '[DONE]') continue;
+      let chunk: unknown;
+      try { chunk = JSON.parse(data); } catch { throw new Error('EGRESS_VENDOR_SSE_INVALID'); }
+      if (!object(chunk)) throw new Error('EGRESS_VENDOR_SSE_INVALID');
+      if (object(chunk.usage)) usage = chunk.usage;
+      const choice = Array.isArray(chunk.choices) && object(chunk.choices[0]) ? chunk.choices[0] : undefined;
+      if (choice) {
+        if (object(choice.usage)) usage = choice.usage;
+        if (typeof choice.finish_reason === 'string' && choice.finish_reason.length > 0) {
+          finishReason = choice.finish_reason;
+        }
+      }
+    }
+    if (!finishReason) throw new Error('EGRESS_VENDOR_INCOMPLETE');
+  } else {
+    let body: unknown;
+    try { body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
+    catch { throw new Error('EGRESS_VENDOR_JSON_INVALID'); }
+    if (!object(body) || !Array.isArray(body.choices) || body.choices.length === 0 || !object(body.choices[0])) {
+      throw new Error('EGRESS_VENDOR_INCOMPLETE');
+    }
+    const reason = body.choices[0].finish_reason;
+    if (typeof reason !== 'string' || !reason) throw new Error('EGRESS_VENDOR_INCOMPLETE');
+    finishReason = reason;
+    if (body.usage !== undefined) {
+      if (!object(body.usage)) throw new Error('EGRESS_USAGE_UNKNOWN');
+      usage = body.usage;
+    }
+  }
+  const { inputTokens, outputTokens, cacheReadTokens } = extractChatTokens(usage);
+  const { costUsd, balanceCostUsd, costSource } = settleThreeTierCost(usage, inputTokens, outputTokens, cacheReadTokens, rates);
+  return {
+    costUsd,
+    balanceCostUsd,
+    costSource,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    finishReason,
+    incompleteReason: finishReason === 'length' ? 'max_output_tokens' : null,
+    rawSha256: sha(bytes),
+  };
+}
+
+/**
+ * Parses upstream `/v1/responses` or `/v1/chat/completions` payloads (JSON or SSE),
+ * failing closed on broken/incomplete streams while settling cost via honest 3-tier accounting.
+ */
+export function parseVendorUsage(
+  bytes: Uint8Array,
+  contentType: string,
+  options: ParseVendorUsageOptions = {},
+): ParsedVendorUsage {
+  if (options.route === '/v1/chat/completions') {
+    return parseChatCompletionsUsage(bytes, contentType, options.rates);
+  }
   let response: unknown;
   if (contentType.toLowerCase().includes('text/event-stream')) {
     const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
@@ -60,7 +200,7 @@ export function parseVendorUsage(bytes: Uint8Array, contentType: string): {
       try { event = JSON.parse(data); } catch { throw new Error('EGRESS_VENDOR_SSE_INVALID'); }
       if (object(event) && ['response.completed', 'response.incomplete', 'response.failed'].includes(String(event.type))) {
         terminalCount++;
-        if (event.type !== 'response.completed') throw new Error('EGRESS_VENDOR_INCOMPLETE');
+        if (event.type === 'response.failed') throw new Error('EGRESS_VENDOR_INCOMPLETE');
         response = event.response;
       }
     }
@@ -69,17 +209,47 @@ export function parseVendorUsage(bytes: Uint8Array, contentType: string): {
     try { response = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
     catch { throw new Error('EGRESS_VENDOR_JSON_INVALID'); }
   }
-  if (!object(response) || response.status !== 'completed' || !object(response.usage))
+  if (!object(response) || !object(response.usage)) {
     throw new Error('EGRESS_VENDOR_INCOMPLETE');
+  }
+  const incompleteDetails = object(response.incomplete_details) ? response.incomplete_details : undefined;
+  const incompleteReason = response.status === 'incomplete' && typeof incompleteDetails?.reason === 'string'
+    ? incompleteDetails.reason : null;
+  const isCompleted = response.status === 'completed';
+  const isRecoverableTruncation = response.status === 'incomplete' && incompleteReason === 'max_output_tokens';
+  if (!isCompleted && !isRecoverableTruncation) {
+    throw new Error('EGRESS_VENDOR_INCOMPLETE');
+  }
   const usage = response.usage;
-  const vendor = object(usage.opencode) ? usage.opencode : undefined;
-  const details = object(usage.input_tokens_details) ? usage.input_tokens_details : undefined;
-  if (!amount(vendor?.list_cost) || !count(usage.input_tokens) || !count(usage.output_tokens)
-    || !count(details?.cached_tokens) || details.cached_tokens > usage.input_tokens)
+  const inputTokens = usage.input_tokens ?? usage.prompt_tokens;
+  const outputTokens = usage.output_tokens ?? usage.completion_tokens;
+  if (!count(inputTokens) || !count(outputTokens)) {
     throw new Error('EGRESS_USAGE_UNKNOWN');
-  return { costUsd: vendor.list_cost, balanceCostUsd: amount(usage.cost) ? usage.cost : null,
-    inputTokens: usage.input_tokens, outputTokens: usage.output_tokens,
-    cacheReadTokens: details.cached_tokens, rawSha256: sha(bytes) };
+  }
+  const details = object(usage.input_tokens_details) ? usage.input_tokens_details : undefined;
+  const rawCached = details?.cached_tokens;
+  if (rawCached !== undefined && (!count(rawCached) || rawCached > inputTokens)) {
+    throw new Error('EGRESS_USAGE_UNKNOWN');
+  }
+  const cacheReadTokens = rawCached ?? 0;
+  const { costUsd, balanceCostUsd, costSource } = settleThreeTierCost(
+    usage,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    options.rates,
+  );
+  return {
+    costUsd,
+    balanceCostUsd,
+    costSource,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    finishReason: isRecoverableTruncation ? 'length' : 'stop',
+    incompleteReason: isRecoverableTruncation ? 'max_output_tokens' : null,
+    rawSha256: sha(bytes),
+  };
 }
 
 export interface EgressProxyOptions {
@@ -88,23 +258,28 @@ export interface EgressProxyOptions {
   internalToken: string;
   adminToken: string;
   upstreamBaseUrl?: string;
+  configuredRates?: ConfiguredModelRates;
   fetchImpl?: typeof fetch;
   host?: string;
   port?: number;
   timeoutMs?: number;
 }
+
 export async function startEgressLedgerProxy(options: EgressProxyOptions): Promise<{
   baseUrl: string; close(): Promise<void>;
 }> {
   const { store } = options;
-  const base = options.upstreamBaseUrl ?? productionUpstream;
-  if (!options.apiKey || options.internalToken.length < 24 || options.adminToken.length < 24
-    || options.internalToken === options.adminToken || options.apiKey === options.internalToken
-    || !/^https:\/\//.test(base) && !(options.fetchImpl && /^http:\/\//.test(base))
-      && !(process.env.NODE_ENV === 'test' && /^http:\/\//.test(base))
-    || !Number.isSafeInteger(options.timeoutMs ?? 180_000) || (options.timeoutMs ?? 180_000) < 1)
+  const base = options.upstreamBaseUrl?.trim() || productionUpstream;
+  const allowAnyHttp = Boolean(options.fetchImpl) || process.env.NODE_ENV === 'test';
+  const effectiveApiKey = options.apiKey.trim() || (isLocalLoopbackOrHostUrl(base) ? 'local' : '');
+  if (!effectiveApiKey || options.internalToken.length < 24 || options.adminToken.length < 24
+    || options.internalToken === options.adminToken || effectiveApiKey === options.internalToken
+    || !isAllowedModelBaseUrl(base, allowAnyHttp)
+    || !Number.isSafeInteger(options.timeoutMs ?? 180_000) || (options.timeoutMs ?? 180_000) < 1) {
     throw new Error('EGRESS_CONFIG_INVALID');
-  const upstream = `${base.replace(/\/$/, '')}/v1/responses`;
+  }
+  const upstreamResponses = resolveOpenAiEndpoint(base, '/v1/responses');
+  const upstreamChatCompletions = resolveOpenAiEndpoint(base, '/v1/chat/completions');
   const active = new Map<string, AbortController>();
   const handlers = new Set<Promise<void>>();
   let fatal = false;
@@ -122,7 +297,8 @@ export async function startEgressLedgerProxy(options: EgressProxyOptions): Promi
       res.end(JSON.stringify({ status: fatal ? 'unhealthy' : 'ok' })); return;
     }
     if (req.url?.startsWith('/admin/')) { await admin(req, res); return; }
-    if (req.method !== 'POST' || req.url !== '/v1/responses' || fatal) {
+    const route = req.url === '/v1/responses' || req.url === '/v1/chat/completions' ? req.url : undefined;
+    if (req.method !== 'POST' || !route || fatal) {
       reply(res, fatal ? 503 : 404, fatal ? 'EGRESS_PERSISTENCE_FAILED' : 'EGRESS_ROUTE_DENIED'); return;
     }
     if (!sameSecret(req.headers.authorization, `Bearer ${options.internalToken}`)) {
@@ -142,16 +318,41 @@ export async function startEgressLedgerProxy(options: EgressProxyOptions): Promi
       const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(requestBody));
       if (!object(parsed)) throw new Error('EGRESS_REQUEST_INVALID');
       request = parsed;
-      if (!lease.allowedModels.includes(String(request.model))
-        || request.max_output_tokens !== undefined && (!count(request.max_output_tokens)
-          || request.max_output_tokens < 1 || request.max_output_tokens > lease.maxOutputTokens))
+      if (!lease.allowedModels.includes(String(request.model))) {
         throw new Error('EGRESS_MODEL_OR_OUTPUT_DENIED');
-      if (hasRemoteInput(request.input)) throw new Error('EGRESS_REMOTE_INPUT_DENIED');
-      if (request.tools !== undefined && (!Array.isArray(request.tools)
-        || request.tools.some(tool => !object(tool) || !['function', 'custom'].includes(String(tool.type)))))
-        throw new Error('EGRESS_PROVIDER_TOOL_DENIED');
-      request.max_output_tokens ??= lease.maxOutputTokens;
-      request.store = false;
+      }
+      if (route === '/v1/responses') {
+        if (request.max_output_tokens !== undefined && (!count(request.max_output_tokens)
+          || request.max_output_tokens < 1 || request.max_output_tokens > lease.maxOutputTokens)) {
+          throw new Error('EGRESS_MODEL_OR_OUTPUT_DENIED');
+        }
+        if (hasRemoteInput(request.input)) throw new Error('EGRESS_REMOTE_INPUT_DENIED');
+        if (request.tools !== undefined && (!Array.isArray(request.tools)
+          || request.tools.some(tool => !object(tool) || !['function', 'custom'].includes(String(tool.type))))) {
+          throw new Error('EGRESS_PROVIDER_TOOL_DENIED');
+        }
+        request.max_output_tokens ??= lease.maxOutputTokens;
+        request.store = false;
+      } else {
+        const requestedMax = request.max_completion_tokens ?? request.max_tokens;
+        if (requestedMax !== undefined && (!count(requestedMax)
+          || requestedMax < 1 || requestedMax > lease.maxOutputTokens)) {
+          throw new Error('EGRESS_MODEL_OR_OUTPUT_DENIED');
+        }
+        if (hasRemoteInput(request.messages)) throw new Error('EGRESS_REMOTE_INPUT_DENIED');
+        if (request.tools !== undefined && (!Array.isArray(request.tools)
+          || request.tools.some(tool => !object(tool) || !['function', 'custom'].includes(String(tool.type))))) {
+          throw new Error('EGRESS_PROVIDER_TOOL_DENIED');
+        }
+        if (requestedMax === undefined) request.max_tokens = lease.maxOutputTokens;
+        if (request.store === true) request.store = false;
+        if (request.stream === true) {
+          request.stream_options = {
+            ...(object(request.stream_options) ? request.stream_options : {}),
+            include_usage: true,
+          };
+        }
+      }
       requestBody = Buffer.from(JSON.stringify(request));
       if (requestBody.length > lease.maxRequestBytes) throw new Error('EGRESS_BODY_TOO_LARGE');
     } catch (error) {
@@ -173,9 +374,10 @@ export async function startEgressLedgerProxy(options: EgressProxyOptions): Promi
       controller.signal.throwIfAborted();
       store.markDispatched(intent.requestId);
       dispatched = true;
+      const upstream = route === '/v1/responses' ? upstreamResponses : upstreamChatCompletions;
       // No retry loop and no redirects. This is the single physical supplier dispatch.
       const vendor = await (options.fetchImpl ?? fetch)(upstream, { method: 'POST', redirect: 'error',
-        signal: controller.signal, headers: { authorization: `Bearer ${options.apiKey}`,
+        signal: controller.signal, headers: { authorization: `Bearer ${effectiveApiKey}`,
           'content-type': 'application/json', 'user-agent': 'CrewOS-Egress/0.2.0' }, body: new Uint8Array(requestBody) });
       if (!vendor.ok || !vendor.body) throw new Error('EGRESS_VENDOR_FAILED');
       const chunks: Uint8Array[] = [];
@@ -188,13 +390,22 @@ export async function startEgressLedgerProxy(options: EgressProxyOptions): Promi
       const bytes = Buffer.concat(chunks);
       rawSha256 = sha(bytes);
       const contentType = vendor.headers.get('content-type') ?? 'application/json';
-      const usage = parseVendorUsage(bytes, contentType);
+      const usage = parseVendorUsage(bytes, contentType, { route, rates: options.configuredRates });
       const breach = usage.costUsd + lease.spentUsd > lease.budgetUsd + 1e-12
         || usage.outputTokens > lease.maxOutputTokens;
-      const final: FinalReceipt = { status: 'completed', costUsd: usage.costUsd,
-        balanceCostUsd: usage.balanceCostUsd, inputTokens: usage.inputTokens,
-        outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens,
-        rawSha256: usage.rawSha256, errorCode: breach ? 'EGRESS_VENDOR_LIMIT_BREACH' : null };
+      const final: FinalReceipt = {
+        status: 'completed',
+        costUsd: usage.costUsd,
+        balanceCostUsd: usage.balanceCostUsd,
+        costSource: usage.costSource,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cacheReadTokens: usage.cacheReadTokens,
+        finishReason: usage.finishReason,
+        incompleteReason: usage.incompleteReason,
+        rawSha256: usage.rawSha256,
+        errorCode: breach ? 'EGRESS_VENDOR_LIMIT_BREACH' : null,
+      };
       store.finalizeReceipt(intent.requestId, final); // FULL-synchronous commit before client bytes.
       if (breach) { store.lockLease(lease.id, 'EGRESS_VENDOR_LIMIT_BREACH'); throw new Error('EGRESS_VENDOR_LIMIT_BREACH'); }
       res.writeHead(200, { 'content-type': contentType, 'cache-control': 'no-store' });
@@ -204,8 +415,9 @@ export async function startEgressLedgerProxy(options: EgressProxyOptions): Promi
         ? error.message : 'EGRESS_VENDOR_INTERRUPTED';
       try {
         if (store.getReceipt(intent.requestId)?.status === 'started') store.finalizeReceipt(intent.requestId,
-          { status: 'unknown', costUsd: null, balanceCostUsd: null, inputTokens: null, outputTokens: null,
-            cacheReadTokens: null, rawSha256, errorCode: code });
+          { status: 'unknown', costUsd: null, balanceCostUsd: null, costSource: null, inputTokens: null,
+            outputTokens: null, cacheReadTokens: null, finishReason: null, incompleteReason: null,
+            rawSha256, errorCode: code });
       } catch { fatal = true; }
       // A complete HTTP error prevents Bifrost's transport-level EOF retry.
       reply(res, dispatched ? 502 : 400, fatal ? 'EGRESS_PERSISTENCE_FAILED' : code);
@@ -271,9 +483,18 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     Number(process.env.CREWOS_EGRESS_GLOBAL_CAP_USD ?? 5));
   const testUpstream = process.env.CREWOS_EGRESS_TEST_UPSTREAM_URL;
   if (testUpstream && process.env.NODE_ENV !== 'test') throw new Error('EGRESS_TEST_UPSTREAM_FORBIDDEN');
-  const proxy = await startEgressLedgerProxy({ store, apiKey: process.env.OPENCODE_GO_API_KEY ?? '',
+  const upstreamBaseUrl = testUpstream || process.env.MODEL_BASE_URL?.trim() || undefined;
+  const apiKey = process.env.MODEL_API_KEY?.trim() || process.env.OPENCODE_GO_API_KEY?.trim() || '';
+  const configuredRates = configuredRatesFromEnv(process.env);
+  const proxy = await startEgressLedgerProxy({
+    store,
+    apiKey,
     internalToken: process.env.CREWOS_EGRESS_INTERNAL_TOKEN ?? '',
-    adminToken: process.env.CREWOS_EGRESS_ADMIN_TOKEN ?? '', upstreamBaseUrl: testUpstream,
-    host: '0.0.0.0', port: 8081 });
+    adminToken: process.env.CREWOS_EGRESS_ADMIN_TOKEN ?? '',
+    upstreamBaseUrl,
+    configuredRates,
+    host: process.env.CREWOS_EGRESS_HOST ?? '0.0.0.0',
+    port: Number(process.env.CREWOS_EGRESS_PORT ?? 8081),
+  });
   process.on('SIGTERM', () => { void proxy.close().finally(() => { store.close(); process.exit(0); }); });
 }

@@ -2,14 +2,18 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { chmod, lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import type { EgressReceipt } from '../gateway/egress-lease-store.js';
+import { isPrivateOrLocalHost, isValidModelName, resolveOpenAiEndpoint,
+  type ConfiguredModelRates } from '../../../../packages/protocol/src/model-manifest.js';
+import type { EgressCostSource, EgressReceipt } from '../gateway/egress-lease-store.js';
+import { parseVendorUsage } from '../gateway/egress-ledger-proxy.js';
 
-/** Parent-owned Responses relay shared by managed external runtimes.
- * Existing ACP_BROKER wire errors, claim contents and user-agent stay fixed for
- * compatibility with durable attempts and the current ACP client. */
+/** Parent-owned Responses / Chat Completions relay shared by managed external runtimes.
+ * Existing ACP_BROKER wire errors and claim contents stay fixed for compatibility with
+ * durable attempts. */
+export type ModelBrokerProtocol = 'responses' | 'codex-responses-lite' | 'pi-responses' | 'chat-completions';
 export type ModelBrokerPolicy = { mode: 'echo' } | {
   mode: 'native-tools';
-  protocol?: 'responses' | 'codex-responses-lite' | 'pi-responses';
+  protocol?: ModelBrokerProtocol;
   /** SHA-256 of canonical exact tool definitions, reviewed for the pinned agent. */
   toolDefinitionHashes: readonly string[];
 };
@@ -19,8 +23,9 @@ export function modelToolDefinitionHash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
 }
 
-const upstream = 'https://opencode.ai/inference/go/openai/v1/responses';
-const model = 'gpt-6-luna';
+const defaultUpstreamBase = 'https://opencode.ai/inference/go/openai';
+const defaultProviderId = 'opencode-go';
+const defaultModelId = 'gpt-6-luna';
 const echoMaxBodyBytes = 57 * 1024;
 const nativeMaxBodyBytes = 256 * 1024;
 const maxResponseBytes = 1024 * 1024;
@@ -38,6 +43,11 @@ export function nativeRequestLimitReached(snapshot: { attempted: number; lastRej
     && Number.isSafeInteger(snapshot.attempted) && snapshot.attempted >= effectiveLimit;
 }
 
+export type ModelBrokerUsageSource = 'vendor_list_cost' | EgressCostSource;
+export const VALID_BROKER_USAGE_SOURCES: ReadonlySet<string> = new Set([
+  'vendor_list_cost', 'vendor_receipt', 'configured_rate', 'unpriced_tokens',
+]);
+
 export interface ModelBrokerReceipt {
   requestId: string;
   ordinal: number;
@@ -48,9 +58,11 @@ export interface ModelBrokerReceipt {
   outputTokens?: number;
   cacheReadTokens?: number;
   errorCode?: string;
-  usageSource?: 'vendor_list_cost';
-  provider?: 'opencode-go';
-  model?: 'gpt-6-luna';
+  usageSource?: ModelBrokerUsageSource;
+  provider?: string;
+  model?: string;
+  finishReason?: string;
+  incompleteReason?: string;
   inputTokenSemantics?: 'provider-inclusive-input';
   usageComplete?: boolean;
   ledgerRequestId?: string;
@@ -78,15 +90,12 @@ export function modelBrokerUsageTotals(receipts: readonly ModelBrokerReceipt[]):
 
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
-function approvedGatewayUrl(value: string): boolean {
+function approvedGatewayUrl(value: string, expectedPath: '/v1/responses' | '/v1/chat/completions'): boolean {
   try {
     const url = new URL(value);
-    return url.protocol === 'http:' && !!url.port && url.pathname === '/v1/responses'
+    return url.protocol === 'http:' && !!url.port && url.pathname === expectedPath
       && !url.username && !url.password && !url.search && !url.hash
-      && (['gateway', 'model-ledger-egress', '127.0.0.1', 'localhost'].includes(url.hostname)
-        || /^10\.(?:\d{1,3}\.){2}\d{1,3}$/.test(url.hostname)
-        || /^192\.168\.\d{1,3}\.\d{1,3}$/.test(url.hostname)
-        || /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(url.hostname));
+      && isPrivateOrLocalHost(url.hostname);
   } catch { return false; }
 }
 const amount = (value: unknown): value is number =>
@@ -106,7 +115,15 @@ function hasRemoteInput(value: unknown): boolean {
   return Object.entries(value).some(([key, child]) =>
     ['url', 'image_url', 'file_url', 'file_id'].includes(key) || hasRemoteInput(child));
 }
-export function modelRequestToolDefinitions(value: Record<string,unknown>, protocol: 'responses'|'codex-responses-lite'|'pi-responses'): unknown[] {
+export function modelRequestToolDefinitions(value: Record<string,unknown>, protocol: ModelBrokerProtocol): unknown[] {
+  if (protocol === 'chat-completions') {
+    if (value.tools === undefined) return [];
+    if (!Array.isArray(value.tools) || value.tools.length > 32 || value.tools.some(tool =>
+      !record(tool) || !['function', 'custom'].includes(String(tool.type)))) {
+      throw new Error('ACP_BROKER_TOOLS_DENIED');
+    }
+    return value.tools;
+  }
   const extras: Record<string,unknown>[] = [];
   const scan = (entry:unknown):void => {
     if (Array.isArray(entry)) { for(const child of entry) scan(child); }
@@ -143,12 +160,46 @@ export function modelRequestToolDefinitions(value: Record<string,unknown>, proto
   return definitions;
 }
 
-function parseRequest(body: string, policy: ModelBrokerPolicy, maxOutputTokens: number): Record<string, unknown> {
+function parseRequest(body: string, policy: ModelBrokerPolicy, maxOutputTokens: number, modelId: string): Record<string, unknown> {
   let value: unknown;
   try { value = JSON.parse(body); } catch { throw new Error('ACP_BROKER_JSON_INVALID'); }
+  if (!record(value)) throw new Error('ACP_BROKER_JSON_SHAPE_INVALID');
+  const protocol: ModelBrokerProtocol = policy.mode === 'native-tools' ? policy.protocol ?? 'responses' : 'responses';
+
+  if (protocol === 'chat-completions') {
+    const fields = new Set(['model', 'messages', 'tools', 'tool_choice', 'parallel_tool_calls',
+      'stream', 'stream_options', 'store', 'max_tokens', 'max_completion_tokens', 'temperature',
+      'top_p', 'reasoning_effort', 'thinking', 'prompt_cache_key', 'user']);
+    if (Object.keys(value).some((key) => !fields.has(key))) throw new Error('ACP_BROKER_UNKNOWN_FIELDS_DENIED');
+    if (value.model !== modelId) throw new Error('ACP_BROKER_MODEL_DENIED');
+    if (!Array.isArray(value.messages) || value.messages.length === 0) throw new Error('ACP_BROKER_INPUT_INVALID');
+    if (value.stream !== undefined && typeof value.stream !== 'boolean') throw new Error('ACP_BROKER_STREAM_INVALID');
+    if (hasRemoteInput(value.messages)) throw new Error('ACP_BROKER_REMOTE_INPUT_DENIED');
+    const requestedMax = value.max_completion_tokens ?? value.max_tokens;
+    if (requestedMax !== undefined && (!count(requestedMax) || requestedMax < 1 || requestedMax > maxOutputTokens)) {
+      throw new Error('ACP_BROKER_OUTPUT_LIMIT_DENIED');
+    }
+    const definitions = modelRequestToolDefinitions(value, 'chat-completions');
+    if (policy.mode === 'native-tools' && definitions.some(tool => !policy.toolDefinitionHashes.includes(modelToolDefinitionHash(tool)))) {
+      throw new Error('ACP_BROKER_TOOL_SCHEMA_DENIED');
+    }
+    const normalized: Record<string, unknown> = {
+      ...value,
+      model: modelId,
+      ...(requestedMax === undefined ? { max_tokens: maxOutputTokens } : {}),
+    };
+    if (normalized.store === true) normalized.store = false;
+    if (normalized.stream === true) {
+      normalized.stream_options = {
+        ...(record(normalized.stream_options) ? normalized.stream_options : {}),
+        include_usage: true,
+      };
+    }
+    return normalized;
+  }
+
   const fields = new Set(['model', 'instructions', 'input', 'tools', 'tool_choice', 'parallel_tool_calls',
     'reasoning', 'text', 'stream', 'store', 'max_output_tokens', 'prompt_cache_key', 'include', 'client_metadata']);
-  if (!record(value)) throw new Error('ACP_BROKER_JSON_SHAPE_INVALID');
   if (Object.keys(value).some((key) => !fields.has(key))) throw new Error('ACP_BROKER_UNKNOWN_FIELDS_DENIED');
   if (value.include !== undefined && (!Array.isArray(value.include) || value.include.length > 1
     || value.include.length === 1 && value.include[0] !== 'reasoning.encrypted_content')) {
@@ -159,56 +210,50 @@ function parseRequest(body: string, policy: ModelBrokerPolicy, maxOutputTokens: 
     || Object.values(value.client_metadata).some((item) => typeof item !== 'string' || item.length > 1024))) {
     throw new Error('ACP_BROKER_CLIENT_METADATA_INVALID');
   }
-  if (value.model !== model) throw new Error('ACP_BROKER_MODEL_DENIED');
+  if (value.model !== modelId) throw new Error('ACP_BROKER_MODEL_DENIED');
   if (!Array.isArray(value.input) && typeof value.input !== 'string') throw new Error('ACP_BROKER_INPUT_INVALID');
   if (value.stream !== undefined && typeof value.stream !== 'boolean') throw new Error('ACP_BROKER_STREAM_INVALID');
   if (hasRemoteInput(value.input)) throw new Error('ACP_BROKER_REMOTE_INPUT_DENIED');
   if (value.max_output_tokens !== undefined && (!count(value.max_output_tokens) || value.max_output_tokens < 1
     || value.max_output_tokens > maxOutputTokens)) throw new Error('ACP_BROKER_OUTPUT_LIMIT_DENIED');
-  const definitions = modelRequestToolDefinitions(value, policy.mode === 'native-tools' ? policy.protocol ?? 'responses' : 'responses');
+  const definitions = modelRequestToolDefinitions(value, protocol);
   if (policy.mode === 'native-tools' && definitions.some(tool => !policy.toolDefinitionHashes.includes(modelToolDefinitionHash(tool)))) {
     throw new Error('ACP_BROKER_TOOL_SCHEMA_DENIED');
   }
   // The child chooses no upstream, headers, persisted server conversation or
   // provider-side web/computer/MCP tools. Its API is one fixed text model.
   const { client_metadata: _discardedClientMetadata, ...accepted } = value;
-  return { ...accepted, model, tool_choice: policy.mode === 'echo' ? 'none' : 'auto',
+  return { ...accepted, model: modelId, tool_choice: policy.mode === 'echo' ? 'none' : 'auto',
     parallel_tool_calls: false, max_output_tokens: value.max_output_tokens ?? maxOutputTokens, store: false };
 }
 
-function finalUsage(body: string, contentType: string): Pick<ModelBrokerReceipt,
-  'costUsd' | 'balanceCostUsd' | 'inputTokens' | 'outputTokens' | 'cacheReadTokens'> & { successful: boolean; usageComplete: boolean } {
-  let response: unknown;
-  let successful = true;
-  if (contentType.includes('text/event-stream')) {
-    for (const line of body.split(/\r?\n/)) {
-      if (!line.startsWith('data:')) continue;
-      let event: unknown;
-      try { event = JSON.parse(line.slice(5).trim()); } catch { continue; }
-      if (record(event) && ['response.completed', 'response.incomplete', 'response.failed'].includes(String(event.type))) {
-        if (response !== undefined) throw new Error('ACP_BROKER_USAGE_DUPLICATED');
-        response = event.response;
-        successful = event.type === 'response.completed';
-      }
-    }
-  } else {
-    try { response = JSON.parse(body); } catch { /* unknown result */ }
+function finalUsage(
+  body: string,
+  contentType: string,
+  route: '/v1/responses' | '/v1/chat/completions',
+  rates?: ConfiguredModelRates,
+): Pick<ModelBrokerReceipt,
+  'costUsd' | 'balanceCostUsd' | 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'usageSource' | 'finishReason' | 'incompleteReason'>
+  & { successful: boolean; usageComplete: boolean } {
+  try {
+    const parsed = parseVendorUsage(Buffer.from(body, 'utf8'), contentType, { route, rates });
+    return {
+      successful: true,
+      usageComplete: true,
+      costUsd: parsed.costUsd,
+      balanceCostUsd: parsed.balanceCostUsd ?? undefined,
+      inputTokens: parsed.inputTokens,
+      outputTokens: parsed.outputTokens,
+      cacheReadTokens: parsed.cacheReadTokens,
+      usageSource: parsed.costSource,
+      ...(parsed.finishReason ? { finishReason: parsed.finishReason } : {}),
+      ...(parsed.incompleteReason ? { incompleteReason: parsed.incompleteReason } : {}),
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : '';
+    if (msg === 'EGRESS_VENDOR_INCOMPLETE') throw new Error('ACP_BROKER_VENDOR_INCOMPLETE');
+    throw new Error('ACP_BROKER_USAGE_UNKNOWN');
   }
-  if (!record(response) || !record(response.usage)) throw new Error('ACP_BROKER_USAGE_UNKNOWN');
-  const usage = response.usage;
-  const vendor = record(usage.opencode) ? usage.opencode : undefined;
-  // This broker has one fixed Go route. usage.cost is balance charge and may
-  // be zero under included credits; only the vendor's list_cost is the charge authority.
-  const costUsd = amount(vendor?.list_cost) ? vendor.list_cost : undefined;
-  if (costUsd === undefined) throw new Error('ACP_BROKER_USAGE_UNKNOWN');
-  const details = record(usage.input_tokens_details) ? usage.input_tokens_details : undefined;
-  const usageComplete = count(usage.input_tokens) && count(usage.output_tokens)
-    && count(details?.cached_tokens) && details.cached_tokens <= usage.input_tokens;
-  if (response.status !== undefined && response.status !== 'completed') successful = false;
-  return { successful, usageComplete, costUsd, balanceCostUsd: amount(usage.cost) ? usage.cost : undefined,
-    inputTokens: count(usage.input_tokens) ? usage.input_tokens : undefined,
-    outputTokens: count(usage.output_tokens) ? usage.output_tokens : undefined,
-    cacheReadTokens: count(details?.cached_tokens) ? details.cached_tokens : undefined };
 }
 
 export async function startModelResponseBroker(options: {
@@ -217,6 +262,10 @@ export async function startModelResponseBroker(options: {
   unixSocketPath?: string;
   apiKey: string;
   sessionId: string;
+  providerId?: string;
+  modelId?: string;
+  upstreamBaseUrl?: string;
+  configuredRates?: ConfiguredModelRates;
   /** Atomically persist an exclusive session claim. It must survive process shutdown. */
   claimSession(): Promise<void>;
   /** Persist each intent before the vendor request, and its trusted receipt afterwards. */
@@ -237,9 +286,19 @@ export async function startModelResponseBroker(options: {
     leaseToken: string; receipt(ordinal: number): Promise<EgressReceipt | undefined> };
 }): Promise<ModelResponseBroker> {
   const policy = options.policy ?? { mode: 'echo' };
-  if (!['echo','native-tools'].includes(policy.mode) || policy.mode==='native-tools'
-    && policy.protocol!==undefined && !['responses','codex-responses-lite','pi-responses'].includes(policy.protocol)) throw new Error('ACP_BROKER_POLICY_INVALID');
-  if (policy.mode === 'native-tools' && policy.protocol === 'pi-responses' && options.budgetUsd === undefined) {
+  const protocol: ModelBrokerProtocol = policy.mode === 'native-tools' ? policy.protocol ?? 'responses' : 'responses';
+  const routePath: '/v1/responses' | '/v1/chat/completions' = protocol === 'chat-completions'
+    ? '/v1/chat/completions' : '/v1/responses';
+  const providerId = options.providerId ?? defaultProviderId;
+  const modelId = options.modelId ?? defaultModelId;
+  const isPiProtocol = protocol === 'pi-responses' || protocol === 'chat-completions';
+
+  if (!['echo','native-tools'].includes(policy.mode)
+    || !['responses','codex-responses-lite','pi-responses','chat-completions'].includes(protocol)
+    || !/^[a-z][a-z0-9-]*$/.test(providerId) || !isValidModelName(modelId)) {
+    throw new Error('ACP_BROKER_POLICY_INVALID');
+  }
+  if (policy.mode === 'native-tools' && isPiProtocol && options.budgetUsd === undefined) {
     throw new Error('ACP_BROKER_CONFIG_INVALID');
   }
   const maxRequests = options.maxRequests ?? (policy.mode === 'echo' ? 1 : NATIVE_MAX_REQUESTS);
@@ -247,13 +306,13 @@ export async function startModelResponseBroker(options: {
   const timeoutMs = options.timeoutMs ?? (policy.mode === 'echo' ? 30_000 : 180_000);
   const maxBodyBytes = options.maxRequestBytes ?? (policy.mode === 'echo' ? 16 * 1024 : 64 * 1024);
   const maxOutputTokens = options.maxOutputTokens ?? (policy.mode === 'echo' ? 512 : 4096);
-  const reserveFloor = policy.mode === 'native-tools' && policy.protocol === 'pi-responses'
+  const reserveFloor = policy.mode === 'native-tools' && isPiProtocol
     ? Math.ceil((maxBodyBytes * .2 + maxOutputTokens * .75) * 1_000) / 1_000_000_000
     : maxBodyBytes * .5 / 1_000_000 + maxOutputTokens * .75 / 1_000_000;
   const requestReserveUsd = options.requestReserveUsd ?? (policy.mode === 'echo' ? .01 : Math.ceil(reserveFloor * 1e9) / 1e9);
   if (!options.apiKey.trim() || !/^[A-Za-z0-9_-]{1,120}$/.test(options.sessionId)
     || !Number.isSafeInteger(maxRequests) || maxRequests < 1 || maxRequests > (policy.mode === 'echo' ? 1 : NATIVE_MAX_REQUESTS)
-    || !amount(budgetUsd) || budgetUsd <= 0 || budgetUsd > (policy.mode === 'native-tools' && policy.protocol === 'pi-responses' ? 5 : policy.mode === 'echo' ? .03 : .3)
+    || !amount(budgetUsd) || budgetUsd <= 0 || budgetUsd > (policy.mode === 'native-tools' && isPiProtocol ? 5 : policy.mode === 'echo' ? .03 : .3)
     || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > (policy.mode === 'echo' ? 30_000 : 180_000)
     || !Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1 || maxBodyBytes > (policy.mode === 'echo' ? echoMaxBodyBytes : nativeMaxBodyBytes)
     || !Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > (policy.mode === 'echo' ? 512 : 8192)
@@ -266,10 +325,11 @@ export async function startModelResponseBroker(options: {
     || policy.toolDefinitionHashes.length > 32 || policy.toolDefinitionHashes.some(hash => !/^[a-f0-9]{64}$/.test(hash)))) {
     throw new Error('ACP_BROKER_POLICY_INVALID');
   }
-  if (options.gateway && (policy.mode !== 'native-tools' || policy.protocol !== 'pi-responses'
-    || !approvedGatewayUrl(options.gateway.inferenceUrl)
-    || options.gateway.inferenceModel !== (options.gateway.leaseHeader === 'x-crewos-lease'
-      ? 'gpt-6-luna' : 'opencode-go/gpt-6-luna')
+  const expectedGatewayModel = options.gateway?.leaseHeader === 'x-crewos-lease'
+    ? modelId : `${providerId}/${modelId}`;
+  if (options.gateway && (policy.mode !== 'native-tools' || !isPiProtocol
+    || !approvedGatewayUrl(options.gateway.inferenceUrl, routePath)
+    || options.gateway.inferenceModel !== expectedGatewayModel
     || !/^[a-f0-9]{64}$/.test(options.gateway.leaseToken))) {
     throw new Error('ACP_BROKER_CONFIG_INVALID');
   }
@@ -283,6 +343,7 @@ export async function startModelResponseBroker(options: {
   }
   await options.claimSession();
   if ((await options.readReceipts()).length) throw new Error('ACP_BROKER_SESSION_HAS_HISTORY');
+  const upstreamUrl = resolveOpenAiEndpoint(options.upstreamBaseUrl ?? defaultUpstreamBase, routePath);
   const capability = randomBytes(32).toString('hex');
   const expected = Buffer.from(`Bearer ${capability}`);
   let attempted = 0;
@@ -319,8 +380,8 @@ export async function startModelResponseBroker(options: {
     if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
       deny(res, 401, 'ACP_BROKER_CAPABILITY_INVALID'); return;
     }
-    const routeAllowed = req.url === '/v1/responses'
-      || req.url === `http://127.0.0.1:${port}/v1/responses`;
+    const routeAllowed = req.url === routePath
+      || req.url === `http://127.0.0.1:${port}${routePath}`;
     if (req.method !== 'POST' || !routeAllowed || req.headers.host !== `127.0.0.1:${port}`
       || req.headers.origin || req.headers['content-type']?.split(';')[0] !== 'application/json') {
       deny(res, 403, 'ACP_BROKER_ROUTE_DENIED'); return;
@@ -333,7 +394,7 @@ export async function startModelResponseBroker(options: {
     let intent: ModelBrokerReceipt | undefined;
     let sent = false;
     let receiptCompleted = false;
-    let knownUsage: Pick<ModelBrokerReceipt, 'costUsd' | 'balanceCostUsd' | 'inputTokens' | 'outputTokens' | 'cacheReadTokens'> | undefined;
+    let knownUsage: Pick<ModelBrokerReceipt, 'costUsd' | 'balanceCostUsd' | 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'usageSource' | 'finishReason' | 'incompleteReason'> | undefined;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     controller.signal.addEventListener('abort', () => {
@@ -359,28 +420,32 @@ export async function startModelResponseBroker(options: {
       let text: string;
       try { text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)); }
       catch { throw new Error('ACP_BROKER_UTF8_INVALID'); }
-      const request = parseRequest(text, policy, maxOutputTokens);
+      const request = parseRequest(text, policy, maxOutputTokens, modelId);
       const encodedRequest = JSON.stringify(options.gateway
         ? { ...request, model: options.gateway.inferenceModel } : request);
       if (Buffer.byteLength(encodedRequest) > maxBodyBytes) {
         rejectedBodyBytes = Math.min(size, nativeMaxBodyBytes + 1);
         throw new Error('ACP_BROKER_BODY_TOO_LARGE');
       }
-      intent = { requestId: randomUUID(), ordinal: attempted + 1, status: 'started', provider:'opencode-go',model,
-        inputTokenSemantics:'provider-inclusive-input' };
+      intent = { requestId: randomUUID(), ordinal: attempted + 1, status: 'started', provider: providerId, model: modelId,
+        inputTokenSemantics: 'provider-inclusive-input' };
       await abortable(options.recordReceipt(intent), controller.signal);
       attempted++;
       controller.signal.throwIfAborted();
       options.markDispatched?.();
       sent = true;
-      const response = await (options.fetchImpl ?? fetch)(options.gateway?.inferenceUrl ?? upstream, {
+      const baseHeaders: Record<string, string> = {
+        authorization: `Bearer ${options.apiKey}`,
+        'content-type': 'application/json',
+        'user-agent': 'CrewOS-ACP/0.2.0',
+        ...(providerId === 'opencode-go' ? { 'x-opencode-session': options.sessionId } : {}),
+        ...(options.gateway ? { [options.gateway.leaseHeader]: options.gateway.leaseToken } : {}),
+        ...(policy.mode === 'native-tools' && protocol === 'codex-responses-lite'
+          ? { 'x-openai-internal-codex-responses-lite': 'true' } : {}),
+      };
+      const response = await (options.fetchImpl ?? fetch)(options.gateway?.inferenceUrl ?? upstreamUrl, {
         method: 'POST', redirect: 'error', signal: controller.signal,
-        headers: { authorization: `Bearer ${options.apiKey}`, 'content-type': 'application/json',
-          'user-agent': 'CrewOS-ACP/0.2.0', 'x-opencode-session': options.sessionId,
-          ...(options.gateway ? { [options.gateway.leaseHeader]: options.gateway.leaseToken } : {}) },
-          ...(policy.mode === 'native-tools' && policy.protocol === 'codex-responses-lite'
-            ? { headers: { authorization:`Bearer ${options.apiKey}`,'content-type':'application/json',
-              'user-agent':'CrewOS-ACP/0.2.0','x-opencode-session':options.sessionId,'x-openai-internal-codex-responses-lite':'true' } } : {}),
+        headers: baseHeaders,
         body: encodedRequest,
       });
       if (!response.body) throw new Error('ACP_BROKER_VENDOR_FAILED');
@@ -400,12 +465,16 @@ export async function startModelResponseBroker(options: {
         ? { successful: response.ok && !ledger!.errorCode, usageComplete: true,
           costUsd: ledger!.costUsd!, balanceCostUsd: ledger!.balanceCostUsd ?? undefined,
           inputTokens: ledger!.inputTokens!, outputTokens: ledger!.outputTokens!,
-          cacheReadTokens: ledger!.cacheReadTokens! }
-        : finalUsage(body, contentType);
+          cacheReadTokens: ledger!.cacheReadTokens!,
+          usageSource: (ledger!.costSource ?? 'vendor_receipt') as ModelBrokerUsageSource,
+          ...(ledger!.finishReason ? { finishReason: ledger!.finishReason } : {}),
+          ...(ledger!.incompleteReason ? { incompleteReason: ledger!.incompleteReason } : {}) }
+        : finalUsage(body, contentType, routePath, options.configuredRates);
       knownUsage = usage;
       costUsd += usage.costUsd ?? 0;
-      const breach = costUsd > budgetUsd || (usage.outputTokens ?? 0) > maxOutputTokens;
-      await abortable(options.recordReceipt({ ...intent, ...usage, usageSource: 'vendor_list_cost', usageComplete,
+      const breach = costUsd > budgetUsd + 1e-12 || (usage.outputTokens ?? 0) > maxOutputTokens;
+      await abortable(options.recordReceipt({ ...intent, ...usage,
+        usageSource: usage.usageSource ?? 'vendor_receipt', usageComplete,
         ...(ledger ? { ledgerRequestId: ledger.requestId, ledgerRawSha256: ledger.rawSha256! } : {}),
         status: usageComplete ? 'completed' : 'unknown',
         ...!usageComplete ? { errorCode:'ACP_BROKER_USAGE_UNKNOWN' } : breach ? { errorCode: 'ACP_BROKER_VENDOR_LIMIT_BREACH' }
@@ -428,10 +497,13 @@ export async function startModelResponseBroker(options: {
         if (ledger?.status === 'completed') {
           const usage = { costUsd: ledger.costUsd!, balanceCostUsd: ledger.balanceCostUsd ?? undefined,
             inputTokens: ledger.inputTokens!, outputTokens: ledger.outputTokens!,
-            cacheReadTokens: ledger.cacheReadTokens! };
+            cacheReadTokens: ledger.cacheReadTokens!,
+            usageSource: (ledger.costSource ?? 'vendor_receipt') as ModelBrokerUsageSource,
+            ...(ledger.finishReason ? { finishReason: ledger.finishReason } : {}),
+            ...(ledger.incompleteReason ? { incompleteReason: ledger.incompleteReason } : {}) };
           costUsd += usage.costUsd;
           knownUsage = usage;
-          await options.recordReceipt({ ...intent, ...usage, status: 'completed', usageSource: 'vendor_list_cost',
+          await options.recordReceipt({ ...intent, ...usage, status: 'completed',
             usageComplete: true, ledgerRequestId: ledger.requestId,
             ledgerRawSha256: ledger.rawSha256!, errorCode: code }).then(() => { receiptCompleted = true; completed++; })
             .catch(() => { unknown++; });

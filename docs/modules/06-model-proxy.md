@@ -1,5 +1,14 @@
 # 06-model-proxy · 模型路由与熔断
 
+## Phase 1 · PR-1 · 轻量 3 元组模型解耦与 3 级诚实计费（本次实施）
+
+模型层移除对 `opencode-go`、`opencode.ai`、`gpt-6-luna` 与 `usage.opencode.list_cost` 的硬编码锁定，改为以轻量 3 元组（`MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_NAME`）加可选角色/用途覆盖（`MODEL_CODING_NAME`、`MODEL_CRITIC_NAME`、`MODEL_VISION_NAME` 或 `config/models.json`）接入任意 OpenAI 兼容端点（含本地 Ollama、vLLM、DashScope、DeepSeek、OpenCode Go 等）。详细设计与实测记录见[轻量 3 元组模型解耦记录](../implementation/lightweight-model-decoupling.md)。
+
+- **双协议与双网关模式**：`EgressLedgerProxy`、`ModelResponseBroker`、`PiAgentExecutor`、`scoped-model-gateway.ts` 与 `model-chat.ts` 同时支持 `/v1/chat/completions` 与 `/v1/responses`；支持 Bifrost + 出口账本容器栈与 `CREWOS_PI_GATEWAY_MODE=direct` 轻量直连出口账本模式。`MODEL_API_KEY` 仅留在出口账本边界内，绝不进入 `pi` 或 `codex` 子进程；无密钥本机端点（`127.0.0.1`、`localhost`、`host.docker.internal`、`host.lima.internal`）可填占位值或自动回退 `local`。
+- **3 级诚实计费**：出口账本按 `vendor_receipt`（`usage.opencode.list_cost` 或 `usage.cost`）→ `configured_rate`（`MODEL_INPUT_COST_PER_MILLION` / `MODEL_OUTPUT_COST_PER_MILLION` / 可选 `MODEL_CACHE_READ_COST_PER_MILLION`）→ `unpriced_tokens`（记录真实 token 数、`costUsd=0`、`status='completed'`）诚实结算，并持久写入 `cost_source`；缺终态帧或流断裂仍严格 fail-closed 为 `unknown` 并锁止 lease。
+- **截断恢复与沙箱失败诊断**：出口账本持久化 `finish_reason` 与 `incomplete_reason`；`CodexAttemptMeter` 对干净的 `status='incomplete'`（`incomplete_details.reason='max_output_tokens'`）正常结算而非直接置为致命失败；`external-role-context.ts` 对齐配置的 `maxOutputTokens`（默认 `8192`）；`WorkflowRunner`、`PiAgentExecutor` 与 `CodexAppServerExecutor` 在沙箱测试失败/超时事件中附带脱敏且 `<= 4096` 字符的 `failureExcerpt`。
+- **验证证据**：新增 `test/lightweight-model-decoupling.test.ts`（6/6 通过），覆盖 3 元组双协议、`unpriced_tokens` / `configured_rate`、断流 fail-closed、按用途/角色覆盖、Codex `max_output_tokens` 截断续跑及脱敏 `failureExcerpt`；另在宿主机针对本地 Ollama `qwen3:8b-local`（`http://127.0.0.1:11434/v1`，`$0`）完成 `model-chat` 与真实 Pi SDK 工具调用及产物发布端到端实测（详见实施记录）。
+
 ## Step 7 · Codex App Server 复用统一模型网关与出口账本（施工契约）
 
 重型研发运行时 `runtime: codex`（直接驱动精确锁定的 `@openai/codex@0.172.0` `app-server` JSON-RPC 2.0 stdio）与 `pi` 共享同一套 Bifrost（`127.0.0.1:18080`）与出口记账件（`127.0.0.1:18081`）模型网关。

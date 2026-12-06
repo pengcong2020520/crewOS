@@ -13,9 +13,16 @@ Pi 与重型 Codex App Server 的固定依赖及网关接线见[外部运行时�
 | `FEISHU_TEST_CHAT_ID` | 无 | 与复数变量二选一 | 单个准入群 ID。 |
 | `FEISHU_TEST_CHAT_IDS` | 无 | 与单数变量二选一 | 逗号分隔的准入群 ID；设置时优先于单数变量。服务会去重。 |
 | `FEISHU_DOMAIN` | `feishu` | 否 | `feishu` 或 `lark`；必须与已登记群的域名一致。 |
-| `MODEL_BASE_URL` | 无 | 否 | 仅 `crewpack eval` 直接运行 Promptfoo 且评测配置未写 `apiBaseUrl` 时读取；业务服务、管理员服务和 Pi 网关路径不读取原始供应商变量。 |
-| `MODEL_API_KEY` | 无 | 否 | 同上，仅直连 Promptfoo 评测读取；不要为服务启动配置。 |
-| `MODEL_NAME` | 无 | 否 | 同上，用于解析评测配置里的 `MODEL_NAME` 占位。 |
+| `MODEL_BASE_URL` | `config/models.json` 默认值 | 否 | 轻量 3 元组模型接入地址，支持任意合法 `https://...` 或本机/宿主机/局域网 `http://...` OpenAI 兼容端点（如 `http://127.0.0.1:11434/v1`、`http://host.docker.internal:11434/v1`）。 |
+| `MODEL_API_KEY` | 无（本机回环端点默认 `local`） | 否 | 轻量 3 元组上游密钥，仅由出口记账件或直连评测读取，绝不传入 `pi` 或 `codex` 子进程；无密钥本机端点（如 Ollama）可填 `ollama` 或留空。 |
+| `MODEL_NAME` | `config/models.json` 默认值 | 否 | 轻量 3 元组默认模型名（如 `qwen3:8b-local`、`qwen-plus`、`gpt-6-luna`），无硬编码模型白名单。 |
+| `MODEL_CODING_NAME` | 回退 `MODEL_NAME` | 否 | 可选研发/编码角色与 `coding` 用途模型覆盖。 |
+| `MODEL_CRITIC_NAME` | 回退 `MODEL_NAME` | 否 | 可选审计/审阅角色与 `critic` 用途模型覆盖。 |
+| `MODEL_VISION_NAME` | 回退 `MODEL_NAME` | 否 | 可选视觉角色与 `vision` 用途模型覆盖。 |
+| `MODEL_INPUT_COST_PER_MILLION` | 无 | 否 | 可选输入 token 单价（USD / 1M tokens），与 `MODEL_OUTPUT_COST_PER_MILLION` 共同启用 `configured_rate` 结算。 |
+| `MODEL_OUTPUT_COST_PER_MILLION` | 无 | 否 | 可选输出 token 单价（USD / 1M tokens）。 |
+| `MODEL_CACHE_READ_COST_PER_MILLION` | 回退输入单价 | 否 | 可选缓存读取 token 单价（USD / 1M tokens）。 |
+| `MODEL_WIRE_API` | 自动推断 | 否 | 可选 `chat_completions` 或 `responses`；非 `opencode-go` 自定义端点默认 `chat_completions`。 |
 | `CREWOS_DEFAULT_PACK_ID` | `mvp-fullstack-crew` | 否 | 新准入群首次写入 `channels` 时的团队包 ID。已有群按表中 `default_pack_id` 运行，不受重启时此变量变更影响。 |
 | `CREWOS_PACK_DIR` | 无 | 否 | 旧配置兼容项；未设 `CREWOS_DEFAULT_PACK_ID` 时取目录名作为初始包 ID，实际包仍从仓库 `crews/<ID>/` 读取。 |
 | `CREWOS_HOST_ENVIRONMENT_FILE` | 无 | 激活已发布 CrewForge 包时是 | 本机实际宿主能力 JSON 文件。业务服务据此复验正式 ZIP 的 CrewOS 版本、模型、工具与沙箱契约；缺失时只允许既有无 Forge 会话的 canary 包。示例见[宿主能力文件](host-environment.example.json)。 |
@@ -23,9 +30,11 @@ Pi 与重型 Codex App Server 的固定依赖及网关接线见[外部运行时�
 | `CREWOS_DB_PATH` | `data/crewos.sqlite` | 否 | SQLite 文件路径；相对路径按仓库工作目录解析。 |
 | `CREWOS_SANDBOX_IMAGE` | 源码锁定的 `node@sha256` 镜像 | 否 | 无网 Node 沙箱镜像，必须写完整 SHA256 引用。 |
 | `CREWOS_EXTERNAL_RUNTIMES` | `pi`（业务／管理员入口） | 否 | 逗号分隔的运行时，支持 `pi` 与 `codex`（如 `pi` 或 `pi,codex`）；其他名称（含已退役的原生编码桥）一律拒绝启动。默认团队包使用 `pi`；启用 `codex` 时额外校验本地 `@openai/codex@0.172.0` 二进制可用性。 |
-| `CREWOS_PI_GATEWAY_URL` | 无；本机模板为 `http://127.0.0.1:18080` | 启用 `pi` 或 `codex` 时是 | Bifrost HTTP 根地址；常驻业务／管理员服务经宿主机回环入口转发至内部 Bifrost。 |
-| `CREWOS_PI_LEDGER_URL` | 无；本机模板为 `http://127.0.0.1:18081` | 启用 `pi` 或 `codex` 时是 | 出口记账件控制 API 根地址；须与 Bifrost 所用记账件相同。 |
-| `BIFROST_SETUP_TOKEN` | 无 | 启用 `pi` 或 `codex` 时是 | 为 `pi`/`codex` attempt、讨论回合和评测 job 创建短期 Bifrost 虚拟密钥；不交给子进程或 Pi SDK。 |
+| `CREWOS_PI_GATEWAY_URL` | 无；本机模板为 `http://127.0.0.1:18080` | 启用 `pi` 或 `codex` 时是（direct 模式可省略回退至账本地址） | Bifrost 或直连出口账本 HTTP 根地址。 |
+| `CREWOS_PI_LEDGER_URL` | 无；本机模板为 `http://127.0.0.1:18081` | 启用 `pi` 或 `codex` 时是 | 出口记账件控制 API 根地址；须与网关所用记账件相同。 |
+| `CREWOS_PI_GATEWAY_MODE` | 自动（有 `BIFROST_SETUP_TOKEN` 为 `bifrost`，否则有 `CREWOS_EGRESS_INTERNAL_TOKEN` 为 `direct`） | 否 | 显式选择 `bifrost` 或轻量直连出口账本 `direct` 模式。 |
+| `BIFROST_SETUP_TOKEN` | 无 | `bifrost` 模式是 | 为 `pi`/`codex` attempt、讨论回合和评测 job 创建短期 Bifrost 虚拟密钥；不交给子进程或 Pi SDK。 |
+| `CREWOS_EGRESS_INTERNAL_TOKEN` | 无 | `direct` 模式是 | 直连出口记账件推理鉴权令牌；仅留在父进程，不交给子进程。 |
 | `CREWOS_EGRESS_ADMIN_TOKEN` | 无 | 启用 `pi` 或 `codex` 时是 | 注册、查询及取消出口 lease；只留在父进程，不交给 Pi SDK、Codex App Server 或评测子进程。 |
 | `CREWOS_DOCKER_BIN` | `docker` | 否 | Docker CLI 路径；macOS 服务安装脚本会写入找到的绝对路径。 |
 | `CREWOS_INGRESS_TRACE` | 关闭 | 否 | 设为 `1` 时输出 SDK 入站、白名单/话题过滤、装包与入库阶段的元数据，不输出消息正文或 ID；用于联调定位早退。 |
@@ -36,7 +45,7 @@ Pi 与重型 Codex App Server 的固定依赖及网关接线见[外部运行时�
 
 同一飞书应用在联调和常驻运行期间应只有一个长连接消费者。启动前检查原服务是否仍加载、是否配置自动重启；切换应用时先停原服务并禁用其自动重启，再启动 CrewOS。双消费者会分流或抢收群消息，表现为 `/new` 和普通群消息偶发无回执；这不是群消息权限的替代配置。当前本机检查记录见[服务路由验收记录](../implementation/service-guard-pack-routing-acceptance.md)。
 
-默认 Pi 模型需支持工具调用。Pi attempt、群聊、角色讨论与正式评测均按出口账本中完整供应商 `usage.opencode.list_cost` 回执结算；缺费用或缺终态时保持未知并阻断自动完成。查看项目预算用飞书 `/budget 项目ID`；预算暂停后的负责人重启命令和额度上限见[预算模块](../modules/09-budget-telemetry.md)。真实供应商账单仍须现场对账。
+默认 Pi 模型需支持工具调用。Pi attempt、Codex attempt、群聊、角色讨论与正式评测均按出口账本的 3 级诚实结算口径（`vendor_receipt` → `configured_rate` → `unpriced_tokens`）落盘回执；HTTP 流中断、缺终态帧或畸形供应商回执仍严格保持 `unknown` 并阻断自动完成。查看项目预算用飞书 `/budget 项目ID`；预算暂停后的负责人重启命令和额度上限见[预算模块](../modules/09-budget-telemetry.md)。真实供应商账单仍须现场对账。
 
 独立预览的专用 daemon socket、运行目录和 Docker CLI 变量，以及启动与回收命令，见[独立预览部署](preview.md)。这些变量只用于 `npm run preview:compose` 与 `npm run preview`，不属于飞书长连接入口。
 

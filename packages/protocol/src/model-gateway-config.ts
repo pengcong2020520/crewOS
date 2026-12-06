@@ -1,4 +1,4 @@
-import { selectModel, validateModelManifest, type ModelManifest } from './model-manifest.js';
+import { selectModel, stripTrailingVersionSegment, validateModelManifest, type ModelManifest } from './model-manifest.js';
 
 export const BIFROST_IMAGE = 'maximhq/bifrost:v2.4.0@sha256:a1c90607dcfd13c1fb2f9476ceb3bb24407a50ade7fdf3e61a59fb42b09e5c57';
 export const MODEL_GATEWAY_RELAY_URL = 'http://model-ledger-egress:8081';
@@ -16,67 +16,116 @@ function required(condition: unknown, message: string): asserts condition {
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
+function nonNegativeRate(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
 
-export function buildBifrostArtifacts(manifestInput: unknown, pricingInput: unknown,
+const allowedPricingFields = new Set([
+  'provider',
+  'base_model',
+  'mode',
+  'input_cost_per_token',
+  'output_cost_per_token',
+  'cache_read_input_token_cost',
+  'cache_creation_input_token_cost',
+]);
+
+export function buildBifrostArtifacts(manifestInput: unknown, pricingInput: unknown = {},
   options: { useLedgerEgress?: boolean } = {}): BifrostArtifacts {
   const manifest: ModelManifest = validateModelManifest(manifestInput);
-  const selected = selectModel(manifest, { purpose: 'chat' });
-  // The first deployment stays single-provider, single-model and has no fallback.
-  required(Object.keys(manifest.providers).length === 1 && Object.keys(manifest.models).length === 1
-    && selected.id === 'opencode-go/gpt-6-luna', 'only the reviewed OpenCode Go Luna route is admitted');
-  const model = manifest.models[selected.id]!;
-  required(model.purposes.length === 1 && model.purposes[0] === 'chat' && model.fallbacks.length === 0
-    && Object.keys(manifest.routes).length === 1 && manifest.routes.chat?.length === 1,
-  'first deployment permits no fallback or additional purpose');
-  const provider = manifest.providers[selected.providerId]!;
-  required(object(pricingInput) && Object.keys(pricingInput).length === 1 && object(pricingInput[selected.id]),
-    'local pricing must contain exactly the selected model');
-  const price = pricingInput[selected.id];
-  required(object(price), 'local pricing entry must be an object');
-  required(price.provider === selected.providerId && price.base_model === selected.modelId && price.mode === 'responses',
-    'local pricing differs from the selected provider/model');
-  // Conservative >272K / 12h-cache rates; this table is never the supplier settlement receipt.
-  const minimumRates: Readonly<Record<string, number>> = {
-    input_cost_per_token: 0.2 / 1_000_000,
-    output_cost_per_token: 0.75 / 1_000_000,
-    cache_read_input_token_cost: 0.02 / 1_000_000,
-    cache_creation_input_token_cost: 0.5 / 1_000_000,
-  };
-  for (const [field, minimum] of Object.entries(minimumRates)) {
-    const rate = price[field];
-    required(typeof rate === 'number' && Number.isFinite(rate) && rate >= minimum * (1 - 1e-12),
-      `local pricing ${field} is below the reviewed conservative rate`);
+  // Ensure at least one chat route resolves cleanly.
+  selectModel(manifest, { purpose: 'chat' });
+  required(object(pricingInput), 'local pricing must be an object');
+
+  const providersConfig: Record<string, unknown> = {};
+  const modelParameters: Record<string, unknown> = {};
+  const pricing: Record<string, unknown> = {};
+
+  for (const [providerId, provider] of Object.entries(manifest.providers)) {
+    const providerModels = Object.keys(manifest.models)
+      .filter((fq) => fq.startsWith(`${providerId}/`))
+      .map((fq) => fq.slice(providerId.length + 1));
+    required(providerModels.length > 0, `provider ${providerId} has no declared models`);
+
+    const baseProviderType = provider.type === 'openai-compatible' ? 'openai' : provider.type;
+    const upstreamBaseUrl = options.useLedgerEgress
+      ? MODEL_GATEWAY_RELAY_URL
+      : stripTrailingVersionSegment(provider.baseUrl);
+    const networkConfig: Record<string, unknown> = { base_url: upstreamBaseUrl, max_retries: 0 };
+    if (options.useLedgerEgress || /^http:\/\//.test(upstreamBaseUrl)) {
+      networkConfig.allow_private_network = true;
+    }
+
+    providersConfig[providerId] = {
+      keys: [{
+        name: providerId,
+        value: `env.${options.useLedgerEgress ? 'CREWOS_EGRESS_INTERNAL_TOKEN' : provider.keyEnv}`,
+        models: providerModels,
+        weight: 1,
+      }],
+      network_config: networkConfig,
+      custom_provider_config: { base_provider_type: baseProviderType },
+      send_back_raw_response: !options.useLedgerEgress,
+    };
+
+    for (const modelId of providerModels) {
+      const fq = `${providerId}/${modelId}`;
+      modelParameters[fq] = { provider: providerId, mode: 'chat' };
+      const existing = pricingInput[fq];
+      if (existing !== undefined) {
+        required(object(existing), `local pricing entry for ${fq} must be an object`);
+        required(Object.keys(existing).every((field) => allowedPricingFields.has(field)),
+          `local pricing for ${fq} has unsupported fields`);
+        required(existing.provider === providerId && existing.base_model === modelId
+          && (existing.mode === 'responses' || existing.mode === 'chat'),
+        `local pricing differs from the selected provider/model ${fq}`);
+        required(nonNegativeRate(existing.input_cost_per_token)
+          && nonNegativeRate(existing.output_cost_per_token)
+          && nonNegativeRate(existing.cache_read_input_token_cost)
+          && nonNegativeRate(existing.cache_creation_input_token_cost),
+        `local pricing rates for ${fq} must be finite non-negative numbers`);
+        pricing[fq] = existing;
+      } else {
+        const receipt = provider.costReceipt;
+        const inputPerToken = receipt?.source === 'configured_rate' ? receipt.inputPerMillion / 1_000_000 : 0;
+        const outputPerToken = receipt?.source === 'configured_rate' ? receipt.outputPerMillion / 1_000_000 : 0;
+        const cacheReadPerToken = receipt?.source === 'configured_rate' && receipt.cacheReadPerMillion !== undefined
+          ? receipt.cacheReadPerMillion / 1_000_000 : 0;
+        pricing[fq] = {
+          provider: providerId,
+          base_model: modelId,
+          mode: provider.wireApi === 'responses' ? 'responses' : 'chat',
+          input_cost_per_token: inputPerToken,
+          output_cost_per_token: outputPerToken,
+          cache_read_input_token_cost: cacheReadPerToken,
+          cache_creation_input_token_cost: 0,
+        };
+      }
+    }
   }
-  required(Object.keys(price).every((field) => ['provider', 'base_model', 'mode', ...Object.keys(minimumRates)].includes(field)),
-    'local pricing has unsupported fields');
-  // Bifrost appends /v1/responses itself. The manifest records the client-facing /v1 URL.
-  required(provider.baseUrl.endsWith('/v1'), 'OpenCode Go base URL must end at /v1');
-  const upstreamBaseUrl = options.useLedgerEgress ? MODEL_GATEWAY_RELAY_URL : provider.baseUrl.slice(0, -3);
-  const networkConfig: Record<string, unknown> = { base_url: upstreamBaseUrl, max_retries: 0 };
-  if (options.useLedgerEgress) networkConfig.allow_private_network = true;
+
   const config = {
     $schema: 'https://www.getbifrost.ai/schema',
     source_of_truth: 'config.json',
-    client: { drop_excess_requests: false, enable_logging: true, disable_content_logging: true,
-      enforce_auth_on_inference: true },
+    client: {
+      drop_excess_requests: false,
+      enable_logging: true,
+      disable_content_logging: true,
+      enforce_auth_on_inference: true,
+    },
     config_store: { enabled: true, type: 'sqlite', config: { path: '/app/data/config.db' } },
     logs_store: { enabled: true, type: 'sqlite', config: { path: '/app/data/logs.db' } },
-    framework: { pricing: { pricing_url: 'file:///app/data/pricing.json',
-      model_parameters_url: 'file:///app/data/model-parameters.json', mcp_library_sync_interval: 0 } },
-    providers: {
-      [selected.providerId]: {
-        keys: [{ name: selected.providerId, value: `env.${options.useLedgerEgress ? 'CREWOS_EGRESS_INTERNAL_TOKEN' : provider.keyEnv}`,
-          models: [selected.modelId], weight: 1 }],
-        network_config: networkConfig,
-        custom_provider_config: { base_provider_type: provider.type },
-        send_back_raw_response: !options.useLedgerEgress,
+    framework: {
+      pricing: {
+        pricing_url: 'file:///app/data/pricing.json',
+        model_parameters_url: 'file:///app/data/model-parameters.json',
+        mcp_library_sync_interval: 0,
       },
     },
-    // Attempt-scoped virtual keys are created only after the next PR's ledger gate.
+    providers: providersConfig,
     governance: { virtual_keys: [], routing_rules: [] },
   };
-  const modelParameters = { [selected.id]: { provider: selected.providerId, mode: 'chat' } };
-  return { config, modelParameters, pricing: pricingInput };
+  return { config, modelParameters, pricing };
 }
 
 export function serializeBifrostArtifacts(artifacts: BifrostArtifacts): Record<(typeof MODEL_GATEWAY_FILES)[number], string> {

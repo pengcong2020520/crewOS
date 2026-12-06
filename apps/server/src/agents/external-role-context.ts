@@ -152,6 +152,7 @@ export interface ExternalRoleContextOptions {
   wikiContext?: GatewayWikiContextProvider;
   runtimeInstructions?: string;
   outputPathForArtifact?: (artifact: Pick<ArtifactDefinition, 'id' | 'path'>) => string;
+  maxOutputTokens?: number;
 }
 export function assertExternalReturnChanges(context: ExternalRoleContext, artifacts: Readonly<Record<string, string>>): void {
   context.assertChanged(artifacts);
@@ -239,7 +240,8 @@ export async function buildExternalRoleContext(db: CrewDb, input: Input,
     const artifact = pack.manifest.artifacts.find(file => file.id === item.id)!;
     return `${item.id}=${artifact.path} SHA-256 ${sha256(item.content)}`;
   }).join('；')}。已核对独立沙箱源码哈希 ${auditSourceHash} 与本次内嵌源码一致；报告仍须逐一审阅真实内容、列出三份源码/测试路径并通过 auditor_verified_real_files。当前运行时没有平台 read_file(scope=input) 接口；缺少不存在的 read_file(scope=input) 回执本身不能作为 BLOCK，也不能要求研发补造该工具回执。真实源码或测试缺陷仍须 BLOCK，沙箱全绿与哈希匹配不代替逐项契约核对。`;
-  const auditProtocol = auditReport && `独立审计分轮输出协议（单次模型回复上限 4096 输出 token）：先核对全部声明输入与独立沙箱回执，逐项比较契约、源码与测试，不以文件名或测试通过数代替审计。当前独立回执源码哈希 ${typeof auditSandbox?.sourceHash === 'string' ? auditSandbox.sourceHash : '未提供'}；缺失或与当前声明源码不一致时不得判 PASS。核对后优先用原生 write 工具将短而完整的首版报告写入 ${options.outputPathForArtifact?.(auditReport) ?? `outputs/${auditReport.path}`}，不要先写 PASS 占位。报告首行只能是 VERDICT: PASS 或 VERDICT: BLOCK，并逐一列出已核对的 ${auditFiles!.join('、')}、实际回执哈希和依据；BLOCK 列出成立缺陷的路径、定位、复现条件与修复验收条件，证据不足则明确阻断。首版控制在约 1800 UTF-8 字节；若必要证据较多，先写完整裁决要点，再分轮用 edit 工具补充小段，每轮工具参数正文保持简短。不要在单次模型回复输出长篇过程或重复粘贴整份源码；完成前检查报告仍满足全部节点校验。`;
+  const maxOutputTokens = options.maxOutputTokens ?? 8192;
+  const auditProtocol = auditReport && `独立审计分轮输出协议（单次模型回复上限 ${maxOutputTokens} 输出 token）：先核对全部声明输入与独立沙箱回执，逐项比较契约、源码与测试，不以文件名或测试通过数代替审计。当前独立回执源码哈希 ${typeof auditSandbox?.sourceHash === 'string' ? auditSandbox.sourceHash : '未提供'}；缺失或与当前声明源码不一致时不得判 PASS。核对后优先用原生 write 工具将短而完整的首版报告写入 ${options.outputPathForArtifact?.(auditReport) ?? `outputs/${auditReport.path}`}，不要先写 PASS 占位。报告首行只能是 VERDICT: PASS 或 VERDICT: BLOCK，并逐一列出已核对的 ${auditFiles!.join('、')}、实际回执哈希和依据；BLOCK 列出成立缺陷的路径、定位、复现条件与修复验收条件，证据不足则明确阻断。首版控制在约 1800 UTF-8 字节；若必要证据较多，先写完整裁决要点，再分轮用 edit 工具补充小段，每轮工具参数正文保持简短。不要在单次模型回复输出长篇过程或重复粘贴整份源码；完成前检查报告仍满足全部节点校验。`;
   const drafts = failedSandbox ? (await Promise.all(outputs.map(async artifact => {
     const bytes = await readGatewayBaseline(workspace.scratchDir, path.join('.staged', node.id, artifact.path));
     return bytes ? `${artifact.path}:\n${bytes.toString('utf8')}` : '';

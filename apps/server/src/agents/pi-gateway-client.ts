@@ -1,3 +1,4 @@
+import { isPrivateOrLocalHost, selectModel, type ModelManifest, type ModelWireApi } from '../../../../packages/protocol/src/model-manifest.js';
 import type { EgressLease, EgressReceipt, LeaseApplication } from '../gateway/egress-lease-store.js';
 
 export interface PiGatewayConfig {
@@ -5,8 +6,12 @@ export interface PiGatewayConfig {
   gatewayUrl: string;
   ledgerUrl: string;
   ledgerAdminToken: string;
-  /** Bifrost governance token, or the ledger internal token in a local test. */
+  /** Bifrost governance token, or the ledger internal token in direct mode. */
   gatewayToken: string;
+  /** Provider ID used when qualifying model names in Bifrost mode (defaults to 'opencode-go'). */
+  providerId?: string;
+  /** Preferred OpenAI-compatible wire API for Pi/chat requests. */
+  wireApi?: ModelWireApi;
   fetchImpl?: typeof fetch;
 }
 
@@ -16,23 +21,19 @@ export interface PiGatewayLease {
   budgetUsd: number;
   requestReserveUsd: number;
   inferenceUrl: string;
+  chatCompletionsUrl: string;
   inferenceToken: string;
   inferenceModel: string;
   leaseHeader: 'x-bf-eh-x-crewos-lease' | 'x-crewos-lease';
 }
 
-const privateHost = (host: string): boolean => host === 'gateway' || host === 'model-ledger-egress'
-  || host === '127.0.0.1' || host === 'localhost'
-  || /^10\.(?:\d{1,3}\.){2}\d{1,3}$/.test(host)
-  || /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)
-  || /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(host);
 const amount = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
 const count = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
 
 function rootUrl(value: string): string {
   let parsed: URL;
   try { parsed = new URL(value); } catch { throw new Error('PI_GATEWAY_CONFIG_INVALID'); }
-  if (parsed.protocol !== 'http:' || !privateHost(parsed.hostname) || !parsed.port
+  if (parsed.protocol !== 'http:' || !isPrivateOrLocalHost(parsed.hostname) || !parsed.port
     || parsed.pathname !== '/' || parsed.username || parsed.password || parsed.search || parsed.hash) {
     throw new Error('PI_GATEWAY_CONFIG_INVALID');
   }
@@ -42,20 +43,61 @@ function rootUrl(value: string): string {
 export function validatePiGatewayConfig(config: PiGatewayConfig): PiGatewayConfig {
   if (!config || !['bifrost', 'direct'].includes(config.mode) || !config.gatewayUrl || !config.ledgerUrl
     || !config.gatewayToken || !config.ledgerAdminToken || config.gatewayToken === config.ledgerAdminToken
-    || config.gatewayToken.length < 24 || config.ledgerAdminToken.length < 24) {
+    || config.gatewayToken.length < 24 || config.ledgerAdminToken.length < 24
+    || (config.providerId !== undefined && !/^[a-z][a-z0-9-]*$/.test(config.providerId))
+    || (config.wireApi !== undefined && !['responses', 'chat_completions'].includes(config.wireApi))) {
     throw new Error('PI_GATEWAY_CONFIG_INVALID');
   }
   return { ...config, gatewayUrl: rootUrl(config.gatewayUrl), ledgerUrl: rootUrl(config.ledgerUrl) };
 }
 
-export function piGatewayConfigFromEnv(env: NodeJS.ProcessEnv): PiGatewayConfig {
+export function piGatewayConfigFromEnv(env: NodeJS.ProcessEnv, manifest?: ModelManifest): PiGatewayConfig {
+  const defaultSel = manifest ? selectModel(manifest, { purpose: 'chat' }) : undefined;
+  const manifestProvider = manifest && defaultSel ? manifest.providers[defaultSel.providerId] : undefined;
+  const inferredProvider = env.MODEL_PROVIDER_ID?.trim()
+    || defaultSel?.providerId
+    || (env.MODEL_BASE_URL?.trim()
+      ? (env.MODEL_BASE_URL.includes('opencode.ai') ? 'opencode-go' : 'custom')
+      : 'opencode-go');
+  const wireApi = (env.MODEL_WIRE_API?.trim() as ModelWireApi | undefined)
+    ?? manifestProvider?.wireApi
+    ?? (inferredProvider === 'opencode-go' ? 'responses' : 'chat_completions');
+
+  const explicitMode = env.CREWOS_PI_GATEWAY_MODE?.trim();
+  const useDirect = explicitMode === 'direct'
+    || (!explicitMode && !env.BIFROST_SETUP_TOKEN && Boolean(env.CREWOS_PI_LEDGER_URL && env.CREWOS_EGRESS_INTERNAL_TOKEN && env.CREWOS_EGRESS_ADMIN_TOKEN));
+
+  if (useDirect) {
+    const ledgerUrl = env.CREWOS_PI_LEDGER_URL;
+    const gatewayUrl = env.CREWOS_PI_GATEWAY_URL || ledgerUrl;
+    if (!gatewayUrl || !ledgerUrl || !env.CREWOS_EGRESS_INTERNAL_TOKEN || !env.CREWOS_EGRESS_ADMIN_TOKEN) {
+      throw new Error('PI_GATEWAY_CONFIG_MISSING');
+    }
+    return validatePiGatewayConfig({
+      mode: 'direct',
+      gatewayUrl,
+      ledgerUrl,
+      gatewayToken: env.CREWOS_EGRESS_INTERNAL_TOKEN,
+      ledgerAdminToken: env.CREWOS_EGRESS_ADMIN_TOKEN,
+      providerId: inferredProvider,
+      wireApi,
+    });
+  }
+
+  if (explicitMode && explicitMode !== 'bifrost') throw new Error('PI_GATEWAY_CONFIG_INVALID');
   if (!env.CREWOS_PI_GATEWAY_URL || !env.CREWOS_PI_LEDGER_URL
     || !env.BIFROST_SETUP_TOKEN || !env.CREWOS_EGRESS_ADMIN_TOKEN) {
     throw new Error('PI_GATEWAY_CONFIG_MISSING');
   }
-  return validatePiGatewayConfig({ mode: 'bifrost', gatewayUrl: env.CREWOS_PI_GATEWAY_URL,
-    ledgerUrl: env.CREWOS_PI_LEDGER_URL, gatewayToken: env.BIFROST_SETUP_TOKEN,
-    ledgerAdminToken: env.CREWOS_EGRESS_ADMIN_TOKEN });
+  return validatePiGatewayConfig({
+    mode: 'bifrost',
+    gatewayUrl: env.CREWOS_PI_GATEWAY_URL,
+    ledgerUrl: env.CREWOS_PI_LEDGER_URL,
+    gatewayToken: env.BIFROST_SETUP_TOKEN,
+    ledgerAdminToken: env.CREWOS_EGRESS_ADMIN_TOKEN,
+    providerId: inferredProvider,
+    wireApi,
+  });
 }
 
 async function json<T>(response: Response, code: string): Promise<T> {
@@ -78,7 +120,7 @@ export class PiGatewayClient {
     if (durability.journalMode !== 'wal' || durability.synchronous !== 2) throw new Error('PI_LEDGER_DURABILITY_INVALID');
   }
 
-  async createLease(application: LeaseApplication): Promise<PiGatewayLease> {
+  async createLease(application: LeaseApplication, options?: { providerId?: string }): Promise<PiGatewayLease> {
     const issued = await json<EgressLease & { token: string }>(await this.fetcher(
       `${this.config.ledgerUrl}/admin/leases`, { method: 'POST', redirect: 'error',
         headers: { 'x-crewos-admin-token': this.config.ledgerAdminToken, 'content-type': 'application/json' },
@@ -94,13 +136,15 @@ export class PiGatewayClient {
       || JSON.stringify(issued.allowedModels) !== JSON.stringify(application.allowedModels)) {
       throw new Error('PI_LEDGER_LEASE_INVALID');
     }
+    const providerId = options?.providerId ?? this.config.providerId ?? 'opencode-go';
+    const modelId = application.allowedModels[0]!;
     let inferenceToken = this.config.gatewayToken;
     if (this.config.mode === 'bifrost') {
       const response = await json<Record<string, unknown>>(await this.fetcher(
         `${this.config.gatewayUrl}/api/governance/virtual-keys`, { method: 'POST', redirect: 'error',
           headers: { 'x-bifrost-setup-token': this.config.gatewayToken, 'content-type': 'application/json' },
           body: JSON.stringify({ name: `${application.callerType}-${issued.id}`,
-            provider_configs: [{ provider: 'opencode-go', allowed_models: ['gpt-6-luna'], key_ids: ['*'] }],
+            provider_configs: [{ provider: providerId, allowed_models: [...application.allowedModels], key_ids: ['*'] }],
             is_active: true, expires_at: new Date(Math.min(issued.expiresAt, Date.now() + 1800_000)).toISOString() }),
           signal: AbortSignal.timeout(5000) }), 'PI_GATEWAY_KEY_FAILED');
       const key = response.virtual_key ?? response.virtualKey ?? response;
@@ -111,8 +155,10 @@ export class PiGatewayClient {
     }
     return { id: issued.id, token: issued.token, budgetUsd: issued.budgetUsd,
       requestReserveUsd: issued.requestReserveUsd,
-      inferenceUrl: `${this.config.gatewayUrl}/v1/responses`, inferenceToken,
-      inferenceModel: this.config.mode === 'bifrost' ? 'opencode-go/gpt-6-luna' : 'gpt-6-luna',
+      inferenceUrl: `${this.config.gatewayUrl}/v1/responses`,
+      chatCompletionsUrl: `${this.config.gatewayUrl}/v1/chat/completions`,
+      inferenceToken,
+      inferenceModel: this.config.mode === 'bifrost' ? `${providerId}/${modelId}` : modelId,
       leaseHeader: this.config.mode === 'bifrost' ? 'x-bf-eh-x-crewos-lease' : 'x-crewos-lease' };
   }
 

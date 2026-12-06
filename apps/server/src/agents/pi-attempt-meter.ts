@@ -5,15 +5,17 @@ import path from 'node:path';
 import { convertResponsesTools } from '@earendil-works/pi-ai/api/openai-responses-shared';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
+import { isValidModelName, type ConfiguredModelRates } from '../../../../packages/protocol/src/model-manifest.js';
 import { claimModelBrokerSession, modelBrokerUsageTotals, modelToolDefinitionHash,
-  resolveNativeRequestLimit, startModelResponseBroker, type ModelBrokerReceipt,
-  type ModelResponseBroker } from './model-response-broker.js';
+  resolveNativeRequestLimit, startModelResponseBroker, VALID_BROKER_USAGE_SOURCES,
+  type ModelBrokerReceipt, type ModelBrokerUsageSource, type ModelResponseBroker } from './model-response-broker.js';
 import type { RuntimeUsageProof } from './runtime-error.js';
 import { PiGatewayClient, type PiGatewayConfig } from './pi-gateway-client.js';
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
 const money = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const providerPattern = /^[a-z][a-z0-9-]*$/;
 const receiptMaxBytes = 256_000;
 /** Ledger's reviewed 256 KiB body and 8192 output-token reserve. */
 export const piBrokerRequestReserveUsd = Math.ceil((256 * 1024 * .2 + 8192 * .75) * 1_000) / 1_000_000_000;
@@ -52,8 +54,7 @@ async function privateReceiptText(file: string): Promise<string> {
   } finally { await handle.close(); }
 }
 
-/** Pi's own message_end cost is an estimate for this model. The parent-owned
- * broker captures the supplier's list_cost before a durable attempt settles. */
+/** Parent-owned broker captures durable ledger receipts before a Pi attempt settles. */
 export class PiAttemptMeter {
   private closed = false;
   private closing?: Promise<void>;
@@ -61,10 +62,14 @@ export class PiAttemptMeter {
   private constructor(readonly broker: ModelResponseBroker, readonly receiptFile: string,
     readonly requestKey: string, readonly receipts: ModelBrokerReceipt[],
     readonly budgetUsd: number,
+    readonly providerId: string,
+    readonly modelId: string,
     readonly gateway?: { client: PiGatewayClient; leaseId: string }) {}
 
   static async start(options: {
     scratchDir: string; attemptId: string; requestKey: string; tools: readonly ToolDefinition[];
+    providerId?: string; modelId?: string; wireApi?: 'openai-responses' | 'openai-completions';
+    upstreamBaseUrl?: string; configuredRates?: ConfiguredModelRates;
     apiKey?: string; markDispatched(): void; budgetUsd: number; maxRounds: number;
     gateway?: PiGatewayConfig; projectId?: string; nodeId?: string;
     projectStepLimitUsd?: number; projectRemainingUsd?: number; nodeLimitUsd?: number;
@@ -73,6 +78,15 @@ export class PiAttemptMeter {
     if (!/^[a-f0-9-]{36}$/.test(options.attemptId) || !/^[a-f0-9]{64}$/.test(options.requestKey)) {
       throw new Error('PI_ATTEMPT_ID_INVALID');
     }
+    const providerId = options.providerId ?? options.gateway?.providerId ?? 'opencode-go';
+    const modelId = options.modelId ?? 'gpt-6-luna';
+    if (!providerPattern.test(providerId) || !isValidModelName(modelId)) {
+      throw new Error('PI_BROKER_MODEL_UNSUPPORTED');
+    }
+    const wireApi = options.wireApi
+      ?? (providerId === 'opencode-go' && modelId === 'gpt-6-luna' ? 'openai-responses' : 'openai-completions');
+    const brokerProtocol = wireApi === 'openai-completions' ? 'chat-completions' : 'pi-responses';
+
     const parent = await assertSafePath(options.scratchDir, '.pi-attempts');
     await mkdir(parent, { recursive: true, mode: 0o700 });
     await privateDirectory(parent);
@@ -92,10 +106,10 @@ export class PiAttemptMeter {
       projectId: options.projectId!, nodeId: options.nodeId!, attemptId: options.attemptId,
       projectStepLimitUsd: options.projectStepLimitUsd, projectRemainingUsd: options.projectRemainingUsd!,
       nodeLimitUsd: options.nodeLimitUsd, maxRequests: resolveNativeRequestLimit(undefined, options.maxRounds),
-      maxOutputTokens: 8192, maxRequestBytes: 256 * 1024, allowedModels: ['gpt-6-luna'] }) : undefined;
+      maxOutputTokens: 8192, maxRequestBytes: 256 * 1024, allowedModels: [modelId] }, { providerId }) : undefined;
     if (lease) {
       const file = await open(path.join(stage, 'lease.json'), 'wx', 0o600);
-      try { await file.writeFile(JSON.stringify({ id: lease.id })); await file.sync(); }
+      try { await file.writeFile(JSON.stringify({ id: lease.id, providerId, modelId })); await file.sync(); }
       finally { await file.close(); }
       if (lease.budgetUsd > options.budgetUsd + 1e-9
         || Math.abs(lease.requestReserveUsd - piBrokerRequestReserveUsd) > 1e-12) {
@@ -103,18 +117,35 @@ export class PiAttemptMeter {
       }
       if (lease.budgetUsd + 1e-12 < lease.requestReserveUsd) throw new Error('BUDGET_CIRCUIT_OPEN');
     }
-    const definitions = convertResponsesTools(options.tools, {
-      supportsStrictMode: false, supportsOpenAIGrammarTools: false,
-    });
+    const definitions = brokerProtocol === 'chat-completions'
+      ? options.tools.map((tool) => ({
+        type: 'function',
+        function: {
+          name: tool.name,
+          description: tool.description,
+          parameters: JSON.parse(JSON.stringify(tool.parameters)),
+        },
+      }))
+      : convertResponsesTools(options.tools, {
+        supportsStrictMode: false, supportsOpenAIGrammarTools: false,
+      });
     const broker = await startModelResponseBroker({
-      apiKey: lease?.inferenceToken ?? options.apiKey!, sessionId: digest(options.requestKey).slice(0, 48),
-      policy: { mode: 'native-tools', protocol: 'pi-responses',
+      apiKey: lease?.inferenceToken ?? options.apiKey!,
+      sessionId: digest(options.requestKey).slice(0, 48),
+      providerId,
+      modelId,
+      upstreamBaseUrl: options.upstreamBaseUrl,
+      configuredRates: options.configuredRates,
+      policy: { mode: 'native-tools', protocol: brokerProtocol,
         toolDefinitionHashes: definitions.map(modelToolDefinitionHash) },
       maxRequests: resolveNativeRequestLimit(undefined, options.maxRounds),
       maxRequestBytes: 256 * 1024, maxOutputTokens: 8192, budgetUsd: lease?.budgetUsd ?? options.budgetUsd,
       ...(lease && gateway ? { requestReserveUsd: lease.requestReserveUsd,
-        gateway: { inferenceUrl: lease.inferenceUrl, inferenceModel: lease.inferenceModel,
-          leaseHeader: lease.leaseHeader, leaseToken: lease.token,
+        gateway: {
+          inferenceUrl: brokerProtocol === 'chat-completions' ? lease.chatCompletionsUrl : lease.inferenceUrl,
+          inferenceModel: lease.inferenceModel,
+          leaseHeader: lease.leaseHeader,
+          leaseToken: lease.token,
           receipt: async (ordinal: number) => {
             for (let n = 0; n < 20; n++) {
               const row = (await gateway.receipts(lease.id)).find(item => item.ordinal === ordinal);
@@ -122,7 +153,8 @@ export class PiAttemptMeter {
               await new Promise(resolve => setTimeout(resolve, 50));
             }
             return undefined;
-          } } } : {}),
+          },
+        } } : {}),
       fetchImpl: options.fetchImpl, markDispatched: options.markDispatched,
       claimSession: () => claimModelBrokerSession(path.join(stage, 'session.claim')),
       readReceipts: async () => receipts,
@@ -134,11 +166,19 @@ export class PiAttemptMeter {
       },
     });
     return new PiAttemptMeter(broker, receiptFile, options.requestKey, receipts,
-      lease?.budgetUsd ?? options.budgetUsd,
+      lease?.budgetUsd ?? options.budgetUsd, providerId, modelId,
       gateway && lease ? { client: gateway, leaseId: lease.id } : undefined);
   }
 
   totals() { return modelBrokerUsageTotals(this.receipts); }
+
+  lastCostSource(): ModelBrokerUsageSource | undefined {
+    for (let i = this.receipts.length - 1; i >= 0; i--) {
+      const row = this.receipts[i];
+      if (row?.status === 'completed' && row.usageSource) return row.usageSource;
+    }
+    return undefined;
+  }
 
   async close(): Promise<void> {
     this.closing ??= this.broker.close().then(() => { this.closed = true; });
@@ -169,7 +209,8 @@ export class PiAttemptMeter {
       const row = finals.get(id);
       if (!row || row.ordinal !== start.ordinal || !count(row.ordinal) || row.ordinal < 1
         || row.ordinal > snapshot.attempted || row.status !== 'completed' || row.usageComplete !== true
-        || row.usageSource !== 'vendor_list_cost' || row.provider !== 'opencode-go' || row.model !== 'gpt-6-luna'
+        || !VALID_BROKER_USAGE_SOURCES.has(row.usageSource ?? '')
+        || row.provider !== this.providerId || row.model !== this.modelId
         || !money(row.costUsd) || !count(row.inputTokens) || !count(row.outputTokens)
         || !count(row.cacheReadTokens) || row.cacheReadTokens > row.inputTokens) return undefined;
     }
@@ -234,7 +275,9 @@ export async function readPiAttemptKnownUsage(scratchDir: string, attemptId: str
       for (const line of completeEnd < 0 ? [] : contents.slice(0, completeEnd).split('\n')) {
         const row = JSON.parse(line) as ModelBrokerReceipt;
         if (!row || !/^[a-f0-9-]{36}$/.test(row.requestId) || !count(row.ordinal)
-          || row.ordinal < 1 || row.ordinal > 24 || row.provider !== 'opencode-go' || row.model !== 'gpt-6-luna') {
+          || row.ordinal < 1 || row.ordinal > 24
+          || typeof row.provider !== 'string' || !providerPattern.test(row.provider)
+          || !isValidModelName(row.model)) {
           return undefined;
         }
         if (row.status === 'started') {
@@ -243,11 +286,11 @@ export async function readPiAttemptKnownUsage(scratchDir: string, attemptId: str
         } else if (row.status === 'completed' || row.status === 'unknown') {
           if (!starts.has(row.requestId) || settled.has(row.requestId)) return undefined;
           settled.add(row.requestId);
-          if (row.costUsd !== undefined && (!money(row.costUsd) || row.usageSource !== 'vendor_list_cost')) return undefined;
+          if (row.costUsd !== undefined && (!money(row.costUsd) || !VALID_BROKER_USAGE_SOURCES.has(row.usageSource ?? ''))) return undefined;
           for (const value of [row.inputTokens, row.outputTokens, row.cacheReadTokens]) {
             if (value !== undefined && !count(value)) return undefined;
           }
-          if (row.status === 'completed' && (row.usageComplete !== true || row.usageSource !== 'vendor_list_cost'
+          if (row.status === 'completed' && (row.usageComplete !== true || !VALID_BROKER_USAGE_SOURCES.has(row.usageSource ?? '')
             || !money(row.costUsd) || !count(row.inputTokens) || !count(row.outputTokens)
             || !count(row.cacheReadTokens) || row.cacheReadTokens > row.inputTokens)) return undefined;
           if (row.status === 'completed') localCompleted.set(row.ordinal, row);
@@ -256,15 +299,21 @@ export async function readPiAttemptKnownUsage(scratchDir: string, attemptId: str
       }
       if (client) {
         let leaseId: string;
+        let leaseProvider = gateway?.providerId ?? 'opencode-go';
+        let leaseModel = 'gpt-6-luna';
         try {
-          const metadata = JSON.parse(await privateReceiptText(await assertSafePath(dir, 'lease.json'))) as { id?: unknown };
+          const metadata = JSON.parse(await privateReceiptText(await assertSafePath(dir, 'lease.json'))) as {
+            id?: unknown; providerId?: unknown; modelId?: unknown;
+          };
           if (typeof metadata.id !== 'string' || !/^[a-f0-9-]{36}$/.test(metadata.id)) return undefined;
           leaseId = metadata.id;
+          if (typeof metadata.providerId === 'string' && providerPattern.test(metadata.providerId)) leaseProvider = metadata.providerId;
+          if (isValidModelName(metadata.modelId)) leaseModel = metadata.modelId;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'ENOENT' && starts.size === 0) continue;
           return undefined;
         }
-      const remote = await client.receipts(leaseId, expected && { ...expected, attemptId, callerType: 'attempt' });
+        const remote = await client.receipts(leaseId, expected && { ...expected, attemptId, callerType: 'attempt' });
         for (const [ordinal, local] of localCompleted) {
           const row = remote[ordinal - 1];
           if (row?.status !== 'completed' || local.costUsd !== row.costUsd
@@ -276,7 +325,8 @@ export async function readPiAttemptKnownUsage(scratchDir: string, attemptId: str
           seenLeases.add(leaseId);
           for (const row of remote) if (row.status === 'completed') final.push({
             requestId: row.requestId, ordinal: row.ordinal, status: 'completed',
-            provider: 'opencode-go', model: 'gpt-6-luna', usageSource: 'vendor_list_cost',
+            provider: leaseProvider, model: leaseModel,
+            usageSource: (row.costSource ?? 'vendor_receipt') as ModelBrokerUsageSource,
             costUsd: row.costUsd!, inputTokens: row.inputTokens!, outputTokens: row.outputTokens!,
             cacheReadTokens: row.cacheReadTokens!, usageComplete: true,
           });

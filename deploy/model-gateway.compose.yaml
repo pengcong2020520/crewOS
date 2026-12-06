@@ -61,8 +61,16 @@ services:
     build:
       context: ..
       dockerfile: deploy/egress-ledger.Dockerfile
+    extra_hosts:
+      - host.docker.internal:host-gateway
     environment:
-      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:?real supplier key required only in ledger}
+      MODEL_BASE_URL: ${MODEL_BASE_URL:-}
+      MODEL_API_KEY: ${MODEL_API_KEY:-}
+      MODEL_NAME: ${MODEL_NAME:-}
+      MODEL_INPUT_COST_PER_MILLION: ${MODEL_INPUT_COST_PER_MILLION:-}
+      MODEL_OUTPUT_COST_PER_MILLION: ${MODEL_OUTPUT_COST_PER_MILLION:-}
+      MODEL_CACHE_READ_COST_PER_MILLION: ${MODEL_CACHE_READ_COST_PER_MILLION:-}
+      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:-}
       CREWOS_EGRESS_INTERNAL_TOKEN: ${CREWOS_EGRESS_INTERNAL_TOKEN:?internal token required in ledger}
       CREWOS_EGRESS_ADMIN_TOKEN: ${CREWOS_EGRESS_ADMIN_TOKEN:?admin token required only in ledger}
       CREWOS_EGRESS_DB_PATH: /home/node/data/ledger.sqlite

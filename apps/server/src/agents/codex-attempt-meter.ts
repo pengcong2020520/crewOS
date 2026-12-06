@@ -4,9 +4,10 @@ import { lstat, mkdir, open, readdir } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
+import { isValidModelName } from '../../../../packages/protocol/src/model-manifest.js';
 import type { EgressReceipt } from '../gateway/egress-lease-store.js';
 import { modelBrokerUsageTotals, modelToolDefinitionHash, resolveNativeRequestLimit,
-  type ModelBrokerReceipt } from './model-response-broker.js';
+  VALID_BROKER_USAGE_SOURCES, type ModelBrokerReceipt, type ModelBrokerUsageSource } from './model-response-broker.js';
 import { PiGatewayClient, type PiGatewayConfig } from './pi-gateway-client.js';
 import type { RuntimeUsageProof } from './runtime-error.js';
 
@@ -14,6 +15,7 @@ const count = (value: unknown): value is number => Number.isSafeInteger(value) &
 const money = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
+const providerPattern = /^[a-z][a-z0-9-]*$/;
 
 const maxRequestBytes = 256 * 1024;
 const maxResponseBytes = 8 * 1024 * 1024;
@@ -105,6 +107,8 @@ export class CodexAttemptMeter {
     readonly receiptFile: string,
     readonly requestKey: string,
     readonly receipts: ModelBrokerReceipt[],
+    readonly providerId: string,
+    readonly modelId: string,
     private readonly gatewayClient: PiGatewayClient,
     private readonly expected: { callerType: 'attempt'; projectId: string; nodeId: string; attemptId: string },
     private readonly getSnapshot: () => CodexAttemptSnapshot,
@@ -116,6 +120,8 @@ export class CodexAttemptMeter {
     attemptId: string;
     requestKey: string;
     gateway: PiGatewayConfig;
+    providerId?: string;
+    modelId?: string;
     projectId: string;
     nodeId: string;
     projectStepLimitUsd?: number;
@@ -128,6 +134,11 @@ export class CodexAttemptMeter {
   }): Promise<CodexAttemptMeter> {
     if (!/^[a-f0-9-]{36}$/.test(options.attemptId) || !/^[a-f0-9]{64}$/.test(options.requestKey)) {
       throw new Error('CODEX_ATTEMPT_ID_INVALID');
+    }
+    const providerId = options.providerId ?? options.gateway.providerId ?? 'opencode-go';
+    const modelId = options.modelId ?? 'gpt-6-luna';
+    if (!providerPattern.test(providerId) || !isValidModelName(modelId)) {
+      throw new Error('CODEX_MODEL_INVALID');
     }
     const maxRequests = resolveNativeRequestLimit(undefined, options.maxRounds);
     const parent = await assertSafePath(options.scratchDir, attemptRootName);
@@ -157,11 +168,11 @@ export class CodexAttemptMeter {
       maxRequests,
       maxOutputTokens: maxOutputTokensCap,
       maxRequestBytes,
-      allowedModels: ['gpt-6-luna'],
-    });
+      allowedModels: [modelId],
+    }, { providerId });
     const leaseFile = await open(path.join(stage, 'lease.json'), 'wx', 0o600);
     try {
-      await leaseFile.writeFile(JSON.stringify({ id: lease.id }));
+      await leaseFile.writeFile(JSON.stringify({ id: lease.id, providerId, modelId }));
       await leaseFile.sync();
     } finally {
       await leaseFile.close();
@@ -305,8 +316,8 @@ export class CodexAttemptMeter {
           requestId: randomUUID(),
           ordinal: attempted + 1,
           status: 'started',
-          provider: 'opencode-go',
-          model: 'gpt-6-luna',
+          provider: providerId,
+          model: modelId,
           inputTokenSemantics: 'provider-inclusive-input',
         };
         await recordReceipt(intent);
@@ -323,7 +334,7 @@ export class CodexAttemptMeter {
             authorization: `Bearer ${lease.inferenceToken}`,
             'content-type': 'application/json',
             'user-agent': 'CrewOS-Codex/0.2.0',
-            'x-opencode-session': sessionHeader,
+            ...(providerId === 'opencode-go' ? { 'x-opencode-session': sessionHeader } : {}),
             [lease.leaseHeader]: lease.token,
           },
           body: forwardedBody,
@@ -350,12 +361,17 @@ export class CodexAttemptMeter {
         };
         costUsd += usage.costUsd;
         const breach = costUsd > lease.budgetUsd + 1e-12 || usage.outputTokens > maxOutputTokensCap;
+        // Clean completion OR recoverable max_output_tokens truncation settles without killing the attempt.
+        const recoverableTruncation = ledger.incompleteReason === 'max_output_tokens';
         const successful = response.ok && !ledger.errorCode;
+        const usageSource: ModelBrokerUsageSource = (ledger.costSource ?? 'vendor_receipt') as ModelBrokerUsageSource;
         await recordReceipt({
           ...intent,
           ...usage,
-          usageSource: 'vendor_list_cost',
+          usageSource,
           usageComplete: true,
+          ...(ledger.finishReason ? { finishReason: ledger.finishReason } : {}),
+          ...(ledger.incompleteReason ? { incompleteReason: ledger.incompleteReason } : {}),
           ledgerRequestId: ledger.requestId,
           ledgerRawSha256: ledger.rawSha256!,
           status: 'completed',
@@ -368,7 +384,7 @@ export class CodexAttemptMeter {
           terminalFailure = true;
           throw new Error('BUDGET_CIRCUIT_OPEN');
         }
-        if (!successful) {
+        if (!successful && !recoverableTruncation) {
           terminalFailure = true;
           throw new Error('CODEX_RELAY_GATEWAY_INCOMPLETE');
         }
@@ -392,8 +408,10 @@ export class CodexAttemptMeter {
               ...intent,
               ...usage,
               status: 'completed',
-              usageSource: 'vendor_list_cost',
+              usageSource: (ledger.costSource ?? 'vendor_receipt') as ModelBrokerUsageSource,
               usageComplete: true,
+              ...(ledger.finishReason ? { finishReason: ledger.finishReason } : {}),
+              ...(ledger.incompleteReason ? { incompleteReason: ledger.incompleteReason } : {}),
               ledgerRequestId: ledger.requestId,
               ledgerRawSha256: ledger.rawSha256!,
               errorCode: code,
@@ -438,6 +456,8 @@ export class CodexAttemptMeter {
       receiptFile,
       options.requestKey,
       receipts,
+      providerId,
+      modelId,
       gatewayClient,
       expected,
       () => ({ attempted, completed, unknown, costUsd, ...(lastRejection ? { lastRejection } : {}) }),
@@ -451,6 +471,14 @@ export class CodexAttemptMeter {
 
   totals() {
     return modelBrokerUsageTotals(this.receipts);
+  }
+
+  lastCostSource(): ModelBrokerUsageSource | undefined {
+    for (let i = this.receipts.length - 1; i >= 0; i--) {
+      const row = this.receipts[i];
+      if (row?.status === 'completed' && row.usageSource) return row.usageSource;
+    }
+    return undefined;
   }
 
   async cancelLease(): Promise<void> {
@@ -492,7 +520,8 @@ export class CodexAttemptMeter {
       const row = finals.get(id);
       if (!row || row.ordinal !== start.ordinal || !count(row.ordinal) || row.ordinal < 1
         || row.ordinal > snap.attempted || row.status !== 'completed' || row.usageComplete !== true
-        || row.usageSource !== 'vendor_list_cost' || row.provider !== 'opencode-go' || row.model !== 'gpt-6-luna'
+        || !VALID_BROKER_USAGE_SOURCES.has(row.usageSource ?? '')
+        || row.provider !== this.providerId || row.model !== this.modelId
         || !money(row.costUsd) || !count(row.inputTokens) || !count(row.outputTokens)
         || !count(row.cacheReadTokens) || row.cacheReadTokens > row.inputTokens) return undefined;
     }
@@ -564,7 +593,9 @@ export async function readCodexAttemptKnownUsage(scratchDir: string, attemptId: 
       for (const line of completeEnd < 0 ? [] : contents.slice(0, completeEnd).split('\n')) {
         const row = JSON.parse(line) as ModelBrokerReceipt;
         if (!row || !/^[a-f0-9-]{36}$/.test(row.requestId) || !count(row.ordinal)
-          || row.ordinal < 1 || row.ordinal > 24 || row.provider !== 'opencode-go' || row.model !== 'gpt-6-luna') {
+          || row.ordinal < 1 || row.ordinal > 24
+          || typeof row.provider !== 'string' || !providerPattern.test(row.provider)
+          || !isValidModelName(row.model)) {
           return undefined;
         }
         if (row.status === 'started') {
@@ -574,7 +605,7 @@ export async function readCodexAttemptKnownUsage(scratchDir: string, attemptId: 
           if (!starts.has(row.requestId) || settled.has(row.requestId)) return undefined;
           settled.add(row.requestId);
           if (row.status === 'completed') {
-            if (row.usageComplete !== true || row.usageSource !== 'vendor_list_cost'
+            if (row.usageComplete !== true || !VALID_BROKER_USAGE_SOURCES.has(row.usageSource ?? '')
               || !money(row.costUsd) || !count(row.inputTokens) || !count(row.outputTokens)
               || !count(row.cacheReadTokens) || row.cacheReadTokens > row.inputTokens) return undefined;
             localCompleted.set(row.ordinal, row);
@@ -586,10 +617,16 @@ export async function readCodexAttemptKnownUsage(scratchDir: string, attemptId: 
       }
       if (client) {
         let leaseId: string;
+        let leaseProvider = gateway?.providerId ?? 'opencode-go';
+        let leaseModel = 'gpt-6-luna';
         try {
-          const metadata = JSON.parse(await privateReceiptText(await assertSafePath(dir, 'lease.json'))) as { id?: unknown };
+          const metadata = JSON.parse(await privateReceiptText(await assertSafePath(dir, 'lease.json'))) as {
+            id?: unknown; providerId?: unknown; modelId?: unknown;
+          };
           if (typeof metadata.id !== 'string' || !/^[a-f0-9-]{36}$/.test(metadata.id)) return undefined;
           leaseId = metadata.id;
+          if (typeof metadata.providerId === 'string' && providerPattern.test(metadata.providerId)) leaseProvider = metadata.providerId;
+          if (isValidModelName(metadata.modelId)) leaseModel = metadata.modelId;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'ENOENT' && starts.size === 0) continue;
           return undefined;
@@ -610,9 +647,9 @@ export async function readCodexAttemptKnownUsage(scratchDir: string, attemptId: 
                 requestId: row.requestId,
                 ordinal: row.ordinal,
                 status: 'completed',
-                provider: 'opencode-go',
-                model: 'gpt-6-luna',
-                usageSource: 'vendor_list_cost',
+                provider: leaseProvider,
+                model: leaseModel,
+                usageSource: (row.costSource ?? 'vendor_receipt') as ModelBrokerUsageSource,
                 costUsd: row.costUsd!,
                 inputTokens: row.inputTokens!,
                 outputTokens: row.outputTokens!,

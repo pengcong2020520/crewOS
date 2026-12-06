@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { isValidModelName } from '../../../../packages/protocol/src/model-manifest.js';
 import type { ArtifactDefinition, CrewPack } from '../../../../packages/protocol/src/crew.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
@@ -157,7 +158,7 @@ export class RoleDiscussion {
       const maximum = this.options.gateway ? { costUsd: Math.ceil((64 * 1024 * .2 + 1200 * .75) * 1000) / 1e9 }
         : priceOpenCodeGoUsage(this.options.baseUrl ?? '', this.options.model,
           { input_tokens: 50_000, output_tokens: 1200 });
-      if (!maximum || this.options.gateway && this.options.model !== 'gpt-6-luna') throw new Error('CHAT_PRICE_UNAVAILABLE');
+      if (!maximum || this.options.gateway && !isValidModelName(this.options.model)) throw new Error('CHAT_PRICE_UNAVAILABLE');
       if (maximum.costUsd > fresh.step_limit_usd || fresh.spent_usd + maximum.costUsd > fresh.budget_limit_usd) {
         throw new Error('CHAT_BUDGET_LIMIT');
       }
@@ -202,7 +203,7 @@ export class RoleDiscussion {
               projectStepLimitUsd: fresh.step_limit_usd,
               projectRemainingUsd: fresh.budget_limit_usd - fresh.spent_usd,
               maxRequests: 1, maxOutputTokens: 1200, maxRequestBytes: 64 * 1024,
-              allowedModels: ['gpt-6-luna'] } } }
+              allowedModels: [this.options.model] } } }
             : { baseUrl: this.options.baseUrl, apiKey: this.options.apiKey }),
           model: this.options.model, signal: controller.signal,
         });

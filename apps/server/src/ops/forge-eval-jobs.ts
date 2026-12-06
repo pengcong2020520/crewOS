@@ -11,6 +11,7 @@ import { doctorCheckEnv, doctorCheckExecution, type HostEnvironment } from '../.
 import { serviceRuntimeCapabilities } from '../agents/runtime-admission.js';
 import { collectPackFiles, packContentHash } from '../../../../packages/cli/src/pack.js';
 import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
+import { configuredRatesFromEnv } from '../../../../packages/protocol/src/model-manifest.js';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import type { PiGatewayConfig } from '../agents/pi-gateway-client.js';
 
@@ -300,12 +301,14 @@ export class ForgeEvalJobs {
         return { available: false, reason: 'FORGE_HOST_ENVIRONMENT_MISMATCH', packHash: session.pack_hash };
       }
       const raw = YAML.parse(await readFile(path.join(packDir, 'evals', 'promptfooconfig.yaml'), 'utf8')) as unknown;
+      const activeModel = this.env.MODEL_NAME?.trim() || 'gpt-6-luna';
+      const activeBaseUrl = this.env.MODEL_BASE_URL?.trim() || 'https://opencode.ai/inference/go/anthropic';
       const parsed = validateEvalConfig(raw, this.gateway ? { ...this.env,
-        MODEL_NAME: 'gpt-6-luna', MODEL_BASE_URL: 'https://opencode.ai/inference/go/anthropic',
+        MODEL_NAME: activeModel, MODEL_BASE_URL: activeBaseUrl,
         MODEL_API_KEY: 'gateway-plan-placeholder' } : this.env);
       const provider = (parsed.resolved.providers as Array<{ config: Record<string, unknown> }>)[0]!;
       const maxOutputTokens = Number(provider.config.max_tokens ?? provider.config.max_completion_tokens);
-      const baseUrl = this.gateway ? 'https://opencode.ai/inference/go/anthropic'
+      const baseUrl = this.gateway ? activeBaseUrl
         : parsed.providerType === 'anthropic-messages'
         ? parsed.childEnv.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com/v1'
         : parsed.childEnv.OPENAI_API_BASE_URL ?? 'https://api.openai.com/v1';
@@ -315,10 +318,14 @@ export class ForgeEvalJobs {
       // for a conservative upper bound; include a 50% provider-accounting margin.
       const price = priceOpenCodeGoUsage(baseUrl, model, { input_tokens: 100_000,
         cache_creation_input_tokens: 100_000, output_tokens: maxOutputTokens });
-      if (!price) return { available: false, reason: 'FORGE_EVAL_PRICE_UNKNOWN',
+      const rates = configuredRatesFromEnv(this.env);
+      const perCaseCostUsd = price?.costUsd
+        ?? (rates ? (100_000 * rates.inputCostPerMillion + maxOutputTokens * rates.outputCostPerMillion) / 1_000_000 : undefined)
+        ?? (this.gateway ? 0 : undefined);
+      if (perCaseCostUsd === undefined) return { available: false, reason: 'FORGE_EVAL_PRICE_UNKNOWN',
         providerId: parsed.providerId, caseCount: parsed.cases.length, maxOutputTokens, packHash: session.pack_hash };
       return { available: true, providerId: parsed.providerId, caseCount: parsed.cases.length,
-        maxOutputTokens, estimatedMaxCostUsd: Number((price.costUsd * parsed.cases.length * 1.5).toFixed(6)),
+        maxOutputTokens, estimatedMaxCostUsd: Number((perCaseCostUsd * parsed.cases.length * 1.5).toFixed(6)),
         packHash: session.pack_hash, pricingBaseUrl: baseUrl };
     } catch (error) { return { available: false, reason: safeError(error), packHash: session.pack_hash }; }
   }
@@ -382,7 +389,7 @@ export class ForgeEvalJobs {
               nodeId: 'forge-eval', attemptId: id, projectStepLimitUsd: row.max_cost_usd,
               projectRemainingUsd: row.max_cost_usd, maxRequests: row.case_count,
               maxOutputTokens: row.max_output_tokens, maxRequestBytes: 100_000,
-              allowedModels: ['gpt-6-luna'] } } } : {}),
+              allowedModels: [row.provider_id.split(':').slice(2).join(':')] } } } : {}),
           availableRuntimes: serviceRuntimeCapabilities(this.host, this.configuredAdapters),
           expected: { packHash: row.pack_hash, providerId: row.provider_id, caseCount: row.case_count,
             maxOutputTokens: row.max_output_tokens, baseUrl: row.pricing_base_url } });

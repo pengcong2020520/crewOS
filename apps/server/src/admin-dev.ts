@@ -49,7 +49,7 @@ async function main(): Promise<void> {
   startupDb = db;
   // Inventory probes do not open a native agent or make a supplier request.
   const runtimeEnv = { ...process.env, CREWOS_EXTERNAL_RUNTIMES: process.env.CREWOS_EXTERNAL_RUNTIMES ?? 'pi' };
-  const external = await createExternalRuntimeAdapters(db, {env:runtimeEnv});
+  const external = await createExternalRuntimeAdapters(db, { env: runtimeEnv, repoRoot });
   if (!external.piGatewayReady) throw new Error('PI_GATEWAY_CONFIG_MISSING');
   const configured = new Set(external.availableRuntimeIds);
   console.log(`CrewOS admin admitted runtimes: ${[...serviceRuntimeCapabilities(host,configured)].sort().join(',')}`);
@@ -58,7 +58,7 @@ async function main(): Promise<void> {
   const hotfix = new HotfixApproval(db, repoRoot, unionIds);
   const studioSessions = new ConsoleSessions(opsChatIds);
   const jobs = new ForgeEvalJobs(db, forge, repoRoot, host, process.env, undefined,
-    configured, piGatewayConfigFromEnv(runtimeEnv));
+    configured, piGatewayConfigFromEnv(runtimeEnv, external.resolvedManifest));
   const interrupted = jobs.recoverInterrupted();
   if (interrupted) console.error(`CrewOS admin evaluation recovery interrupted ${interrupted} paid job(s); no automatic retry.`);
   const mutations = await forge.recoverMutationIntents();

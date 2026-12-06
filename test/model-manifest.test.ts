@@ -13,7 +13,10 @@ test('the committed manifest admits only one receipted model without fallback', 
   assert.deepEqual(Object.keys(manifest.providers), ['opencode-go']);
   assert.deepEqual(Object.keys(manifest.models), ['opencode-go/gpt-6-luna']);
   assert.deepEqual(manifest.models['opencode-go/gpt-6-luna']?.fallbacks, []);
-  assert.equal(manifest.providers['opencode-go']?.costReceipt.path, 'usage.opencode.list_cost');
+  assert.equal(manifest.providers['opencode-go']?.costReceipt?.source, 'provider_response');
+  if (manifest.providers['opencode-go']?.costReceipt?.source === 'provider_response') {
+    assert.equal(manifest.providers['opencode-go'].costReceipt.path, 'usage.opencode.list_cost');
+  }
   assert.equal(manifest.roleModels['fullstack-builder'], 'opencode-go/gpt-6-luna');
   assert.equal((await readFile(manifestPath, 'utf8')).includes('sk-'), false);
 });
@@ -32,21 +35,31 @@ test('invalid structures, unknown references and malformed dates are rejected', 
   assert.throws(() => validateModelManifest(impossibleDate), /verified date/);
 });
 
-test('provider without audited supplier receipt is refused even if it declares a cost path', async () => {
+test('providers accept vendor-neutral OpenAI-compatible endpoints while rejecting unsafe URLs, invalid receipts, or embedded secrets', async () => {
   const base = await loadModelManifest(manifestPath);
-  const noReceipt = copy(base);
-  delete (noReceipt.providers['opencode-go'] as unknown as Record<string, unknown>).costReceipt;
-  assert.throws(() => validateModelManifest(noReceipt), /no audited cost receipt/);
-  const wrongPath = copy(base); wrongPath.providers['opencode-go']!.costReceipt.path = 'usage.cost';
-  assert.throws(() => validateModelManifest(wrongPath), /no audited cost receipt/);
-  const unknownProvider = copy(base);
-  unknownProvider.providers.other = { type: 'openai', baseUrl: 'https://example.test/v1', keyEnv: 'OTHER_API_KEY',
-    costReceipt: { source: 'provider_response', path: 'usage.opencode.list_cost', currency: 'USD' } };
-  assert.throws(() => validateModelManifest(unknownProvider), /provider other has no audited cost receipt/);
-  const wrongEndpoint = copy(base); wrongEndpoint.providers['opencode-go']!.baseUrl = 'https://other.example/v1';
-  assert.throws(() => validateModelManifest(wrongEndpoint), /differs from its audited endpoint/);
-  const wrongEnv = copy(base); wrongEnv.providers['opencode-go']!.keyEnv = 'SOME_OTHER_KEY';
-  assert.throws(() => validateModelManifest(wrongEnv), /invalid keyEnv/);
+  const customProvider = copy(base);
+  customProvider.providers.ollama = {
+    type: 'openai',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    keyEnv: 'MODEL_API_KEY',
+    wireApi: 'chat_completions',
+    costReceipt: { source: 'unpriced_tokens', currency: 'USD' },
+  };
+  customProvider.models['ollama/qwen3:8b-local'] = { purposes: ['chat', 'coding'], fallbacks: [], verified: '2026-12-06' };
+  assert.doesNotThrow(() => validateModelManifest(customProvider));
+
+  const badUrl = copy(base);
+  badUrl.providers['opencode-go']!.baseUrl = 'http://public-insecure.example/v1';
+  assert.throws(() => validateModelManifest(badUrl), /invalid baseUrl/);
+
+  const badReceipt = copy(base);
+  badReceipt.providers['opencode-go']!.costReceipt = { source: 'provider_response', path: 'not_usage.cost', currency: 'USD' };
+  assert.throws(() => validateModelManifest(badReceipt), /invalid provider_response costReceipt/);
+
+  const badKeyEnv = copy(base);
+  badKeyEnv.providers['opencode-go']!.keyEnv = 'lowercase_key';
+  assert.throws(() => validateModelManifest(badKeyEnv), /invalid keyEnv/);
+
   const embeddedSecret = copy(base);
   (embeddedSecret.providers['opencode-go'] as unknown as Record<string, unknown>).apiKey = 'synthetic-secret';
   assert.throws(() => validateModelManifest(embeddedSecret), /unsupported fields/);

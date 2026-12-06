@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { CrewDb } from './store/db.js';
 import { Lanes } from './engine/lanes.js';
 import { WorkflowRunner } from './engine/workflow.js';
+import { selectModel } from '../../../packages/protocol/src/model-manifest.js';
 import { createExternalRuntimeAdapters } from './agents/external-runtime-factory.js';
 import { RuntimeExecutorRouter } from './agents/runtime-executor-router.js';
 import { serviceRuntimeCapabilities } from './agents/runtime-admission.js';
@@ -57,14 +58,17 @@ async function main(): Promise<void> {
   if (!/^[a-z][a-z0-9-]*$/.test(defaultPackId)) throw new Error('CREWOS_DEFAULT_PACK_ID_INVALID');
   const lanes = new Lanes();
   const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
-  const runtimeEnv = { ...process.env, CREWOS_EXTERNAL_RUNTIMES: process.env.CREWOS_EXTERNAL_RUNTIMES ?? 'pi' };
-  const external = await createExternalRuntimeAdapters(db, {sandbox,env:runtimeEnv});
+  const runtimeEnv: NodeJS.ProcessEnv = { ...process.env, CREWOS_EXTERNAL_RUNTIMES: process.env.CREWOS_EXTERNAL_RUNTIMES ?? 'pi' };
+  const external = await createExternalRuntimeAdapters(db, { sandbox, env: runtimeEnv, repoRoot });
   const router = new RuntimeExecutorRouter(external.executors, external.piGatewayReady);
   const availableRuntimes = serviceRuntimeCapabilities(host,router.availableRuntimeIds());
   if (!external.piGatewayReady) throw new Error('PI_GATEWAY_CONFIG_MISSING');
-  const chatGateway = new PiGatewayClient(piGatewayConfigFromEnv(runtimeEnv));
-  const roleDiscussion = new RoleDiscussion(db, { gateway: chatGateway, model: 'gpt-6-luna', repoRoot });
-  const channelDiscussion = new ChannelDiscussion(db, { gateway: chatGateway, model: 'gpt-6-luna', lanes });
+  const chatGateway = new PiGatewayClient(piGatewayConfigFromEnv(runtimeEnv, external.resolvedManifest));
+  const chatModel = external.resolvedManifest
+    ? selectModel(external.resolvedManifest, { purpose: 'chat' }).modelId
+    : (runtimeEnv.MODEL_NAME?.trim() || 'gpt-6-luna');
+  const roleDiscussion = new RoleDiscussion(db, { gateway: chatGateway, model: chatModel, repoRoot });
+  const channelDiscussion = new ChannelDiscussion(db, { gateway: chatGateway, model: chatModel, lanes });
   const intake = new IntakeParser(db, { snapshotRoot: path.join(repoRoot, 'data', 'intake') });
   const docSink = new FeishuDocSink(db, appId, appSecret, domain);
   const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, router, lanes, sandbox, docSink),

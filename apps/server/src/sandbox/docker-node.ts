@@ -17,6 +17,31 @@ export class SandboxInfrastructureError extends Error {
   constructor(code: string) { super(code); this.name = 'SandboxInfrastructureError'; }
 }
 
+export const SANDBOX_FAILURE_EXCERPT_MAX_CHARS = 4096;
+
+/** Redacts credentials and host paths from sandbox test output and bounds to <= 4096 chars. */
+export function redactSandboxFailureExcerpt(
+  output: string,
+  extraSecrets: readonly string[] = [],
+  maxChars = SANDBOX_FAILURE_EXCERPT_MAX_CHARS,
+): string {
+  const limit = Math.max(1, Math.min(maxChars, SANDBOX_FAILURE_EXCERPT_MAX_CHARS));
+  let safe = output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  for (const secret of extraSecrets) {
+    if (secret && secret.length >= 6) safe = safe.replaceAll(secret, '[REDACTED]');
+  }
+  safe = safe
+    .replace(/\bAuthorization[ \t]*:[ \t]*[^\r\n]+/gi, 'Authorization: [REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b([A-Za-z0-9_-]*(?:api[_-]?key|secret|token|password))[ \t]*([=:])[ \t]*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1$2[REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1[REDACTED]@')
+    .replace(/\/(?:Users|home|root)\/[^\s:'"()]+/g, '[HOST_PATH]')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+  const trimmed = safe.slice(-limit).trim();
+  return trimmed || '(no sandbox stdout/stderr)';
+}
+
 export interface SandboxResult {
   exitCode: number;
   output: string;

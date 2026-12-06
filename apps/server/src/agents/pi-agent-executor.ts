@@ -6,7 +6,8 @@ import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager
   type AgentSession, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { RoleExecutor, ExecutionResult } from '../engine/workflow.js';
 import type { CrewDb } from '../store/db.js';
-import type { NodeSandbox, SandboxResult } from '../sandbox/docker-node.js';
+import { redactSandboxFailureExcerpt, type NodeSandbox, type SandboxResult } from '../sandbox/docker-node.js';
+import { isValidModelName, selectModelForRole, type ConfiguredModelRates, type ModelManifest } from '../../../../packages/protocol/src/model-manifest.js';
 import { validateClarifyQuestions } from '../../../../packages/protocol/src/questions.js';
 import { isReviewedGate } from '../../../../packages/protocol/src/crew.js';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
@@ -28,7 +29,8 @@ import type { PiGatewayConfig } from './pi-gateway-client.js';
 type ExecuteInput = Parameters<RoleExecutor['execute']>[0];
 type PiSession = Pick<AgentSession, 'prompt' | 'abort' | 'subscribe' | 'dispose' | 'state'>;
 type FactoryInput = { cwd: string; agentDir: string; systemPrompt: string; tools: ToolDefinition[];
-  providerId: string; modelId: string; apiKey: string; signal: AbortSignal; baseUrl?: string };
+  providerId: string; modelId: string; apiKey: string; signal: AbortSignal; baseUrl?: string;
+  wireApi?: 'openai-responses' | 'openai-completions' };
 const maxPromptBytes = 180_000;
 const maxRecoverableToolFailures = 4;
 const maxRecoverableTestFailures = 8;
@@ -39,9 +41,43 @@ export async function createPrivateSession(options: FactoryInput): Promise<Agent
     modelsPath: null, allowModelNetwork: false, refreshOnCreate: false, signal: options.signal });
   await runtime.setRuntimeApiKey(options.providerId, options.apiKey, { signal: options.signal });
   const discoveredModel = runtime.getModel(options.providerId, options.modelId);
-  const model = discoveredModel && options.baseUrl
-    ? { ...discoveredModel, baseUrl: options.baseUrl, maxTokens: Math.min(discoveredModel.maxTokens, 8192) }
-    : discoveredModel;
+  const desiredApi = options.wireApi
+    ?? (discoveredModel?.api === 'openai-responses' ? 'openai-responses' : 'openai-completions');
+  let baseModel = discoveredModel;
+  if (!baseModel || (options.wireApi && baseModel.api !== desiredApi)) {
+    const compat = desiredApi === 'openai-completions'
+      ? {
+        supportsStore: false,
+        supportsDeveloperRole: false,
+        supportsReasoningEffort: false,
+        supportsUsageInStreaming: true,
+        supportsStrictMode: false,
+        maxTokensField: 'max_tokens' as const,
+      }
+      : { supportsStrictMode: false };
+    runtime.registerProvider(options.providerId, {
+      name: options.providerId,
+      baseUrl: options.baseUrl ?? 'http://127.0.0.1:1/v1',
+      apiKey: options.apiKey,
+      api: desiredApi,
+      models: [{
+        id: options.modelId,
+        name: options.modelId,
+        api: desiredApi,
+        baseUrl: options.baseUrl,
+        reasoning: false,
+        input: ['text'],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 128_000,
+        maxTokens: 8192,
+        compat,
+      }],
+    });
+    baseModel = runtime.getModel(options.providerId, options.modelId);
+  }
+  const model = baseModel && options.baseUrl
+    ? { ...baseModel, baseUrl: options.baseUrl, maxTokens: Math.min(baseModel.maxTokens, 8192) }
+    : baseModel;
   if (!model) throw new Error('PI_MODEL_UNAVAILABLE');
   // Pi defaults may make background model requests for warming, compaction and retries.
   // Keep every request within the explicit prompt loop and durable broker budget.
@@ -194,6 +230,10 @@ export class PiAgentExecutor implements RoleExecutor {
   readonly budgetRestartMode = 'new-attempt-with-draft' as const;
   constructor(readonly db: CrewDb, readonly options: {
     providerId: string; modelId: string; apiKey?: string; gateway?: PiGatewayConfig; sandbox?: NodeSandbox;
+    manifest?: ModelManifest;
+    wireApi?: 'openai-responses' | 'openai-completions';
+    upstreamBaseUrl?: string;
+    configuredRates?: ConfiguredModelRates;
     /** Protocol harness only. Production always uses the pinned Pi SDK. */
     createSession?: (input: FactoryInput) => Promise<PiSession>;
     /** Protocol harness only. Production uses AbortSignal.timeout. */
@@ -265,7 +305,25 @@ export class PiAgentExecutor implements RoleExecutor {
     let inputTokens = 0;
     let outputTokens = 0;
     let cacheReadTokens = 0;
-    let modelUsed = this.options.modelId;
+    const selected = this.options.manifest
+      ? selectModelForRole(this.options.manifest, {
+        roleId: role.id,
+        nodeType: node.type,
+        visionAccess: role.visionAccess === true,
+      })
+      : undefined;
+    const resolvedProviderId = selected?.providerId ?? this.options.providerId;
+    const resolvedModelId = selected?.modelId ?? this.options.modelId;
+    const manifestWireApi = selected && this.options.manifest?.providers[resolvedProviderId]?.wireApi;
+    const resolvedWireApi: 'openai-responses' | 'openai-completions' = this.options.wireApi
+      ?? (manifestWireApi === 'chat_completions' ? 'openai-completions'
+        : manifestWireApi === 'responses' ? 'openai-responses'
+          : this.options.gateway?.wireApi === 'chat_completions' ? 'openai-completions'
+            : this.options.gateway?.wireApi === 'responses' ? 'openai-responses'
+              : (resolvedProviderId === 'opencode-go' && resolvedModelId === 'gpt-6-luna'
+                ? 'openai-responses' : 'openai-completions'));
+    let modelUsed = resolvedModelId;
+    let lastTestFailureExcerpt: string | undefined;
     let fatal: string | undefined;
     let sawUsage = false;
     let sawTruncatedOutput = false;
@@ -309,7 +367,9 @@ export class PiAgentExecutor implements RoleExecutor {
         return result(typeof response === 'string' ? response : response.text);
       } catch (error) {
         const code = String(error).match(/([A-Z][A-Z0-9_]+)(?::|$)/)?.[1] ?? 'PI_TOOL_FAILED';
-        event(name, id, args, 'failed', { reason: code });
+        const excerpt = name === 'test' ? lastTestFailureExcerpt : undefined;
+        lastTestFailureExcerpt = undefined;
+        event(name, id, args, 'failed', { reason: code, ...(excerpt ? { failureExcerpt: excerpt } : {}) });
         if (signal.aborted || duration.aborted || toolSignal?.aborted) {
           abortWith(code);
           throw error;
@@ -433,6 +493,7 @@ export class PiAgentExecutor implements RoleExecutor {
             throw new Error('PI_TEST_SANDBOX_UNAVAILABLE');
           }
           if (tested.timedOut) {
+            lastTestFailureExcerpt = redactSandboxFailureExcerpt(tested.output, this.options.apiKey ? [this.options.apiKey] : []);
             const diagnostic = safePiTimeoutDiagnostic(tested);
             if (!diagnostic) throw new Error('PI_TEST_TIMEOUT_UNDIAGNOSED');
             throw new Error(`PI_TEST_TIMEOUT: 受限测试未在时限内退出；定位摘要（不计为通过）：${diagnostic}`);
@@ -449,10 +510,14 @@ export class PiAgentExecutor implements RoleExecutor {
             const failed = Number(tested.output.match(/(?:^|\n)ℹ fail (\d+)/)?.[1]);
             if (!Number.isSafeInteger(total) || total < testConfig.minTests || passed !== total || failed !== 0) {
               testPassed = false;
+              lastTestFailureExcerpt = redactSandboxFailureExcerpt(tested.output, this.options.apiKey ? [this.options.apiKey] : []);
               throw new Error('TOOL_TEST_FAILED: SANDBOX_COVERAGE_INSUFFICIENT');
             }
           }
-          if (!testPassed) throw new Error(`TOOL_TEST_FAILED: ${safeTestDiagnostic(tested.output, this.options.apiKey ?? '')}`);
+          if (!testPassed) {
+            lastTestFailureExcerpt = redactSandboxFailureExcerpt(tested.output, this.options.apiKey ? [this.options.apiKey] : []);
+            throw new Error(`TOOL_TEST_FAILED: ${safeTestDiagnostic(tested.output, this.options.apiKey ?? '')}`);
+          }
           return `exitCode=${tested.exitCode}; ${testCounts(tested.output)}; outputHash=${digest(tested.output)}。测试已通过；若全部声明输出齐备，请结束当前节点。之后修改源码会使本次通过失效，必须重新调用 test。`;
         }) } satisfies ToolDefinition] : []),
     ];
@@ -597,7 +662,7 @@ export class PiAgentExecutor implements RoleExecutor {
         }
       }
       if (input.runtimeAttempt) {
-        if (this.options.providerId !== 'opencode-go' || this.options.modelId !== 'gpt-6-luna') {
+        if (!/^[a-z][a-z0-9-]*$/.test(resolvedProviderId) || !isValidModelName(resolvedModelId)) {
           throw new Error('PI_BROKER_MODEL_UNSUPPORTED');
         }
         if (!this.options.gateway && !this.options.brokerFetchImpl) throw new Error('PI_GATEWAY_CONFIG_MISSING');
@@ -607,7 +672,10 @@ export class PiAgentExecutor implements RoleExecutor {
         brokerBudgetUsd = budgetUsd;
         meter = await PiAttemptMeter.start({ scratchDir: workspace.scratchDir,
           attemptId: input.runtimeAttempt.attemptId, requestKey: input.idempotencyKey,
-          tools, apiKey: this.options.apiKey, gateway: this.options.gateway,
+          tools, providerId: resolvedProviderId, modelId: resolvedModelId, wireApi: resolvedWireApi,
+          upstreamBaseUrl: this.options.upstreamBaseUrl ?? this.options.manifest?.providers[resolvedProviderId]?.baseUrl,
+          configuredRates: this.options.configuredRates,
+          apiKey: this.options.apiKey, gateway: this.options.gateway,
           projectId: project.id, nodeId: node.id, projectStepLimitUsd: project.step_limit_usd,
           projectRemainingUsd: remainingUsd, nodeLimitUsd: node.agentLimits?.maxCostUsd,
           markDispatched: input.runtimeAttempt.markDispatched,
@@ -622,7 +690,7 @@ export class PiAgentExecutor implements RoleExecutor {
           priorAudit && '上一轮独立审计原文只是待核反馈：逐项对照负责人已确认需求、当前契约、实际源码和测试回执；成立的缺陷修复并复测，不成立的意见用具体证据说明。不得据审计意见新增业务规则、扩大工具或目录权限、越过人工审批。',
           node.type === 'review' && '独立审阅写 BLOCK 时，须引用被违反的明确需求或契约，并指出可复现行为、对应源码或真实回执；区分有界错误处理、偏好建议与真实缺陷。前后意见冲突时纠正原判断，不以相反理由连续阻断。缺少证据时不得虚构通过、执行或外部结果。',
           returnBaseline && '负责人拒绝后的直接返工须实际修改至少一份声明产物；全部采纳原文或同字节重写不能完成本轮。未改产物仍须显式提交，修改或采纳测试源码后重新测试。'].filter(Boolean).join('\n\n'),
-        tools, providerId: this.options.providerId, modelId: this.options.modelId,
+        tools, providerId: resolvedProviderId, modelId: resolvedModelId, wireApi: resolvedWireApi,
         apiKey: meter?.broker.capability ?? this.options.apiKey ?? '',
         baseUrl: meter?.broker.baseUrl, signal: runSignal });
       const unsubscribe = session.subscribe((update) => {
@@ -647,7 +715,7 @@ export class PiAgentExecutor implements RoleExecutor {
           inputTokens = totals.inputTokens;
           outputTokens = totals.outputTokens;
           cacheReadTokens = totals.cacheReadTokens;
-          if (modelUsed !== 'gpt-6-luna') abortWith('PI_MODEL_MISMATCH');
+          if (modelUsed !== resolvedModelId) abortWith('PI_MODEL_MISMATCH');
           else if (snapshot.unknown || costUsd > cap || project.spent_usd + costUsd >= project.budget_limit_usd)
             abortWith(snapshot.unknown ? 'PI_COST_UNKNOWN' : 'BUDGET_CIRCUIT_OPEN');
           else if (rounds > maxRounds) abortWith('PI_ROUND_LIMIT');
@@ -768,7 +836,7 @@ export class PiAgentExecutor implements RoleExecutor {
       }
       this.db.emitEvent(project.id, 'agent_execution', { nodeId: node.id, roleId: role.id,
         runtime: 'pi', model: modelUsed, inputTokens, outputTokens, cacheReadTokens,
-        costUsd, rounds, toolCalls, usageSource: meter ? 'vendor_list_cost' : this.options.providerId === 'opencode-go' ? 'provider_or_verified_fallback' : 'provider_reported' });
+        costUsd, rounds, toolCalls, usageSource: meter ? (meter.lastCostSource() ?? 'vendor_receipt') : resolvedProviderId === 'opencode-go' ? 'provider_or_verified_fallback' : 'provider_reported' });
       return { artifacts, costUsd, modelUsed, inputTokens, outputTokens, cacheReadTokens,
         ...(proof ? { usageProof: proof } : {}) };
     } catch (error) {

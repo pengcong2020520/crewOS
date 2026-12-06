@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import { isValidModelName } from '../../protocol/src/model-manifest.js';
 import type { LeaseApplication } from '../../../apps/server/src/gateway/egress-lease-store.js';
 import { PiGatewayClient, type PiGatewayLease } from '../../../apps/server/src/agents/pi-gateway-client.js';
 import { sendGatewayText } from '../../../apps/server/src/agents/scoped-model-gateway.js';
@@ -34,7 +35,7 @@ export async function startEvalGatewayBridge(client: PiGatewayClient, lease: PiG
   application: LeaseApplication, signal?: AbortSignal): Promise<{
   baseUrl: string; token: string; close(): Promise<void>;
 }> {
-  if (application.callerType !== 'eval' || application.allowedModels[0] !== 'gpt-6-luna') {
+  if (application.callerType !== 'eval' || !isValidModelName(application.allowedModels[0])) {
     throw new Error('EVAL_GATEWAY_CONFIG_INVALID');
   }
   const token = randomBytes(32).toString('hex');
