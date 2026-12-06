@@ -66,5 +66,11 @@
     "@types/semver": "7.7.1",
     "promptfoo": "0.126.0",
     "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "@earendil-works/pi-coding-agent": {
+      "minimatch": "11.0.10"
+    }
   }
 }

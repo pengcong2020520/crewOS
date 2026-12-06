@@ -1,5 +1,11 @@
 # 18-agent-wiki · 角色专属知识库
 
+## Pi 的受控 Wiki 检索（本分支，离线实现）
+
+Pi 执行前使用 `compileRoleWiki` 对当前角色锁定团队包中的 Wiki 做人工锁定块、页数和大小校验。提示词只放索引摘要与检索指引；模型可通过 `wiki_search` 和 `read_file(scope=wiki)` 在当前角色范围内检索、精确读取并获得来源引用，工具调用写入检索审计事件。完整 Wiki 不进入 Pi 首轮请求体；后续历史仍受现有 256 KiB broker 上限约束。本分支未将 Pi 装配进飞书服务，也未进行真实模型主动检索验收；下文历史联调结果不代表 Pi 路径已现场验证。
+
+离线 harness：`test/pi-agent-executor.test.ts` 覆盖命中引用与审计字段、越权页面、非法人工标记、超过 200 KiB 合法 Wiki 的提示词隔离；真实 Pi SDK 向本地假服务商发出的首轮请求体仍低于 256 KiB 且不包含 Wiki 原文。本地 macOS 完整 `npm test` 为 738 通过、1 项仅限 Linux POSIX ACL 测试跳过。
+
 状态：部分。角色私有 Wiki 的确定性编译/受限检索已入主线；P-0019 五角色各有本角色 `external_wiki_retrieval` 事件，docs 文末五个 refId 与自身命中一致。实际事件没有逐个 Skill 读取路径；模型主动 `wiki_search`、群讨论路径、向量/Vault/热写/整篇引用校验仍需单独验收。见[原生链验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。
 
 ## Spec

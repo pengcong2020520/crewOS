@@ -2,6 +2,14 @@
 
 状态：部分：模型清单与离线路由已合入；开发期 Messages、ACP 和 Pi 仍走既有调用路径。本轮构建 Bifrost 后置的独立出口记账件及合成容器门禁，不接付费流量；供应商 failover 与运行时切换未做。
 
+## Pi 接管前缺口修补（本分支，离线实现）
+
+本轮只补 Pi 执行器的受控 Wiki 检索、稳定公开错误码，以及原 Messages 测试中仍适用的工具参数诊断、截断输出分块提示和文档投递自述拦截断言。Pi 的模型请求继续走既有父进程中转，单步 `$0.30` 硬上限保持；不接模型网关、服务准入或默认团队包。所有本分支验证仅属离线与 CI 证据，未做付费模型、飞书或 Linux guest 现场验证。
+
+生产依赖审计：`@earendil-works/pi-coding-agent@1.7.0` 继续精确锁定；将 `cross-spawn` 全树覆盖为 `7.1.2`，并将 Pi 子树的 `minimatch` 覆盖为 `11.0.10`，均保持原依赖的主版本。`npm ci` 后 `npm audit --omit=dev` 从 4 条（3 critical、1 high）降为 0 条；完整开发依赖审计尚有 5 条告警，不计入本次生产依赖结果。Pi 私有会话、禁用内置工具及扩展、真实 SDK 对本地假供应商的首轮请求均有离线测试。安全版本依据：[cross-spawn 官方修复公告](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)、[minimatch 官方公告](https://github.com/isaacs/minimatch/security/advisories/GHSA-hqmv-qgp3-jx75)。
+
+2026-12-06 离线回执：变基至已合入 #100 的 `origin/main` 后清理 `dist/`，`npm ci`、`npm run check`、`npm test`（738 通过、1 项仅限 Linux POSIX ACL 测试跳过）与 `npm run check:clean-runtimes`（527 文件）通过；Pi 定向测试包含截断回复的分块纠错、参数类型诊断、文档投递自述拦截及真实 SDK 首轮请求体上限。CI / CD candidate 与现场验证分开记录于 PR。
+
 ## 出口记账件候选（2026-12-05）
 
 Bifrost v2.4.0 仅接 `model-internal` 网络，用内部令牌向 `model-ledger-egress:8081` 发送请求；出口记账件独占真实 OpenCode Go 密钥，接内部网络与 `model-egress`，并用私有持久 SQLite WAL 账本保存 lease 与逐请求回执。控制面以后在每次 attempt、群聊回合或评测 job 前签发随机 lease；lease 绑定调用方、项目、节点、attempt、有效预算、请求数与模型。Bifrost 的 `x-bf-eh-x-crewos-lease` 透传必须由锁定镜像在 CI 中验证非流式与流式 Responses，未通过不得接入运行时。

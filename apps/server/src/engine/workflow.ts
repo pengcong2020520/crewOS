@@ -492,26 +492,30 @@ export class WorkflowRunner {
         if (!realFile.startsWith(realRoot + path.sep)) throw new Error('GATE_ARTIFACT_PATH_INVALID');
         return realFile;
       };
+      const verifyCommittedArtifact = (producer: WorkflowNode, artifactId: string,
+        bytes: Buffer, failure: string): void => {
+        const runtime = this.pack.manifest.roles.find((role) => role.id === producer.role)?.runtime;
+        const actual = createHash('sha256').update(bytes).digest('hex');
+        const checkpoint = this.db.raw.prepare("SELECT runtime_kind FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'")
+          .get(projectId, producer.id) as { runtime_kind: string } | undefined;
+        const declaration = this.artifact(artifactId);
+        const revision = this.db.raw.prepare(`SELECT content_sha256,rel_path,created_by_agent,trigger_reason FROM artifact_revisions
+          WHERE project_id=? AND artifact_id=? ORDER BY version DESC LIMIT 1`)
+          .get(projectId, artifactId) as { content_sha256: string; rel_path: string; created_by_agent: string;
+            trigger_reason: string } | undefined;
+        if (!checkpoint || checkpoint.runtime_kind !== runtime || !revision || revision.rel_path !== declaration.path
+          || revision.created_by_agent !== producer.role || revision.trigger_reason !== `workflow:${producer.id}`
+          || revision.content_sha256 !== actual) throw new Error(failure);
+      };
       const verifyAuditArtifact = (review: WorkflowNode, artifactId: string, bytes: Buffer, failure: string): void => {
         const runtime = this.pack.manifest.roles.find((role) => role.id === review.role)?.runtime;
-        const actual = createHash('sha256').update(bytes).digest('hex');
-        if (runtime?.startsWith('acp:')) {
-          // The external executor does not emit ModelToolExecutor tool-call
-          // events. The committed revision and checkpoint are its publication
-          // proof; bind both to this review node and the declared artifact.
-          const checkpoint = this.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'")
-            .get(projectId, review.id);
-          const declaration = this.artifact(artifactId);
-          const revision = this.db.raw.prepare(`SELECT content_sha256,rel_path,created_by_agent,trigger_reason FROM artifact_revisions
-            WHERE project_id=? AND artifact_id=? ORDER BY version DESC LIMIT 1`)
-            .get(projectId, artifactId) as { content_sha256: string; rel_path: string; created_by_agent: string;
-              trigger_reason: string } | undefined;
-          if (!checkpoint || !revision || revision.rel_path !== declaration.path || revision.created_by_agent !== review.role
-            || revision.trigger_reason !== `workflow:${review.id}` || revision.content_sha256 !== actual) {
-            throw new Error(failure);
-          }
+        if (runtime && runtime !== 'messages-tool-use' && runtime !== 'harness') {
+          // Persisted runtimes publish revisions with the checkpoint. Progress
+          // events are not proof of the bytes currently awaiting approval.
+          verifyCommittedArtifact(review, artifactId, bytes, failure);
           return;
         }
+        const actual = createHash('sha256').update(bytes).digest('hex');
         const event = this.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
           .get(projectId, review.id, artifactId) as { sha: string } | undefined;
         if (!event?.sha || event.sha !== actual) throw new Error(failure);
@@ -528,17 +532,12 @@ export class WorkflowRunner {
             const actual = createHash('sha256').update(readFileSync(safePublished(declaration.path))).digest('hex');
             if (!evidence?.sha || evidence.sha !== actual) throw new Error(`GATE_ARTIFACT_TAMPERED: ${id}`);
           }
-        } else if (predecessorRuntime?.startsWith('acp:')) {
-          // Revisions commit atomically with the successful checkpoint. SDK
-          // progress events alone are not proof of published output bytes.
+        } else if (predecessorRuntime && predecessorRuntime !== 'harness') {
+          // Any persisted runtime uses the same publication proof as reviews.
           for (const id of predecessor.outputs ?? []) {
             const declaration = this.artifact(id);
-            const receipt = this.db.raw.prepare(`SELECT content_sha256,rel_path,created_by_agent FROM artifact_revisions
-              WHERE project_id=? AND artifact_id=? ORDER BY version DESC LIMIT 1`)
-              .get(projectId, id) as { content_sha256: string; rel_path: string; created_by_agent: string } | undefined;
-            const actual = createHash('sha256').update(readFileSync(safePublished(declaration.path))).digest('hex');
-            if (!receipt || receipt.rel_path !== declaration.path || receipt.created_by_agent !== predecessor.role
-              || receipt.content_sha256 !== actual) throw new Error(`GATE_ARTIFACT_TAMPERED: ${id}`);
+            verifyCommittedArtifact(predecessor, id, readFileSync(safePublished(declaration.path)),
+              `GATE_ARTIFACT_TAMPERED: ${id}`);
           }
         }
         const questionId = predecessor.validatorConfig?.max_three_clarify_questions?.artifactId;

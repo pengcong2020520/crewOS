@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { AgentSession, AgentSessionEvent, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
+import { validateToolArguments } from '@earendil-works/pi-ai';
 import { createPrivateSession, PiAgentExecutor, safePiTimeoutDiagnostic } from '../apps/server/src/agents/pi-agent-executor.js';
 import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
 import type { NodeSandbox, SandboxResult } from '../apps/server/src/sandbox/docker-node.js';
@@ -68,9 +71,18 @@ class FakeSession {
 async function fixture(step: Step, options: { pack?: 'mvp-brief-spec-crew' | 'mvp-fullstack-crew';
   nodeId?: 'clarify_scope' | 'design_contract' | 'implement_app' | 'independent_audit';
   sandbox?: NodeSandbox; onAbort?: (session: FakeSession) => Promise<void>;
-  deadlineSignal?: AbortSignal; apiKey?: string } = {}) {
+  deadlineSignal?: AbortSignal; apiKey?: string; syncDoc?: boolean;
+  mutatePack?: (packDir: string) => Promise<void>;
+  createSession?: NonNullable<ConstructorParameters<typeof PiAgentExecutor>[1]['createSession']> } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-port-'));
-  const pack = await loadCrewPack(path.join(process.cwd(), 'crews', options.pack ?? 'mvp-brief-spec-crew'));
+  const sourcePack = path.join(process.cwd(), 'crews', options.pack ?? 'mvp-brief-spec-crew');
+  const packDir = options.mutatePack ? path.join(root, 'crews', path.basename(sourcePack)) : sourcePack;
+  if (options.mutatePack) {
+    await cp(sourcePack, packDir, { recursive: true });
+    await options.mutatePack(packDir);
+  }
+  const pack = await loadCrewPack(packDir);
+  if (options.syncDoc) pack.manifest.artifacts.find((item) => item.id === 'scope_brief')!.syncFeishuDoc = true;
   const node = pack.workflow.nodes.find((item) => item.id === (options.nodeId ?? 'clarify_scope'))!;
   const role = pack.manifest.roles.find((item) => item.id === node.role)!;
   // PR1 has no runtime admission or router changes. Exercise the executor directly.
@@ -103,6 +115,7 @@ async function fixture(step: Step, options: { pack?: 'mvp-brief-spec-crew' | 'mv
     sandbox: options.sandbox, deadlineSignal: options.deadlineSignal,
     createSession: async (input) => {
       factoryInputs.push(input);
+      if (options.createSession) return options.createSession(input);
       const session = new FakeSession(input.tools, step, options.onAbort);
       sessions.push(session);
       return session as unknown as AgentSession;
@@ -168,13 +181,125 @@ test('Pi uses a private directory and declared read, write, edit, and question t
     assert.equal(result.costUsd, .002);
     assert.equal(await readFile(path.join(state.workspace.scratchDir, 'notes.txt'), 'utf8'), '终稿');
     assert.deepEqual(state.factoryInputs[0]!.tools.map((tool) => tool.name),
-      ['load_skill', 'read_file', 'write_file', 'edit_file', 'adopt_output', 'submit_questions']);
+      ['load_skill', 'wiki_search', 'read_file', 'write_file', 'edit_file', 'adopt_output', 'submit_questions']);
     assert.ok(state.factoryInputs[0]!.tools.every((tool) => tool.executionMode === 'sequential'));
     assert.ok(state.factoryInputs[0]!.cwd.startsWith(state.workspace.scratchDir + path.sep));
     assert.notEqual(state.factoryInputs[0]!.agentDir, state.workspace.homeDir);
     assert.deepEqual((await readdir(state.workspace.scratchDir)).filter((name) => name.startsWith('.pi-')), []);
     assert.equal(state.sessions[0]!.disposed, true);
   } finally { await state.close(); }
+});
+
+test('Pi Wiki search returns pinned citations and audits scoped retrieval without prompt injection', async () => {
+  const state = await fixture(async (session, prompt) => {
+    assert.doesNotMatch(prompt, /本知识库专门沉淀总协调官/);
+    const result = await session.call('wiki_search', 'wiki-search', { query: '范围防膨胀' });
+    const searchText = result.content[0]!;
+    assert.equal(searchText.type, 'text');
+    const found = JSON.parse((searchText as { type: 'text'; text: string }).text) as { found: boolean; hits: Array<{
+      refId: string; packHash: string; roleId: string; path: string; lineStart: number;
+      pageSha256: string; chunkSha256: string }> };
+    assert.equal(found.found, true);
+    assert.equal(found.hits[0]!.packHash, state.project.pack_hash);
+    assert.equal(found.hits[0]!.roleId, 'coordinator');
+    assert.match(found.hits[0]!.refId, /^wiki:[a-f0-9]{64}$/);
+    assert.ok(found.hits[0]!.lineStart > 0);
+    const page = await session.call('read_file', 'wiki-read', { scope: 'wiki', wiki_path: found.hits[0]!.path });
+    assert.match((page.content[0]! as { type: 'text'; text: string }).text, /本知识库专门沉淀总协调官/);
+    await assert.rejects(session.call('read_file', 'wiki-escape', { scope: 'wiki', wiki_path: '../other/wiki/WIKI.md' }),
+      /PI_WIKI_PATH_DENIED/);
+    await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '范围与风险' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  });
+  try {
+    const result = await state.execute();
+    assert.equal(result.artifacts.scope_brief, '范围与风险');
+    const row = state.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
+      AND kind='agent_tool_call' AND json_extract(payload_json,'$.tool')='wiki_search'`).get(state.project.id) as {
+      payload_json: string };
+    const audit = JSON.parse(row.payload_json) as { wikiHits: Array<{ refId: string; pageSha256: string;
+      chunkSha256: string }>; packHash: string };
+    assert.equal(audit.packHash, state.project.pack_hash);
+    assert.match(audit.wikiHits[0]!.refId, /^wiki:[a-f0-9]{64}$/);
+    assert.match(audit.wikiHits[0]!.pageSha256, /^[a-f0-9]{64}$/);
+    assert.match(audit.wikiHits[0]!.chunkSha256, /^[a-f0-9]{64}$/);
+    assert.equal(state.db.raw.prepare('SELECT count(*) AS n FROM source_ledger WHERE project_id=?')
+      .get(state.project.id)!.n, 0);
+  } finally { await state.close(); }
+});
+
+test('Pi validates Wiki human markers before starting a session', async () => {
+  const state = await fixture(async () => { assert.fail('model must not start'); }, { mutatePack: async (packDir) => {
+    await writeFile(path.join(packDir, 'roles/coordinator/wiki/WIKI.md'),
+      '# Locked\n<!-- crewos:human:start -->\nUnclosed');
+  } });
+  try {
+    await assert.rejects(state.execute(), /WIKI_HUMAN_MARKER/);
+    assert.equal(state.sessions.length, 0);
+  } finally { await state.close(); }
+});
+
+test('Pi keeps a large valid Wiki out of the bounded first request', async () => {
+  const marker = 'WIKI_FULL_TEXT_MUST_STAY_OUT_OF_REQUEST';
+  const state = await fixture(async (session, prompt) => {
+    assert.doesNotMatch(prompt, /WIKI_FULL_TEXT_MUST_STAY_OUT_OF_REQUEST/);
+    assert.ok(Buffer.byteLength(prompt, 'utf8') < 180_000);
+    await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '有界范围' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  }, { mutatePack: async (packDir) => {
+    const wikiDir = path.join(packDir, 'roles/coordinator/wiki');
+    for (let n = 0; n < 4; n++) await writeFile(path.join(wikiDir, `large-${n}.md`),
+      `# Large ${n}\n${marker}\n${'x'.repeat(58_000)}`);
+  } });
+  try {
+    const result = await state.execute();
+    assert.equal(result.artifacts.scope_brief, '有界范围');
+    const serialized = JSON.stringify({ system: state.factoryInputs[0]!.systemPrompt,
+      prompt: state.sessions[0]!.prompts[0],
+      tools: state.factoryInputs[0]!.tools.map(({ name, description, parameters }) =>
+        ({ name, description, parameters })) });
+    assert.ok(Buffer.byteLength(serialized, 'utf8') < 256 * 1024);
+    assert.doesNotMatch(serialized, /WIKI_FULL_TEXT_MUST_STAY_OUT_OF_REQUEST/);
+  } finally { await state.close(); }
+});
+
+test('the real Pi SDK sends a bounded first request with a large valid Wiki', async () => {
+  const marker = 'WIKI_FULL_TEXT_MUST_STAY_OUT_OF_REAL_REQUEST';
+  const requests: string[] = [];
+  const server = createServer((request, response) => {
+    let body = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk: string) => { body += chunk; });
+    request.on('end', () => {
+      requests.push(body);
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: 'fixture stop after request capture' } }));
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  let state: Awaited<ReturnType<typeof fixture>> | undefined;
+  try {
+    state = await fixture(async () => { assert.fail('fake session must not start'); }, {
+      mutatePack: async (packDir) => {
+        const wikiDir = path.join(packDir, 'roles/coordinator/wiki');
+        for (let n = 0; n < 4; n++) await writeFile(path.join(wikiDir, `large-${n}.md`),
+          `# Large ${n}\n${marker}\n${'x'.repeat(58_000)}`);
+      },
+      createSession: input => createPrivateSession({ ...input, baseUrl }),
+    });
+    await failed(state.execute);
+    assert.equal(requests.length, 1);
+    assert.ok(Buffer.byteLength(requests[0]!, 'utf8') < 256 * 1024);
+    assert.doesNotMatch(requests[0]!, /WIKI_FULL_TEXT_MUST_STAY_OUT_OF_REAL_REQUEST/);
+  } finally {
+    await state?.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
 
 test('Pi rejects undeclared inputs, outputs, skills, and scratch traversal before completing declared work', async () => {
@@ -474,6 +599,75 @@ test('Pi repairs an invalid declared draft before returning it', async () => {
     const result = await state.execute();
     assert.equal(prompts, 2);
     assert.match(result.artifacts.system_spec!, /z.object/);
+  } finally { await state.close(); }
+});
+
+test('Pi repairs a synced Markdown delivery claim before returning the draft', async () => {
+  let prompts = 0;
+  const state = await fixture(async (session, prompt) => {
+    prompts++;
+    if (prompts === 1) {
+      await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+      await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief',
+        content: '# 范围\n本次未访问或修改任何外部文档系统。\n首期不接第三方平台。' });
+      await session.call('submit_questions', 'questions', { questions: [] });
+    } else {
+      assert.match(prompt, /DOC_DELIVERY_STATUS_CLAIM/);
+      await session.call('edit_file', 'repair', { scope: 'output', artifact_id: 'scope_brief',
+        before: '本次未访问或修改任何外部文档系统。', after: '本说明仅界定业务范围。' });
+    }
+    session.charge();
+  }, { syncDoc: true });
+  try {
+    const result = await state.execute();
+    assert.equal(prompts, 2);
+    assert.match(result.artifacts.scope_brief!, /首期不接第三方平台/);
+    assert.doesNotMatch(result.artifacts.scope_brief!, /未访问或修改/);
+    const row = state.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_draft_rejected'")
+      .get(state.project.id) as { payload_json: string };
+    assert.equal(JSON.parse(row.payload_json).code, 'DOC_DELIVERY_STATUS_CLAIM: scope_brief');
+  } finally { await state.close(); }
+});
+
+test('Pi gives chunked output guidance after a length stop without publishing a partial draft', async () => {
+  let prompts = 0;
+  const state = await fixture(async (session, prompt) => {
+    prompts++;
+    if (prompts === 1) {
+      session.emit({ type: 'message_end', message: { role: 'assistant', model: 'gpt-6-luna',
+        stopReason: 'length', usage: { input: 100, output: 30, cacheRead: 0, cacheWrite: 0,
+          cost: { total: .002, totalFromProvider: true } } } } as AgentSessionEvent);
+    } else {
+      assert.match(prompt, /单次输出上限.*分块写入/);
+      assert.equal(await readFile(path.join(state.workspace.artifactsDir, 'brief/scope-brief.md'), 'utf8').catch(() => ''), '');
+      await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+      await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '完整范围' });
+      await session.call('submit_questions', 'questions', { questions: [] });
+      session.charge();
+    }
+  });
+  try {
+    const result = await state.execute();
+    assert.equal(prompts, 2);
+    assert.equal(result.artifacts.scope_brief, '完整范围');
+    assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_output_truncated'")
+      .get(state.project.id)!.n, 1);
+  } finally { await state.close(); }
+});
+
+test('Pi tool schema returns a field diagnostic for malformed arguments', async () => {
+  const state = await fixture(async (session) => {
+    const tool = session.tools.find((item) => item.name === 'write_file')!;
+    assert.throws(() => validateToolArguments(tool, { type: 'toolCall', id: 'bad-args', name: 'write_file',
+      arguments: { scope: 'output', artifact_id: 'scope_brief', content: { nested: 'wrong type' } } }),
+    /Validation failed for tool "write_file"[\s\S]*content/);
+    await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: 'valid' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  });
+  try {
+    assert.equal((await state.execute()).artifacts.scope_brief, 'valid');
   } finally { await state.close(); }
 });
 
