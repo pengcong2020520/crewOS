@@ -1,5 +1,12 @@
 # 08-durable-workflow · 持久化工作流
 
+## Step 7 · Codex App Server 持久 attempt 与重型车道接线（施工契约）
+
+`WorkflowRunner` 对 `role.runtime === 'codex'` 的节点使用 `heavy` 并发车道（`pi` 保持 `standard`），并要求 `codex` 与 `pi` 一样经 `DurableRuntimeExecutor` 持有效 `attemptId` 完成结算与入账。`DurableRuntimeExecutor` 接受 `'pi'` 与 `'codex'` 两种外部持久运行时，`runtimeChargeDelta` 对二者执行同一 `RUNTIME_ATTEMPT_REQUIRED` 与至多一次扣费约束。
+
+- **隔离与产物发布**：`CodexAppServerExecutor` 为每次 attempt 在角色 `scratch` 下准备隔离工作目录，只读挂载声明上游 `inputs/`、声明 `skills/` 与编译后角色 `wiki/`（经 `buildExternalRoleContext` 与 `createExternalRoleWiki`），仅开放可写 `outputs/` 与 `scratch/`；Codex 以 `approvalPolicy: 'never'` 与工作区受限 `workspace-write` 运行。收集输出时拒绝符号链接、路径穿越、未声明文件、空文件或超限字节；节点声明 `sandbox_unit_tests_exit_zero` 时在返回前经独立 `DockerNodeSandbox` 复跑测试，再交由 `WorkflowRunner` 校验、`prepareArtifactRevisions` 防篡改修订快照与人工关口验证。
+- **取消与未闭合保护**：`AbortSignal` 或 `maxDurationMs` 超时触发 `turn/interrupt`、锁止出口 lease 并以 `SIGTERM → SIGKILL` 收束子进程；若出口账本存在未闭合或无法核对的请求，抛出 `outcome: 'unknown'` 的 `RuntimeExecutionError`，`DurableRuntimeExecutor` 写入 `state = 'unknown'` 并持续阻断 `/retry`，启动恢复时从 `.codex-attempts/` 与出口账本回补已知部分费用但不解除阻断。
+
 ## Step 5 · 退场手写 Messages 执行器与统一关口防篡改（施工契约）
 
 手写 Messages 角色执行器已删除。工作流人工关口审批前统一按持久运行的 `step_checkpoints` 与最新 `artifact_revisions` 校验声明产物及审计产物的路径、角色、工作流节点与原文字节 SHA（仅 CLI 离线 `harness` 走其工具事件基线）；预算暂停后的 `/budget raise ... restart` 仅面向 `pi` 节点开放。

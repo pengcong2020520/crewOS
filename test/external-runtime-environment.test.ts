@@ -5,7 +5,9 @@ import { externalRuntimeSelection } from '../apps/server/src/agents/external-run
 test('external runtimes are opt-in and accept only the configured adapter inventory', () => {
   assert.deepEqual([...externalRuntimeSelection({})], []);
   assert.deepEqual([...externalRuntimeSelection({ CREWOS_EXTERNAL_RUNTIMES: ' pi ' })], ['pi']);
-  for (const value of ['invented', 'pi,pi', ['messages', 'tool', 'use'].join('-'), ['open', 'claw'].join(''),
+  assert.deepEqual([...externalRuntimeSelection({ CREWOS_EXTERNAL_RUNTIMES: 'codex' })], ['codex']);
+  assert.deepEqual([...externalRuntimeSelection({ CREWOS_EXTERNAL_RUNTIMES: ' pi , codex ' })], ['pi', 'codex']);
+  for (const value of ['invented', 'pi,pi', 'codex,codex', ['messages', 'tool', 'use'].join('-'), ['open', 'claw'].join(''),
     ['a', 'cp', 'codex'].join(':')]) {
     assert.throws(() => externalRuntimeSelection({ CREWOS_EXTERNAL_RUNTIMES: value }), /SELECTION_INVALID/);
   }

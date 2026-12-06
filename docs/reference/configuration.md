@@ -4,7 +4,7 @@
 
 本页对应业务 `npm run feishu:dev`、管理员 `npm run admin:dev` 与常驻服务入口。当前本机使用 [Linux 原生常驻部署](resident-linux-runtime.md)，保留 macOS 兼容入口。先复制仓库根目录的 `.env.local.example` 为 `.env.local`，填写当前测试应用和 Pi 网关的值。`.env.local` 被 Git 忽略，常驻安装前须属于当前用户且权限为 `600`。
 
-Pi 的固定依赖及网关接线见[外部运行时配置](external-runtimes.md)。业务与管理员入口未设置外部运行时列表时默认启用 Pi；显式列表不含 Pi 会因讨论和评测网关缺失而拒绝启动。手写 Messages 角色执行器已删除。
+Pi 与重型 Codex App Server 的固定依赖及网关接线见[外部运行时配置](external-runtimes.md)。业务与管理员入口未设置外部运行时列表时默认启用 `pi`；按需设为 `pi,codex` 时同时启用重型 `codex` 运行时并复用同一网关与出口账本。显式列表不含已配置网关运行时会因讨论和评测网关缺失而拒绝启动。手写 Messages 角色执行器已删除。
 
 | 变量 | 默认值 | 必填 | 作用 |
 | --- | --- | --- | --- |
@@ -22,11 +22,11 @@ Pi 的固定依赖及网关接线见[外部运行时配置](external-runtimes.md
 | `CREWOS_EVAL_STATE_DIR` | `~/.crewos` | 跨进程正式包激活时是 | 本机评测签名状态目录。管家签发报告与业务服务校验正式 ZIP 必须使用同一目录及其本机签名密钥；不能将密钥提交仓库。 |
 | `CREWOS_DB_PATH` | `data/crewos.sqlite` | 否 | SQLite 文件路径；相对路径按仓库工作目录解析。 |
 | `CREWOS_SANDBOX_IMAGE` | 源码锁定的 `node@sha256` 镜像 | 否 | 无网 Node 沙箱镜像，必须写完整 SHA256 引用。 |
-| `CREWOS_EXTERNAL_RUNTIMES` | `pi`（业务／管理员入口） | 否 | 逗号分隔的运行时，当前只接受 `pi`；其他名称（含已退役的原生编码桥）一律拒绝启动。默认团队包使用 Pi。 |
-| `CREWOS_PI_GATEWAY_URL` | 无；本机模板为 `http://127.0.0.1:18080` | 启用 `pi` 时是 | Bifrost HTTP 根地址；常驻业务／管理员服务经宿主机回环入口转发至内部 Bifrost。 |
-| `CREWOS_PI_LEDGER_URL` | 无；本机模板为 `http://127.0.0.1:18081` | 启用 `pi` 时是 | 出口记账件控制 API 根地址；须与 Bifrost 所用记账件相同。 |
-| `BIFROST_SETUP_TOKEN` | 无 | 启用 `pi` 时是 | 为 Pi attempt、讨论回合和评测 job 创建短期 Bifrost 虚拟密钥；不交给 Pi SDK。 |
-| `CREWOS_EGRESS_ADMIN_TOKEN` | 无 | 启用 `pi` 时是 | 注册、查询及取消出口 lease；只留在父进程，不交给 Pi SDK 或评测子进程。 |
+| `CREWOS_EXTERNAL_RUNTIMES` | `pi`（业务／管理员入口） | 否 | 逗号分隔的运行时，支持 `pi` 与 `codex`（如 `pi` 或 `pi,codex`）；其他名称（含已退役的原生编码桥）一律拒绝启动。默认团队包使用 `pi`；启用 `codex` 时额外校验本地 `@openai/codex@0.172.0` 二进制可用性。 |
+| `CREWOS_PI_GATEWAY_URL` | 无；本机模板为 `http://127.0.0.1:18080` | 启用 `pi` 或 `codex` 时是 | Bifrost HTTP 根地址；常驻业务／管理员服务经宿主机回环入口转发至内部 Bifrost。 |
+| `CREWOS_PI_LEDGER_URL` | 无；本机模板为 `http://127.0.0.1:18081` | 启用 `pi` 或 `codex` 时是 | 出口记账件控制 API 根地址；须与 Bifrost 所用记账件相同。 |
+| `BIFROST_SETUP_TOKEN` | 无 | 启用 `pi` 或 `codex` 时是 | 为 `pi`/`codex` attempt、讨论回合和评测 job 创建短期 Bifrost 虚拟密钥；不交给子进程或 Pi SDK。 |
+| `CREWOS_EGRESS_ADMIN_TOKEN` | 无 | 启用 `pi` 或 `codex` 时是 | 注册、查询及取消出口 lease；只留在父进程，不交给 Pi SDK、Codex App Server 或评测子进程。 |
 | `CREWOS_DOCKER_BIN` | `docker` | 否 | Docker CLI 路径；macOS 服务安装脚本会写入找到的绝对路径。 |
 | `CREWOS_INGRESS_TRACE` | 关闭 | 否 | 设为 `1` 时输出 SDK 入站、白名单/话题过滤、装包与入库阶段的元数据，不输出消息正文或 ID；用于联调定位早退。 |
 | `CREWOS_CONSOLE_ENABLED` | 关闭 | 否 | 仅显式设为 `1` 才启动本机 `127.0.0.1` 指挥台；未配对只读，写操作须由可信飞书身份配对后授权。不是生产 SSO，不能绑定公网。 |

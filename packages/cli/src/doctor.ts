@@ -23,9 +23,11 @@ export function skillContentIssues(body: string, rel: string): string[] {
   return issues;
 }
 
+const supportedExternalRuntimes = new Set(['pi', 'codex']);
+
 export function runtimeCapabilities(host?: HostEnvironment): ReadonlySet<string> {
   const declared = Array.isArray(host?.runtimeCapabilities)
-    ? host.runtimeCapabilities.filter(id => id === 'pi') : [];
+    ? host.runtimeCapabilities.filter(id => supportedExternalRuntimes.has(id)) : [];
   return new Set(['harness', ...declared]);
 }
 
@@ -33,8 +35,14 @@ export function doctorCheckExecution(pack: CrewPack,
   available: ReadonlySet<string> = runtimeCapabilities()): DoctorResult {
   const issues: string[] = [];
   if (pack.manifest.executionMode === 'reference-only') issues.push('reference-only 标杆包不可作为运行时或正式安装包');
+  const roleRuntimes = new Map(pack.manifest.roles.map(role => [role.id, role.runtime]));
   for (const role of pack.manifest.roles) {
     if (!available.has(role.runtime)) issues.push(`${role.id} 运行时 ${role.runtime} 尚未接入当前 CrewOS`);
+  }
+  for (const node of pack.workflow.nodes) {
+    if (node.role && roleRuntimes.get(node.role) === 'codex' && node.agentLimits?.maxToolCalls !== undefined) {
+      issues.push(`CODEX_TOOL_CALL_LIMIT_UNSUPPORTED: 节点 ${node.id} 使用 codex 运行时，不支持 agentLimits.maxToolCalls`);
+    }
   }
   return { ok: issues.length === 0, issues };
 }
@@ -42,7 +50,7 @@ export function doctorCheckExecution(pack: CrewPack,
 export function doctorCheckEnv(contract: Record<string, unknown>, host: HostEnvironment): DoctorResult {
   const issues: string[] = [];
   if (host.runtimeCapabilities !== undefined && (!Array.isArray(host.runtimeCapabilities)
-    || host.runtimeCapabilities.some(id => id !== 'pi'))) {
+    || host.runtimeCapabilities.some(id => !supportedExternalRuntimes.has(id)))) {
     issues.push('宿主运行时能力清单无效');
   }
   const compat = String(contract.crewosCompat ?? '');

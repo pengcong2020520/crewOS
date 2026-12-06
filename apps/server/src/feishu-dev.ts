@@ -46,7 +46,7 @@ async function main(): Promise<void> {
       !Array.isArray(candidate.mcpTools) || candidate.mcpTools.some((item) => typeof item !== 'string') ||
       !Array.isArray(candidate.sandboxProfiles) || candidate.sandboxProfiles.some((item) => typeof item !== 'string') ||
       (candidate.runtimeCapabilities !== undefined && (!Array.isArray(candidate.runtimeCapabilities) ||
-        candidate.runtimeCapabilities.some(id => id !== 'pi')))) {
+        candidate.runtimeCapabilities.some(id => id !== 'pi' && id !== 'codex')))) {
       throw new Error('CREWOS_HOST_ENVIRONMENT_INVALID');
     }
     host = candidate;
