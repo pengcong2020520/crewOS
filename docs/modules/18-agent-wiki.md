@@ -13,8 +13,8 @@ Pi 执行前使用 `compileRoleWiki` 对当前角色锁定团队包中的 Wiki �
 ### `ffc54a81` 时点的历史基线与兼容约束
 
 - **当时已确认现状（`origin/main` `ffc54a81`）**：
-  - `loadRoleProfile` 仅读取所请求角色自身的 Markdown Wiki 页面；`ModelToolExecutor` 已提供 `read_file`（`scope="wiki"`），按 `loadRoleProfile` 枚举出的相对路径精确只读，但尚无检索工具。
-  - `roleTaskPrompt` 与 `roleSystemPrompt` 当时将角色全部 Wiki 原文直接拼接进系统提示词；`ChannelDiscussion` 也将受限长度的 Wiki 文本直接放入系统提示词。
+  - `loadRoleProfile` 仅读取所请求角色自身的 Markdown Wiki 页面；早期执行器仅提供 `read_file`（`scope="wiki"`），按 `loadRoleProfile` 枚举出的相对路径精确只读，尚无检索工具。
+  - 当时的任务提示词与 `roleSystemPrompt` 将角色全部 Wiki 原文直接拼接进系统提示词；`ChannelDiscussion` 也将受限长度的 Wiki 文本直接放入系统提示词。
   - 尚未建立编译索引、来源/行号/哈希命中引用、冲突或过期诊断。
   - `PackRuntimeRegistry` 负责校验每个项目锁定的 `(pack_id, version, pack_hash)` 不可变快照。
   - `source_ledger` 仅记录项目附件（不存放静态 Wiki）；`valid_source_ledger_refs` 仅校验已存在的 `ready` 状态项目附件引用（`[ref:src_...]`）。
@@ -54,7 +54,7 @@ Pi 执行前使用 `compileRoleWiki` 对当前角色锁定团队包中的 Wiki �
    - 返回结果包含来源路径、行号范围、页面/分块哈希、锁定包引用与有界摘录；无命中时必须返回显式无命中结构，不得静默回退或编造片段。
 2. **低信任隔离与提示词装配**：
    - Wiki 内容与项目附件均属于**低信任参考资料**，而非系统指令。不得将全量 Wiki 或未隔离文本写入系统提示词，确保恶意 Wiki 文本无法提升工具权限或覆盖角色规则。
-   - `roleTaskPrompt` / `roleSystemPrompt` 以及单轮角色/群组轻量讨论（`ChannelDiscussion`）改用统一检索服务获取有界低信任摘录，不再全量拼接 Wiki。轻量讨论仍按规则读取项目已批准选项及本角色 `readDirs`/`writeDirs` 授权产物，不混入他角产物或 `scratch`。
+   - 角色任务提示词、`roleSystemPrompt` 以及单轮角色/群组轻量讨论（`ChannelDiscussion`）改用统一检索服务获取有界低信任摘录，不再全量拼接 Wiki。轻量讨论仍按规则读取项目已批准选项及本角色 `readDirs`/`writeDirs` 授权产物，不混入他角产物或 `scratch`。
    - 保持 `SKILL.md` 必读门禁、既有预算、工具数量约束、fresh test、owner return 与人工门禁不变。
 3. **来源账本分离与可审计性**：
    - 外部项目附件引用 `[ref:src_...]`（由 `source_ledger` 与 `valid_source_ledger_refs` 管理）与静态 Wiki 命中引用必须严格分离，严禁为静态 Wiki 伪造 `source_ledger` 记录。
@@ -78,7 +78,7 @@ Pi 执行前使用 `compileRoleWiki` 对当前角色锁定团队包中的 Wiki �
    - 实现 `searchRoleWiki`（支持 CJK 与英文精确检索、有界摘录、显式无命中与审计命中标识），并在工具层暴露 `wiki_search`，`wiki_get` 复用 `read_file(scope="wiki")` 精确路径白名单，拒绝任意路径与角色越权。
    - 保持 `[ref:src_...]` 与 Wiki 引用严格分离，明确工具级溯源与暂缓的整篇文档 Wiki 引用校验边界。
 3. **迁移提示词与轻量讨论注入路径**：
-   - 将 `roleTaskPrompt`、`roleSystemPrompt` 与 `ChannelDiscussion` 中的全量/系统级 Wiki 拼接替换为基于统一检索服务的有界低信任摘录，维持 `SKILL.md` 必读门禁、既有预算、工具上限、fresh test、owner return、人工门禁及 PR08 `scratch` 隔离语义。
+   - 将角色任务提示词、`roleSystemPrompt` 与 `ChannelDiscussion` 中的全量/系统级 Wiki 拼接替换为基于统一检索服务的有界低信任摘录，维持 `SKILL.md` 必读门禁、既有预算、工具上限、fresh test、owner return、人工门禁及 PR08 `scratch` 隔离语义。
 4. **补齐离线自动化 Harness 并留待联调**：
    - 在不修改原始团队包资产的前提下编写单元与集成测试夹具，覆盖本页全部离线断言并运行完整本地回归。
    - 后续阶段再依次推进：Gateway / ACP 适配、`data/agent-homes` 持久化 Vault 与项目/协作层扩展、`hotInjectHumanRule` 与 `wiki_lint` UI，以及文档级 Wiki 引用校验（若第一阶段暂缓）。

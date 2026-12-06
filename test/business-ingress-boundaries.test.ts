@@ -58,7 +58,7 @@ async function fixture(t: TestContext) {
     const originalAbort = runner.abort.bind(runner);
     runner.abort = projectId => { runnerAborts.push(projectId); originalAbort(projectId); };
     return runner;
-  });
+  }, undefined, new Set(['pi']));
   runtimes.seedChannel('chat', 'feishu', '合成业务群', 'mvp-brief-spec-crew', 2, .4);
   const initial = await runtimes.forChat('chat');
   const configuration = new ChannelConfiguration(db, runtimes, {

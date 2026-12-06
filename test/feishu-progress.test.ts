@@ -23,9 +23,9 @@ test('progress text follows the pinned workflow and only reports role handoffs',
 });
 
 test('failure replies stay concise while preserving the actionable error', () => {
-  const privateDetail = 'Error: AGENT_TOOL_FAILURE_LIMIT: Error: ENOENT open /Users/owner/crewOS/workspace/35eddc6d-f4dc-46cd-96a3-cbfeaaf56763/roles/coordinator/scratch/wiki/WIKI.md';
+  const privateDetail = 'Error: PI_TOOL_REJECTION_LIMIT: Error: ENOENT open /Users/owner/crewOS/workspace/35eddc6d-f4dc-46cd-96a3-cbfeaaf56763/roles/coordinator/scratch/wiki/WIKI.md';
   const message = projectFailureSummary(privateDetail);
-  assert.equal(message, 'AGENT_TOOL_FAILURE_LIMIT: 角色工具执行未完成');
+  assert.equal(message, 'PI_TOOL_REJECTION_LIMIT: 角色已达工具调用上限');
   assert.doesNotMatch(message, /Users|crewOS|35eddc6d|WIKI\.md|ENOENT/);
   assert.match(projectFailureSummary('Error: SANDBOX_TEST_FAILED: /private/test-output'), /^SANDBOX_TEST_FAILED: 自动验证未通过$/);
   assert.match(projectFailureSummary('Error: /secret/MODEL_API_KEY.txt'), /^WORKFLOW_FAILED:/);

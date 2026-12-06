@@ -68,7 +68,7 @@ async function fixture(t: TestContext) {
   await cp(path.resolve('crews/mvp-brief-spec-crew'), path.join(root, 'crews/mvp-brief-spec-crew'), { recursive: true });
   const db = new CrewDb(path.join(root, 'data/state.sqlite'));
   t.after(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
-  const runtimes = new PackRuntimeRegistry(db, root, pack => new WorkflowRunner(db, root, pack, { execute: async () => { throw new Error('MODEL_FORBIDDEN'); } }));
+  const runtimes = new PackRuntimeRegistry(db, root, pack => new WorkflowRunner(db, root, pack, { execute: async () => { throw new Error('MODEL_FORBIDDEN'); } }), undefined, new Set(['pi']));
   runtimes.seedChannel('chat-a', 'feishu', '合成群', 'mvp-brief-spec-crew', 2, .4);
   runtimes.seedChannel('chat-b', 'feishu', '另一合成群', 'mvp-brief-spec-crew', 2, .4);
   const runtime = await runtimes.forChat('chat-a');

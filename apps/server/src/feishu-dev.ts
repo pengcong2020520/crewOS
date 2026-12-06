@@ -3,8 +3,6 @@ import { readFile } from 'node:fs/promises';
 import { CrewDb } from './store/db.js';
 import { Lanes } from './engine/lanes.js';
 import { WorkflowRunner } from './engine/workflow.js';
-import type { RoleExecutor } from './engine/workflow.js';
-import { ModelToolExecutor } from './agents/model-tool-executor.js';
 import { createExternalRuntimeAdapters } from './agents/external-runtime-factory.js';
 import { RuntimeExecutorRouter } from './agents/runtime-executor-router.js';
 import { serviceRuntimeCapabilities } from './agents/runtime-admission.js';
@@ -37,12 +35,6 @@ async function main(): Promise<void> {
   const chatIds = [...new Set((process.env.FEISHU_TEST_CHAT_IDS?.trim() || process.env.FEISHU_TEST_CHAT_ID || '').split(',').map((id) => id.trim()).filter(Boolean))];
   const domain = process.env.FEISHU_DOMAIN === 'lark' ? 'lark' : 'feishu';
   if (!appId || !appSecret || !chatIds.length) throw new Error('FEISHU_APP_ID, FEISHU_APP_SECRET and FEISHU_TEST_CHAT_ID(S) are required');
-  const baseUrl = process.env.MODEL_BASE_URL;
-  const apiKey = process.env.MODEL_API_KEY;
-  const model = process.env.MODEL_NAME;
-  if ([baseUrl, apiKey, model].some(Boolean) && ![baseUrl, apiKey, model].every(Boolean)) {
-    throw new Error('MODEL_LEGACY_CONFIG_INCOMPLETE');
-  }
   const repoRoot = process.cwd();
   const hostFile = process.env.CREWOS_HOST_ENVIRONMENT_FILE?.trim();
   let host: HostEnvironment | undefined;
@@ -65,12 +57,9 @@ async function main(): Promise<void> {
   if (!/^[a-z][a-z0-9-]*$/.test(defaultPackId)) throw new Error('CREWOS_DEFAULT_PACK_ID_INVALID');
   const lanes = new Lanes();
   const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
-  const roleModels = process.env.MODEL_BUILDER_NAME ? { 'fullstack-builder': process.env.MODEL_BUILDER_NAME } : undefined;
-  const legacy: Record<string, RoleExecutor> = baseUrl && apiKey && model
-    ? { 'messages-tool-use': new ModelToolExecutor(db, { baseUrl, apiKey, model, roleModels, sandbox }) } : {};
   const runtimeEnv = { ...process.env, CREWOS_EXTERNAL_RUNTIMES: process.env.CREWOS_EXTERNAL_RUNTIMES ?? 'pi' };
   const external = await createExternalRuntimeAdapters(db, {repoRoot,sandbox,env:runtimeEnv});
-  const router = new RuntimeExecutorRouter({...legacy,...external.executors}, external.piGatewayReady);
+  const router = new RuntimeExecutorRouter(external.executors, external.piGatewayReady);
   const availableRuntimes = serviceRuntimeCapabilities(host,router.availableRuntimeIds());
   if (!external.piGatewayReady) throw new Error('PI_GATEWAY_CONFIG_MISSING');
   const chatGateway = new PiGatewayClient(piGatewayConfigFromEnv(runtimeEnv));

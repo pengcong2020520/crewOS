@@ -18,7 +18,7 @@ async function setup() {
   const db = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
   let created = 0;
   const registry = new PackRuntimeRegistry(db, root, (pack) => ({ id: pack.manifest.id, instance: ++created }),
-    undefined, new Set(['messages-tool-use', 'pi']));
+    undefined, new Set(['pi']));
   registry.seedChannel('chat-brief', 'feishu', 'Brief team', briefId, 3, 0.5);
   registry.seedChannel('chat-full', 'feishu', 'Full team', fullId, 6, 1);
   return { root, db, registry, getCreated: () => created };

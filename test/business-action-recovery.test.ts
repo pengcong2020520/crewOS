@@ -24,7 +24,7 @@ async function fixture(t: TestContext) {
   const services = () => {
     const runtimes = new PackRuntimeRegistry(db, root, pack => new WorkflowRunner(db, root, pack, { execute: async () => {
       modelCalls++; throw new Error('RECOVERY_MUST_NOT_EXECUTE_MODEL');
-    } }));
+    } }), undefined, new Set(['pi']));
     const configuration = new ChannelConfiguration(db, runtimes, {
       allowedChatIds: new Set(['chat']), adminUnionIds: new Set([actor.actorUnionId]),
     });

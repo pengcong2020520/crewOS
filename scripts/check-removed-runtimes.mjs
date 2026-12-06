@@ -47,6 +47,28 @@ const retiredRuntimes = [{
     ]],
   ]),
   absent: ['scripts/extract-source.mjs'],
+}, {
+  name: 'MessagesToolExecutor',
+  fileNames: [/model-tool-executor/i, /model-tool-live-preflight/i, /offline-messages-pack/i],
+  text: [
+    /model-tool-executor/i, /ModelToolExecutor/i, /messages-tool-use/i,
+    /model-tool-live-preflight/i, /MODEL_BUILDER_NAME/i, /ToolExecutionError/i,
+    /REAL_TOOL_NODE_UNSUPPORTED/i, /roleTaskPrompt/i, /offline-messages-pack/i,
+  ],
+  allowedLines: new Map([
+    ['scripts/resident-db-reset.mjs', [
+      "  return ['openclaw', 'messages-tool-use', 'acp:'].filter((term) => term === 'acp:'",
+    ]],
+    ['test/resident-db-reset.test.ts', [
+      "    assert.ok(mention?.locations.every((location) => !location.terms.includes('messages-tool-use')));",
+    ]],
+  ]),
+  absent: [
+    'apps/server/src/agents/model-tool-executor.ts',
+    'scripts/model-tool-live-preflight.mjs',
+    'test/model-agent-loop.test.ts',
+    'test/helpers/offline-messages-pack.ts',
+  ],
 }];
 
 function ignored(rel) {

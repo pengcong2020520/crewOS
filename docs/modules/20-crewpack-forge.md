@@ -12,7 +12,7 @@
 
 ## F4 · 五角色本体表现评测
 
-以[角色标准和 Case v1](../implementation/f4-ontology-eval.md)核查同一复杂任务中的身份、立场、Skill、Wiki、输入权限、声明产物和独立审计。[guest 只读预检](../implementation/f4-ontology-guest-preflight-2026-12-05.md)证明新目录可加载及实际宿主清单 doctor 通过；[单项目现场记录](../implementation/f4-ontology-site-run-2026-12-05.md)记录 P-0025 在个人测试群的实际结果：协调官与架构师正式产物及三角色主动 Skill/Wiki 工具读取可核，研发真实沙箱测试四次退出 1 后到达 `AGENT_ROUND_LIMIT`，审计、Docx 与终审未触发。guest 编译代码含 F2 等工作叠加，不能归因于 F4 PR 的纯 checkout。候选改动只创建新版团队包，旧正式包及其锁定项目保持原样；测试群临时切换后已恢复原默认包。评测分别记录本体装配、模型工具读取与产物职责：自动 `external_wiki_retrieval` 只证明调度器检索，不能证明模型主动 `wiki_search` 或逐个 Skill 文件读取。开放语义判断先用于诊断，未用人工样本校准和确认前不进入发布门禁。
+以[角色标准和 Case v1](../implementation/f4-ontology-eval.md)核查同一复杂任务中的身份、立场、Skill、Wiki、输入权限、声明产物和独立审计。[guest 只读预检](../archive/implementation/f4-ontology-guest-preflight-2026-12-05.md)证明新目录可加载及实际宿主清单 doctor 通过；[单项目现场记录](../archive/implementation/f4-ontology-site-run-2026-12-05.md)记录 P-0025 在个人测试群的实际结果：协调官与架构师正式产物及三角色主动 Skill/Wiki 工具读取可核，研发真实沙箱测试四次退出 1 后到达 `AGENT_ROUND_LIMIT`，审计、Docx 与终审未触发。guest 编译代码含 F2 等工作叠加，不能归因于 F4 PR 的纯 checkout。候选改动只创建新版团队包，旧正式包及其锁定项目保持原样；测试群临时切换后已恢复原默认包。评测分别记录本体装配、模型工具读取与产物职责：自动 `external_wiki_retrieval` 只证明调度器检索，不能证明模型主动 `wiki_search` 或逐个 Skill 文件读取。开放语义判断先用于诊断，未用人工样本校准和确认前不进入发布门禁。
 
 ## Web 工坊编辑、评测与发布契约
 
@@ -40,9 +40,9 @@ Harness：非管理员、错群、缺 `union_id`、跨会话与旧配对均不�
 
 ### 运行时准入与发布一致性
 
-**Spec**：正式服务的包注册、Web 工坊 doctor/评测/发布及业务群激活只承认实际装配的执行器：默认 `pi` 须先通过网关与账本预检；旧 `messages-tool-use` 仍保留给历史包；ACP 须同时匹配真实适配器清单与宿主声明。`harness` 只供 CLI 离线演练。未知 runtime 直接拒绝，host JSON 不能独自授权服务端工具。
+**Spec**：正式服务的包注册、Web 工坊 doctor/评测/发布及业务群激活只承认实际装配的执行器：默认 `pi` 须先通过网关与账本预检；ACP 须同时匹配真实适配器清单与宿主声明。`harness` 只供 CLI 离线演练。已退役的旧执行器与未知 runtime 均直接拒绝，host JSON 不能独自授权服务端工具。
 
-ACP 容器不能证明全部内层工具调用的精确总数。ACP task/review 节点若显式声明 `agentLimits.maxToolCalls`，须在 doctor、评测、打包、安装和工坊静态检查时一致拒绝；协议保留通用字段供 Messages 和 harness 使用。
+ACP 容器不能证明全部内层工具调用的精确总数。ACP task/review 节点若显式声明 `agentLimits.maxToolCalls`，须在 doctor、评测、打包、安装和工坊静态检查时一致拒绝；协议保留通用字段供 Pi 和 harness 使用。
 
 **Plan**：以 `doctor.ts` 的 `HostEnvironment.runtimeCapabilities` 与 `runtimeCapabilities(host)` 解析离线宿主清单；业务服务以 `RuntimeExecutorRouter.availableRuntimeIds()` 取得真实已接通运行时，并与宿主清单取交集后准入。判定须贯穿目录与 ZIP `doctor`、CLI `eval`/`pack`/`install`、CrewForge `clone`/`ready`/`review`/`release`、Web 工坊评测/发布及 `PackRuntimeRegistry`。纯离线操作沿用同一默认边界和未知拒绝规则。
 

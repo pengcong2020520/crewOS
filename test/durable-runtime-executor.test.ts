@@ -13,8 +13,6 @@ import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { DurableRuntimeExecutor, runtimeChargeDelta } from '../apps/server/src/agents/durable-runtime-executor.js';
 import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
 import { RuntimeExecutorRouter } from '../apps/server/src/agents/runtime-executor-router.js';
-import { ToolExecutionError } from '../apps/server/src/agents/model-tool-executor.js';
-import { copyOfflineMessagesPack } from './helpers/offline-messages-pack.js';
 
 type Input = Parameters<RoleExecutor['execute']>[0];
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -29,7 +27,7 @@ test('external review and release gates authenticate committed audit bytes witho
     const packDir = path.join(root, 'crews/mvp-fullstack-crew');
     let db: CrewDb | undefined;
     try {
-      await copyOfflineMessagesPack(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), packDir);
+      await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), packDir, { recursive: true });
       const pack = await loadCrewPack(packDir);
       const review = pack.workflow.nodes.find(node => node.id === 'independent_audit')!;
       const gate = pack.workflow.nodes.find(node => node.id === 'gate_release_accept')!;
@@ -67,9 +65,10 @@ test('external review and release gates authenticate committed audit bytes witho
       if (topology === 'release-evidence') {
         const docNode = pack.workflow.nodes.find(node => node.id === 'compose_delivery_doc')!;
         const handbook = 'Final document';
-        await put('delivery_handbook', handbook);
-        db.saveCheckpoint(project.id, docNode.id, 'doc-lineage', docNode.role!, 'messages-tool-use', .01, 1);
-        db.emitEvent(project.id, 'agent_tool_call', { nodeId: docNode.id, artifactId: 'delivery_handbook', sha256: sha(handbook) });
+        const docPath = await put('delivery_handbook', handbook);
+        db.saveCheckpoint(project.id, docNode.id, 'doc-lineage', docNode.role!, 'pi', .01, 1);
+        insertRevision.run(project.id, 'delivery_handbook', 1, docPath, sha(handbook), '.revisions/delivery_handbook/fixture', '{}',
+          docNode.role!, `workflow:${docNode.id}`, new Date().toISOString());
         const sourceArtifacts = ['app_server', 'app_html', 'app_tests'];
         for (const id of sourceArtifacts) await put(id, `fixture:${id}`);
         const sourceHash = hashSourceArtifacts(sourceArtifacts.map(id => ({ id, bytes: Buffer.from(contents.get(id)!) })));
@@ -159,10 +158,10 @@ async function fixture() {
   return { root, file, db, input, dispose: async () => { try { db.close(); } catch {} await rm(root, { recursive: true, force: true }); } };
 }
 
-test('runtime router rejects absent adapter without calling the messages fallback', async () => {
+test('runtime router rejects absent adapter without calling another runtime', async () => {
   const f = await fixture(); let calls = 0;
   try {
-    const router = new RuntimeExecutorRouter({ 'messages-tool-use': { execute: async () => { calls++; return { costUsd: 0, artifacts: {} }; } } });
+    const router = new RuntimeExecutorRouter({ 'acp:codex': { execute: async () => { calls++; return { costUsd: 0, artifacts: {} }; } } });
     assert.throws(() => router.execute(f.input), /RUNTIME_UNAVAILABLE: pi/);
     assert.equal(calls, 0);
   } finally { await f.dispose(); }
@@ -317,7 +316,7 @@ test('zero-fee preflight before dispatch may retry the same attempt; generic kno
   try {
     const e = await rejected(() => new DurableRuntimeExecutor(partial.db, 'pi', { execute: async input => {
       input.runtimeAttempt!.markDispatched();
-      throw new ToolExecutionError('MODEL_REQUEST_FAILED', .031, 9, 1);
+      throw new RuntimeExecutionError('PI_MODEL_FAILED', .031, 'gpt-6-luna', 9, 1, 0, { outcome: 'unknown' });
     } }).execute(partial.input));
     assert.equal(e.outcome, 'unknown'); assert.equal(e.incurredCostUsd, .031);
     assert.equal(partial.db.raw.prepare('SELECT cost_usd FROM runtime_attempts').get()!.cost_usd, .031);

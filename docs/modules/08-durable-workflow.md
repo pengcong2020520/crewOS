@@ -1,6 +1,10 @@
 # 08-durable-workflow · 持久化工作流
 
-## Step 4 · 默认包路由与讨论身份（施工契约）
+## Step 5 · 退场手写 Messages 执行器与统一关口防篡改（施工契约）
+
+手写 Messages 角色执行器已删除。工作流人工关口审批前统一按持久运行的 `step_checkpoints` 与最新 `artifact_revisions` 校验声明产物及审计产物的路径、角色、工作流节点与原文字节 SHA（仅 CLI 离线 `harness` 走其工具事件基线）；预算暂停后的 `/budget raise ... restart` 仅面向 `pi` 节点开放。
+
+## Step 4 · 默认包路由与讨论身份（历史实施）
 
 `mvp-fullstack-crew` 发布新版本并将五个角色切为 `pi`；已有项目仍由锁定的包版本和哈希决定执行器。新项目与 CrewForge 新包的 Pi 节点继续走持久 attempt、网关租约及出口回执；默认包若未通过 Pi 网关准入，项目启动前拒绝。群内轻量讨论不创建项目，使用独立的 `chat` lease 与原有日预算账本；项目角色讨论沿既有问题事件和一次性派发标记，绑定 `chat` lease 与项目剩余额度。两者遇未知出口结果均不自动重派。
 
@@ -76,7 +80,7 @@ Harness 用可控 SQLite 夹具验证缺项、跳步、角色越权和重复关�
 
 ### 1. 基线边界与适应范围
 
-- **代码基线与既有语义隔离**：扩展前 `main`（`ffc54a81`）正式路径仅包含直接 `ModelToolExecutor`；旧 PR13 属于包含独立 Gateway/ACP 与未完成硬门禁的未合并候选，不得视为已合入或已验收基线。本契约**仅为新外部运行时提供统一的 durable executor 包装**，不改变直接 Messages（`ModelToolExecutor`）的功能语义。
+- **代码基线与既有语义隔离**：扩展前 `main`（`ffc54a81`）正式路径仅包含早期直接 Messages 执行器；旧 PR13 属于包含独立 Gateway/ACP 与未完成硬门禁的未合并候选，不得视为已合入或已验收基线。本契约**为持久运行时提供统一的 durable executor 包装**；早期手写 Messages 执行器已于 Step 5 删除。
 - **声明式路由显式拒绝**：当工作流或节点声明的运行时路由缺少对应适配器时，必须在调度前明确拒绝并报错，严禁静默降级或用直接 Messages 冒充外部运行时执行。
 - **需求与版本锁定**：原始 `source` 需求保持不改；所有引入的外部运行时、Gateway 与 ACP 依赖必须在配置与锁文件中精确锁定真实版本，不得使用浮动版本。
 - **宿主机与环境边界**：真实运行与容器沙箱宿主为原生 Linux（双 UID / rootless Docker），Mac 仅作控制端使用；严禁沿用 Mac sandbox 的测试或运行证据冒充 Linux 宿主验收。
@@ -139,7 +143,7 @@ Harness 用可控 SQLite 夹具验证缺项、跳步、角色越权和重复关�
 以下断言在全部具备自动化回归或真实环境日志/产物证据前，状态均为**待真实验收**：
 
 1. **离线契约与故障注入回归（CI / 单测）**
-   - 声明式 router 缺少目标运行时适配器时直接报错拒绝，不降级至 `ModelToolExecutor`；原有直接 Messages 调用路径行为无回归。
+   - 声明式 router 缺少目标运行时适配器时直接报错拒绝，绝不降级至其他运行时。
    - 外发前原子写入 `not_started`、`attempt ID`、`project/role/node/runtime/packHash`、`request key` 与 `intent epoch`；模拟进程重启后不生成新 `intent epoch`。
    - 注入“外部调用已返回但 Workflow 发布/书签事务未完成”崩溃：恢复后命中同一 `attempt ID` 重用已持久 JSON/SHA 与费用，外部调用次数保持 `1`，SQLite `charge` 标记仅写入一次。
    - 注入 `running`、`unknown`、缺完整费用证据及取消未确认收束场景：确认无法发起新派发或自动重试；缺费用记录明确为未知而非 `0`；已知部分费用保留且账本留有可追溯 `receipt`；取消仅在收束确认与账本均完整时标为 `settled`。

@@ -6,33 +6,55 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
-import { roleTaskPrompt, TEST_SANDBOX_PATH_CONTRACT, type RoleProfile } from '../apps/server/src/agents/role-profile.js';
+import { TEST_SANDBOX_PATH_CONTRACT } from '../apps/server/src/agents/role-profile.js';
+import { PiAgentExecutor } from '../apps/server/src/agents/pi-agent-executor.js';
 import { DEFAULT_NODE_IMAGE, DockerNodeSandbox, type SandboxRunFile } from '../apps/server/src/sandbox/docker-node.js';
+import { CrewDb } from '../apps/server/src/store/db.js';
+import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
+import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { hashPack } from '../packages/protocol/src/hash.js';
+import { OfflinePiSession } from './helpers/offline-pi.js';
 
 const exec = promisify(execFile);
 const acceptance = { id: 'F3-P0024-PATH-01', version: 2, type: 'requirement_acceptance' } as const;
-const profile: RoleProfile = {
-  role: { id: 'builder', runtime: 'messages-tool-use', readDirs: [], writeDirs: ['app', 'tests'], skills: [] },
-  name: 'Builder', identity: 'Builder identity', soul: 'Build approved code', instructions: 'Write declared outputs',
-  skills: [], wiki: [],
-};
 const outputs = [
   { id: 'app_server', path: 'app/server.mjs' },
   { id: 'app_tests', path: 'tests/server.test.mjs' },
 ];
 
-test(`${acceptance.id} v${acceptance.version} (${acceptance.type}): shared role context states the runtime-independent test sandbox path contract`, () => {
+test(`${acceptance.id} v${acceptance.version} (${acceptance.type}): shared role context states the runtime-independent test sandbox path contract`, async t => {
   assert.match(TEST_SANDBOX_PATH_CONTRACT, /\/work\/<relative>/);
   assert.match(TEST_SANDBOX_PATH_CONTRACT, /以 \/work 作为测试命令工作目录/);
   assert.match(TEST_SANDBOX_PATH_CONTRACT, /new URL\('\.\.\/app\/server\.mjs', import\.meta\.url\)/);
   assert.match(TEST_SANDBOX_PATH_CONTRACT, /不要.*\/work\/outputs.*硬编码/s);
-  // The published messages-tool-use team pack reaches this through roleTaskPrompt.
-  const prompt = roleTaskPrompt(profile, 'implement_app');
-  assert.match(prompt, /\/work\/<relative>/);
-  assert.match(prompt, /以 \/work 作为测试命令工作目录/);
-  assert.match(prompt, /new URL\('\.\.\/app\/server\.mjs', import\.meta\.url\)/);
-  assert.match(prompt, /不要.*\/work\/outputs.*硬编码/s);
-  assert.doesNotMatch(prompt, /acp/i);
+  assert.doesNotMatch(TEST_SANDBOX_PATH_CONTRACT, /acp/i);
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-f3-pi-prompt-'));
+  const db = new CrewDb(path.join(root, 'data/state.sqlite'));
+  t.after(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
+  const pack = await loadCrewPack(path.resolve('crews/mvp-fullstack-crew'));
+  const node = pack.workflow.nodes.find((item) => item.id === 'implement_app')!;
+  const project = db.createProject({ title: 'Path contract', demand: '交付合成应用', chatId: 'chat', rootId: 'root',
+    ownerId: 'owner', packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir),
+    entryNodeId: node.id, budgetLimitUsd: 2.5, stepLimitUsd: .45 });
+  db.emitEvent(project.id, 'gate_decision', { nodeId: 'gate_kickoff', actorId: 'owner', decision: 'approve', answers: {} });
+  const workspace = await prepareRoleWorkspace(root, pack.manifest.id, project.id, node.role!, pack.dir);
+  for (const id of node.dependsOnArtifacts ?? []) {
+    const file = path.join(workspace.artifactsDir, pack.manifest.artifacts.find((item) => item.id === id)!.path);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, id === 'clarify_questions' ? '[]' : '# 合成上游');
+  }
+  let capturedPrompt = '';
+  const executor = new PiAgentExecutor(db, {
+    providerId: 'opencode-go', modelId: 'gpt-6-luna', apiKey: 'fixture',
+    sandbox: { preflight: async () => {}, runTests: async () => { throw new Error('TEST_NOT_CALLED'); } },
+    createSession: async (factory) => new OfflinePiSession(factory, async (_session, prompt) => {
+      capturedPrompt = prompt;
+      throw new Error('CAPTURE_ONLY');
+    }),
+  });
+  await assert.rejects(executor.execute({ project, node, workspace, pack, idempotencyKey: 'f3-path',
+    signal: new AbortController().signal }), /CAPTURE_ONLY/);
+  assert.ok(capturedPrompt.includes(TEST_SANDBOX_PATH_CONTRACT));
 });
 
 test(`${acceptance.id} v${acceptance.version}: fixed sandbox mounts staged relative paths at /work without an outputs alias`, async t => {

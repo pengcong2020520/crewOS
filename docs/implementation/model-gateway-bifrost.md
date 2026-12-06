@@ -26,6 +26,6 @@ CrewOS 以 Bifrost 作为统一模型网关。运行时未来只使用网关地�
 
 随后单独证明：**每次物理外发前持久 intent、逐次 `fsync` 回执、断连不多发、费用凭证可核对、unknown 不自动重派、预算阻断及重复回执不重复扣费**。在这些断言通过前，Messages、群聊、评测、Pi、Codex harness 不接付费网关流量。维护者已决定在 Bifrost 与上游之间加入 CrewOS 出口记账件，复用现有 `model-response-broker.ts` 的记账逻辑；能否满足门禁在账本 PR 中实证，本 PR 不实现。Pi 的持久 attempt 已随 [PR #95](https://github.com/pengcong2020520/crewOS/pull/95) 合入 main，后续切换在其基础上进行。
 
-本轮模型清单只声明 `providers`、`models`、`purposes`、`routes`、`scenes`、`fallbacks`、`verified` 及角色覆盖。`roleModels.fullstack-builder` 对应当前服务中的 `MODEL_BUILDER_NAME` 覆盖点，但当前服务继续读旧变量；清单不含供应商密钥。清单校验用已审核的供应商费用回执契约做准入，新增供应商须先补独立凭证证据和校验规则，再进入运行时。
+本轮模型清单只声明 `providers`、`models`、`purposes`、`routes`、`scenes`、`fallbacks`、`verified` 及角色覆盖。`roleModels.fullstack-builder` 对应早期服务的研发角色模型覆盖点；清单不含供应商密钥。清单校验用已审核的供应商费用回执契约做准入，新增供应商须先补独立凭证证据和校验规则，再进入运行时。
 
 清单的 `verified` 是条目人工核对日期，**不是**本 PR 已请求真实模型或确认生产费用回执的证明。清单 PR 清空 `dist/` 后的完整离线回归为 `npm test` 781/781；没有 Bifrost 部署、沙箱、飞书或付费模型验收。

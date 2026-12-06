@@ -10,7 +10,7 @@ test('external runtimes are opt-in with an exact supported vendor/model route an
   const env = {CREWOS_EXTERNAL_RUNTIMES:'acp:codex',MODEL_BASE_URL:'https://opencode.ai/inference/go/anthropic',
     MODEL_NAME:'gpt-6-luna',MODEL_API_KEY:'fixture-not-a-key'};
   assert.deepEqual([...externalRuntimeSelection(env)], ['acp:codex']);
-  for (const value of ['acp:invented','acp:codex,acp:codex','messages-tool-use', ['open','claw'].join('')]) {
+  for (const value of ['acp:invented','acp:codex,acp:codex',['messages','tool','use'].join('-'), ['open','claw'].join('')]) {
     assert.throws(() => externalRuntimeSelection({...env,CREWOS_EXTERNAL_RUNTIMES:value}), /SELECTION_INVALID/);
   }
   for (const value of ['https://other.example/inference/go/anthropic','http://opencode.ai/inference/go/anthropic',

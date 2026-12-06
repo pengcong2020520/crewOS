@@ -12,7 +12,7 @@ import { ingestBusinessMessage, type InboundGroupMessage } from '../apps/server/
 import type { NodeSandbox } from '../apps/server/src/sandbox/docker-node.js';
 import { loadCrewPack, type CrewManifest, type WorkflowDefinition } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
-import { copyOfflineMessagesPack } from './helpers/offline-messages-pack.js';
+import { durablePiMockExecutor } from './helpers/offline-pi.js';
 
 const scope = '# 范围确认书\n## 核心目标\n报名页。\n## 输入清单\n自然语言需求。\n## 默认假设\n本地持久化。\n## 明确不做\n不发短信。\n## 验收标准\n重复提交不重复保存。';
 const questions = JSON.stringify([{ id: 'delivery', question: '交付形态？', reason: '决定持久化范围。',
@@ -26,7 +26,7 @@ const doc = '# 交付说明\n## 1. 结论\n五角色交付。\n```mermaid\nflowc
 async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-full-mvp-'));
   await mkdir(path.join(root, 'crews'), { recursive: true });
-  await copyOfflineMessagesPack(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'));
+  await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
   const pack = await loadCrewPack(path.join(root, 'crews/mvp-fullstack-crew'));
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
   const project = db.createProject({ title: '报名页', demand: '做带后端报名页', chatId: 'chat', rootId: 'root', ownerId: 'owner',
@@ -37,7 +37,7 @@ async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false
   const auditNode = pack.workflow.nodes.find((item) => item.type === 'review')!;
   const auditedPaths = auditNode.validatorConfig?.auditor_verified_real_files?.sourceArtifacts
     ?.map((id) => pack.manifest.artifacts.find((item) => item.id === id)!.path).join('、') ?? '';
-  const executor: RoleExecutor = { execute: async ({ node }) => {
+  const executor: RoleExecutor = durablePiMockExecutor(db, async ({ node }) => {
     calls.push(node.id);
     const artifacts: Record<string, string> = node.id === 'clarify_scope' ? { scope_brief: scope, clarify_questions: questions }
       : node.id === 'design_contract' ? { system_spec: spec }
@@ -48,7 +48,7 @@ async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false
     for (const [id, content] of Object.entries(artifacts)) db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, artifactId: id,
       tool: 'write_artifact', sha256: createHash('sha256').update(content).digest('hex'), status: 'succeeded' });
     return { artifacts, costUsd: .001 };
-  } };
+  });
   const sandboxCalls: string[] = [];
   const sandbox: NodeSandbox = { runTests: async (dir) => { sandboxCalls.push(dir); return { exitCode: 0, output: `ℹ tests ${testCount}\nℹ pass ${testCount}\nℹ fail 0`, durationMs: 5, image: 'test-image', timedOut: false }; } };
   let docCalls = 0;
@@ -204,8 +204,6 @@ test('renamed YAML nodes, artifact IDs and paths still pass sandbox, audit and r
   const manifest = YAML.parse(await readFile(path.join(packDir, 'crew.yaml'), 'utf8')) as CrewManifest;
   const workflow = YAML.parse(await readFile(path.join(packDir, 'workflow.yaml'), 'utf8')) as WorkflowDefinition;
   manifest.id = 'renamed-crew';
-  // This variant exercises the legacy executor with an offline synthetic model.
-  for (const role of manifest.roles) role.runtime = 'messages-tool-use';
   const artifactIds: Record<string, string> = {
     scope_brief: 'scope_note', clarify_questions: 'decisions', system_spec: 'architecture',
     app_server: 'backend', app_html: 'frontend', app_tests: 'checks',
@@ -258,7 +256,7 @@ test('renamed YAML nodes, artifact IDs and paths still pass sandbox, audit and r
   const contents: Record<string, string> = { scope_brief: scope, clarify_questions: questions, system_spec: spec,
     app_server: server, app_html: html, app_tests: tests, audit_report: `VERDICT: PASS\n已读取 ${paths.app_server}、${paths.app_html}、${paths.app_tests}。`,
     delivery_handbook: doc };
-  const executor: RoleExecutor = { execute: async ({ node }) => {
+  const executor: RoleExecutor = durablePiMockExecutor(db, async ({ node }) => {
     const artifacts = Object.fromEntries((node.outputs ?? []).map((id) => {
       const original = Object.keys(artifactIds).find((key) => artifactIds[key] === id)!;
       return [id, contents[original]!];
@@ -266,7 +264,7 @@ test('renamed YAML nodes, artifact IDs and paths still pass sandbox, audit and r
     for (const [id, content] of Object.entries(artifacts)) db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id,
       artifactId: id, sha256: createHash('sha256').update(content).digest('hex') });
     return { artifacts, costUsd: .001 };
-  } };
+  });
   const commands: Array<readonly string[] | undefined> = [];
   const sandbox: NodeSandbox = { runTests: async (_dir, command) => { commands.push(command); return {
     exitCode: 0, output: 'ℹ tests 8\nℹ pass 8\nℹ fail 0', durationMs: 1, image: 'test', timedOut: false,

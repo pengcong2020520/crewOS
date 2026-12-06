@@ -24,7 +24,7 @@ async function fixture() {
     rootId: 'om_root', ownerId: 'on_owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
     packHash: await hashPack(pack.dir), entryNodeId: pack.workflow.entry, budgetLimitUsd: 2.5, stepLimitUsd: 0.45 });
   db.setProjectState(project.id, 'gate_kickoff', 'waiting_gate');
-  db.saveCheckpoint(project.id, 'clarify_scope', 'synthetic-lineage', 'coordinator', 'messages-tool-use', 0, 1);
+  db.saveCheckpoint(project.id, 'clarify_scope', 'synthetic-lineage', 'coordinator', 'pi', 0, 1);
   const briefDir = path.join(root, 'workspace', project.id, 'artifacts', 'brief');
   await mkdir(briefDir, { recursive: true });
   await writeFile(path.join(briefDir, 'questions.json'), JSON.stringify([
@@ -353,7 +353,7 @@ test('completed role discussion sees approved B and published authorized artifac
   const scratch = path.join(root, 'workspace', project.id, 'roles/coordinator/scratch');
   await mkdir(scratch, { recursive: true });
   await writeFile(path.join(scratch, 'private.md'), 'PRIVATE_COORDINATOR_SCRATCH');
-  db.saveCheckpoint(project.id, 'design_contract', 'lineage', 'spec-architect', 'messages-tool-use', 0, 1);
+  db.saveCheckpoint(project.id, 'design_contract', 'lineage', 'spec-architect', 'pi', 0, 1);
   db.emitEvent(project.id, 'gate_decision', { nodeId: 'gate_kickoff', decision: 'approve', answers: { include_roster_export: 'B' } });
   db.emitEvent(project.id, 'gate_decision', { nodeId: 'gate_release_accept', decision: 'approve', answers: {} });
   db.setProjectState(project.id, 'done', 'done');
@@ -395,8 +395,8 @@ test('role discussion cannot read another role published artifact outside its de
   await mkdir(path.join(artifacts, 'app'), { recursive: true });
   await writeFile(path.join(artifacts, 'specs/system-contract.md'), 'ARCHITECT_OWN_SPEC');
   await writeFile(path.join(artifacts, 'app/server.mjs'), 'BUILDER_PRIVATE_SOURCE');
-  db.saveCheckpoint(project.id, 'design_contract', 'plan', 'spec-architect', 'messages-tool-use', 0, 1);
-  db.saveCheckpoint(project.id, 'implement_app', 'build', 'fullstack-builder', 'messages-tool-use', 0, 1);
+  db.saveCheckpoint(project.id, 'design_contract', 'plan', 'spec-architect', 'pi', 0, 1);
+  db.saveCheckpoint(project.id, 'implement_app', 'build', 'fullstack-builder', 'pi', 0, 1);
   db.setProjectState(project.id, 'done', 'done');
   const discussion = new RoleDiscussion(db, { baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'test',
     model: 'gpt-6-luna', repoRoot: root, execute: async (_profile, turns) => {
@@ -426,7 +426,7 @@ test('completed documentation role sees its own published handbook within the fo
     await writeFile(file, artifact.id === 'delivery_handbook' ? 'OWN_PUBLISHED_HANDBOOK' : `OTHER_${artifact.id}`);
   }
   for (const node of pack.workflow.nodes.filter((item) => item.outputs?.length)) {
-    db.saveCheckpoint(project.id, node.id, 'lineage', node.role!, 'messages-tool-use', 0, 1);
+    db.saveCheckpoint(project.id, node.id, 'lineage', node.role!, 'pi', 0, 1);
   }
   db.setProjectState(project.id, 'done', 'done');
   const discussion = new RoleDiscussion(db, { baseUrl: 'https://opencode.ai/inference/go/anthropic', apiKey: 'test',
@@ -487,7 +487,7 @@ test('channel sends the gate card in the project thread and routes an authentica
     await writeFile(path.join(dir, 'scope-brief.md'), 'Synthetic scope');
     await writeFile(path.join(dir, 'questions.json'), JSON.stringify([{ id: 'Q1', question: '口径？',
       options: [{ key: 'A', label: '推荐' }, { key: 'B', label: '备选' }], default_option: 'A' }]));
-    db.saveCheckpoint(id, 'clarify_scope', 'lineage', 'coordinator', 'messages-tool-use', 0.001, 1);
+    db.saveCheckpoint(id, 'clarify_scope', 'lineage', 'coordinator', 'pi', 0.001, 1);
     db.emitEvent(id, 'agent_tool_call', { nodeId: 'clarify_scope', artifactId: 'scope_brief' });
     db.emitEvent(id, 'agent_tool_call', { nodeId: 'clarify_scope', artifactId: 'clarify_questions' });
     db.setProjectState(id, 'gate_kickoff', 'waiting_gate');

@@ -28,7 +28,7 @@ test('billing keeps every charged attempt independently of overwritten checkpoin
   const { db, project, charge } = await fixture(t);
   charge('telemetry_span', .1, { inputTokens: 10, outputTokens: 5, cacheReadTokens: 20, durationMs: 100 });
   db.emitEvent(project.id, 'agent_execution', { nodeId: 'build', costUsd: .1 });
-  db.saveCheckpoint(project.id, 'build', 'first', 'builder', 'messages-tool-use', .1, 100);
+  db.saveCheckpoint(project.id, 'build', 'first', 'builder', 'pi', .1, 100);
   charge('agent_execution_budget_paused', .4);
   db.emitEvent(project.id, 'budget_paused', { spentUsd: .5, costUsd: .4 });
   db.emitEvent(project.id, 'budget_attempt_restarted', { priorAttemptCostUsd: .4, costUsd: .4 });
@@ -37,7 +37,7 @@ test('billing keeps every charged attempt independently of overwritten checkpoin
   charge('agent_execution_cancelled', .02);
   db.emitEvent(project.id, 'step_cancelled', { incurredCostUsd: .02, costUsd: .02 });
   charge('telemetry_span', .12);
-  db.saveCheckpoint(project.id, 'build', 'second', 'builder', 'messages-tool-use', .12, 100);
+  db.saveCheckpoint(project.id, 'build', 'second', 'builder', 'pi', .12, 100);
   charge('role_chat_usage', .05, { roleId: 'coordinator' });
   db.emitEvent(project.id, 'role_chat_reply', { costUsd: .05, text: 'PRIVATE_DISCUSSION_BODY' });
   charge('agent_reply', .02, { estimatedCostUsd: .02, costUsd: 900, text: 'PRIVATE_LEGACY_BODY', error: 'PRIVATE_ERROR' });

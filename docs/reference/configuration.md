@@ -4,7 +4,7 @@
 
 本页对应业务 `npm run feishu:dev`、管理员 `npm run admin:dev` 与常驻服务入口。当前本机使用 [Linux 原生常驻部署](resident-linux-runtime.md)，保留 macOS 兼容入口。先复制仓库根目录的 `.env.local.example` 为 `.env.local`，填写当前测试应用和 Pi 网关的值。`.env.local` 被 Git 忽略，常驻安装前须属于当前用户且权限为 `600`。
 
-ACP 与 Pi 的固定依赖及网关接线见[外部运行时配置](external-runtimes.md)。业务与管理员入口未设置外部运行时列表时默认启用 Pi；显式列表不含 Pi 会因讨论和评测网关缺失而拒绝启动。旧 Messages 团队包可在提供完整旧模型三项时继续运行。
+ACP 与 Pi 的固定依赖及网关接线见[外部运行时配置](external-runtimes.md)。业务与管理员入口未设置外部运行时列表时默认启用 Pi；显式列表不含 Pi 会因讨论和评测网关缺失而拒绝启动。手写 Messages 角色执行器已删除。
 
 | 变量 | 默认值 | 必填 | 作用 |
 | --- | --- | --- | --- |
@@ -13,10 +13,9 @@ ACP 与 Pi 的固定依赖及网关接线见[外部运行时配置](external-run
 | `FEISHU_TEST_CHAT_ID` | 无 | 与复数变量二选一 | 单个准入群 ID。 |
 | `FEISHU_TEST_CHAT_IDS` | 无 | 与单数变量二选一 | 逗号分隔的准入群 ID；设置时优先于单数变量。服务会去重。 |
 | `FEISHU_DOMAIN` | `feishu` | 否 | `feishu` 或 `lark`；必须与已登记群的域名一致。 |
-| `MODEL_BASE_URL` | 无 | 仅运行旧 Messages 团队包时是 | 旧 Anthropic 兼容模型服务基址；其执行器请求 `/v1/messages`。 |
-| `MODEL_API_KEY` | 无 | 仅运行旧 Messages 团队包时是 | 旧执行器使用的模型服务密钥。默认 Pi、讨论和正式评测不读取它。 |
-| `MODEL_NAME` | 无 | 仅运行旧 Messages 团队包时是 | 旧执行器的工具调用模型名称。 |
-| `MODEL_BUILDER_NAME` | `MODEL_NAME` | 否 | 仅覆盖 Messages 执行器的 `fullstack-builder` 角色模型；外部运行时按其固定配置选择。 |
+| `MODEL_BASE_URL` | 无 | 仅启用 `acp:codex` 时是 | ACP 外部运行时使用的受控模型路由基址；默认 Pi、讨论和正式评测不读取它。 |
+| `MODEL_API_KEY` | 无 | 仅启用 `acp:codex` 时是 | ACP 外部运行时使用的模型服务密钥；默认 Pi、讨论和正式评测不读取它。 |
+| `MODEL_NAME` | 无 | 仅启用 `acp:codex` 时是 | ACP 外部运行时使用的锁定模型名称；默认 Pi、讨论和正式评测不读取它。 |
 | `CREWOS_DEFAULT_PACK_ID` | `mvp-fullstack-crew` | 否 | 新准入群首次写入 `channels` 时的团队包 ID。已有群按表中 `default_pack_id` 运行，不受重启时此变量变更影响。 |
 | `CREWOS_PACK_DIR` | 无 | 否 | 旧配置兼容项；未设 `CREWOS_DEFAULT_PACK_ID` 时取目录名作为初始包 ID，实际包仍从仓库 `crews/<ID>/` 读取。 |
 | `CREWOS_HOST_ENVIRONMENT_FILE` | 无 | 激活已发布 CrewForge 包时是 | 本机实际宿主能力 JSON 文件。业务服务据此复验正式 ZIP 的 CrewOS 版本、模型、工具与沙箱契约；缺失时只允许既有无 Forge 会话的 canary 包。示例见[宿主能力文件](host-environment.example.json)。 |
@@ -37,7 +36,7 @@ ACP 与 Pi 的固定依赖及网关接线见[外部运行时配置](external-run
 
 同一飞书应用在联调和常驻运行期间应只有一个长连接消费者。启动前检查原服务是否仍加载、是否配置自动重启；切换应用时先停原服务并禁用其自动重启，再启动 CrewOS。双消费者会分流或抢收群消息，表现为 `/new` 和普通群消息偶发无回执；这不是群消息权限的替代配置。当前本机检查记录见[服务路由验收记录](../implementation/service-guard-pack-routing-acceptance.md)。
 
-默认 Pi 模型需支持工具调用。Pi attempt、群聊、角色讨论与正式评测均按出口账本中完整供应商 `usage.opencode.list_cost` 回执结算；缺费用或缺终态时保持未知并阻断自动完成。旧 Messages 包仍按其原有模型用量逻辑处理。查看项目预算用飞书 `/budget 项目ID`；预算暂停后的负责人重启命令和额度上限见[预算模块](../modules/09-budget-telemetry.md)。真实供应商账单仍须现场对账。
+默认 Pi 模型需支持工具调用。Pi attempt、群聊、角色讨论与正式评测均按出口账本中完整供应商 `usage.opencode.list_cost` 回执结算；缺费用或缺终态时保持未知并阻断自动完成。查看项目预算用飞书 `/budget 项目ID`；预算暂停后的负责人重启命令和额度上限见[预算模块](../modules/09-budget-telemetry.md)。真实供应商账单仍须现场对账。
 
 独立预览的专用 daemon socket、运行目录和 Docker CLI 变量，以及启动与回收命令，见[独立预览部署](preview.md)。这些变量只用于 `npm run preview:compose` 与 `npm run preview`，不属于飞书长连接入口。
 
