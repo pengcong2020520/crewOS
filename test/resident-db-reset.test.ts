@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { cp, mkdtemp, readFile, realpath, rm, writeFile, mkdir } from 'node:fs/promises';
+import { chmod, cp, mkdtemp, readFile, realpath, rm, writeFile, mkdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { CrewDb } from '../apps/server/src/store/db.js';
+import { alignSqliteWalPermissions, captureSqlitePermissions, restoreSqlitePermissions,
+  type SqliteAclOptions } from '../apps/server/src/store/sqlite-shared-permissions.js';
 import { PackRuntimeRegistry } from '../apps/server/src/engine/pack-runtime-registry.js';
 import { ChannelConfiguration } from '../apps/server/src/gateway/channel-configuration.js';
 import { startConsoleServer } from '../apps/server/src/web/console-server.js';
@@ -25,6 +27,108 @@ const at = '2026-12-05T00:00:00.000Z';
 const run = (root: string, backup: string, apply = false) => spawnSync(process.execPath,
   [cli, '--root', root, '--backup-dir', backup, ...(apply ? ['--apply'] : [])],
   { cwd: repoRoot, encoding: 'utf8', timeout: 30_000, maxBuffer: 1_000_000 });
+
+test('POSIX ACL unit substitute preserves effective named write and repairs recreated sidecars', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'crewos-acl-unit-'));
+  const file = path.join(root, 'old.sqlite');
+  const replacement = path.join(root, 'replacement.sqlite');
+  const goodAcl = 'user::rw-\nuser:65534:rw-\ngroup::r--\nmask::rw-\nother::r--\n';
+  const readonlyAcl = goodAcl.replace('mask::rw-', 'mask::r--');
+  const acls = new Map<string, string>();
+  const command: NonNullable<SqliteAclOptions['command']> = (name, args, input) => {
+    const target = args.at(-1)!;
+    if (name === 'getfacl') return { status: 0, stdout: acls.get(target)!, stderr: '' };
+    acls.set(target, input!);
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const options: SqliteAclOptions = { platform: 'linux', command };
+  try {
+    await writeFile(file, 'old');
+    await chmod(file, 0o664);
+    acls.set(file, goodAcl);
+    const snapshot = captureSqlitePermissions(file, options);
+    assert.equal(snapshot.mode, 0o664);
+    await writeFile(replacement, 'new');
+    await writeFile(`${replacement}-wal`, 'wal');
+    await writeFile(`${replacement}-shm`, 'shm');
+    for (const target of [replacement, `${replacement}-wal`, `${replacement}-shm`]) acls.set(target, readonlyAcl);
+    restoreSqlitePermissions(replacement, snapshot, options);
+    for (const target of [replacement, `${replacement}-wal`, `${replacement}-shm`]) {
+      assert.equal(acls.get(target), goodAcl);
+    }
+    await rm(`${replacement}-wal`);
+    await rm(`${replacement}-shm`);
+    for (const suffix of ['-wal', '-shm']) {
+      await writeFile(`${replacement}${suffix}`, suffix);
+      acls.set(`${replacement}${suffix}`, readonlyAcl);
+    }
+    alignSqliteWalPermissions(replacement, options);
+    assert.equal(acls.get(`${replacement}-wal`), goodAcl);
+    assert.equal(acls.get(`${replacement}-shm`), goodAcl);
+    acls.set(`${replacement}-wal`, readonlyAcl);
+    const broken: SqliteAclOptions = { platform: 'linux', command: (name, args, input) => {
+      const result = command(name, args, input);
+      if (name === 'setfacl') acls.set(args.at(-1)!, readonlyAcl);
+      return result;
+    } };
+    assert.throws(() => alignSqliteWalPermissions(replacement, broken), /SQLITE_ACL_WRITE_LOST/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Linux reset keeps real POSIX ACL write on the database and reopened WAL/SHM', async (t) => {
+  if (process.platform !== 'linux') { t.skip('real POSIX ACL requires Linux; unit substitute runs above'); return; }
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'crewos-db-reset-acl-')));
+  const backup = `${root}-cold`;
+  const data = path.join(root, 'data');
+  const file = path.join(data, 'crewos.sqlite');
+  const otherUid = process.getuid!() === 65534 ? 65533 : 65534;
+  const getAcl = (target: string) => spawnSync('getfacl', ['-cpn', '--', target], { encoding: 'utf8' });
+  const setAcl = (target: string, rule: string) => spawnSync('setfacl', ['-m', rule, '--', target], { encoding: 'utf8' });
+  const assertWritable = (target: string) => {
+    const result = getAcl(target);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, new RegExp(`^user:${otherUid}:rw-\\s*$`, 'm'), target);
+    assert.match(result.stdout, /^mask::rw-\s*$/m, target);
+    assert.doesNotMatch(result.stdout, new RegExp(`^user:${otherUid}:.*#effective:r--`, 'm'), target);
+  };
+  let db: CrewDb | undefined;
+  const previousUmask = process.umask(0o022);
+  try {
+    await mkdir(data);
+    const support = setAcl(data, `d:u:${otherUid}:rwx,d:m::rwx`);
+    if (support.status !== 0) {
+      if (process.env.CI) assert.fail(`CI requires real POSIX ACL support: ${support.error?.message ?? support.stderr}`);
+      t.skip(`temporary filesystem lacks POSIX ACL support: ${support.error?.message ?? support.stderr}`);
+      return;
+    }
+    await cp(path.join(repoRoot, 'crews', 'mvp-fullstack-crew'),
+      path.join(root, 'crews', 'mvp-fullstack-crew'), { recursive: true });
+    db = new CrewDb(file);
+    db.close(); db = undefined;
+    const oldAcl = setAcl(file, `u:${otherUid}:rw-,m::rw-`);
+    assert.equal(oldAcl.status, 0, oldAcl.stderr);
+    assertWritable(file);
+    const control = path.join(data, 'default-acl-control');
+    await writeFile(control, '', { mode: 0o644 });
+    const inherited = getAcl(control);
+    assert.equal(inherited.status, 0, inherited.stderr);
+    assert.match(inherited.stdout, /^mask::r--\s*$/m);
+    assert.match(inherited.stdout, /#effective:r--/);
+
+    const applied = run(root, backup, true);
+    assert.equal(applied.status, 0, applied.stderr);
+    assertWritable(file);
+    db = new CrewDb(file); // SQLite recreates WAL/SHM after db:reset closed its connection.
+    for (const target of [file, `${file}-wal`, `${file}-shm`]) assertWritable(target);
+  } finally {
+    process.umask(previousUmask);
+    db?.close();
+    await rm(root, { recursive: true, force: true });
+    await rm(backup, { recursive: true, force: true });
+  }
+});
 
 async function registerVariant(db: CrewDb, root: string, source: string, id: string, version: string): Promise<string> {
   const snapshot = path.join(root, 'data', 'pack-snapshots', 'variants', id, version);

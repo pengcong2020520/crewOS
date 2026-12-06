@@ -2,6 +2,7 @@ import { existsSync, readFileSync, mkdirSync, watch, type FSWatcher } from 'node
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
+import { alignSqliteWalPermissions } from './sqlite-shared-permissions.js';
 
 export interface ProjectRow {
   id: string;
@@ -56,6 +57,7 @@ export class CrewDb {
     }
     const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
     this.raw.exec(schema);
+    alignSqliteWalPermissions(file);
     const columns = this.raw.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>;
     if (!columns.some((column) => column.name === 'active_card_token')) {
       this.raw.exec('ALTER TABLE projects ADD COLUMN active_card_token TEXT');
