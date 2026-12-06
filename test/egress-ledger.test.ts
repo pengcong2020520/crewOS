@@ -32,7 +32,13 @@ test('FULL WAL intent, dispatched CAS, exact charge once and recovery lock', asy
       /EGRESS_LEASE_INVALID/);
     assert.equal(lease.token.length, 64);
     assert.equal(store.getByToken(lease.token)?.attemptId, 'a');
-    const intent = store.beginRequest(lease.id);
+    const rotated = store.register(application('a', { projectStepLimitUsd: .7,
+      projectRemainingUsd: .6, nodeLimitUsd: .5 }));
+    assert.equal(rotated.id, lease.id);
+    assert.equal(store.getByToken(lease.token), undefined);
+    assert.equal(store.getByToken(rotated.token)?.id, lease.id);
+    const intent = store.beginRequest(rotated.id);
+    assert.throws(() => store.register(application('a')), /EGRESS_LEASE_ALREADY_USED/);
     assert.equal(intent.status, 'started');
     assert.equal(intent.dispatched, 0);
     assert.throws(() => store.beginRequest(lease.id), /EGRESS_LEASE_BUSY/);

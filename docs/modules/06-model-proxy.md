@@ -1,10 +1,20 @@
 # 06-model-proxy · 模型路由与熔断
 
-状态：部分：模型清单与离线路由已合入；开发期 Messages、ACP 和 Pi 仍走既有调用路径。本轮构建 Bifrost 后置的独立出口记账件及合成容器门禁，不接付费流量；供应商 failover 与运行时切换未做。
+状态：部分：模型清单、Bifrost 部署模板和独立出口记账件已合入。本次接入 Pi 的显式服务准入与逐请求账本核对；默认团队包、Messages、群聊和评测仍走原路径。供应商 failover、guest 部署和付费流量现场验证未做。
+
+## Pi 网关接线与准入（本次实施）
+
+正式 Pi attempt 由服务端为锁定的 `opencode-go/gpt-6-luna` 申请出口 lease，预算取项目单步上限、项目剩余额度、节点上限与出口全局护栏的最小值。Bifrost 模式再为本 attempt 签发只允许这一模型的短期虚拟密钥；Pi SDK 只持父进程本地 Responses broker 的随机 capability。父进程将模型请求送到 Bifrost 的 `/v1/responses`，携带租约头；Bifrost 用内部令牌转发到出口记账件。直接记账件模式只用于集成测试。Pi 与父进程均不取得真实供应商密钥，该密钥仅在出口记账件。
+
+出口记账件先以 FULL 同步事务写 `started` 和 `dispatched`，再唯一外发；完整 JSON/SSE 终态的 `usage.opencode.list_cost`、token 与状态在响应返回前入账。父进程逐次查询 lease 回执，以出口账本而非 Pi SDK、Bifrost 估算或 HTTP 响应中的费用作持久 attempt 结算；本地回执和账本的请求序号、费用、用量须一致。断连、取消、超时、502 或缺终态时不自动重派，已完成回执的费用仍计入，未闭合请求保持 `unknown` 并阻断重试。Pi 的旧 `$0.30` 临时上限移除，仍须在每次请求前满足 lease 预留及项目／节点预算。
+
+服务仅在显式选择 Pi 且网关、账本控制端配置完整有效时装配 `DurableRuntimeExecutor('pi', ...)`；缺失配置以稳定错误码拒绝，路由不降级。默认团队包和造队模板本次不切换。离线集成测试只证明合成上游与账本契约，不能代替锁定 Bifrost 容器、Linux guest、真实供应商和飞书现场验收。
+
+离线 harness：`test/pi-durable-attempt.test.ts` 用真实 Pi 1.7.0 SDK 完成两轮工具往返，并通过本地出口记账件核对逐次 SSE 回执；另用合成 Bifrost 门面验证虚拟密钥、模型别名与 lease 头，覆盖 JSON/SSE 精确费用、超过旧 `$0.30` 上限的合规节点、预算零外发、EOF、上游 502、取消及本地尾行丢失后的账本费用恢复。`test/egress-ledger.test.ts` 验证空 lease 重签时令牌轮换，已有请求后拒绝重签。清理 `dist/` 后 `npm ci`、`npm run check`、`npm run check:clean-runtimes`（528 文件）、`npm test`（746 通过、1 项仅限 Linux POSIX ACL 测试跳过）及 `npm audit --omit=dev`（0 条生产依赖漏洞）通过；这些不是实际 Bifrost 容器或付费供应商现场证据。
 
 ## Pi 接管前缺口修补（本分支，离线实现）
 
-本轮只补 Pi 执行器的受控 Wiki 检索、稳定公开错误码，以及原 Messages 测试中仍适用的工具参数诊断、截断输出分块提示和文档投递自述拦截断言。Pi 的模型请求继续走既有父进程中转，单步 `$0.30` 硬上限保持；不接模型网关、服务准入或默认团队包。所有本分支验证仅属离线与 CI 证据，未做付费模型、飞书或 Linux guest 现场验证。
+该历史轮次只补 Pi 执行器的受控 Wiki 检索、稳定公开错误码，以及工具参数诊断、截断输出分块提示和文档投递自述拦截断言。当时 Pi 仍走旧中转并保留 `$0.30` 限制；其后的网关接线见上节。
 
 生产依赖审计：`@earendil-works/pi-coding-agent@1.7.0` 继续精确锁定；将 `cross-spawn` 全树覆盖为 `7.1.2`，并将 Pi 子树的 `minimatch` 覆盖为 `11.0.10`，均保持原依赖的主版本。`npm ci` 后 `npm audit --omit=dev` 从 4 条（3 critical、1 high）降为 0 条；完整开发依赖审计尚有 5 条告警，不计入本次生产依赖结果。Pi 私有会话、禁用内置工具及扩展、真实 SDK 对本地假供应商的首轮请求均有离线测试。安全版本依据：[cross-spawn 官方修复公告](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)、[minimatch 官方公告](https://github.com/isaacs/minimatch/security/advisories/GHSA-hqmv-qgp3-jx75)。
 

@@ -4,7 +4,7 @@
 
 本页对应业务 `npm run feishu:dev`、管理员 `npm run admin:dev` 与常驻服务入口。当前本机使用 [Linux 原生常驻部署](resident-linux-runtime.md)，保留 macOS 兼容入口。先复制仓库根目录的 `.env.local.example` 为 `.env.local`，填写当前测试应用和模型的值。`.env.local` 被 Git 忽略，常驻安装前须属于当前用户且权限为 `600`。
 
-ACP 的显式启用、固定依赖与隔离边界见[外部运行时配置](external-runtimes.md)。未启用时继续使用 Messages 执行器。
+ACP 与 Pi 的显式启用、固定依赖及网关接线见[外部运行时配置](external-runtimes.md)。未启用时继续使用 Messages 执行器。
 
 | 变量 | 默认值 | 必填 | 作用 |
 | --- | --- | --- | --- |
@@ -23,6 +23,11 @@ ACP 的显式启用、固定依赖与隔离边界见[外部运行时配置](exte
 | `CREWOS_EVAL_STATE_DIR` | `~/.crewos` | 跨进程正式包激活时是 | 本机评测签名状态目录。管家签发报告与业务服务校验正式 ZIP 必须使用同一目录及其本机签名密钥；不能将密钥提交仓库。 |
 | `CREWOS_DB_PATH` | `data/crewos.sqlite` | 否 | SQLite 文件路径；相对路径按仓库工作目录解析。 |
 | `CREWOS_SANDBOX_IMAGE` | 源码锁定的 `node@sha256` 镜像 | 否 | 无网 Node 沙箱镜像，必须写完整 SHA256 引用。 |
+| `CREWOS_EXTERNAL_RUNTIMES` | 空 | 否 | 逗号分隔的显式外部运行时，可选 `pi`、`acp:codex`；只有实际适配器通过预检才准入。默认团队包仍使用 Messages。 |
+| `CREWOS_PI_GATEWAY_URL` | 无 | 启用 `pi` 时是 | Bifrost 私有 HTTP 根地址，须能从业务服务访问；当前 Compose 不发布宿主端口。 |
+| `CREWOS_PI_LEDGER_URL` | 无 | 启用 `pi` 时是 | 出口记账件控制 API 的私有 HTTP 根地址；须与 Bifrost 所用记账件相同。 |
+| `BIFROST_SETUP_TOKEN` | 无 | 启用 `pi` 时是 | 为每个 Pi attempt 创建短期 Bifrost 虚拟密钥；不交给 Pi SDK。 |
+| `CREWOS_EGRESS_ADMIN_TOKEN` | 无 | 启用 `pi` 时是 | 注册、查询及取消出口 lease；只留在父进程，不交给 Pi SDK。 |
 | `CREWOS_DOCKER_BIN` | `docker` | 否 | Docker CLI 路径；macOS 服务安装脚本会写入找到的绝对路径。 |
 | `CREWOS_INGRESS_TRACE` | 关闭 | 否 | 设为 `1` 时输出 SDK 入站、白名单/话题过滤、装包与入库阶段的元数据，不输出消息正文或 ID；用于联调定位早退。 |
 | `CREWOS_CONSOLE_ENABLED` | 关闭 | 否 | 仅显式设为 `1` 才启动本机 `127.0.0.1` 指挥台；未配对只读，写操作须由可信飞书身份配对后授权。不是生产 SSO，不能绑定公网。 |

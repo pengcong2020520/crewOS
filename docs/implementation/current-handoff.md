@@ -4,9 +4,9 @@
 
 ## 当前代码
 
-- 默认正式团队包仍使用 `messages-tool-use`；服务端仅在实际装配且宿主声明一致时启用 `acp:codex`。Pi 执行器和持久 attempt 已有离线实现，但尚未接管默认包和正式服务准入。
+- 默认正式团队包仍使用 `messages-tool-use`；服务端仅在实际装配且宿主声明一致时启用 `acp:codex`。Pi 已有显式网关／出口账本准入和持久 attempt 的离线合成验证，但默认包未切换，guest 私有网络与付费模型现场尚未验收。
 - 模块 04 的旧外部角色桥已从源码、依赖、示例配置及数据库 schema 移除；启动时幂等删除其专用会话表。标杆团队包仍为 `reference-only`，其角色声明已改为现存执行器。
-- Bifrost 仍是独立部署候选，付费流量尚未切入。出口逐次记账件、Pi 默认包切换、手写 Messages 执行器退场及 Codex Harness 接入都属于后续 PR。顺序和原因见[运行时精简决策](runtime-simplification-2026-12-05.md)。
+- Bifrost 与出口逐次记账件仍是独立部署候选，付费流量尚未切入。Pi 默认包切换、手写 Messages 执行器退场及 Codex Harness 接入属于后续 PR。顺序和原因见[运行时精简决策](runtime-simplification-2026-12-05.md)。
 
 ## 验证与现场边界
 

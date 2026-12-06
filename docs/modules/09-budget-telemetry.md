@@ -1,5 +1,11 @@
 # 09-budget-telemetry · 双维预算与追踪
 
+## Pi 逐请求出口费用（本次实施）
+
+Pi 的持久费用来源改为出口记账件每个 lease 的 `completed` 回执；`costUsd` 取供应商 `usage.opencode.list_cost`，token 取同一回执。lease 在外发前按项目单步、项目剩余、节点上限及全局护栏预留；移除旧中转的 `$0.30` 临时硬上限。超过预算的供应商完整回执仍按实额记账并暂停，不丢弃已知费用；断流或缺费用的请求保留 `unknown`，阻断自动重派和正式产物发布。`runtimeChargeDelta` 的 attempt 条件更新继续保证同一结算最多入账一次。
+
+本次离线合成上游测试可核对预算与费用事务；真实供应商账单、飞书和 Linux guest 尚需独立现场验收。
+
 ## Pi PR2 · 可结算费用凭证（2026-12-05）
 
 Pi 1.7.0 的 `message_end` 给出 token 用量，但当前 OpenCode Go 模型的 `usage.cost.totalFromProvider` 不是供应商终账；按内置单价估算也不能充当持久 attempt 的可信 `RuntimeUsageProof`。因此正式 Pi attempt 的 Responses 请求经父进程通用 `model-response-broker.ts` 发往固定 OpenCode Go 模型。中转逐请求保存先行 intent 和含 `usage.opencode.list_cost`、完整 token 的供应商回执，核对无缺口后生成 `broker_receipts` 证明；Pi SDK 的 `message_end` 只用于交互轮数和运行控制，不作为最终扣费来源。

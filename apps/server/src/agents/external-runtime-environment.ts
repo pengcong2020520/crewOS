@@ -8,10 +8,10 @@ const maxMetadataBytes = 256 * 1024;
 
 export function externalRuntimeSelection(env: NodeJS.ProcessEnv): ReadonlySet<string> {
   const ids = (env.CREWOS_EXTERNAL_RUNTIMES ?? '').split(',').map(v => v.trim()).filter(Boolean);
-  if (new Set(ids).size !== ids.length || ids.some(id => id !== 'acp:codex')) {
+  if (new Set(ids).size !== ids.length || ids.some(id => id !== 'acp:codex' && id !== 'pi')) {
     throw new Error('EXTERNAL_RUNTIME_SELECTION_INVALID');
   }
-  if (ids.length) {
+  if (ids.includes('acp:codex')) {
     let base: URL;
     try { base = new URL(env.MODEL_BASE_URL ?? ''); } catch { throw new Error('EXTERNAL_MODEL_ROUTE_UNVERIFIED'); }
     if (base.protocol !== 'https:' || base.hostname !== 'opencode.ai' || base.port || base.username || base.password

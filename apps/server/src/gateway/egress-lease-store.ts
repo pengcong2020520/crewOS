@@ -135,12 +135,31 @@ export class EgressLeaseStore {
       allowedModels: [...input.allowedModels], spentUsd: 0, lockedReason: null,
       expiresAt: Date.now() + (input.ttlSeconds ?? 1800) * 1000,
     };
-    this.transaction(() => this.db.prepare(`INSERT INTO egress_leases
-      (id,token_hash,caller_type,project_id,node_id,attempt_id,budget_usd,request_reserve_usd,
-       max_requests,max_output_tokens,max_request_bytes,allowed_models,expires_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(lease.id, tokenHash(token), lease.callerType, lease.projectId,
-      lease.nodeId, lease.attemptId, lease.budgetUsd, lease.requestReserveUsd, lease.maxRequests,
-      lease.maxOutputTokens, lease.maxRequestBytes, JSON.stringify(lease.allowedModels), lease.expiresAt));
+    this.transaction(() => {
+      const existing = this.db.prepare(`SELECT id,locked_reason FROM egress_leases
+        WHERE caller_type=? AND project_id=? AND node_id=? AND attempt_id=?`)
+        .get(lease.callerType, lease.projectId, lease.nodeId, lease.attemptId) as
+          { id: string; locked_reason: string | null } | undefined;
+      if (existing) {
+        // A setup failure before any dispatch may retry the same durable
+        // attempt. Rotate its token; never reset a lease with request history.
+        required(!existing.locked_reason && this.receipts(existing.id).length === 0,
+          'EGRESS_LEASE_ALREADY_USED');
+        lease.id = existing.id;
+        this.db.prepare(`UPDATE egress_leases SET token_hash=?,budget_usd=?,request_reserve_usd=?,
+          max_requests=?,max_output_tokens=?,max_request_bytes=?,allowed_models=?,expires_at=?
+          WHERE id=?`).run(tokenHash(token), lease.budgetUsd, lease.requestReserveUsd,
+          lease.maxRequests, lease.maxOutputTokens, lease.maxRequestBytes,
+          JSON.stringify(lease.allowedModels), lease.expiresAt, lease.id);
+      } else {
+        this.db.prepare(`INSERT INTO egress_leases
+          (id,token_hash,caller_type,project_id,node_id,attempt_id,budget_usd,request_reserve_usd,
+           max_requests,max_output_tokens,max_request_bytes,allowed_models,expires_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(lease.id, tokenHash(token), lease.callerType, lease.projectId,
+          lease.nodeId, lease.attemptId, lease.budgetUsd, lease.requestReserveUsd, lease.maxRequests,
+          lease.maxOutputTokens, lease.maxRequestBytes, JSON.stringify(lease.allowedModels), lease.expiresAt);
+      }
+    });
     return lease;
   }
 

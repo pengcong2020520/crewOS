@@ -2,19 +2,19 @@
 
 本页描述当前仓库仍可配置的外部执行器。该代码尚未升级到 Linux guest；过去的现场范围见[历史验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)，本次变更的部署边界见[当前交接](../implementation/current-handoff.md)。
 
-部署拓扑为 Mac 控制端 + Linux 原生常驻单实例（共享 SQLite）。业务进程与 admin 进程共用同一份 `.env.local` 与依赖目录，供应商密钥仅驻留父进程；CI/CD candidate 仅构建产物，不会自动升级本机常驻服务。
+既有 ACP 部署拓扑为 Mac 控制端 + Linux 原生常驻单实例（共享 SQLite）。Pi 接入使用独立的 Bifrost 与出口记账件；真实供应商密钥仅在出口记账件，Pi SDK 只收到父进程本地 broker 的随机 capability。CI/CD candidate 不会自动升级常驻服务。
 
 ## 选择 Runtime 与配置模型路由
 
 ### 1. 启用开关与能力交集
 
-- **`CREWOS_EXTERNAL_RUNTIMES`**：factory 环境变量，目前仅支持 `acp:codex`，默认空即保持 `Messages`；未知或重复值将被拒绝。
-- **`CREWOS_HOST_ENVIRONMENT_FILE`**：`HostEnvironment` JSON 的 `runtimeCapabilities` 可列出 `["acp:codex"]`。服务端仅取**宿主声明**与**实际配置库存**的交集；Host JSON 本身不授权也不启动工具。
+- **`CREWOS_EXTERNAL_RUNTIMES`**：factory 环境变量，支持 `pi` 和 `acp:codex`，默认空即保持 `Messages`；未知或重复值将被拒绝。启用 Pi 时，网关与账本配置缺失或预检失败会拒绝启动。
+- **`CREWOS_HOST_ENVIRONMENT_FILE`**：`HostEnvironment` JSON 的 `runtimeCapabilities` 可列出 `pi`、`acp:codex`。ACP 仍要求宿主声明与实际配置库存交集；Pi 准入以实际网关适配器及其预检为准。Host JSON 本身不启动工具。
 - **库存口径区分**：CLI 静态库存与在线服务库存不同；离线 harness 验证不可激活到正式服务。
 
 ### 2. 本轮限定的供应商与模型路由
 
-当前仅支持既有同一供应商 Go 配置（其他供应商不转发凭据）：
+ACP 当前仅支持既有同一供应商 Go 配置（其他供应商不转发凭据）：
 
 | 变量 | 允许值 / 说明 |
 | --- | --- |
@@ -24,9 +24,13 @@
 
 固定实际 Responses upstream：`https://opencode.ai/inference/go/openai/v1/responses`。
 
+Pi 的配置变量、是否必填及作用以[配置参考](configuration.md)为准。Pi 服务每个 attempt 先申请绑定项目、节点、模型与预算的出口 lease，再用 `BIFROST_SETUP_TOKEN` 签发只允许 `gpt-6-luna` 的短期虚拟密钥。父进程 broker 把 Pi 的模型请求改写为 Bifrost 清单中的 `opencode-go/gpt-6-luna`，携带 `x-bf-eh-x-crewos-lease`；Bifrost 继续用内部令牌及透传 lease 转发给出口记账件。费用和 token 逐次以记账件的 FULL 同步回执核对，不能从 Bifrost 估算或 Pi SDK 的 `message_end` 扣费。直接连接记账件只在离线测试夹具使用。
+
+当前 Compose 不给 Bifrost 发布宿主端口；运行 Pi 的业务进程必须能从私有网络访问 `CREWOS_PI_GATEWAY_URL`，并能访问同一记账件的控制 API。现有 host 进程未完成这一路由部署，因此本次代码准入和合成测试不等于 guest 上可切流。
+
 ## 配置运行时依赖与固定镜像
 
-启用外部运行时的 CrewOS 父进程须使用 Node `24.22.3`；父进程 broker 使用其全局 `fetch`。目录配置必须为绝对 canonical 路径（以下路径均为占位符）：
+启用 ACP 的 CrewOS 父进程须使用 Node `24.22.3`；父进程 broker 使用其全局 `fetch`。ACP 目录配置必须为绝对 canonical 路径（以下路径均为占位符）：
 
 ### ACP（`acp:codex`）
 
@@ -37,11 +41,12 @@
 
 ### 1. 启动预检的证据边界
 
-factory 启动只做**无模型预检**：检查版本号、路径、Docker rootless `cgroupv2`/`systemd` 与镜像存在性，**不开模型或 native ACP 会话**。不能用启动检查通过宣称真实工具链通过。
+factory 启动只做**无模型预检**：ACP 检查版本号、路径、Docker rootless `cgroupv2`/`systemd` 与镜像存在性；Pi 检查网关健康与出口账本 WAL/FULL 设置。不开模型或 native agent 会话，不能用启动检查通过宣称真实工具链通过。
 
 ### 2. 隔离边界
 
 - **ACP（Codex）**：实际运行 UID `65534`。实测内层 `workspace-write` 受 `bwrap` namespace 限制不可用；已准入的 `outer-container CodeMode` 使用内层 `fullaccess`，但外层保持无网、RO root、UID `65534`、`ALL` cap drop、`NNP`、精确 mount 与本次 UDS，每次经 `inspect` 确认后才交任务。原生工具目录固定 schema，不提供外网、MCP 或宿主凭据。
+- **Pi**：Pi 1.7.0 每节点使用私有内存会话、显式 CrewOS 工具和本地 capability broker。Pi 会话不持供应商、Bifrost 管理或出口账本管理令牌；broker 的每个出站请求受 lease、模型、工具 schema、请求体及输出上限约束。
 - **验收范围**：新资源限额（`pids 128` / `256MB` / `1 CPU`）已通过零供应商原生夹具；P-0019 与 P-0022 已覆盖固定供应商路线的真实任务与在途停止，见[现场记录](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。物理主机故障、跨机恢复及其它供应商另验。
 
 ## 故障处置、恢复与发布门禁
