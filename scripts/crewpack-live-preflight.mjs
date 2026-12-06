@@ -22,6 +22,6 @@ try {
 } catch (error) {
   const message = error instanceof Error ? error.message : '';
   console.error(JSON.stringify({ status: 'crewpack_connectivity_preflight_failed', error:
-    /^(?:EVAL_|PROMPTFOO_)/.test(message) ? message : 'CREWPACK_UNEXPECTED_ERROR' }));
+    /^(?:EVAL_|PROMPTFOO_|PI_)/.test(message) ? message : 'CREWPACK_UNEXPECTED_ERROR' }));
   process.exitCode = 1;
 }

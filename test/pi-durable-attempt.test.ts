@@ -83,14 +83,18 @@ class FakePiSession {
 }
 
 async function fixture(options: { run?: (session: FakePiSession) => Promise<void>;
-  supplier?: typeof fetch; gateway?: PiGatewayConfig; realSession?: boolean } = {}) {
+  supplier?: typeof fetch; gateway?: PiGatewayConfig; realSession?: boolean;
+  sourcePack?: 'mvp-fullstack-crew' } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-durable-'));
-  const packDir = path.join(root, 'crews/harness-crew');
-  await cp(path.join(process.cwd(), 'crews/harness-crew'), packDir, { recursive: true });
+  const packName = options.sourcePack ?? 'harness-crew';
+  const packDir = path.join(root, 'crews', packName);
+  await cp(path.join(process.cwd(), 'crews', packName), packDir, { recursive: true });
   const roleDir = path.join(packDir, 'roles/coordinator');
-  await writeFile(path.join(roleDir, 'SOUL.md'), 'Synthetic role principles');
-  await writeFile(path.join(roleDir, 'AGENTS.md'), 'Synthetic role instructions');
-  await mkdir(path.join(roleDir, 'wiki'));
+  if (!options.sourcePack) {
+    await writeFile(path.join(roleDir, 'SOUL.md'), 'Synthetic role principles');
+    await writeFile(path.join(roleDir, 'AGENTS.md'), 'Synthetic role instructions');
+    await mkdir(path.join(roleDir, 'wiki'));
+  }
   const pack = await loadCrewPack(packDir);
   const node = pack.workflow.nodes[0]!;
   pack.manifest.roles[0]!.runtime = 'pi';
@@ -236,7 +240,7 @@ test('Pi router settles exact JSON and SSE ledger receipts without exposing the 
       assert.equal(f.inner.options.apiKey, undefined);
       const router = new RuntimeExecutorRouter({ pi: f.durable }, true);
       assert.deepEqual([...serviceRuntimeCapabilities(undefined, router.availableRuntimeIds())],
-        ['messages-tool-use', 'pi']);
+        ['pi']);
       const result = await router.execute(f.input);
       assert.equal(result.costUsd, .35); // Above the retired $0.30 Pi cap.
       assert.equal(result.inputTokens, 9);
@@ -252,6 +256,31 @@ test('Pi router settles exact JSON and SSE ledger receipts without exposing the 
       assert.equal(calls, 1);
     } finally { await f?.close(); await ledger?.close(); }
   }
+});
+
+test('default five-role pack runs its first Pi node through the gateway and ledger harness', async () => {
+  const ledger = await ledgerFixture(async () => new Response(JSON.stringify({ id: 'resp_default_pack',
+    model: 'gpt-6-luna', ...supplierUsage(.0005), output: [] }),
+  { headers: { 'content-type': 'application/json' } }));
+  const f = await fixture({ sourcePack: 'mvp-fullstack-crew', gateway: ledger.gateway, run: async session => {
+    assert.equal((await session.request()).status, 200);
+    session.charge();
+    await session.tool('load_skill', 'skill-1', { skill: 'scope-clarify-and-dispatch' });
+    await session.tool('write_file', 'scope-1', { scope: 'output', artifact_id: 'scope_brief',
+      content: '离线 Pi 范围说明' });
+    await session.tool('submit_questions', 'questions-1', { questions: [] });
+  } });
+  try {
+    assert.ok(f.input.pack.manifest.roles.every(role => role.runtime === 'pi'));
+    const result = await new RuntimeExecutorRouter({ pi: f.durable }, true).execute(f.input);
+    assert.equal(result.artifacts.scope_brief, '离线 Pi 范围说明');
+    assert.equal(result.artifacts.clarify_questions, '[]');
+    assert.equal(result.costUsd, .0005);
+    const lease = ledger.store.db.prepare('SELECT id,caller_type FROM egress_leases').get() as
+      { id: string; caller_type: string };
+    assert.equal(lease.caller_type, 'attempt');
+    assert.equal(ledger.store.receipts(lease.id)[0]?.costUsd, .0005);
+  } finally { await f.close(); await ledger.close(); }
 });
 
 test('Pi Bifrost mode issues an attempt key and forwards the exact lease header and model alias', async () => {
@@ -304,7 +333,7 @@ test('Pi Bifrost mode issues an attempt key and forwards the exact lease header 
     } });
     assert.equal(admitted.piGatewayReady, true);
     assert.deepEqual([...serviceRuntimeCapabilities(undefined, admitted.availableRuntimeIds)],
-      ['messages-tool-use', 'pi']);
+      ['pi']);
     const result = await new RuntimeExecutorRouter({ pi: f.durable }, true).execute(f.input);
     assert.equal(result.costUsd, .021);
     assert.equal(keyIssues, 1);

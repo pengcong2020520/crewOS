@@ -12,6 +12,7 @@ import type { HostEnvironment } from '../../../packages/cli/src/doctor.js';
 import { fatalStartup } from './ops/fatal-startup.js';
 import { createExternalRuntimeAdapters } from './agents/external-runtime-factory.js';
 import { serviceRuntimeCapabilities } from './agents/runtime-admission.js';
+import { piGatewayConfigFromEnv } from './agents/pi-gateway-client.js';
 
 let startupDb: CrewDb | undefined;
 
@@ -47,13 +48,20 @@ async function main(): Promise<void> {
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
   startupDb = db;
   // Inventory probes do not open a native agent or make a supplier request.
-  const external = await createExternalRuntimeAdapters(db, {repoRoot});
-  console.log(`CrewOS admin admitted runtimes: ${[...serviceRuntimeCapabilities(host,external.availableRuntimeIds)].sort().join(',')}`);
-  const forge = new CrewForge(db, repoRoot, createForgeReleaseAdapters(repoRoot, host, external.availableRuntimeIds), unionIds,
-    undefined, false, host, external.availableRuntimeIds);
+  const runtimeEnv = { ...process.env, CREWOS_EXTERNAL_RUNTIMES: process.env.CREWOS_EXTERNAL_RUNTIMES ?? 'pi' };
+  const external = await createExternalRuntimeAdapters(db, {repoRoot,env:runtimeEnv});
+  if (!external.piGatewayReady) throw new Error('PI_GATEWAY_CONFIG_MISSING');
+  const configured = new Set(external.availableRuntimeIds);
+  const legacyModel = [process.env.MODEL_BASE_URL, process.env.MODEL_API_KEY, process.env.MODEL_NAME];
+  if (legacyModel.some(Boolean) && !legacyModel.every(Boolean)) throw new Error('MODEL_LEGACY_CONFIG_INCOMPLETE');
+  if (legacyModel.every(Boolean)) configured.add('messages-tool-use');
+  console.log(`CrewOS admin admitted runtimes: ${[...serviceRuntimeCapabilities(host,configured)].sort().join(',')}`);
+  const forge = new CrewForge(db, repoRoot, createForgeReleaseAdapters(repoRoot, host, configured), unionIds,
+    undefined, false, host, configured);
   const hotfix = new HotfixApproval(db, repoRoot, unionIds);
   const studioSessions = new ConsoleSessions(opsChatIds);
-  const jobs = new ForgeEvalJobs(db, forge, repoRoot, host, process.env, undefined, external.availableRuntimeIds);
+  const jobs = new ForgeEvalJobs(db, forge, repoRoot, host, process.env, undefined,
+    configured, piGatewayConfigFromEnv(runtimeEnv));
   const interrupted = jobs.recoverInterrupted();
   if (interrupted) console.error(`CrewOS admin evaluation recovery interrupted ${interrupted} paid job(s); no automatic retry.`);
   const mutations = await forge.recoverMutationIntents();
@@ -71,7 +79,7 @@ async function main(): Promise<void> {
     try {
       studio = await startForgeStudioServer({ db, forge, jobs, sessions: studioSessions, repoRoot,
         adminUnionIds: unionIds, opsChatIds, businessChatIds, hostEnvironment: host,
-        configuredAdapters:external.availableRuntimeIds, port: studioPort });
+        configuredAdapters:configured, port: studioPort });
       console.log(`CrewOS admin studio listening at ${studio.address}`);
     } catch (error) { console.error('CrewOS admin studio unavailable:', error instanceof Error ? error.message : String(error)); }
   }

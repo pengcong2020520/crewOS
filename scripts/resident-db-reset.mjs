@@ -396,7 +396,8 @@ export async function runResidentDbReset(argv = process.argv.slice(2)) {
   if (!path.relative(root, backupDir).startsWith('..') || await exists(requestedBackup))
     fail('RESET_BACKUP_PATH_INVALID', backupDir);
   await sameDevice(root, backupDir);
-  const admitted = serviceRuntimeCapabilities();
+  // Cold reset only retains data; startup separately preflights the Pi gateway.
+  const admitted = new Set([...serviceRuntimeCapabilities(), 'pi']);
   const plan = await buildPlan(root, dbFile, admitted);
   checkStopped(dbFile);
   let result;

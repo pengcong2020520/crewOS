@@ -1,10 +1,16 @@
 # 08-durable-workflow · 持久化工作流
 
+## Step 4 · 默认包路由与讨论身份（施工契约）
+
+`mvp-fullstack-crew` 发布新版本并将五个角色切为 `pi`；已有项目仍由锁定的包版本和哈希决定执行器。新项目与 CrewForge 新包的 Pi 节点继续走持久 attempt、网关租约及出口回执；默认包若未通过 Pi 网关准入，项目启动前拒绝。群内轻量讨论不创建项目，使用独立的 `chat` lease 与原有日预算账本；项目角色讨论沿既有问题事件和一次性派发标记，绑定 `chat` lease 与项目剩余额度。两者遇未知出口结果均不自动重派。
+
+离线 harness 使用合成 Responses/Bifrost 门面和出口 SQLite FULL 回执；真实飞书、guest 与付费上游需另验。
+
 ## Pi 出口账本与持久 attempt（本次实施）
 
 声明 `runtime: pi` 的节点仍先由 `DurableRuntimeExecutor` 原子领取 attempt；只有网关与出口账本配置通过准入，服务路由才可交给 Pi。Pi 的本地 capability broker 先持久化请求意图并将 attempt 标记 `running`，出口记账件再以独立 FULL 同步事务持久化 `started` 和 `dispatched`，之后才向供应商唯一外发。逐次出口回执按 lease 与序号核对到 attempt；只有全部请求有完整费用和用量证明时才可结算并发布产物。已知部分费用在失败、取消和进程中断时保留；缺出口终态保持 `unknown`，不自动重新派发。恢复时可从已持久的 lease 身份读取出口账本补足已完成费用，但不能凭 SDK 估算或无回执请求推定零费用。
 
-本次只开放显式 Pi 角色的准入；现有默认团队包及造队模板不切换。测试用本地合成 Responses 服务验证账本与工作流语义，真实飞书、锁定 Bifrost 容器及 guest 部署另行验收。
+这段记录对应显式 Pi 准入阶段；Step 4 已把默认团队包及造队模板切至 Pi。测试用本地合成 Responses 服务验证账本与工作流语义，真实飞书、锁定 Bifrost 容器及 guest 部署另行验收。
 
 ## Pi 发布产物的人工关口校验（本分支，离线实现）
 

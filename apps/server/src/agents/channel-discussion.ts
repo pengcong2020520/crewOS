@@ -7,6 +7,7 @@ import { runRoleChat, RoleChatResponseError, type ChatResult, type ChatTurn } fr
 import { priceOpenCodeGoUsage } from './model-pricing.js';
 import { loadRoleProfile, type RoleProfile } from './role-profile.js';
 import { compileRoleWiki, searchRoleWiki } from '../memory/agent-wiki.js';
+import type { PiGatewayClient } from './pi-gateway-client.js';
 
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_TEXT_BYTES = 2048;
@@ -30,7 +31,7 @@ export interface ChannelDiscussionInput {
   chatId: string; actorUnionId: string; messageId: string; text: string; pack: CrewPack; signal?: AbortSignal;
 }
 export interface ChannelDiscussionOptions {
-  baseUrl: string; apiKey: string; model: string; lanes?: Lanes;
+  baseUrl?: string; apiKey?: string; model: string; lanes?: Lanes; gateway?: PiGatewayClient;
   execute?: typeof runRoleChat; fetchImpl?: typeof fetch;
   /** Per-chat UTC-day limit. Unknown requests also block later days until reconciled. */
   dailyBudgetUsd?: number; turnReserveUsd?: number; now?: () => Date;
@@ -219,7 +220,9 @@ export class ChannelDiscussion {
     while (bytes(body()) > MAX_BODY_BYTES && turns.length > 1) turns.splice(0, 2);
     const requestBody = body();
     if (bytes(requestBody) > MAX_BODY_BYTES) fail('CHANNEL_CHAT_CONTEXT_TOO_LARGE');
-    if (!this.options.apiKey || worstCost(this.options.baseUrl, this.options.model, bytes(requestBody)) > this.reserveUsd) {
+    if (this.options.gateway ? this.options.model !== 'gpt-6-luna' || this.reserveUsd < .005
+      : !this.options.apiKey || !this.options.baseUrl ||
+        worstCost(this.options.baseUrl, this.options.model, bytes(requestBody)) > this.reserveUsd) {
       fail('CHANNEL_CHAT_RESERVE_INSUFFICIENT');
     }
     signal.throwIfAborted();
@@ -245,14 +248,20 @@ export class ChannelDiscussion {
     try {
       signal.throwIfAborted();
       const boundedFetch: typeof fetch = (url, init) => {
-        if (url !== this.options.baseUrl.replace(/\/+$/, '') + '/v1/messages'
+        if (url !== this.options.baseUrl!.replace(/\/+$/, '') + '/v1/messages'
           || init?.method !== 'POST' || init.body !== requestBody) fail('CHANNEL_CHAT_REQUEST_CHANGED');
         return (this.options.fetchImpl ?? fetch)(url, { ...init, redirect: 'error' });
       };
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]);
       const result = await abortable((this.options.execute ?? runRoleChat)(readOnlyProfile, turns, {
-        baseUrl: this.options.baseUrl, apiKey: this.options.apiKey, model: this.options.model,
-        fetchImpl: boundedFetch, signal: requestSignal, systemPrompt: system,
+        ...(this.options.gateway ? { gateway: { client: this.options.gateway,
+          application: { callerType: 'chat' as const, projectId: `channel.${hash(input.chatId)}`,
+            nodeId: 'discussion', attemptId: hash(input.messageId),
+            projectRemainingUsd: this.reserveUsd, nodeLimitUsd: this.reserveUsd,
+            maxRequests: 1, maxOutputTokens: MAX_OUTPUT_TOKENS,
+            maxRequestBytes: 20 * 1024, allowedModels: ['gpt-6-luna'] } } }
+          : { baseUrl: this.options.baseUrl, apiKey: this.options.apiKey, fetchImpl: boundedFetch }),
+        model: this.options.model, signal: requestSignal, systemPrompt: system,
         maxOutputTokens: MAX_OUTPUT_TOKENS, timeoutMs: TIMEOUT_MS,
       }), requestSignal);
       usage = result;

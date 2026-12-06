@@ -33,7 +33,8 @@ export function createForgeReleaseAdapters(repoRoot: string, host?: HostEnvironm
     return { source: 'crewpack-eval', evaluationScope, packHash: report.packHash,
       reportPath: path.resolve(reportPath), reportSha256: sha256(bytes), total: report.total, passed: report.passed,
       failures: report.failures, errors: report.errors, providerId: report.providerId,
-      costUsd: null, ...(report.modelRequests ? { modelRequests: report.modelRequests } : {}) }; // PR09's signed report has no cost field.
+      costUsd: report.gatewayEvidence?.costUsd ?? null,
+      ...(report.modelRequests ? { modelRequests: report.modelRequests } : {}) };
   };
 
   const publish: Required<ForgeAdapters>['publish'] = async (packDir, reportPath, sessionId, options) => {

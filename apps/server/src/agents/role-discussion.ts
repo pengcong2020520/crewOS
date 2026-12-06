@@ -5,11 +5,12 @@ import type { ArtifactDefinition, CrewPack } from '../../../../packages/protocol
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import type { CrewDb, ProjectRow } from '../store/db.js';
-import { runRoleChat, type ChatResult, type ChatTurn } from './model-chat.js';
+import { runRoleChat, RoleChatResponseError, type ChatResult, type ChatTurn } from './model-chat.js';
 import { priceOpenCodeGoUsage } from './model-pricing.js';
 import { loadRoleProfile, type RoleProfile } from './role-profile.js';
 import { loadRoleVisual, rolePrefix } from '../gateway/feishu-gate-cards.js';
 import { compileRoleWiki, searchRoleWiki } from '../memory/agent-wiki.js';
+import type { PiGatewayClient } from './pi-gateway-client.js';
 
 const roleAliases: Record<string, string> = {
   协调官: 'coordinator', 产品经理: 'coordinator', 架构师: 'spec-architect', 设计师: 'spec-architect',
@@ -48,8 +49,11 @@ function priorTurns(db: CrewDb, project: ProjectRow, roleId: string, excludeMess
 }
 
 export interface RoleDiscussionOptions {
-  baseUrl: string; apiKey: string; model: string; repoRoot?: string;
-  execute?: (profile: RoleProfile, turns: ChatTurn[], options: { baseUrl: string; apiKey: string; model: string; signal: AbortSignal }) => Promise<ChatResult>;
+  baseUrl?: string; apiKey?: string; model: string; repoRoot?: string; gateway?: PiGatewayClient;
+  execute?: (profile: RoleProfile, turns: ChatTurn[], options: {
+    baseUrl?: string; apiKey?: string; model: string; signal: AbortSignal;
+    gateway?: Parameters<typeof runRoleChat>[2]['gateway'];
+  }) => Promise<ChatResult>;
 }
 
 export class RoleDiscussion {
@@ -150,9 +154,10 @@ export class RoleDiscussion {
       const fresh = this.db.getProject(project.id);
       if (!fresh || fresh.status === 'stopped') throw new Error('CHAT_PROJECT_CLOSED');
       if (fresh.pack_hash !== packHash) throw new Error('PACK_PIN_MISMATCH');
-      const maximum = priceOpenCodeGoUsage(this.options.baseUrl, this.options.model,
-        { input_tokens: 50_000, output_tokens: 1200 });
-      if (!maximum) throw new Error('CHAT_PRICE_UNAVAILABLE');
+      const maximum = this.options.gateway ? { costUsd: Math.ceil((64 * 1024 * .2 + 1200 * .75) * 1000) / 1e9 }
+        : priceOpenCodeGoUsage(this.options.baseUrl ?? '', this.options.model,
+          { input_tokens: 50_000, output_tokens: 1200 });
+      if (!maximum || this.options.gateway && this.options.model !== 'gpt-6-luna') throw new Error('CHAT_PRICE_UNAVAILABLE');
       if (maximum.costUsd > fresh.step_limit_usd || fresh.spent_usd + maximum.costUsd > fresh.budget_limit_usd) {
         throw new Error('CHAT_BUDGET_LIMIT');
       }
@@ -191,9 +196,27 @@ export class RoleDiscussion {
       let result: ChatResult;
       try {
         result = await execute(profile, turns, {
-          baseUrl: this.options.baseUrl, apiKey: this.options.apiKey, model: this.options.model, signal: controller.signal,
+          ...(this.options.gateway ? { gateway: { client: this.options.gateway,
+            application: { callerType: 'chat' as const, projectId: project.id,
+              nodeId: `role-chat.${roleId}`, attemptId: createHash('sha256').update(messageId).digest('hex'),
+              projectStepLimitUsd: fresh.step_limit_usd,
+              projectRemainingUsd: fresh.budget_limit_usd - fresh.spent_usd,
+              maxRequests: 1, maxOutputTokens: 1200, maxRequestBytes: 64 * 1024,
+              allowedModels: ['gpt-6-luna'] } } }
+            : { baseUrl: this.options.baseUrl, apiKey: this.options.apiKey }),
+          model: this.options.model, signal: controller.signal,
         });
       } catch (error) {
+        if (error instanceof RoleChatResponseError && error.usage.usageKnown === true
+          && error.usage.estimatedCostUsd !== undefined) {
+          this.db.transaction(() => {
+            this.db.addCost(project.id, error.usage.estimatedCostUsd!);
+            this.db.emitEvent(project.id, 'role_chat_usage', { roleId, model: error.usage.model,
+              inputTokens: error.usage.inputTokens, outputTokens: error.usage.outputTokens,
+              cacheReadTokens: error.usage.cacheReadTokens, costUsd: error.usage.estimatedCostUsd },
+            `role-chat-usage:${messageId}`);
+          });
+        }
         if (controller.signal.aborted) throw error;
         throw new Error('CHAT_REMOTE_OUTCOME_UNKNOWN', { cause: error });
       }

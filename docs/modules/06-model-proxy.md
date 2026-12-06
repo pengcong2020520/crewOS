@@ -1,6 +1,16 @@
 # 06-model-proxy · 模型路由与熔断
 
-状态：部分：模型清单、Bifrost 部署模板和独立出口记账件已合入。本次接入 Pi 的显式服务准入与逐请求账本核对；默认团队包、Messages、群聊和评测仍走原路径。供应商 failover、guest 部署和付费流量现场验证未做。
+## Step 4 · 默认 Pi 与群聊／评测网关切换（施工契约）
+
+正式默认包与 CrewForge 新包声明 `runtime: pi`。业务服务启动时须先取得 Pi 网关和出口账本的健康、持久性准入；缺少配置或服务不可用时明确失败，不回退到 Messages。旧 Messages 执行器暂留源码，退场由下一步处理。
+
+常驻业务与管理员服务运行在宿主机。Docker 对只接 `internal: true` 网络的容器不会实际发布宿主端口，因此用不持凭据的回环入口容器将宿主机 `127.0.0.1:18080` 转发至内部 Bifrost `8080`；出口记账件控制 API 默认发布 `127.0.0.1:18081`。两个端口不得绑定公网地址。Bifrost 仍只接 `model-internal`，不能直接访问供应商公网；入口容器只能将请求转发回 Bifrost，真实供应商密钥仍只在出口记账件。宿主调用须携带短期虚拟密钥和 lease 令牌。Compose 静态检查和 CI 容器检查须核对实际发布的入口端口及 Bifrost 的隔离。
+
+群聊回合、项目角色讨论、工坊评测 job 与 CLI 正式评测分别领取 `callerType: chat` 或 `eval` 的短期 lease；申请携带唯一调用身份、单次请求字节和输出 token 上限、总请求数与可用预算。父进程只把一次性虚拟网关密钥和 lease 头用于 Bifrost `/v1/responses`，真实供应商密钥仍只在出口记账件。响应正文供业务处理，费用和用量仅从该 lease 的 `completed` 出口回执核定。缺失、`started`、`unknown`、序号不符或响应与回执不符时保留未知状态并阻断完成；失败后查询已完成回执以保存已知费用。CLI 离线替身必须明确标为离线，不生成可冒充正式网关评测的报告。
+
+本轮只做本地合成上游和 CI 门禁；Lima guest、真实供应商付费调用及飞书现场验收留待部署步骤。
+
+状态：部分：默认团队包、群聊和正式评测已接 Pi 网关与出口账本，旧 Messages 执行器暂留给历史包。供应商 failover、guest 部署和付费流量现场验证未做。
 
 ## Pi 网关接线与准入（本次实施）
 
@@ -8,7 +18,7 @@
 
 出口记账件先以 FULL 同步事务写 `started` 和 `dispatched`，再唯一外发；完整 JSON/SSE 终态的 `usage.opencode.list_cost`、token 与状态在响应返回前入账。父进程逐次查询 lease 回执，以出口账本而非 Pi SDK、Bifrost 估算或 HTTP 响应中的费用作持久 attempt 结算；本地回执和账本的请求序号、费用、用量须一致。断连、取消、超时、502 或缺终态时不自动重派，已完成回执的费用仍计入，未闭合请求保持 `unknown` 并阻断重试。Pi 的旧 `$0.30` 临时上限移除，仍须在每次请求前满足 lease 预留及项目／节点预算。
 
-服务仅在显式选择 Pi 且网关、账本控制端配置完整有效时装配 `DurableRuntimeExecutor('pi', ...)`；缺失配置以稳定错误码拒绝，路由不降级。默认团队包和造队模板本次不切换。离线集成测试只证明合成上游与账本契约，不能代替锁定 Bifrost 容器、Linux guest、真实供应商和飞书现场验收。
+历史步骤只在显式选择 Pi 且网关、账本控制端配置完整有效时装配 `DurableRuntimeExecutor('pi', ...)`；缺失配置以稳定错误码拒绝，路由不降级。Step 4 已把默认团队包和造队模板切至 Pi。离线集成测试只证明合成上游与账本契约，不能代替锁定 Bifrost 容器、Linux guest、真实供应商和飞书现场验收。
 
 离线 harness：`test/pi-durable-attempt.test.ts` 用真实 Pi 1.7.0 SDK 完成两轮工具往返，并通过本地出口记账件核对逐次 SSE 回执；另用合成 Bifrost 门面验证虚拟密钥、模型别名与 lease 头，覆盖 JSON/SSE 精确费用、超过旧 `$0.30` 上限的合规节点、预算零外发、EOF、上游 502、取消及本地尾行丢失后的账本费用恢复。`test/egress-ledger.test.ts` 验证空 lease 重签时令牌轮换，已有请求后拒绝重签。清理 `dist/` 后 `npm ci`、`npm run check`、`npm run check:clean-runtimes`（528 文件）、`npm test`（746 通过、1 项仅限 Linux POSIX ACL 测试跳过）及 `npm audit --omit=dev`（0 条生产依赖漏洞）通过；这些不是实际 Bifrost 容器或付费供应商现场证据。
 

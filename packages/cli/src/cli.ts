@@ -6,6 +6,7 @@ import { packDraft } from './pack.js';
 import { doctorArchive } from './archive-doctor.js';
 import { doctorCheckEvalDraft, evalCrewPack } from './eval.js';
 import { initCrewPack, installCrewPack, packRelease } from './release.js';
+import { PiGatewayClient, piGatewayConfigFromEnv } from '../../../apps/server/src/agents/pi-gateway-client.js';
 
 function options(args: string[]): { positional: string[]; flags: Map<string, string> } {
   const positional: string[] = [];
@@ -38,9 +39,10 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'eval' && packArg && positional.length === 1) {
-    requireFlags(flags, ['--host', '--report', '--diagnostics'], ['--host', '--report']);
+    requireFlags(flags, ['--host', '--report', '--diagnostics', '--max-cost-usd'], ['--host', '--report']);
     console.log(JSON.stringify(await evalCrewPack(path.resolve(packArg), await hostEnvironment(flags.get('--host')!),
-      flags.get('--report')!, flags.get('--diagnostics')), null, 2));
+      flags.get('--report')!, flags.get('--diagnostics'),
+      flags.has('--max-cost-usd') ? { maxCostUsd: Number(flags.get('--max-cost-usd')) } : {}), null, 2));
     return;
   }
   if (command === 'pack' && packArg && positional.length === 1) {
@@ -74,11 +76,16 @@ async function main(): Promise<void> {
   const host = hostArg ? await hostEnvironment(hostArg) : undefined;
   const execution = doctorCheckExecution(pack, runtimeCapabilities(host));
   const evaluation = await doctorCheckEvalDraft(pack);
+  let gateway: { ok: boolean; issues: string[] } = { ok: true, issues: [] };
+  if (pack.manifest.roles.some(role => role.runtime === 'pi')) {
+    try { await new PiGatewayClient(piGatewayConfigFromEnv(process.env)).preflight(); }
+    catch (error) { gateway = { ok: false, issues: [error instanceof Error ? error.message : 'PI_GATEWAY_UNAVAILABLE'] }; }
+  }
   const environment = host
     ? doctorCheckEnv(pack.manifest.environmentContract, host)
     : { ok: false, issues: ['未提供 host-environment.json；环境能力尚未核验'] };
   const result = { pack: `${pack.manifest.id}@${pack.manifest.version}`, assets, execution, evaluation,
-    environment, ready: assets.ok && execution.ok && evaluation.ok && environment.ok };
+    environment, gateway, ready: assets.ok && execution.ok && evaluation.ok && environment.ok && gateway.ok };
   console.log(JSON.stringify(result, null, 2));
   if (!result.ready) process.exitCode = 1;
 }

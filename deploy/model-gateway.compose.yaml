@@ -34,6 +34,29 @@ services:
       timeout: 3s
       retries: 12
 
+  gateway-loopback:
+    build:
+      context: ..
+      dockerfile: deploy/gateway-loopback.Dockerfile
+    ports:
+      - 127.0.0.1:${CREWOS_GATEWAY_PORT:-18080}:8080
+    networks: [model-ingress, model-internal]
+    depends_on:
+      gateway:
+        condition: service_healthy
+    read_only: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    pids_limit: 128
+    mem_limit: 128m
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+
   model-ledger-egress:
     build:
       context: ..
@@ -66,6 +89,7 @@ services:
 networks:
   model-internal:
     internal: true
+  model-ingress: {}
   model-egress: {}
 
 volumes:

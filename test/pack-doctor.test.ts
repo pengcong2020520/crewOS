@@ -13,7 +13,8 @@ test('the source sample passes anti-hollow asset checks', async () => {
   assert.equal(doctorCheckExecution(pack).ok, false);
   assert.match(doctorCheckExecution(pack).issues.join(' '), /reference-only/);
   const mvp = await loadCrewPack(path.join(process.cwd(), 'crews/mvp-fullstack-crew'));
-  assert.deepEqual(doctorCheckExecution(mvp), { ok: true, issues: [] });
+  assert.equal(doctorCheckExecution(mvp).ok, false);
+  assert.deepEqual(doctorCheckExecution(mvp, new Set(['pi'])), { ok: true, issues: [] });
 });
 
 test('pack parser rejects missing validator outputs and invalid release evidence before execution', async () => {

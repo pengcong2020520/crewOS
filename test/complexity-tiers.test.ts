@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { copyOfflineMessagesPack } from './helpers/offline-messages-pack.js';
 import { createHash } from 'node:crypto';
 import { cp, mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -375,7 +376,7 @@ interface Fixture { server: string; html: string; tests: string }
 async function runFixture(input: { prefix: string; fixture: Fixture; auditBlocks: boolean; ownerRework: boolean }) {
   const root = await mkdtemp(path.join(tmpdir(), `f3-${input.prefix}-`));
   await mkdir(path.join(root, 'crews'), { recursive: true });
-  await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
+  await copyOfflineMessagesPack(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'));
   const pack = await loadCrewPack(path.join(root, 'crews/mvp-fullstack-crew'));
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
   const project = db.createProject({ title: `F3 ${input.prefix}`, demand: '做合成应用', chatId: 'chat', rootId: 'root',

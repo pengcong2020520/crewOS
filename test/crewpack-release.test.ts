@@ -15,11 +15,11 @@ import { runPackHarness } from '../packages/cli/src/pack-harness.js';
 import { initCrewPack, installCrewPack, installCrewPackBytes, packRelease } from '../packages/cli/src/release.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { PackRuntimeRegistry } from '../apps/server/src/engine/pack-runtime-registry.js';
-import { CrewForge } from '../apps/server/src/ops/crew-forge.js';
+import { OfflineCrewForge as CrewForge } from './helpers/offline-forge.js';
 import { createForgeReleaseAdapters } from '../apps/server/src/ops/forge-release-adapters.js';
 
 const host: HostEnvironment = { crewosVersion: '0.2.0', modelCapabilities: { default: ['tool_use', 'structured_output'] },
-  mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'] };
+  mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'], runtimeCapabilities: ['pi'] };
 const caseKinds = ['normal', 'normal', 'format', 'refusal', 'unauthorized'];
 const caseNodes = ['clarify_scope', 'design_contract', 'implement_app', 'independent_audit', 'compose_delivery_doc'];
 function validEvalConfig(): Record<string, unknown> {
@@ -76,6 +76,7 @@ test('init writes a parser-valid draft only under crews and refuses overwrite or
   const result = await initCrewPack('new-team', root);
   const pack = await loadCrewPack(result.packDir);
   assert.equal(pack.manifest.id, 'new-team');
+  assert.ok(pack.manifest.roles.every(role => role.runtime === 'pi'));
   assert.equal(pack.manifest.executionMode, 'reference-only');
   assert.equal((await validatePackAssets(pack)).ok, false);
   assert.equal(doctorCheckExecution(pack).ok, false);
@@ -84,7 +85,9 @@ test('init writes a parser-valid draft only under crews and refuses overwrite or
   await assert.rejects(initCrewPack('../escape', root), /CREWPACK_ID_INVALID/);
   await assert.rejects(initCrewPack('new-team-two', path.join(dir, 'wrong')), /CREWPACK_DESTINATION_INVALID/);
   const cloned = await initCrewPack('cloned-team', root, result.packDir);
-  assert.equal((await loadCrewPack(cloned.packDir)).manifest.id, 'cloned-team');
+  const clonedPack = await loadCrewPack(cloned.packDir);
+  assert.equal(clonedPack.manifest.id, 'cloned-team');
+  assert.ok(clonedPack.manifest.roles.every(role => role.runtime === 'pi'));
 });
 
 test('formal eval configuration admits only real network provider, complete cases and safe assertions', () => {
@@ -236,8 +239,8 @@ test('synthetic signed fixture checks deterministic ZIP, tamper rejection and at
     await writeFile(reportPath, JSON.stringify(report));
     const first = path.join(dir, 'first.crew.zip');
     const second = path.join(dir, 'second.crew.zip');
-    assert.equal((await packRelease(packDir, reportPath, first)).evaluationScope, evaluationScope);
-    await packRelease(packDir, reportPath, second);
+    assert.equal((await packRelease(packDir, reportPath, first, { host })).evaluationScope, evaluationScope);
+    await packRelease(packDir, reportPath, second, { host });
     assert.deepEqual(await readFile(first), await readFile(second));
     const diagnosis = await doctorArchive(first, host);
     assert.equal(diagnosis.ok, true);
@@ -266,10 +269,10 @@ test('external runtime admission stays consistent across CLI release, archive in
     const manifest = YAML.parse(await readFile(manifestPath, 'utf8')) as { roles: Array<{ runtime: string }> };
     manifest.roles[0]!.runtime = 'acp:codex';
     await writeFile(manifestPath, YAML.stringify(manifest));
-    const externalHost: HostEnvironment = { ...host, runtimeCapabilities: ['acp:codex'] };
+    const externalHost: HostEnvironment = { ...host, runtimeCapabilities: ['acp:codex', 'pi'] };
     const pack = await loadCrewPack(packDir);
     assert.equal(doctorCheckExecution(pack).ok, false);
-    assert.equal(doctorCheckExecution(pack, new Set(['acp:codex', 'messages-tool-use'])).ok, true);
+    assert.equal(doctorCheckExecution(pack, new Set(['acp:codex', 'pi'])).ok, true);
     const unknown = structuredClone(pack);
     unknown.manifest.roles[0]!.runtime = 'acp:invented';
     assert.equal(doctorCheckExecution(unknown,
@@ -288,7 +291,7 @@ test('external runtime admission stays consistent across CLI release, archive in
     await assert.rejects(installCrewPack(archivePath, externalHost, installedRoot,
       new Set(['messages-tool-use'])), /CREWPACK_INSTALL_REJECTED/);
     assert.equal((await installCrewPack(archivePath, externalHost, installedRoot,
-      new Set(['messages-tool-use', 'acp:codex']))).packId, pack.manifest.id);
+      new Set(['pi', 'acp:codex']))).packId, pack.manifest.id);
 
     const canonical = path.join(dir, 'crews', pack.manifest.id);
     await cp(packDir, canonical, { recursive: true });
@@ -296,7 +299,7 @@ test('external runtime admission stays consistent across CLI release, archive in
       new Set(['messages-tool-use']));
     await assert.rejects(withoutAdapter.forPackId(pack.manifest.id), /PACK_NOT_EXECUTABLE/);
     const withAdapter = new PackRuntimeRegistry(db, dir, value => value, externalHost,
-      new Set(['messages-tool-use', 'acp:codex']));
+      new Set(['pi', 'acp:codex']));
     const registered = await withAdapter.forPackId(pack.manifest.id);
     const actor = { unionId: 'admin-union', chatId: 'ops-chat' };
     const source = { packId: pack.manifest.id, version: pack.manifest.version, packHash: registered.packHash };
@@ -328,7 +331,7 @@ test('external runtime admission stays consistent across CLI release, archive in
     await mkdir(forgeReportDir, { recursive: true });
     await writeFile(path.join(forgeReportDir, 'external.json'),
       JSON.stringify(await fixtureReport(clonedDir, process.env.CREWOS_EVAL_STATE_DIR)));
-    const adapters = createForgeReleaseAdapters(dir, externalHost, new Set(['acp:codex']));
+    const adapters = createForgeReleaseAdapters(dir, externalHost, new Set(['pi', 'acp:codex']));
     const publishingForge = new CrewForge(db, dir, adapters, new Set([actor.unionId]), undefined, false,
       externalHost, new Set(['acp:codex']));
     assert.equal((await publishingForge.recordTrialReportName(started.id, actor, 'external.json', 'external-report')).stage, 'review');
@@ -429,7 +432,7 @@ test('source change and expired or modified report cannot unlock a formal packag
     const reportPath = path.join(dir, 'report.json');
     await writeFile(reportPath, JSON.stringify(report));
     await writeFile(path.join(packDir, 'roles/coordinator/wiki/index.md'), '\nnew content\n', { flag: 'a' });
-    await assert.rejects(packRelease(packDir, reportPath, path.join(dir, 'changed.crew.zip')), /PACK_EVAL_REPORT_MISMATCH/);
+    await assert.rejects(packRelease(packDir, reportPath, path.join(dir, 'changed.crew.zip'), { host }), /PACK_EVAL_REPORT_MISMATCH/);
     const tampered = { ...report, passed: 4 };
     await assert.rejects(verifyEvalReport(tampered), /EVAL_REPORT_SIGNATURE_INVALID/);
     const { signature: _signature, ...oldBody } = { ...report, evaluatedAt: '2020-01-01T00:00:00.000Z' };

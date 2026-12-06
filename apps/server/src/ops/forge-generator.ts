@@ -159,7 +159,7 @@ export function generatedPackFiles(id: string, goal: string, proposal: ForgeProp
     schemaVersion: 1, id, name: `${id} · ${goal.slice(0, 48)}`, version: '0.1.0', executionMode: 'active',
     environmentContract: contract,
     budget: { defaultProjectLimitUsd: 2, defaultStepLimitUsd: 0.4, warnThresholdRatio: 0.8 },
-    roles: proposal.roles.map((role) => ({ id: role.id, runtime: 'messages-tool-use', skills: role.skills,
+    roles: proposal.roles.map((role) => ({ id: role.id, runtime: 'pi', skills: role.skills,
       readDirs: ['inputs', 'outputs'], writeDirs: ['outputs'] })), artifacts,
   };
   const workflowNodes: WorkflowNode[] = nodes.map((nodeId, index) => {

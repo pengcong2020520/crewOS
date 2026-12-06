@@ -36,7 +36,7 @@ export function starterPackFiles(id: string): Record<string, string> {
     environmentContract: { crewosCompat: '>=0.2.0', requiredModelCapabilities: { default: ['tool_use'] },
       requiredMcpTools: [], sandboxProfile: 'py-node-calc' },
     budget: { defaultProjectLimitUsd: 1, defaultStepLimitUsd: 0.2, warnThresholdRatio: 0.8 },
-    roles: [{ id: 'coordinator', runtime: 'messages-tool-use', skills: ['scope-clarify'], readDirs: ['inputs'], writeDirs: ['brief'] }],
+    roles: [{ id: 'coordinator', runtime: 'pi', skills: ['scope-clarify'], readDirs: ['inputs'], writeDirs: ['brief'] }],
     artifacts: [{ id: 'scope_brief', path: 'brief/scope-brief.md' }],
   };
   const workflow = { entry: 'clarify_scope', coordinator: 'coordinator', maxSteps: 3, nodes: [

@@ -5,5 +5,5 @@
   },
   "mcpTools": ["docker_no_network", "feishu_docx"],
   "sandboxProfiles": ["py-node-calc"],
-  "runtimeCapabilities": []
+  "runtimeCapabilities": ["pi"]
 }

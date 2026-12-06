@@ -116,7 +116,8 @@ export class EgressLeaseStore {
       && (input.projectStepLimitUsd === undefined || positive(input.projectStepLimitUsd))
       && positive(input.projectRemainingUsd)
       && (input.nodeLimitUsd === undefined || positive(input.nodeLimitUsd))
-      && integer(input.maxRequests, 1, 24) && integer(input.maxOutputTokens, 1, 8192)
+      && integer(input.maxRequests, 1, input.callerType === 'eval' ? 50 : 24)
+      && integer(input.maxOutputTokens, 1, 8192)
       && (input.maxRequestBytes === undefined || integer(input.maxRequestBytes, 1, 256 * 1024))
       && Array.isArray(input.allowedModels) && input.allowedModels.length === 1
       && input.allowedModels[0] === 'gpt-6-luna'

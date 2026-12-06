@@ -26,11 +26,18 @@ export async function checkGatewayFiles(projectRoot = root, configDir = defaultG
 export async function checkGatewayCompose(file = composeFile) {
   const compose = YAML.parse(await readFile(file, 'utf8'));
   required(compose?.services?.gateway?.image === BIFROST_IMAGE, 'GATEWAY_IMAGE_DRIFT');
-  required(Object.keys(compose.services).sort().join(',') === 'gateway,model-ledger-egress', 'GATEWAY_SERVICE_DRIFT');
-  required(compose.services.gateway.ports === undefined, 'GATEWAY_HOST_PORT_FORBIDDEN');
+  required(Object.keys(compose.services).sort().join(',') === 'gateway,gateway-loopback,model-ledger-egress', 'GATEWAY_SERVICE_DRIFT');
+  required(compose.services.gateway.ports === undefined
+    && Array.isArray(compose.services['gateway-loopback'].ports)
+    && compose.services['gateway-loopback'].ports.length === 1
+    && String(compose.services['gateway-loopback'].ports[0]).startsWith('127.0.0.1:')
+    && String(compose.services['gateway-loopback'].ports[0]).endsWith(':8080'),
+  'GATEWAY_HOST_PORT_DRIFT');
   required(JSON.stringify(compose.services.gateway.networks) === JSON.stringify(['model-internal'])
+    && JSON.stringify(compose.services['gateway-loopback'].networks) === JSON.stringify(['model-ingress', 'model-internal'])
     && JSON.stringify(compose.services['model-ledger-egress'].networks) === JSON.stringify(['model-internal', 'model-egress'])
     && compose.networks?.['model-internal']?.internal === true
+    && compose.networks?.['model-ingress']?.internal !== true
     && compose.networks?.['model-egress']?.internal !== true, 'GATEWAY_NETWORK_DRIFT');
   const volumes = compose.services.gateway.volumes;
   required(Array.isArray(volumes) && volumes.length === 2
@@ -38,9 +45,14 @@ export async function checkGatewayCompose(file = composeFile) {
     && volumes.some(volume => volume.type === 'bind' && volume.target === '/gateway-config' && volume.read_only === true),
   'GATEWAY_PERSISTENCE_DRIFT');
   required(Object.keys(compose.services.gateway.environment).sort().join(',') === 'BIFROST_SETUP_TOKEN,CREWOS_EGRESS_INTERNAL_TOKEN'
+    && Object.keys(compose.services['gateway-loopback'].environment ?? {}).length === 0
+    && compose.services['gateway-loopback'].volumes === undefined
     && Object.keys(compose.services['model-ledger-egress'].environment).sort().join(',') ===
       'CREWOS_EGRESS_ADMIN_TOKEN,CREWOS_EGRESS_DB_PATH,CREWOS_EGRESS_INTERNAL_TOKEN,OPENCODE_GO_API_KEY',
     'GATEWAY_SECRET_SCOPE_DRIFT');
+  required(compose.services['gateway-loopback'].read_only === true
+    && compose.services['gateway-loopback'].build?.dockerfile === 'deploy/gateway-loopback.Dockerfile'
+    && compose.services['gateway-loopback'].build?.context === '..', 'GATEWAY_LOOPBACK_DRIFT');
   required(compose.services['model-ledger-egress'].read_only === true
     && compose.services['model-ledger-egress'].volumes?.some(v => v.type === 'volume' && v.target === '/home/node/data')
     && compose.services['model-ledger-egress'].ports?.length === 1
@@ -62,6 +74,8 @@ export async function checkLiveGateway(expected, project = 'crewos-model-gateway
   required(runDocker(['inspect', '--format', '{{.Config.Image}}', id]).trim() === BIFROST_IMAGE, 'GATEWAY_RUNNING_IMAGE_DRIFT');
   required(runDocker(['inspect', '--format', '{{.State.Health.Status}}', id]).trim() === 'healthy', 'GATEWAY_UNHEALTHY');
   runDocker(['exec', id, 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:8080/health']);
+  const gatewayPorts = JSON.parse(runDocker(['inspect', '--format', '{{json .NetworkSettings.Ports}}', id]));
+  required(Object.values(gatewayPorts).every(bindings => !bindings?.length), 'GATEWAY_RUNNING_HOST_PORT_DRIFT');
   const mounts = JSON.parse(runDocker(['inspect', '--format', '{{json .Mounts}}', id]));
   required(mounts.some(mount => mount.Destination === '/app/data' && mount.Type === 'volume')
     && mounts.some(mount => mount.Destination === '/gateway-config' && mount.Type === 'bind' && mount.RW === false),
@@ -72,6 +86,23 @@ export async function checkLiveGateway(expected, project = 'crewos-model-gateway
     'GATEWAY_INTERNAL_NETWORK_DRIFT');
   const gatewayEnv = JSON.parse(runDocker(['inspect', '--format', '{{json .Config.Env}}', id]));
   required(!gatewayEnv.some(value => value.startsWith('OPENCODE_GO_API_KEY=')), 'GATEWAY_REAL_KEY_EXPOSED');
+  const ingressIds = runDocker(['ps', '--filter', `label=com.docker.compose.project=${project}`,
+    '--filter', 'label=com.docker.compose.service=gateway-loopback', '--format', '{{.ID}}']).trim().split('\n').filter(Boolean);
+  required(ingressIds.length === 1, 'GATEWAY_LOOPBACK_NOT_UNIQUE');
+  const ingressId = ingressIds[0];
+  required(runDocker(['inspect', '--format', '{{.State.Health.Status}}', ingressId]).trim() === 'healthy',
+    'GATEWAY_LOOPBACK_UNHEALTHY');
+  const published = JSON.parse(runDocker(['inspect', '--format', '{{json .NetworkSettings.Ports}}', ingressId]));
+  const boundPorts = Object.entries(published).filter(([, bindings]) => Array.isArray(bindings) && bindings.length > 0);
+  required(boundPorts.length === 1 && published['8080/tcp']?.length === 1
+    && published['8080/tcp'][0].HostIp === '127.0.0.1'
+    && /^[0-9]+$/.test(published['8080/tcp'][0].HostPort), 'GATEWAY_RUNNING_HOST_PORT_DRIFT');
+  const ingressNetworks = Object.keys(JSON.parse(runDocker(['inspect', '--format', '{{json .NetworkSettings.Networks}}', ingressId])));
+  required(ingressNetworks.length === 2 && ingressNetworks.includes(`${project}_model-internal`)
+    && ingressNetworks.includes(`${project}_model-ingress`), 'GATEWAY_LOOPBACK_NETWORK_DRIFT');
+  const ingressEnv = JSON.parse(runDocker(['inspect', '--format', '{{json .Config.Env}}', ingressId]));
+  required(!ingressEnv.some(value => /^(OPENCODE_GO_API_KEY|BIFROST_SETUP_TOKEN|CREWOS_EGRESS_)/.test(value)),
+    'GATEWAY_LOOPBACK_SECRET_EXPOSED');
   const ledgerIds = runDocker(['ps', '--filter', `label=com.docker.compose.project=${project}`,
     '--filter', 'label=com.docker.compose.service=model-ledger-egress', '--format', '{{.ID}}']).trim().split('\n').filter(Boolean);
   required(ledgerIds.length === 1, 'GATEWAY_LEDGER_NOT_UNIQUE');

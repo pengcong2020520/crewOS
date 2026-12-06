@@ -264,7 +264,7 @@ export async function readPiAttemptKnownUsage(scratchDir: string, attemptId: str
           if ((error as NodeJS.ErrnoException).code === 'ENOENT' && starts.size === 0) continue;
           return undefined;
         }
-        const remote = await client.receipts(leaseId, expected && { ...expected, attemptId });
+      const remote = await client.receipts(leaseId, expected && { ...expected, attemptId, callerType: 'attempt' });
         for (const [ordinal, local] of localCompleted) {
           const row = remote[ordinal - 1];
           if (row?.status !== 'completed' || local.costUsd !== row.costUsd

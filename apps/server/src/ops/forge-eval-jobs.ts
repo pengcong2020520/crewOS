@@ -12,6 +12,7 @@ import { serviceRuntimeCapabilities } from '../agents/runtime-admission.js';
 import { collectPackFiles, packContentHash } from '../../../../packages/cli/src/pack.js';
 import { loadCrewPack } from '../../../../packages/protocol/src/crew.js';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
+import type { PiGatewayConfig } from '../agents/pi-gateway-client.js';
 
 type JobStatus = 'queued' | 'running' | 'canceling' | 'succeeded' | 'failed' | 'canceled' | 'interrupted';
 interface JobRow {
@@ -22,7 +23,7 @@ interface JobRow {
   status: JobStatus; report_name: string | null; error_code: string | null; usage_json: string | null;
   created_at: string; updated_at: string;
 }
-interface StoredUsage { schemaVersion: 1; priceTable: 'opencode-go-local-2026-11-29'; ledger: EvalAttemptLedger;
+interface StoredUsage { schemaVersion: 1 | 2; priceTable?: 'opencode-go-local-2026-11-29'; ledger: EvalAttemptLedger;
   knownCostUsd: number | null; costUsd: number | null; unknownAttempts: number }
 export interface EvalPlan { available: boolean; reason?: string; providerId?: string; caseCount?: number;
   maxOutputTokens?: number; estimatedMaxCostUsd?: number; packHash?: string; pricingBaseUrl?: string }
@@ -126,7 +127,8 @@ export class ForgeEvalJobs {
   constructor(private readonly db: CrewDb, private readonly forge: CrewForge, private readonly repoRoot: string,
     private readonly host?: HostEnvironment, private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly evaluate: typeof evalCrewPack = evalCrewPack,
-    private readonly configuredAdapters?: ReadonlySet<string>) {}
+    private readonly configuredAdapters?: ReadonlySet<string>,
+    private readonly gateway?: PiGatewayConfig) {}
 
   recoverInterrupted(): number {
     const result = this.db.raw.prepare(`UPDATE forge_eval_jobs SET status='interrupted',error_code='FORGE_EVAL_INTERRUPTED',
@@ -199,6 +201,16 @@ export class ForgeEvalJobs {
       const ledger = JSON.parse(raw) as EvalAttemptLedger;
       if (!Number.isSafeInteger(ledger.dispatched) || !Array.isArray(ledger.usage) ||
         !Number.isSafeInteger(ledger.unknownAttempts)) return null;
+      if (this.gateway) {
+        if (ledger.source !== 'gateway' || !/^[a-f0-9-]{36}$/.test(ledger.leaseId ?? '')
+          || ledger.usage.some(item => !Number.isFinite(item.costUsd) || item.costUsd! < 0
+            || !/^[a-f0-9-]{36}$/.test(item.requestId ?? '')
+            || !/^[a-f0-9]{64}$/.test(item.rawSha256 ?? ''))) return null;
+        const knownCostUsd = ledger.usage.reduce((sum, item) => sum + item.costUsd!, 0);
+        return JSON.stringify({ schemaVersion: 2, ledger, knownCostUsd,
+          costUsd: ledger.unknownAttempts === 0 && ledger.usage.length === ledger.dispatched ? knownCostUsd : null,
+          unknownAttempts: ledger.unknownAttempts } satisfies StoredUsage);
+      }
       const priced = this.priceLedger(row, ledger);
       const value: StoredUsage = { schemaVersion: 1, priceTable: 'opencode-go-local-2026-11-29',
         ledger, ...priced };
@@ -209,7 +221,7 @@ export class ForgeEvalJobs {
   private metering(row: JobRow): { knownCostUsd: number | null; costUsd: number | null; unknownAttempts: number | null } {
     if (!row.usage_json) return { knownCostUsd: null, costUsd: null, unknownAttempts: null };
     const value = JSON.parse(row.usage_json) as StoredUsage | EvalAttemptLedger;
-    if ('schemaVersion' in value && value.schemaVersion === 1) {
+    if ('schemaVersion' in value && (value.schemaVersion === 1 || value.schemaVersion === 2)) {
       return { knownCostUsd: value.knownCostUsd, costUsd: value.costUsd,
         unknownAttempts: value.unknownAttempts };
     }
@@ -272,6 +284,9 @@ export class ForgeEvalJobs {
     const session = this.forge.get(sessionId, actor);
     if (session.stage !== 'trial' || !session.pack_hash) return { available: false, reason: 'FORGE_STAGE_CONFLICT' };
     if (!this.host) return { available: false, reason: 'FORGE_HOST_ENVIRONMENT_MISSING', packHash: session.pack_hash };
+    if (!this.gateway && this.evaluate === evalCrewPack) {
+      return { available: false, reason: 'FORGE_EVAL_GATEWAY_REQUIRED', packHash: session.pack_hash };
+    }
     try {
       const packDir = path.join(this.repoRoot, 'crews', session.pack_id);
       if (packContentHash(await collectPackFiles(packDir)) !== session.pack_hash) {
@@ -285,10 +300,13 @@ export class ForgeEvalJobs {
         return { available: false, reason: 'FORGE_HOST_ENVIRONMENT_MISMATCH', packHash: session.pack_hash };
       }
       const raw = YAML.parse(await readFile(path.join(packDir, 'evals', 'promptfooconfig.yaml'), 'utf8')) as unknown;
-      const parsed = validateEvalConfig(raw, this.env);
+      const parsed = validateEvalConfig(raw, this.gateway ? { ...this.env,
+        MODEL_NAME: 'gpt-6-luna', MODEL_BASE_URL: 'https://opencode.ai/inference/go/anthropic',
+        MODEL_API_KEY: 'gateway-plan-placeholder' } : this.env);
       const provider = (parsed.resolved.providers as Array<{ config: Record<string, unknown> }>)[0]!;
       const maxOutputTokens = Number(provider.config.max_tokens ?? provider.config.max_completion_tokens);
-      const baseUrl = parsed.providerType === 'anthropic-messages'
+      const baseUrl = this.gateway ? 'https://opencode.ai/inference/go/anthropic'
+        : parsed.providerType === 'anthropic-messages'
         ? parsed.childEnv.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com/v1'
         : parsed.childEnv.OPENAI_API_BASE_URL ?? 'https://api.openai.com/v1';
       const model = parsed.providerId.split(':').slice(2).join(':');
@@ -359,17 +377,40 @@ export class ForgeEvalJobs {
       if (session.stage !== 'trial' || session.pack_hash !== row.pack_hash || !this.host) throw new Error('FORGE_PACK_CHANGED');
       const result = await this.evaluate(path.join(this.repoRoot, 'crews', session.pack_id), this.host,
         reportPath, diagnosticsPath, { signal: controller.signal, usagePath,
+          ...(this.gateway ? { gateway: { config: this.gateway,
+            application: { callerType: 'eval' as const, projectId: session.id,
+              nodeId: 'forge-eval', attemptId: id, projectStepLimitUsd: row.max_cost_usd,
+              projectRemainingUsd: row.max_cost_usd, maxRequests: row.case_count,
+              maxOutputTokens: row.max_output_tokens, maxRequestBytes: 100_000,
+              allowedModels: ['gpt-6-luna'] } } } : {}),
           availableRuntimes: serviceRuntimeCapabilities(this.host, this.configuredAdapters),
           expected: { packHash: row.pack_hash, providerId: row.provider_id, caseCount: row.case_count,
             maxOutputTokens: row.max_output_tokens, baseUrl: row.pricing_base_url } });
       if (controller.signal.aborted || result.packHash !== row.pack_hash) throw new Error('EVAL_CANCELLED');
+      const usage = await readFile(usagePath, 'utf8').catch(() => null);
+      const stored = this.storedUsage(row, usage);
+      if (this.gateway) {
+        const evidence = result.gatewayEvidence;
+        const metering = stored ? JSON.parse(stored) as StoredUsage : undefined;
+        const signed = JSON.parse(await readFile(reportPath, 'utf8')) as { gatewayEvidence?: typeof evidence };
+        const actual = usage ? JSON.parse(usage) as EvalAttemptLedger : undefined;
+        if (!evidence || !metering || metering.schemaVersion !== 2 || metering.costUsd === null
+          || Math.abs(metering.costUsd - evidence.costUsd) > 1e-9
+          || JSON.stringify(signed.gatewayEvidence) !== JSON.stringify(evidence)
+          || !actual || actual.leaseId !== evidence.leaseId
+          || actual.usage.length !== evidence.receipts.length
+          || actual.usage.some((item, index) => item.requestId !== evidence.receipts[index]?.requestId
+            || item.rawSha256 !== evidence.receipts[index]?.rawSha256
+            || item.costUsd !== evidence.receipts[index]?.costUsd)) {
+          throw new Error('EVAL_GATEWAY_RECEIPTS_INCOMPLETE');
+        }
+      }
       // Once a signed report is ready, finishing its verified stage transition
       // wins over a late cancel; otherwise a cancel could strand review+job state.
       this.finalizing.add(id);
       await this.forge.recordTrialReportName(sessionId, actor, reportName, `studio:trial:${id}`);
-      const usage = await readFile(usagePath, 'utf8').catch(() => null);
       this.db.raw.prepare(`UPDATE forge_eval_jobs SET status='succeeded',report_name=?,usage_json=?,updated_at=?
-        WHERE id=? AND status='running'`).run(reportName, this.storedUsage(row, usage), new Date().toISOString(), id);
+        WHERE id=? AND status='running'`).run(reportName, stored, new Date().toISOString(), id);
     } catch (error) {
       const usage = await readFile(usagePath, 'utf8').catch(() => null);
       const canceled = controller.signal.aborted || (this.db.raw.prepare('SELECT status FROM forge_eval_jobs WHERE id=?')
