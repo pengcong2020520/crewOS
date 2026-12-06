@@ -12,6 +12,7 @@ import { ChannelConfiguration } from '../apps/server/src/gateway/channel-configu
 import { startConsoleServer } from '../apps/server/src/web/console-server.js';
 import { readProjectBillingSnapshot } from '../apps/server/src/web/project-billing.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { hashPack } from '../packages/protocol/src/hash.js';
 import { buildPackArchive, collectPackFiles, packContentHash, sha256 } from '../packages/cli/src/pack.js';
 import { packRelease } from '../packages/cli/src/release.js';
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
@@ -25,6 +26,19 @@ const run = (root: string, backup: string, apply = false) => spawnSync(process.e
   [cli, '--root', root, '--backup-dir', backup, ...(apply ? ['--apply'] : [])],
   { cwd: repoRoot, encoding: 'utf8', timeout: 30_000, maxBuffer: 1_000_000 });
 
+async function registerVariant(db: CrewDb, root: string, source: string, id: string, version: string): Promise<string> {
+  const snapshot = path.join(root, 'data', 'pack-snapshots', 'variants', id, version);
+  await cp(source, snapshot, { recursive: true });
+  const manifestFile = path.join(snapshot, 'crew.yaml');
+  const manifest = YAML.parse(await readFile(manifestFile, 'utf8')) as Record<string, unknown>;
+  manifest.version = version;
+  await writeFile(manifestFile, YAML.stringify(manifest));
+  const hash = await hashPack(snapshot);
+  db.raw.prepare(`INSERT INTO crew_packs (pack_id,version,pack_hash,storage_dir,manifest_json,status)
+    VALUES (?,?,?,?,?,'active')`).run(id, version, hash, snapshot, JSON.stringify(manifest));
+  return snapshot;
+}
+
 test('cold reset keeps channel settings and runnable snapshots, skips old runtime packs and all project history', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'crewos-db-reset-')));
   const backup = `${root}-cold`;
@@ -34,6 +48,14 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
   try {
     for (const id of ['mvp-fullstack-crew', 'mvp-brief-spec-crew'])
       await cp(path.join(repoRoot, 'crews', id), path.join(root, 'crews', id), { recursive: true });
+    const briefDir = path.join(root, 'crews', 'mvp-brief-spec-crew');
+    const briefManifestFile = path.join(briefDir, 'crew.yaml');
+    const briefManifest = YAML.parse(await readFile(briefManifestFile, 'utf8')) as Record<string, unknown>;
+    const retiredName = ['Open', 'Claw'].join('');
+    briefManifest.description = `Legacy ${retiredName} and AcP: references in the manifest`;
+    await writeFile(briefManifestFile, YAML.stringify(briefManifest));
+    const roleFile = path.join(briefDir, 'roles', 'coordinator', 'AGENTS.md');
+    await writeFile(roleFile, `${await readFile(roleFile, 'utf8')}\nLegacy ${retiredName} and AcP: references.\n`);
     const obsoleteDir = path.join(root, 'crews', 'obsolete-pack');
     await cp(path.join(repoRoot, 'crews', 'mvp-fullstack-crew'), obsoleteDir, { recursive: true });
     const obsoleteManifestFile = path.join(obsoleteDir, 'crew.yaml');
@@ -57,6 +79,14 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
     db.raw.prepare('INSERT INTO feishu_user_identities VALUES (?,?,?,?)').run('app', 'open', 'union', at);
     db.raw.prepare('INSERT INTO feishu_role_images VALUES (?,?,?,?,?)').run('app', 'feishu', 'b'.repeat(64), 'img', at);
     const brief = await runtime.forChat('chat-live');
+    const oldBriefSnapshot = await registerVariant(db, root, briefDir, 'mvp-brief-spec-crew', '0.0.1');
+    const staleSnapshot = path.join(root, 'data', 'pack-snapshots', 'variants', 'mvp-brief-spec-crew', 'stale-current');
+    await cp(briefDir, staleSnapshot, { recursive: true });
+    const staleRoleFile = path.join(staleSnapshot, 'roles', 'coordinator', 'AGENTS.md');
+    await writeFile(staleRoleFile, `${await readFile(staleRoleFile, 'utf8')}\nStale copy.\n`);
+    db.raw.prepare(`INSERT INTO crew_packs (pack_id,version,pack_hash,storage_dir,manifest_json,status)
+      VALUES (?,?,?,?,?,'active')`).run('mvp-brief-spec-crew', brief.pack.manifest.version,
+        await hashPack(staleSnapshot), staleSnapshot, JSON.stringify(brief.pack.manifest));
     db.raw.prepare(`INSERT INTO crew_packs (pack_id,version,pack_hash,storage_dir,manifest_json)
       VALUES (?,?,?,?,?)`).run(obsoleteManifest.id, obsoleteManifest.version, 'c'.repeat(64),
       path.join(root, 'data', 'pack-snapshots', obsoleteManifest.id, 'missing'), JSON.stringify(obsoleteManifest));
@@ -96,10 +126,24 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
     const dry = run(root, backup);
     assert.equal(dry.status, 0, dry.stderr);
     const preview = JSON.parse(dry.stdout) as { mode: string; coldBackup: string; migrated: Record<string, number>;
-      defaultPackFallbacks: Array<{ chatId: string; from: string; to: string }> };
+      defaultPackFallbacks: Array<{ chatId: string; from: string; to: string }>;
+      skippedPacks: Array<{ id: string; version: string; reason: string }>;
+      retiredRuntimeMentions: Array<{ id: string; version: string;
+        locations: Array<{ file: string; terms: string[] }> }> };
     assert.equal(preview.mode, 'dry-run');
     assert.equal(preview.coldBackup, backup);
     assert.equal(preview.migrated.crew_packs, 1);
+    assert.ok(preview.skippedPacks.some((row) => row.id === 'mvp-brief-spec-crew'
+      && row.version === '0.0.1' && row.reason === 'historical_version'));
+    assert.ok(preview.skippedPacks.some((row) => row.id === 'mvp-brief-spec-crew'
+      && row.version === brief.pack.manifest.version && row.reason === 'repository_mismatch'));
+    const mention = preview.retiredRuntimeMentions.find((row) => row.id === 'mvp-brief-spec-crew');
+    assert.equal(mention?.version, brief.pack.manifest.version);
+    assert.ok(mention?.locations.some((location) => location.file === 'crew.yaml'
+      && location.terms.includes('acp:') && location.terms.includes(retiredName.toLowerCase())));
+    assert.ok(mention?.locations.some((location) => location.file === 'roles/coordinator/AGENTS.md'
+      && location.terms.includes('acp:') && location.terms.includes(retiredName.toLowerCase())));
+    assert.ok(mention?.locations.every((location) => !location.terms.includes('messages-tool-use')));
     assert.deepEqual(preview.defaultPackFallbacks, [
       { chatId: 'chat-old', from: 'obsolete-pack', to: 'mvp-fullstack-crew' },
     ]);
@@ -109,17 +153,22 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
     const applied = run(root, backup, true);
     assert.equal(applied.status, 0, applied.stderr);
     const report = JSON.parse(applied.stdout) as { mode: string; migrated: Record<string, number>;
-      skipped: Record<string, number>; moved: string[] };
+      skipped: Record<string, number>; moved: string[]; retiredRuntimeMentions: typeof preview.retiredRuntimeMentions };
     assert.equal(report.mode, 'applied');
     assert.equal(report.migrated.channels, 2);
     assert.equal(report.migrated.channel_config_changes, 2);
     assert.equal(report.migrated.crewforge_sessions, 0);
     assert.equal(report.skipped.projects, 1);
+    assert.deepEqual(report.retiredRuntimeMentions, preview.retiredRuntimeMentions);
     assert.ok(report.moved.includes('workspace'));
     assert.deepEqual(await readFile(path.join(backup, 'old', 'data', 'crewos.sqlite')), beforeDb);
     assert.equal((await readFile(path.join(backup, 'old', 'workspace', project.id, 'source'), 'utf8')),
       'private project history');
     await assert.rejects(readFile(path.join(root, 'data', 'forge-releases', `${oldSessionId}.crew.zip`)));
+    await assert.rejects(readFile(path.join(oldBriefSnapshot, 'crew.yaml')));
+    await assert.rejects(readFile(path.join(staleSnapshot, 'crew.yaml')));
+    assert.equal((await readFile(path.join(backup, 'old', path.relative(root, oldBriefSnapshot), 'crew.yaml'), 'utf8'))
+      .includes('0.0.1'), true);
 
     fresh = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
     for (const table of ['projects', 'project_events', 'runtime_attempts', 'runtime_attempt_reconciliations',
@@ -135,6 +184,9 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
     assert.equal(fresh.raw.prepare('SELECT COUNT(*) AS n FROM feishu_user_identities').get()!.n, 1);
     assert.equal(fresh.raw.prepare('SELECT COUNT(*) AS n FROM feishu_role_images').get()!.n, 1);
     assert.equal(fresh.raw.prepare('SELECT pack_id FROM crew_packs').get()!.pack_id, 'mvp-brief-spec-crew');
+    const restoredBrief = fresh.raw.prepare('SELECT storage_dir FROM crew_packs WHERE pack_id=?')
+      .get('mvp-brief-spec-crew') as { storage_dir: string };
+    assert.equal(await hashPack(restoredBrief.storage_dir), brief.packHash);
     assert.equal(readProjectBillingSnapshot(fresh, project.id), undefined);
     const restarted = new PackRuntimeRegistry(fresh, root, (pack) => pack.manifest.id);
     const live = await restarted.forChat('chat-live');
@@ -159,7 +211,7 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
   }
 });
 
-test('a signed, currently admitted Forge release retains its ZIP and formal snapshot', async () => {
+test('a published default version and the latest registration survive while older versions stay cold', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'crewos-db-reset-formal-')));
   const backup = `${root}-cold`;
   const state = path.join(root, 'private-signing-state');
@@ -230,15 +282,30 @@ test('a signed, currently admitted Forge release retains its ZIP and formal snap
     const oldRegistry = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host);
     oldRegistry.seedChannel('formal-chat', 'feishu', '正式团队群', id, 3, 0.5);
     const initial = await oldRegistry.forChat('formal-chat');
+    const olderSnapshot = await registerVariant(db, root, initial.pack.dir, id, '0.1.0');
+    const latestSnapshot = await registerVariant(db, root, initial.pack.dir, id, '9.0.0');
     db.close(); db = undefined;
+
+    const dry = run(root, backup);
+    assert.equal(dry.status, 0, dry.stderr);
+    const preview = JSON.parse(dry.stdout) as { migrated: Record<string, number>;
+      skippedPacks: Array<{ id: string; version: string; reason: string }>;
+      snapshots: string[]; releases: string[] };
+    assert.equal(preview.migrated.crew_packs, 2);
+    assert.ok(preview.skippedPacks.some((row) => row.id === id && row.version === '0.1.0'
+      && row.reason === 'historical_version'));
+    assert.equal(preview.snapshots.length, 2);
+    assert.equal(preview.releases.length, 1);
 
     const applied = run(root, backup, true);
     assert.equal(applied.status, 0, applied.stderr);
-    const output = JSON.parse(applied.stdout) as { migrated: Record<string, number>; snapshots: string[]; releases: string[] };
+    const output = JSON.parse(applied.stdout) as typeof preview;
     assert.equal(output.migrated.crewforge_sessions, 1);
-    assert.equal(output.migrated.crew_packs, 1);
-    assert.equal(output.snapshots.length, 1);
+    assert.equal(output.migrated.crew_packs, 2);
+    assert.equal(output.snapshots.length, 2);
     assert.equal(output.releases.length, 1);
+    await assert.rejects(readFile(path.join(olderSnapshot, 'crew.yaml')));
+    assert.ok((await readFile(path.join(latestSnapshot, 'crew.yaml'), 'utf8')).includes('9.0.0'));
     assert.deepEqual(await readFile(archivePath), await readFile(path.join(backup, 'old', 'data',
       'forge-releases', `${sessionId}.crew.zip`)));
     fresh = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
@@ -246,6 +313,8 @@ test('a signed, currently admitted Forge release retains its ZIP and formal snap
     const active = await restarted.forChat('formal-chat');
     assert.equal(active.packHash, initial.packHash);
     assert.equal(active.pack.manifest.id, id);
+    assert.deepEqual(fresh.raw.prepare('SELECT version FROM crew_packs WHERE pack_id=? ORDER BY version')
+      .all(id).map((row) => row.version), [initial.pack.manifest.version, '9.0.0']);
     assert.equal(fresh.raw.prepare('SELECT COUNT(*) AS n FROM projects').get()!.n, 0);
   } finally {
     fresh?.close(); db?.close();

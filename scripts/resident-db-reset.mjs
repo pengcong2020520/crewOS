@@ -13,7 +13,7 @@ import { CrewDb } from '../dist/apps/server/src/store/db.js';
 import { ChannelConfiguration, channelConfigSnapshot } from '../dist/apps/server/src/gateway/channel-configuration.js';
 import { serviceRuntimeCapabilities } from '../dist/apps/server/src/agents/runtime-admission.js';
 import { doctorCheckExecution, validatePackAssets } from '../dist/packages/cli/src/doctor.js';
-import { allowedPackFile, packContentHash, sha256 } from '../dist/packages/cli/src/pack.js';
+import { allowedPackFile, collectPackFiles, packContentHash, sha256 } from '../dist/packages/cli/src/pack.js';
 import { hashPack } from '../dist/packages/protocol/src/hash.js';
 import { loadCrewPack, validateCrewDefinition } from '../dist/packages/protocol/src/crew.js';
 import { assertSafePath } from '../dist/packages/core-guard/src/access.js';
@@ -47,7 +47,29 @@ function argumentsFrom(argv) {
 }
 
 function rows(db, name, names) {
-  return names.has(name) ? db.prepare(`SELECT * FROM ${identifier(name)}`).all() : [];
+  return names.has(name) ? db.prepare(`SELECT * FROM ${identifier(name)}
+    ${name === 'crew_packs' ? 'ORDER BY rowid' : ''}`).all() : [];
+}
+
+// The service's admitted runtimes decide which legacy names matter in retained text.
+// Keep this export as the one source for a later repository guard to consume.
+export function retiredRuntimeTerms(admitted) {
+  return ['openclaw', 'messages-tool-use', 'acp:'].filter((term) => term === 'acp:'
+    ? ![...admitted].some((runtime) => runtime.startsWith(term)) : !admitted.has(term));
+}
+
+async function retiredRuntimeMentions(row, admitted) {
+  const terms = retiredRuntimeTerms(admitted);
+  if (!terms.length) return undefined;
+  const files = await collectPackFiles(path.resolve(row.storage_dir));
+  const locations = files.filter((file) => file.path === 'crew.yaml'
+    || (file.path.startsWith('roles/') && file.path.endsWith('.md')))
+    .flatMap((file) => {
+      const content = Buffer.from(file.bytes).toString('utf8').toLowerCase();
+      const found = terms.filter((term) => content.includes(term));
+      return found.length ? [{ file: file.path, terms: found }] : [];
+    });
+  return locations.length ? { id: row.pack_id, version: row.version, locations } : undefined;
 }
 
 function assertChecks(db, label) {
@@ -128,19 +150,28 @@ async function safePublished(root, row, admitted) {
   if (packContentHash(files) !== row.pack_hash || !archive['crewpack.eval.json'] ||
     sha256(archive['crewpack.eval.json']) !== trial.reportSha256)
     fail('RESET_FORGE_ARCHIVE_MISMATCH', row.id);
-  return { relative: path.relative(root, archivePath) };
+  return { relative: path.relative(root, archivePath), version: manifest.version };
 }
 
-async function canonicalUsable(root, id, admitted) {
-  if (!/^[a-z][a-z0-9-]*$/.test(id)) return false;
+async function canonicalPack(root, id, admitted) {
+  if (!/^[a-z][a-z0-9-]*$/.test(id)) return undefined;
   const dir = path.join(root, 'crews', id);
   try {
     const real = await realpath(dir);
-    if (real !== dir || !(await lstat(dir)).isDirectory()) return false;
+    if (real !== dir || !(await lstat(dir)).isDirectory()) return undefined;
     const pack = await loadCrewPack(dir);
-    if (pack.manifest.id !== id || !doctorCheckExecution(pack, admitted).ok) return false;
-    return (await validatePackAssets(pack)).ok && /^[a-f0-9]{64}$/.test(await hashPack(dir));
-  } catch { return false; }
+    if (pack.manifest.id !== id || !doctorCheckExecution(pack, admitted).ok
+      || !(await validatePackAssets(pack)).ok) return undefined;
+    const hash = await hashPack(dir);
+    return /^[a-f0-9]{64}$/.test(hash) ? { version: pack.manifest.version, hash } : undefined;
+  } catch { return undefined; }
+}
+
+function pointsToPublished(row, session) {
+  if (row.version !== session.version) return false;
+  let report;
+  try { report = JSON.parse(row.eval_report_json ?? '{}'); } catch { return false; }
+  return report?.sessionId === session.id;
 }
 
 async function buildPlan(root, dbFile, admitted) {
@@ -155,31 +186,62 @@ async function buildPlan(root, dbFile, admitted) {
     const oldCounts = Object.fromEntries([...names].sort().map((name) =>
       [name, Number(old.prepare(`SELECT COUNT(*) AS n FROM ${identifier(name)}`).get().n)]));
     const tableRows = Object.fromEntries(teamTables.map((name) => [name, rows(old, name, names)]));
-    const keptPacks = [], skippedPacks = [], snapshots = new Set();
-    for (const row of tableRows.crew_packs) {
-      const result = await safeSnapshot(root, row, admitted);
-      if (result.skip) skippedPacks.push({ id: row.pack_id, version: row.version, reason: result.skip });
-      else { keptPacks.push(row); snapshots.add(result.relative); }
-    }
     const keptPublished = [], skippedPublished = [], releases = new Set();
     for (const row of tableRows.crewforge_sessions) {
       const result = await safePublished(root, row, admitted);
       if (result.skip) skippedPublished.push({ id: row.id, packId: row.pack_id, reason: result.skip });
-      else { keptPublished.push(row); releases.add(result.relative); }
+      else { keptPublished.push({ ...row, reset_version: result.version }); releases.add(result.relative); }
     }
     const sessionsByPack = new Set(tableRows.crewforge_sessions.map((row) => row.pack_id));
+    const publishedByPack = new Map();
+    for (const session of keptPublished) {
+      const group = publishedByPack.get(session.pack_id) ?? [];
+      group.push({ id: session.id, version: session.reset_version });
+      publishedByPack.set(session.pack_id, group);
+    }
+    const latestByPack = new Map();
+    for (const row of tableRows.crew_packs) latestByPack.set(row.pack_id, row);
+    const canonicalByPack = new Map();
+    const keptPacks = [], skippedPacks = [], snapshots = new Set(), mentions = [];
+    for (const row of tableRows.crew_packs) {
+      let reason;
+      if (sessionsByPack.has(row.pack_id)) {
+        const published = publishedByPack.get(row.pack_id) ?? [];
+        if (!published.length) reason = 'publication unavailable';
+        else if (latestByPack.get(row.pack_id) !== row
+          && !published.some((session) => pointsToPublished(row, session))) reason = 'historical_version';
+      } else {
+        if (!canonicalByPack.has(row.pack_id))
+          canonicalByPack.set(row.pack_id, await canonicalPack(root, row.pack_id, admitted));
+        const canonical = canonicalByPack.get(row.pack_id);
+        if (!canonical) reason = 'repository pack unavailable';
+        else if (row.version !== canonical.version) reason = 'historical_version';
+        else if (row.pack_hash !== canonical.hash) reason = 'repository_mismatch';
+      }
+      if (!reason) {
+        const result = await safeSnapshot(root, row, admitted);
+        if (result.skip) reason = result.skip;
+        else {
+          keptPacks.push(row);
+          snapshots.add(result.relative);
+          const mention = await retiredRuntimeMentions(row, admitted);
+          if (mention) mentions.push(mention);
+        }
+      }
+      if (reason) skippedPacks.push({ id: row.pack_id, version: row.version, reason });
+    }
     const publishedIds = new Set(keptPublished.map((row) => row.pack_id));
-    if (!await canonicalUsable(root, fallbackPackId, admitted) || sessionsByPack.has(fallbackPackId))
+    if (!await canonicalPack(root, fallbackPackId, admitted) || sessionsByPack.has(fallbackPackId))
       fail('RESET_DEFAULT_PACK_UNAVAILABLE', fallbackPackId);
     const fallbacks = [];
     for (const channel of tableRows.channels) {
       const selected = channel.default_pack_id;
       const usable = sessionsByPack.has(selected) ? publishedIds.has(selected)
-        : await canonicalUsable(root, selected, admitted);
+        : Boolean(await canonicalPack(root, selected, admitted));
       if (!usable) fallbacks.push({ chatId: channel.chat_id, from: selected, to: fallbackPackId });
     }
     return { oldCounts, tableRows, keptPacks, skippedPacks, snapshots: [...snapshots],
-      keptPublished, skippedPublished, releases: [...releases], fallbacks };
+      keptPublished, skippedPublished, releases: [...releases], fallbacks, mentions };
   } finally { old.close(); }
 }
 
@@ -348,6 +410,7 @@ export async function runResidentDbReset(argv = process.argv.slice(2)) {
   console.log(JSON.stringify({ mode: args.apply ? 'applied' : 'dry-run', db: dbFile, coldBackup: backupDir,
     admittedRuntimes: [...admitted].sort(), oldCounts: plan.oldCounts, migrated, skipped,
     skippedPacks: plan.skippedPacks, skippedPublished: plan.skippedPublished, defaultPackFallbacks: plan.fallbacks,
+    retiredRuntimeMentions: plan.mentions,
     snapshots: plan.snapshots, releases: plan.releases, moved: result?.moved ?? [] }, null, 2));
 }
 
