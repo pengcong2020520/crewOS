@@ -25,6 +25,8 @@ import type { BusinessExperience } from './business-experience.js';
 import type { ConsoleActor, ConsoleCommand, ConsoleControlResult } from '../web/console-sessions.js';
 import { larkTransportSettings } from './lark-transport-settings.js';
 import { renderDiscussionBudgetCard } from './business-cards.js';
+import { formatSelfMediaDeliveryReceipt, publicMediaErrorCode, type SelfMediaDeliveryHook } from '../media/self-media-feishu-delivery.js';
+import { extractInboxMediaRefs, type SelfMediaInboxHook } from '../media/self-media-inbox-hook.js';
 
 const MAX_MESSAGE_ATTACHMENTS = 8;
 
@@ -125,6 +127,9 @@ export interface BusinessChannelOptions {
   channelDiscussion?: ChannelDiscussion;
   businessExperience?: BusinessExperience;
   intake?: IntakeParser;
+  /** Set only when a self-media env flag is configured. Other packs never call it. */
+  selfMediaDelivery?: SelfMediaDeliveryHook;
+  selfMediaInbox?: SelfMediaInboxHook;
   resourceLoader?: (messageId: string, resource: ResourceDescriptor, signal: AbortSignal) => Promise<Buffer>;
   channelFactory?: typeof createLarkChannel;
   deliveryRetryDelaysMs?: { initial: number; max: number };
@@ -608,6 +613,29 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     return Boolean(gateCards && project?.status === 'waiting_gate' && options.db.raw.prepare(`SELECT 1 FROM feishu_gate_cards
       WHERE project_id=? AND node_id=? AND state='sending'`).get(projectId, project.current_node_id));
   };
+  const prepareSelfMediaInbox = async (projectId: string): Promise<string | undefined> => {
+    if (!options.selfMediaInbox) return undefined;
+    const project = options.db.getProject(projectId);
+    if (!project || project.pack_id !== 'self-media-studio') return undefined;
+    if (extractInboxMediaRefs(project.demand_raw).length === 0) return undefined;
+    const prepared = options.db.raw.prepare(`SELECT 1 FROM project_events
+      WHERE project_id=? AND kind='self_media_inbox_prepared' AND dedup_key=?`)
+      .get(projectId, `self-media-inbox:${projectId}`);
+    if (prepared) return undefined;
+    try {
+      await options.selfMediaInbox({
+        db: options.db,
+        project,
+        repoRoot: options.runner.repoRoot,
+        demandText: project.demand_raw,
+      });
+      return undefined;
+    } catch (error) {
+      const code = publicMediaErrorCode(error);
+      options.db.setProjectState(projectId, project.current_node_id, 'failed', code);
+      return code;
+    }
+  };
   const schedule = (projectId: string, chatId: string, retrying = false) => {
     if (stopping) return;
     if (!shouldDispatch(projectId)) return;
@@ -654,6 +682,15 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         }
         await options.roleDiscussion?.abortAndDrain(projectId);
         if (stopping || !shouldDispatch(projectId)) return;
+        const inboxCode = await prepareSelfMediaInbox(projectId);
+        if (inboxCode) {
+          const blocked = options.db.getProject(projectId);
+          const text = `${blocked ? options.db.projectLabel(blocked) : '当前项目'}：收件箱素材未能预处理（${inboxCode}）。工作流未开始。`;
+          try { await channel.send(chatId, { text }, reply); }
+          catch { console.error('CrewOS inbox reply failed: MEDIA_INBOX_REPLY_FAILED'); }
+          return;
+        }
+        if (stopping || !shouldDispatch(projectId)) return;
         const runner = options.runtimes ? (await options.runtimes.forProject(projectId)).runner : options.runner;
         if (stopping || !shouldDispatch(projectId)) return;
         const finished = await runner.resume(projectId);
@@ -675,7 +712,19 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       if (stopping || options.db.getProject(projectId)?.status === 'stopped') return;
       const current = options.db.getProject(projectId);
       if (options.businessExperience) void syncSummary(projectId);
-      const status = await projectStatusText(projectId);
+      let status = await projectStatusText(projectId);
+      let selfMediaReceipt: string | undefined;
+      if (current?.status === 'done' && current.pack_id === 'self-media-studio' && options.selfMediaDelivery) {
+        try {
+          const delivered = await options.selfMediaDelivery({
+            db: options.db, project: current, repoRoot: options.runner.repoRoot,
+          });
+          if (delivered.applicable) selfMediaReceipt = formatSelfMediaDeliveryReceipt(delivered);
+        } catch (error) {
+          selfMediaReceipt = `自媒体投递未完成（${publicMediaErrorCode(error)}）。项目结果已保留。`;
+        }
+        if (selfMediaReceipt) status = `${status}\n\n${selfMediaReceipt}`;
+      }
       if (gateCards && current?.status === 'waiting_gate') {
         try {
           const pack = options.runtimes ? (await options.runtimes.forProject(projectId)).pack : options.ingress.pack;
@@ -686,6 +735,10 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         }
       }
       if (!options.businessExperience) await channel.send(chatId, { text: status }, reply);
+      else if (selfMediaReceipt) {
+        try { await channel.send(chatId, { text: selfMediaReceipt }, reply); }
+        catch { console.error('CrewOS self-media receipt failed: MEDIA_DELIVERY_REPLY_FAILED'); }
+      }
     };
     const task = prior.catch(() => {}).then(() => options.workGate ? options.workGate.runWork(execute) : execute()).catch(async (error: unknown) => {
       const project = options.db.getProject(projectId);

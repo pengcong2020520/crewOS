@@ -1,6 +1,6 @@
 # 自媒体成片与公众号草稿投递
 
-本变更把已经校验过的剪辑计划和公众号稿接到两条真实执行路径上：本机或沙箱里的 `ffmpeg` 出 MP4，以及微信草稿箱的先创建、后删除。它不改工作流引擎、数据库、飞书入口或 `crews/mvp-fullstack-crew`。
+本变更把已经校验过的剪辑计划和公众号稿接到两条真实执行路径上：本机或沙箱里的 `ffmpeg` 出 MP4，以及微信草稿箱的先创建、后删除。执行器本身不改工作流引擎、数据库或 `crews/mvp-fullstack-crew`。飞书入口只在下面的运行时钩子一节里、并且只在显式环境变量打开时接入自媒体包。
 
 维护者批准的是离线可重复的执行器。本页不把「argv 已生成」写成「已经发出成片或草稿」。
 
@@ -78,3 +78,22 @@ token 或其他接口返回 `errcode === 40164`，或 `errmsg` 含有 `invalid i
 - `--mode docker|local`，默认 `docker`
 
 不加 `--render` 或不加 `--publish-wechat` 时，只运行 `packageSelfMediaArtifacts`，向 stdout 打一行 JSON 摘要，不执行 ffmpeg，也不访问微信。`--render` 才调用 `executeEditPlanRender`。`--publish-wechat` 才调用 `publishWechatDraft`。脚本需要先 `npm run build`，因为它加载 `dist/` 里的模块。失败时 stderr 只有错误代码。
+
+## 飞书运行时钩子
+
+`apps/server/src/feishu-dev.ts` 用 `createSelfMediaChannelHooks(process.env)` 构造可选钩子。三个变量都未设置时，返回空对象，`connectBusinessChannel` 的行为与接入前一致，已有团队包不会进入自媒体分支。
+
+| 变量 | 作用 |
+| --- | --- |
+| `CREWOS_MEDIA_INBOX_DIR` | 受控宿主目录。需求里的 `inbox:<相对路径>`（项目由 `/new` 或 @机器人 立项，不是单独的 `/run`）在 `runner.resume` 之前解析。非法、越界或缺失的引用会使项目变为 `failed`，群里只看到 `MEDIA_INBOX_*` 代码，工作流不开始。 |
+| `CREWOS_MEDIA_FFMPEG_IMAGE` | 必须是 `name@sha256:` 加 64 位十六进制。它和上面的目录同时有效时，才对已完成项目调用 `executeEditPlanRender`（rootless Docker）。只设其中一个不会启动容器。 |
+| `CREWOS_WECHAT_PUBLISH_ENABLED` | 仅 `1` 或 `true` 才调用 `publishWechatDraft`。未设置时不会访问微信。 |
+| `CREWOS_WECHAT_CONFIG_PATH` | 可选。传给 `publishWechatDraft` 的显式密钥文件；不设则沿用发布器自己的环境变量和默认文件规则。 |
+
+钩子只认 `pack_id === self-media-studio`，并且三份产物 `video/edit-plan.json`、`article/wechat-draft.md`、`article/publish-spec.json` 都在时才打包。预览 HTML 写到 `workspace/<projectId>/deliveries/self-media/wechat-preview.html`（`0600`，临时文件加 `rename`），不改 `artifacts/`。封面和正文图按 `artifacts/article`、`artifacts`、收件箱的顺序查找真实文件，拒绝符号链接和目录穿越。
+
+幂等键是 `project_events` 的 `self_media_delivered` / `self-media-delivered:<projectId>`。已有记录时返回 `replayed: true`，不再渲染、不再发草稿。渲染或微信失败只把公开代码写进同一条事件和飞书回执（例如 `MEDIA_RENDER_FAILED`、`WECHAT_IP_NOT_WHITELISTED:<ipv4>`），已经是 `done` 的项目保持完成。事件和回执不含宿主绝对路径、AppSecret、AppId 或 access_token。
+
+收件箱预处理把简报写成 `workspace/<projectId>/inputs/media-brief-<n>.md`（`0444`），缓存键是 `<repo>/data/media-cache/<sha256>.json`。同内容的第二个项目命中缓存，不再调用探针。本钩子默认不注入 ASR 或视觉客户端，因此未单独配置时不会为了预处理去调用模型。
+
+本 PR 的证据只到离线测试：`test/self-media-feishu-wiring.test.ts` 覆盖打包回执、二次调用不重复执行、微信未开启、`40164` 出口 IP、收件箱缓存与 `inbox:../` 拒绝，以及飞书线程 mock 里的完成回执。真实飞书群的自媒体验收留在 `crewos-resident`，不在这次离线结果里。
