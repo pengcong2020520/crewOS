@@ -21,10 +21,10 @@
 
 1. `validateEditPlan` 失败就停止，不会起进程。
 2. `hostInputsDir` 和 `hostOutputsDir` 必须是已存在的真实目录。最后一段是符号链接、路径里有 `..`、或输出文件的 realpath 跑出输出目录，都失败关闭。
-3. `mode` 默认是 `docker`。镜像必须是 `name@sha256:` 加 64 位十六进制。argv 来自 `compileFfmpegArgs(plan, { inputsDir: '/inputs', outputsDir: '/outputs' })`，再交给 `buildMediaSandboxDockerArgs`。容器命令以 `ffmpeg` 开头。固定带上 `--network=none`、`--read-only`、`--cap-drop=ALL`、`--security-opt=no-new-privileges:true` 和 `--user=65534:65534`。执行方式是 `execFile('docker', dockerArgv)`。
-4. `mode: 'local'` 用宿主目录编译 argv，再 `execFile(ffmpegBin, renderArgs)`。`ffmpegBin` 或 `ffprobeBin` 的文件名如果是 `sh`、`bash`、`zsh` 或其他 shell，直接拒绝。
+3. `mode` 默认是 `docker`。镜像必须是 `name@sha256:` 加 64 位十六进制。argv 来自 `compileFfmpegArgs(plan, { inputsDir: '/inputs', outputsDir: '/outputs' })`，再交给 `buildMediaSandboxDockerArgs`。容器命令以 `ffmpeg` 开头。固定带上 `--network=none`、`--read-only`、`--cap-drop=ALL`、`--security-opt=no-new-privileges:true` 和 `--user=65534:65534`。执行方式是 `execFile(dockerBin, dockerArgv)`（默认读取 `CREWOS_DOCKER_BIN ?? 'docker'`）。在 POSIX 主机上运行时，会在容器执行期间临时为绑定挂载的目录补齐无根映射 UID `65534` 所需的最小权限位（`outputsDir` 在渲染期补 `o+rwx`、探测期收紧为 `o+rx`，`inputsDir` 尽力补 `o+rx`，`captions.srt` 设为 `0644`），并在 `finally` 中恢复原目录权限。
+4. `mode: 'local'` 用宿主目录编译 argv，再 `execFile(ffmpegBin, renderArgs)`。`dockerBin`、`ffmpegBin` 或 `ffprobeBin` 的文件名如果是 `sh`、`bash`、`zsh` 或其他 shell，直接拒绝。
 5. 计划里有字幕时，先把 `captions.srt` 写进输出目录，滤镜才会找得到它。
-6. 进程返回后检查 `final-video.mp4`：文件存在、不是符号链接、`sizeBytes > 0`。再用 `ffprobe -print_format json -show_format -show_streams` 确认 `kind === 'video'`、`durationSec > 0`，以及分辨率与画幅一致：`9:16` 是 `1080x1920`，`16:9` 是 `1920x1080`，`1:1` 是 `1080x1080`。
+6. 进程返回后检查 `final-video.mp4`：文件存在、不是符号链接、`sizeBytes > 0`。`mode: 'docker'` 继续在同一固定摘要的只读挂载容器（`/outputs` 设为 `readonly`）里执行 `ffprobe -v error -print_format json -show_format -show_streams /outputs/final-video.mp4`，不依赖宿主机安装 `ffmpeg`/`ffprobe`；`mode: 'local'` 用本机 `ffprobeBin` 探测。确认 `kind === 'video'`、`durationSec > 0`，以及分辨率与画幅一致：`9:16` 是 `1080x1920`，`16:9` 是 `1920x1080`，`1:1` 是 `1080x1080`。
 7. 返回 `{ outputPath, sizeBytes, durationSec, width, height, mode, argv, elapsedMs }`。失败信息只有 `MEDIA_RENDER_*` 或既有的 `EDL_` / `MEDIA_` 代码，不回传 stderr。
 
 两条路径都不拼接 shell 字符串，也不设置 `shell: true`。
@@ -64,7 +64,7 @@
 
 ### `40164` 与 IP 白名单
 
-token 或其他接口返回 `errcode === 40164`，或 `errmsg` 含有 `invalid ip ... not in whitelist` 时，抛出 `WECHAT_IP_NOT_WHITELISTED:<出口 IP>`。IP 只从这句里提取，不转发原始 `errmsg`，因此不会把密钥或 access_token 带出去。
+token 或其他接口返回 `errcode === 40164`，或 `errmsg` 含有 `invalid ip ... not in whitelist`（包括真实微信返回的 `invalid ip <ipv4> ipv6 ::ffff:<ipv4>, not in whitelist rid: ...` 格式）时，抛出 `WECHAT_IP_NOT_WHITELISTED:<出口 IP>`。IP 只从这句里提取，不转发原始 `errmsg`，因此不会把密钥或 access_token 带出去。
 
 维护者把抛出的出口 IP 加进公众号后台的 IP 白名单后，才能从这台机器创建草稿。本执行器不会改白名单。
 

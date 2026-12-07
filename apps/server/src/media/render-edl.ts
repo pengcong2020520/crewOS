@@ -22,6 +22,7 @@ export interface MediaSandboxSpec {
   commandArgs: readonly string[];
   memoryLimit?: string;
   cpuLimit?: string;
+  outputsReadOnly?: boolean;
 }
 export interface MediaProbeExpectations {
   minDurationSec?: number;
@@ -278,7 +279,7 @@ export function buildMediaSandboxDockerArgs(spec: MediaSandboxSpec): string[] {
     '--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m',
     '--env=HOME=/tmp',
     '--mount', `type=bind,source=${inputs},target=/inputs,readonly`,
-    '--mount', `type=bind,source=${outputs},target=/outputs`,
+    '--mount', `type=bind,source=${outputs},target=/outputs${spec.outputsReadOnly ? ',readonly' : ''}`,
     '--workdir=/outputs',
     spec.image,
     ...sandboxCommand(spec.commandArgs),
