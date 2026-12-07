@@ -1,0 +1,69 @@
+entry: decompose_and_outline
+coordinator: content-strategist
+maxSteps: 16
+
+nodes:
+  - id: decompose_and_outline
+    label: 拆解素材并确认大纲
+    type: task
+    role: content-strategist
+    skills: [material-decompose-and-outline]
+    outputs: [media_outline, clarify_questions]
+    validators: [non_empty_outputs, max_three_clarify_questions]
+    validatorConfig:
+      max_three_clarify_questions: {artifactId: clarify_questions}
+    instructions: >-
+      阅读当前输入和上下文，写出可审核的公众号大纲和短视频节奏。大纲遵守 wechat-article-publisher 的阶段 0 与阶段 1：四层卡、标题候选、中心命题、主对比轴、章节判断和论证底盘。无阻塞分歧时 clarify_questions 为空数组；有分歧时最多三道单选题。未获明确确认前不写正文，不生成剪辑计划。
+    next: gate_outline_confirm
+  - id: gate_outline_confirm
+    label: 确认内容大纲
+    type: human_gate
+    role: content-strategist
+    next: author_video_edl
+    rejectTarget: decompose_and_outline
+  - id: author_video_edl
+    label: 编写短视频剪辑计划
+    type: task
+    role: video-editor
+    skills: [edl-video-assembly]
+    dependsOnArtifacts: [media_outline, clarify_questions]
+    outputs: [video_edl, video_script]
+    validators: [non_empty_outputs]
+    instructions: >-
+      依据已确认大纲编写 video/edit-plan.json 与分镜说明。剪辑计划必须是 EditPlan schemaVersion 1 的 JSON，只使用相对媒体路径和声明字段。不拼接 shell，不调用 ffmpeg。若已有审校阻断且指出剪辑问题，只修订被指出的时间轴和路径。
+    next: draft_wechat_article
+  - id: draft_wechat_article
+    label: 撰写公众号研究增强稿
+    type: task
+    role: wechat-writer
+    skills: [wechat-article-publisher]
+    dependsOnArtifacts: [media_outline, clarify_questions, video_edl, video_script]
+    outputs: [wechat_draft_md, wechat_publish_spec]
+    validators: [non_empty_outputs]
+    instructions: >-
+      只在大纲确认后写作。正文是研究增强稿：不放 H1，不重复标题，开头是 120 到 180 字的本文摘要，并分层写出证据与反证。publish-spec.json 选择六套纯色胶囊之一，author 必须是空字符串，封面目标 900x383，正文图目标 1200x800，replaceExistingByTitle 为 true 时表示新草稿成功后才删除同标题旧草稿。标题、摘要和正文不得出现内部主题名称。本节点不调用微信接口。若本节点因审校退回，按已发布的阻断项修订同一篇。
+    next: audit_media_package
+  - id: audit_media_package
+    label: 审校成片与公众号稿
+    type: review
+    role: content-auditor
+    skills: [media-package-audit]
+    dependsOnArtifacts: [media_outline, clarify_questions, video_edl, video_script, wechat_draft_md, wechat_publish_spec]
+    outputs: [audit_report]
+    validators: [non_empty_outputs, audit_verdict_pass]
+    validatorConfig:
+      audit_verdict_pass: {artifactId: audit_report}
+    maxAutoRetries: 2
+    instructions: >-
+      只读核对剪辑计划、分镜、公众号正文和发布规格。报告首行必须是 VERDICT: PASS 或 VERDICT: BLOCK。BLOCK 的条件包括剪辑计划不符合 EditPlan、正文重复 H1 或缺少 120 到 180 字摘要、主题不在六套纯色胶囊内、作者不是空字符串、标题摘要正文泄漏内部主题名、或证据被写成未经核对的既成事实。不得修改他人产物。
+    onPass: gate_publish_confirm
+    onFailRetry: draft_wechat_article
+  - id: gate_publish_confirm
+    label: 确认是否创建草稿
+    type: human_gate
+    role: content-strategist
+    next: done
+    rejectTarget: draft_wechat_article
+  - id: done
+    label: 项目归档
+    type: done
