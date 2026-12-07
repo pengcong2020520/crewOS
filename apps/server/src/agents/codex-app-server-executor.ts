@@ -202,19 +202,34 @@ async function persistCodexDraftSnapshot(
   }
 }
 
-async function populateSandboxStage(
+export async function populateSandboxStage(
   sandboxStageDir: string,
   declaredOutputs: readonly ArtifactDefinition[],
   artifacts: Readonly<Record<string, string>>,
 ): Promise<void> {
   await rm(sandboxStageDir, { recursive: true, force: true });
-  await mkdir(sandboxStageDir, { recursive: true, mode: 0o700 });
+  // DockerNodeSandbox runs `--user=65534:65534` against this readonly bind mount,
+  // while the parent `stageDir` remains `0o700` on the host. Explicitly set
+  // world-readable modes on staged dirs/files so rootless Linux Docker never
+  // hits EACCES even under restrictive process umasks.
+  await mkdir(sandboxStageDir, { recursive: true, mode: 0o755 });
+  await chmod(sandboxStageDir, 0o755);
   for (const artifact of declaredOutputs) {
     const content = artifacts[artifact.id];
     if (typeof content !== 'string') continue;
     const target = await assertSafePath(sandboxStageDir, artifact.path);
-    await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-    await writeFile(target, content, 'utf8');
+    const relDir = path.dirname(artifact.path.replaceAll('\\', '/'));
+    if (relDir && relDir !== '.') {
+      let current = sandboxStageDir;
+      for (const segment of relDir.split('/')) {
+        if (!segment || segment === '.') continue;
+        current = path.join(current, segment);
+        await mkdir(current, { recursive: true, mode: 0o755 });
+        await chmod(current, 0o755);
+      }
+    }
+    await writeFile(target, content, { encoding: 'utf8', mode: 0o644 });
+    await chmod(target, 0o644);
   }
 }
 
@@ -460,8 +475,12 @@ export class CodexAppServerExecutor implements RoleExecutor {
       const wikiDir = path.join(workDir, 'wiki');
       const contextDir = path.join(workDir, 'context');
       const scratchDir = path.join(workDir, 'scratch');
-      await Promise.all([homeDir, tmpDir, sandboxStageDir, inputsDir, skillsDir, wikiDir, contextDir, scratchDir]
+      await Promise.all([homeDir, tmpDir, inputsDir, skillsDir, wikiDir, contextDir, scratchDir]
         .map((dir) => mkdir(dir, { recursive: true, mode: 0o700 })));
+      // Keep `stageDir` 0o700 on host, while making the bind-mounted sandbox stage
+      // readable by DockerNodeSandbox's unprivileged `--user=65534:65534` user.
+      await mkdir(sandboxStageDir, { recursive: true, mode: 0o755 });
+      await chmod(sandboxStageDir, 0o755);
 
       await writeFile(path.join(homeDir, 'config.toml'), [
         `sqlite_home = ${JSON.stringify(homeDir)}`,

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -8,7 +8,7 @@ import {
   ChannelDiscussion, DEFAULT_CHAT_MAX_TOKENS, DEFAULT_CHAT_TIMEOUT_MS,
   resolveChatMaxTokens, resolveChatTimeoutMs,
 } from '../apps/server/src/agents/channel-discussion.js';
-import { resolveCodexMaxRepairTurns, CodexAppServerExecutor } from '../apps/server/src/agents/codex-app-server-executor.js';
+import { populateSandboxStage, resolveCodexMaxRepairTurns, CodexAppServerExecutor } from '../apps/server/src/agents/codex-app-server-executor.js';
 import { buildExternalRoleContext } from '../apps/server/src/agents/external-role-context.js';
 import { readSharedFactBoard, syncSharedFactBoard } from '../apps/server/src/agents/shared-fact-board.js';
 import { parseAuditVerdict } from '../apps/server/src/engine/audit-verdict.js';
@@ -278,4 +278,29 @@ test('ChannelDiscussion and RoleDiscussion share configurable timeout and output
   });
   assert.equal(await chat.ask({ chatId: 'env-chat', actorUnionId: 'actor', messageId: 'env-msg', text: '你好', pack }), '答复');
   assert.deepEqual(observed, { timeoutMs: 1234, maxOutputTokens: 4321 });
+});
+
+test('populateSandboxStage sets 0755/0644 modes for unprivileged DockerNodeSandbox reads while parent stageDir stays 0700', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-codex-stage-perm-'));
+  t.after(async () => { await rm(root, { recursive: true, force: true }); });
+  const sandboxStageDir = path.join(root, 'sandbox-work');
+  const declaredOutputs = [
+    { id: 'app_server', path: 'app/server.mjs' },
+    { id: 'app_html', path: 'app/public/index.html' },
+    { id: 'app_tests', path: 'tests/server.test.mjs' },
+  ];
+  await populateSandboxStage(sandboxStageDir, declaredOutputs, {
+    app_server: 'export const ok = true;\n',
+    app_html: '<!doctype html><title>ok</title>\n',
+    app_tests: 'import test from "node:test"; test("ok", () => {});\n',
+  });
+  if (process.platform !== 'win32') {
+    assert.equal((await stat(sandboxStageDir)).mode & 0o777, 0o755);
+    assert.equal((await stat(path.join(sandboxStageDir, 'app'))).mode & 0o777, 0o755);
+    assert.equal((await stat(path.join(sandboxStageDir, 'app', 'public'))).mode & 0o777, 0o755);
+    assert.equal((await stat(path.join(sandboxStageDir, 'tests'))).mode & 0o777, 0o755);
+    assert.equal((await stat(path.join(sandboxStageDir, 'app', 'server.mjs'))).mode & 0o777, 0o644);
+    assert.equal((await stat(path.join(sandboxStageDir, 'app', 'public', 'index.html'))).mode & 0o777, 0o644);
+    assert.equal((await stat(path.join(sandboxStageDir, 'tests', 'server.test.mjs'))).mode & 0o777, 0o644);
+  }
 });
