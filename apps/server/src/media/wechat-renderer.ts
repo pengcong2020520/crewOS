@@ -1,7 +1,9 @@
 import path from 'node:path';
 
-export const WECHAT_THEMES = ['minimal-tech', 'deep-blue', 'magazine'] as const;
+/** Internal capsule ids. They are parameters only and must never be written into article HTML. */
+export const WECHAT_THEMES = ['gallery-white', 'mist-report', 'warm-paper', 'mono-margin', 'quiet-tech', 'dark-editorial'] as const;
 export type WechatTheme = typeof WECHAT_THEMES[number];
+export const WECHAT_DEFAULT_THEME: WechatTheme = 'quiet-tech';
 
 export interface WechatRenderInput {
   markdown: string;
@@ -48,82 +50,90 @@ interface ThemeStyle {
   figure: string;
   img: string;
   figcaption: string;
+  chrome: string;
+  preCode: string;
 }
 
-const SANS = "-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Noto Sans SC',sans-serif";
-const MONO = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace";
-const SERIF = "Georgia,'Iowan Old Style','Songti SC','Noto Serif SC',serif";
+interface Capsule {
+  page: string;
+  surface: string;
+  text: string;
+  muted: string;
+  accent: string;
+  accentSoft: string;
+  line: string;
+  h2Width: '3px' | '4px' | '5px';
+  strongColor: string;
+  strongWeight: '700' | '800';
+  strongRule: string;
+  quoteBg: string;
+  quoteColor: string;
+  thBg: string;
+  thLine: string;
+}
+
+const SANS = "-apple-system,BlinkMacSystemFont,'PingFang SC','Noto Sans SC',sans-serif";
+const MONO = 'ui-monospace,SFMono-Regular,Menlo,Consolas,monospace';
+
+function capsuleTheme(c: Capsule): ThemeStyle {
+  return {
+    section: `margin:0 auto;max-width:677px;padding:12px 2px 32px;background-color:${c.page};color:${c.text};border-top:1px solid ${c.accentSoft};font-family:${SANS};font-size:16px;line-height:1.8;`,
+    h1: `margin:0 0 12px;font-size:28px;line-height:1.35;font-weight:700;color:${c.text};`,
+    h2: `margin:28px 0 12px;padding-left:12px;border-left:${c.h2Width} solid ${c.accent};font-size:22px;line-height:1.4;font-weight:700;color:${c.text};`,
+    h3: `margin:22px 0 8px;font-size:18px;line-height:1.45;font-weight:700;color:${c.accent};`,
+    byline: `margin:0 0 22px;font-size:13px;line-height:1.6;color:${c.muted};`,
+    p: `margin:0 0 16px;font-size:16px;line-height:1.8;color:${c.text};`,
+    blockquote: `margin:0 0 16px;padding:12px 14px;background-color:${c.quoteBg};border-left:3px solid ${c.accent};color:${c.quoteColor};`,
+    ul: `margin:0 0 16px;padding-left:1.3em;color:${c.text};`,
+    ol: `margin:0 0 16px;padding-left:1.4em;color:${c.text};`,
+    li: `margin:0 0 6px;line-height:1.75;color:${c.text};`,
+    pre: `margin:0 0 16px;padding:14px 16px;background-color:${c.surface};color:${c.text};border:1px solid ${c.line};font-family:${MONO};font-size:13px;line-height:1.6;`,
+    code: `padding:0 4px;background-color:${c.thBg};color:${c.strongColor};font-family:${MONO};font-size:14px;`,
+    strong: `color:${c.strongColor};font-weight:${c.strongWeight};border-bottom:${c.strongRule};`,
+    em: `font-style:italic;color:${c.text};`,
+    a: `color:${c.accent};text-decoration:underline;`,
+    table: `width:100%;margin:0 0 16px;border-collapse:collapse;background-color:${c.surface};color:${c.text};border:1px solid ${c.line};font-size:14px;`,
+    th: `padding:8px 10px;background-color:${c.thBg};color:${c.text};border-bottom:1px solid ${c.thLine};text-align:left;font-weight:700;`,
+    td: `padding:8px 10px;border:1px solid ${c.line};background-color:${c.surface};color:${c.text};vertical-align:top;`,
+    figure: `margin:0 0 18px;background-color:${c.surface};border:1px solid ${c.line};`,
+    img: 'display:block;width:100%;height:auto;',
+    figcaption: `margin:8px 0 0;font-size:13px;line-height:1.5;color:${c.muted};text-align:center;`,
+    chrome: `background-color:${c.surface};color:${c.text};`,
+    preCode: `font-family:${MONO};font-size:13px;line-height:1.6;background-color:${c.surface};color:${c.text};`,
+  };
+}
 
 const THEMES: Record<WechatTheme, ThemeStyle> = {
-  'minimal-tech': {
-    section: `margin:0 auto;max-width:677px;padding:8px 4px 28px;background:#ffffff;color:#1f2937;font-family:${SANS};font-size:16px;line-height:1.75;word-break:break-word;`,
-    h1: 'margin:0 0 8px;font-size:28px;line-height:1.35;font-weight:700;letter-spacing:-0.02em;color:#111827;',
-    h2: 'margin:28px 0 12px;padding-bottom:6px;border-bottom:1px solid #e5e7eb;font-size:22px;line-height:1.4;font-weight:700;color:#111827;',
-    h3: 'margin:22px 0 8px;font-size:18px;line-height:1.45;font-weight:650;color:#374151;',
-    byline: 'margin:0 0 22px;font-size:13px;letter-spacing:0.04em;color:#6b7280;',
-    p: 'margin:0 0 16px;font-size:16px;line-height:1.8;color:#1f2937;',
-    blockquote: 'margin:0 0 16px;padding:10px 14px;border-left:3px solid #111827;background:#f9fafb;color:#4b5563;',
-    ul: 'margin:0 0 16px;padding-left:1.3em;',
-    ol: 'margin:0 0 16px;padding-left:1.4em;',
-    li: 'margin:0 0 6px;line-height:1.75;',
-    pre: `margin:0 0 16px;padding:14px 16px;overflow-x:auto;border-radius:8px;background:#111827;color:#f9fafb;font-family:${MONO};font-size:13px;line-height:1.6;`,
-    code: `padding:0.1em 0.35em;border-radius:4px;background:#f3f4f6;color:#111827;font-family:${MONO};font-size:0.92em;`,
-    strong: 'font-weight:700;color:#111827;',
-    em: 'font-style:italic;',
-    a: 'color:#111827;text-decoration:underline;',
-    table: 'width:100%;margin:0 0 16px;border-collapse:collapse;font-size:14px;',
-    th: 'padding:8px 10px;border:1px solid #e5e7eb;background:#f3f4f6;text-align:left;font-weight:650;',
-    td: 'padding:8px 10px;border:1px solid #e5e7eb;vertical-align:top;',
-    figure: 'margin:0 0 18px;',
-    img: 'display:block;width:100%;height:auto;border-radius:8px;',
-    figcaption: 'margin-top:6px;font-size:13px;line-height:1.5;color:#6b7280;text-align:center;',
-  },
-  'deep-blue': {
-    section: `margin:0 auto;max-width:677px;padding:12px 6px 32px;background:#f4f7fb;color:#0f2744;font-family:${SANS};font-size:16px;line-height:1.75;word-break:break-word;`,
-    h1: 'margin:0 0 8px;font-size:28px;line-height:1.35;font-weight:700;color:#0b1f44;',
-    h2: 'margin:28px 0 12px;padding-left:10px;border-left:4px solid #1d4ed8;font-size:22px;line-height:1.4;font-weight:700;color:#0b1f44;',
-    h3: 'margin:22px 0 8px;font-size:18px;line-height:1.45;font-weight:650;color:#1e3a8a;',
-    byline: 'margin:0 0 22px;font-size:13px;letter-spacing:0.04em;color:#1d4ed8;',
-    p: 'margin:0 0 16px;font-size:16px;line-height:1.8;color:#0f2744;',
-    blockquote: 'margin:0 0 16px;padding:12px 14px;border-left:3px solid #1d4ed8;background:#e8eef8;color:#1e3a8a;',
-    ul: 'margin:0 0 16px;padding-left:1.3em;color:#0f2744;',
-    ol: 'margin:0 0 16px;padding-left:1.4em;color:#0f2744;',
-    li: 'margin:0 0 6px;line-height:1.75;',
-    pre: `margin:0 0 16px;padding:14px 16px;overflow-x:auto;border-radius:8px;background:#0b1f44;color:#e0e7ff;font-family:${MONO};font-size:13px;line-height:1.6;`,
-    code: `padding:0.1em 0.35em;border-radius:4px;background:#dbe4f3;color:#0b1f44;font-family:${MONO};font-size:0.92em;`,
-    strong: 'font-weight:700;color:#0b1f44;',
-    em: 'font-style:italic;color:#1e3a8a;',
-    a: 'color:#1d4ed8;text-decoration:underline;',
-    table: 'width:100%;margin:0 0 16px;border-collapse:collapse;font-size:14px;background:#ffffff;',
-    th: 'padding:8px 10px;border:1px solid #c7d5ee;background:#dbe4f3;text-align:left;color:#0b1f44;',
-    td: 'padding:8px 10px;border:1px solid #c7d5ee;vertical-align:top;',
-    figure: 'margin:0 0 18px;padding:8px;background:#ffffff;border-radius:12px;',
-    img: 'display:block;width:100%;height:auto;border-radius:8px;',
-    figcaption: 'margin-top:6px;font-size:13px;line-height:1.5;color:#1d4ed8;text-align:center;',
-  },
-  magazine: {
-    section: `margin:0 auto;max-width:677px;padding:16px 8px 36px;background:#faf7f2;color:#2c2420;font-family:${SERIF};font-size:17px;line-height:1.85;word-break:break-word;`,
-    h1: 'margin:0 0 10px;font-size:32px;line-height:1.3;font-weight:700;letter-spacing:0.04em;color:#2c2420;',
-    h2: 'margin:32px 0 12px;font-size:24px;line-height:1.35;font-weight:700;letter-spacing:0.03em;color:#9a3412;',
-    h3: 'margin:22px 0 8px;font-size:18px;line-height:1.45;font-weight:650;font-style:italic;color:#7c2d12;',
-    byline: 'margin:0 0 24px;font-size:13px;letter-spacing:0.14em;text-transform:uppercase;color:#9a3412;',
-    p: 'margin:0 0 16px;font-size:17px;line-height:1.9;color:#2c2420;',
-    blockquote: 'margin:0 0 18px;padding:4px 0 4px 16px;border-left:2px solid #9a3412;color:#7c2d12;font-style:italic;',
-    ul: 'margin:0 0 16px;padding-left:1.2em;',
-    ol: 'margin:0 0 16px;padding-left:1.4em;',
-    li: 'margin:0 0 8px;line-height:1.8;',
-    pre: `margin:0 0 16px;padding:14px 16px;overflow-x:auto;background:#2c2420;color:#faf7f2;font-family:${MONO};font-size:13px;line-height:1.6;`,
-    code: `padding:0.1em 0.35em;background:#f0e6d8;color:#7c2d12;font-family:${MONO};font-size:0.9em;`,
-    strong: 'font-weight:700;color:#9a3412;',
-    em: 'font-style:italic;',
-    a: 'color:#9a3412;text-decoration:underline;',
-    table: 'width:100%;margin:0 0 18px;border-collapse:collapse;font-size:15px;',
-    th: 'padding:8px 10px;border-bottom:2px solid #9a3412;text-align:left;color:#9a3412;font-weight:700;',
-    td: 'padding:8px 10px;border-bottom:1px solid #e7d7c6;vertical-align:top;',
-    figure: 'margin:0 0 20px;',
-    img: 'display:block;width:100%;height:auto;',
-    figcaption: 'margin-top:8px;font-size:13px;letter-spacing:0.04em;color:#9a3412;text-align:center;font-style:italic;',
-  },
+  'gallery-white': capsuleTheme({
+    page: '#fbfbf8', surface: '#fffffc', text: '#1f1f1f', muted: '#6f6f68', accent: '#1f1f1f', accentSoft: '#9a8f7a', line: '#e4e1d8',
+    h2Width: '3px', strongColor: '#111111', strongWeight: '700', strongRule: '1px solid #9a8f7a',
+    quoteBg: '#f4f2ea', quoteColor: '#3d3d38', thBg: '#f0eee7', thLine: '#d8d3c8',
+  }),
+  'mist-report': capsuleTheme({
+    page: '#f4f6f5', surface: '#ffffff', text: '#25313a', muted: '#68737d', accent: '#4f6f73', accentSoft: '#8a969b', line: '#dbe1df',
+    h2Width: '4px', strongColor: '#25313a', strongWeight: '700', strongRule: '2px solid #aab6b5',
+    quoteBg: '#edf1f0', quoteColor: '#46525a', thBg: '#e7ecea', thLine: '#cbd5d2',
+  }),
+  'warm-paper': capsuleTheme({
+    page: '#fbf7ef', surface: '#fffdf8', text: '#2f2923', muted: '#766b60', accent: '#8a6a48', accentSoft: '#c8b89c', line: '#e5dac8',
+    h2Width: '4px', strongColor: '#5f452c', strongWeight: '700', strongRule: '2px solid #d9c6a8',
+    quoteBg: '#f5efe4', quoteColor: '#574b3f', thBg: '#efe6d7', thLine: '#d8c8ae',
+  }),
+  'mono-margin': capsuleTheme({
+    page: '#ffffff', surface: '#ffffff', text: '#111111', muted: '#666666', accent: '#111111', accentSoft: '#b7b7b7', line: '#d9d9d9',
+    h2Width: '5px', strongColor: '#111111', strongWeight: '800', strongRule: '2px solid #111111',
+    quoteBg: '#f5f5f5', quoteColor: '#333333', thBg: '#eeeeee', thLine: '#cfcfcf',
+  }),
+  'quiet-tech': capsuleTheme({
+    page: '#f7f9fb', surface: '#ffffff', text: '#152033', muted: '#647181', accent: '#2f6f8f', accentSoft: '#aeb8c2', line: '#dfe6ec',
+    h2Width: '4px', strongColor: '#1f536b', strongWeight: '700', strongRule: '2px solid #b8c9d2',
+    quoteBg: '#eef4f6', quoteColor: '#334453', thBg: '#e9eff3', thLine: '#ccd7df',
+  }),
+  'dark-editorial': capsuleTheme({
+    page: '#111315', surface: '#171a1d', text: '#f4f1ea', muted: '#b9b6ad', accent: '#b8a36a', accentSoft: '#6f7f8f', line: '#2b3034',
+    h2Width: '4px', strongColor: '#f4f1ea', strongWeight: '800', strongRule: '2px solid #b8a36a',
+    quoteBg: '#1e2226', quoteColor: '#ddd6c8', thBg: '#20252a', thLine: '#3a4148',
+  }),
 };
 
 const KEY_TAGS = ['section', 'h1', 'h2', 'h3', 'p', 'blockquote', 'ul', 'ol', 'li', 'pre', 'code', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'figure', 'img', 'figcaption', 'a', 'strong', 'em'];
@@ -393,16 +403,15 @@ function renderBlocks(blocks: readonly Block[], theme: ThemeStyle, assetsDir: st
       return `<${tag} style="${theme[tag]}">${items}</${tag}>`;
     }
     if (block.kind === 'code') {
-      const fence = `font-family:${MONO};font-size:13px;line-height:1.6;color:inherit;background:transparent;`;
-      return `<pre style="${theme.pre}"><code style="${fence}">${escapeHtml(block.text)}</code></pre>`;
+      return `<pre style="${theme.pre}"><code style="${theme.preCode}">${escapeHtml(block.text)}</code></pre>`;
     }
     if (block.kind === 'table') {
       const head = block.header.map((cell) => `<th style="${theme.th}">${renderInline(cell, theme)}</th>`).join('');
       const body = block.rows.map((row) => {
         const cells = row.map((cell) => `<td style="${theme.td}">${renderInline(cell, theme)}</td>`).join('');
-        return `<tr style="${theme.td}">${cells}</tr>`;
+        return `<tr style="${theme.chrome}">${cells}</tr>`;
       }).join('');
-      return `<table style="${theme.table}"><thead style="border:0;"><tr style="${theme.th}">${head}</tr></thead><tbody style="border:0;">${body}</tbody></table>`;
+      return `<table style="${theme.table}"><thead style="${theme.chrome}"><tr style="${theme.chrome}">${head}</tr></thead><tbody style="${theme.chrome}">${body}</tbody></table>`;
     }
     if (block.kind !== 'figure') fail('WECHAT_INVALID_MARKDOWN');
     const image = classifyImage(assetsDir, block.src);
@@ -415,7 +424,7 @@ function renderBlocks(blocks: readonly Block[], theme: ThemeStyle, assetsDir: st
 }
 
 export function renderWechatArticle(input: WechatRenderInput): WechatArticle {
-  const themeName = input.theme ?? 'minimal-tech';
+  const themeName = input.theme ?? WECHAT_DEFAULT_THEME;
   if (!isTheme(themeName)) fail('WECHAT_INVALID_THEME');
   const theme = THEMES[themeName];
   const title = displayText(input.title, 120, 'WECHAT_INVALID_TITLE');
@@ -464,6 +473,23 @@ function htmlLocalImages(html: string): string[] {
     found.push(src);
   }
   return found;
+}
+
+function forbiddenStyle(style: string): boolean {
+  if (/rgba\s*\(|hsla?\s*\(|rgb\s*\(|linear-gradient|radial-gradient|conic-gradient|box-shadow|text-shadow|\bposition\s*:|url\s*\(|expression\s*\(/i.test(style)) return true;
+  if (/::|:(?:before|after|hover|focus|active)\b/i.test(style)) return true;
+  if (/(^|;)\s*background\s*:/i.test(style)) return true;
+  if (/#[0-9a-f]{8}\b|#[0-9a-f]{4}\b/i.test(style)) return true;
+  if (/\b(?:transparent|currentcolor|white|black|red|blue|green|gray|grey|inherit)\b/i.test(style)) return true;
+  return false;
+}
+
+function styleNotWhitelisted(html: string): boolean {
+  if (/<\s*style\b/i.test(html)) return true;
+  for (const match of html.matchAll(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    if (forbiddenStyle(match[1] ?? match[2] ?? '')) return true;
+  }
+  return false;
 }
 
 function unsafeMarkup(html: string): boolean {
@@ -524,6 +550,7 @@ export function validateWechatArticle(input: WechatValidationInput): WechatValid
   }
   if (input.requireImage && !/<img\b/i.test(html)) issues.push('WECHAT_MISSING_IMAGE');
   if (unsafeMarkup(html)) issues.push('WECHAT_UNSAFE_MARKUP');
+  if (styleNotWhitelisted(html)) issues.push('WECHAT_STYLE_NOT_WHITELISTED');
   for (const tag of missingInlineStyles(html)) issues.push(`WECHAT_MISSING_INLINE_STYLE:${tag}`);
   return { ok: issues.length === 0, issues: [...new Set(issues)] };
 }

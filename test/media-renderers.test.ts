@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { EDL_MAX_CLIPS, editPlanDurationSec, generateSrt, validateEditPlan } from '../apps/server/src/media/edl-schema.js';
 import { MEDIA_FFMPEG_FONT, MEDIA_OUTPUT, buildMediaSandboxDockerArgs, compileFfmpegArgs, validateMediaProbe } from '../apps/server/src/media/render-edl.js';
-import { WECHAT_THEMES, renderWechatArticle, validateWechatArticle, type WechatTheme } from '../apps/server/src/media/wechat-renderer.js';
+import { WECHAT_DEFAULT_THEME, WECHAT_THEMES, renderWechatArticle, validateWechatArticle, type WechatTheme } from '../apps/server/src/media/wechat-renderer.js';
 
 const IMAGE = `media-ffmpeg@sha256:${'a'.repeat(64)}`;
 
@@ -272,15 +272,28 @@ function renderTheme(theme: WechatTheme) {
   });
 }
 
-test('renderWechatArticle keeps three inline themes and strips active content', () => {
+test('renderWechatArticle keeps six pure-hex capsules and strips active content', () => {
   const rendered = WECHAT_THEMES.map((theme) => renderTheme(theme));
-  assert.equal(rendered.length, 3);
-  assert.notEqual(rendered[0]?.html, rendered[1]?.html);
-  assert.notEqual(rendered[1]?.html, rendered[2]?.html);
-  assert.match(rendered[0]?.html ?? '', /#111827/);
-  assert.match(rendered[1]?.html ?? '', /#1d4ed8/);
-  assert.match(rendered[2]?.html ?? '', /#9a3412/);
-  for (const article of rendered) {
+  assert.equal(rendered.length, 6);
+  assert.equal(new Set(rendered.map((article) => article.html)).size, 6);
+  const marks: Record<WechatTheme, RegExp> = {
+    'gallery-white': /background-color:#fbfbf8/,
+    'mist-report': /#4f6f73/,
+    'warm-paper': /#8a6a48/,
+    'mono-margin': /border-left:5px solid #111111/,
+    'quiet-tech': /#2f6f8f/,
+    'dark-editorial': /background-color:#111315/,
+  };
+  const implicit = renderWechatArticle({
+    markdown: ARTICLE, title: '媒体原语', author: '测试作者', assetsDir: 'media', availableAssets: ['cover.jpg'],
+  });
+  assert.equal(implicit.html, renderTheme(WECHAT_DEFAULT_THEME).html);
+  for (const [index, theme] of WECHAT_THEMES.entries()) {
+    const article = rendered[index];
+    assert.ok(article);
+    assert.match(article.html, marks[theme]);
+    assert.equal(article.html.includes(theme), false);
+    assert.equal(/rgba\s*\(|linear-gradient|box-shadow|border-radius|\bposition\s*:/i.test(article.html), false);
     assert.equal(article.html.includes('<script'), false);
     assert.equal(article.html.includes('<style'), false);
     assert.equal(article.html.includes('<link'), false);
@@ -330,10 +343,13 @@ test('renderWechatArticle keeps three inline themes and strips active content', 
   rejects(() => renderWechatArticle({
     markdown: BODY, title: '标题', author: '作者', theme: 'neon' as WechatTheme, assetsDir: 'media', availableAssets: [],
   }), 'WECHAT_INVALID_THEME');
+  rejects(() => renderWechatArticle({
+    markdown: BODY, title: '标题', author: '作者', theme: 'minimal-tech' as WechatTheme, assetsDir: 'media', availableAssets: [],
+  }), 'WECHAT_INVALID_THEME');
 });
 
 test('validateWechatArticle reports broken images, short copy, and unsafe html', () => {
-  const article = renderTheme('minimal-tech');
+  const article = renderTheme('quiet-tech');
   const broken = validateWechatArticle({
     markdown: ARTICLE, html: article.html, availableAssets: [], minChars: 20,
   });
@@ -365,6 +381,12 @@ test('validateWechatArticle reports broken images, short copy, and unsafe html',
   const linked = `<section style="color:#111;"><h1 style="color:#111;">标题</h1><p style="color:#111;"><a href="javascript:alert(1)" style="color:#111;">点</a>${'字'.repeat(220)}</p></section>`;
   const linkGate = validateWechatArticle({ markdown: BODY, html: linked, availableAssets: [], minChars: 20 });
   assert.ok(linkGate.issues.includes('WECHAT_UNSAFE_MARKUP'));
+  const gradient = `<section style="background-color:#f7f9fb;color:#152033;"><h1 style="color:#152033;">标题</h1><p style="color:#152033;background:linear-gradient(#ffffff,#000000);">${'字'.repeat(220)}</p></section>`;
+  assert.ok(validateWechatArticle({ markdown: BODY, html: gradient, availableAssets: [], minChars: 20 }).issues.includes('WECHAT_STYLE_NOT_WHITELISTED'));
+  const rgba = `<section style="background-color:#f7f9fb;color:rgba(21,32,51,1);"><h1 style="color:#152033;">标题</h1><p style="color:#152033;">${'字'.repeat(220)}</p></section>`;
+  assert.ok(validateWechatArticle({ markdown: BODY, html: rgba, availableAssets: [], minChars: 20 }).issues.includes('WECHAT_STYLE_NOT_WHITELISTED'));
+  const shadow = `<section style="background-color:#f7f9fb;color:#152033;box-shadow:0 1px 2px #111111;"><h1 style="color:#152033;">标题</h1><p style="color:#152033;">${'字'.repeat(220)}</p></section>`;
+  assert.ok(validateWechatArticle({ markdown: BODY, html: shadow, availableAssets: [], minChars: 20 }).issues.includes('WECHAT_STYLE_NOT_WHITELISTED'));
   assert.deepEqual(validateWechatArticle({ markdown: '', html: '<p>无标题</p>', availableAssets: [] }).issues
     .filter((issue) => issue === 'WECHAT_MISSING_TITLE' || issue === 'WECHAT_MISSING_HEADING').sort(),
   ['WECHAT_MISSING_HEADING', 'WECHAT_MISSING_TITLE']);

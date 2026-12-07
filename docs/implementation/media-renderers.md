@@ -55,7 +55,7 @@
 
 ## 公众号内联样式
 
-`renderWechatArticle` 把标题、作者和一小段 Markdown 渲染成片段，而不是完整 HTML 文档。主题是 `minimal-tech`（默认）、`deep-blue`、`magazine`。`h1`–`h3`、段落、引用、有序/无序列表、围栏代码、表格，以及独占一行的图片，都会带内联 `style`。图片输出为：
+`renderWechatArticle` 把标题、作者和一小段 Markdown 渲染成片段，而不是完整 HTML 文档。视觉胶囊与 `wechat-article-publisher` 的 `themes.md` 一致，只用纯色 hex：`gallery-white`、`mist-report`、`warm-paper`、`mono-margin`、`quiet-tech`（默认）、`dark-editorial`。胶囊 id 只作为参数，不会写进标题、作者或正文。`h1`–`h3`、段落、引用、有序/无序列表、围栏代码、表格，以及独占一行的图片，都会带内联 `style`。图片输出为：
 
 ```html
 <figure style="..."><img src="..." alt="..." style="..."><figcaption style="...">...</figcaption></figure>
@@ -63,4 +63,4 @@
 
 不产生 `class`、`<style>`、`<script>`、外链样式或事件属性。正文里的 `<` 会转义。`javascript:`、`data:`、`vbscript:`、`file:` 链接只保留文字，同协议的图片不写进 `src`。本地图片路径与 EDL 一样拒绝穿越；`referencedAssets` 是相对 `assetsDir` 的规范化路径。图片要独占一行。`assetsDir` 只作为根目录约束，允许 `.`。
 
-`validateWechatArticle` 是 `wechat_article_valid` 闸门，默认至少 200 个非空白字符。它检查非空 `h1`、至少一个标题、每个本地图片都在 `availableAssets`、HTML 中没有原始 script / `javascript:` URL / `on*=` 属性，以及关键容器都带非空内联 `style`。`requireImage` 为真时还必须有 `<img>`。渲染函数发现路径穿越会抛错；校验函数对已经生成的坏 HTML 返回 `issues`，不抛错。
+`validateWechatArticle` 是 `wechat_article_valid` 闸门，默认至少 200 个非空白字符。它检查非空 `h1`、至少一个标题、每个本地图片都在 `availableAssets`、HTML 中没有原始 script / `javascript:` URL / `on*=` 属性，以及关键容器都带非空内联 `style`。样式必须留在微信白名单内：禁止 `<style>`、`rgba` / `rgb` / `hsl`、渐变、`box-shadow`、`position`、伪元素，以及带透明通道的 hex。违规记为 `WECHAT_STYLE_NOT_WHITELISTED`。`requireImage` 为真时还必须有 `<img>`。渲染函数发现路径穿越会抛错；校验函数对已经生成的坏 HTML 返回 `issues`，不抛错。
