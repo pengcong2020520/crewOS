@@ -14,7 +14,8 @@ import { redactSandboxFailureExcerpt, type NodeSandbox } from '../sandbox/docker
 import type { CrewDb } from '../store/db.js';
 import { CodexAttemptMeter, codexRequestReserveUsd, readCodexAttemptKnownUsage } from './codex-attempt-meter.js';
 import { CodexJsonRpcClient, resolveCodexBinary } from './codex-jsonrpc-client.js';
-import { assertExternalReturnChanges, buildExternalRoleContext,
+import { inspectBudgetRestartDraft } from './budget-restart-draft.js';
+import { assertExternalReturnChanges, buildExternalRoleContext, readGatewayBaseline,
   type ExternalRoleWikiContextProvider } from './external-role-context.js';
 import { createExternalRoleWiki } from './external-role-wiki.js';
 import { safePiTimeoutDiagnostic } from './pi-agent-executor.js';
@@ -22,12 +23,33 @@ import type { PiGatewayConfig } from './pi-gateway-client.js';
 import { loadRoleProfile } from './role-profile.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { RuntimeExecutionError, type RuntimeUsageProof } from './runtime-error.js';
+import { validateAcceptanceSpec, type AcceptanceSpec } from '../eval/delivery-acceptance.js';
 
 type ExecuteInput = Parameters<RoleExecutor['execute']>[0];
 
 const maxOutputFileBytes = 60_000;
 const maxDiagnosticChars = 4_000;
-const maxRepairTurns = 2;
+const defaultMaxRepairTurns = 4;
+const reservedWorkDirs = new Set(['inputs', 'skills', 'wiki', 'context', 'scratch']);
+
+export function resolveCodexMaxRepairTurns(
+  option?: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (option !== undefined) {
+    if (!Number.isSafeInteger(option) || option < 0 || option > 20) {
+      throw new Error('CODEX_MAX_REPAIR_TURNS_INVALID');
+    }
+    return option;
+  }
+  const raw = env.CREWOS_CODEX_MAX_REPAIR_TURNS?.trim();
+  if (!raw) return defaultMaxRepairTurns;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 20) {
+    throw new Error('CODEX_MAX_REPAIR_TURNS_INVALID');
+  }
+  return parsed;
+}
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -109,20 +131,22 @@ async function readSafeOutputFile(file: string): Promise<string> {
   }
 }
 
-async function collectCodexOutputs(outputsDir: string, declaredOutputs: readonly ArtifactDefinition[]): Promise<{
+async function collectCodexOutputs(workDir: string, declaredOutputs: readonly ArtifactDefinition[]): Promise<{
   artifacts: Record<string, string>;
   missing: string[];
 }> {
   const byRel = new Map<string, ArtifactDefinition>();
   for (const artifact of declaredOutputs) {
     const normalized = artifact.path.replaceAll('\\', '/');
+    const parts = normalized.split('/');
     if (!normalized || path.isAbsolute(normalized)
-      || normalized.split('/').some((part) => !part || part === '.' || part === '..')) {
+      || parts.some((part) => !part || part === '.' || part === '..')
+      || reservedWorkDirs.has(parts[0]!)) {
       throw new Error('CODEX_OUTPUT_UNSAFE');
     }
     byRel.set(normalized, artifact);
   }
-  const rootStat = await lstat(outputsDir);
+  const rootStat = await lstat(workDir);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('CODEX_OUTPUT_UNSAFE');
   const artifacts: Record<string, string> = {};
   const visit = async (dir: string, relPrefix = ''): Promise<void> => {
@@ -132,6 +156,10 @@ async function collectCodexOutputs(outputsDir: string, declaredOutputs: readonly
       const full = path.join(dir, entry.name);
       const stat = await lstat(full);
       if (entry.isSymbolicLink() || stat.isSymbolicLink()) throw new Error('CODEX_OUTPUT_UNSAFE');
+      if (!relPrefix && reservedWorkDirs.has(entry.name)) {
+        if (!stat.isDirectory()) throw new Error('CODEX_OUTPUT_UNSAFE');
+        continue;
+      }
       if (stat.isDirectory()) {
         if (![...byRel.keys()].some((allowed) => allowed.startsWith(`${rel}/`))) {
           throw new Error(`CODEX_UNDECLARED_OUTPUT: ${rel}`);
@@ -142,13 +170,67 @@ async function collectCodexOutputs(outputsDir: string, declaredOutputs: readonly
       if (!stat.isFile()) throw new Error('CODEX_OUTPUT_UNSAFE');
       const declared = byRel.get(rel);
       if (!declared) throw new Error(`CODEX_UNDECLARED_OUTPUT: ${rel}`);
-      const safeFull = await assertSafePath(outputsDir, rel);
+      const safeFull = await assertSafePath(workDir, rel);
       artifacts[declared.id] = await readSafeOutputFile(safeFull);
     }
   };
-  await visit(outputsDir);
+  await visit(workDir);
   const missing = declaredOutputs.map((item) => item.id).filter((id) => typeof artifacts[id] !== 'string');
   return { artifacts, missing };
+}
+
+/** Best-effort snapshot of valid declared outputs into RoleToolWorkspace (.agent-tools/<nodeId>) for draft inheritance & budget restarts. */
+async function persistCodexDraftSnapshot(
+  workDir: string,
+  declaredOutputs: readonly ArtifactDefinition[],
+  toolWorkspace: RoleToolWorkspace,
+): Promise<void> {
+  await toolWorkspace.prepare();
+  for (const artifact of declaredOutputs) {
+    const normalized = artifact.path.replaceAll('\\', '/');
+    const parts = normalized.split('/');
+    if (!normalized || path.isAbsolute(normalized)
+      || parts.some((part) => !part || part === '.' || part === '..')
+      || reservedWorkDirs.has(parts[0]!)) continue;
+    try {
+      const safeFull = await assertSafePath(workDir, normalized);
+      const content = await readSafeOutputFile(safeFull);
+      await toolWorkspace.writeOutput(artifact.id, content);
+    } catch {
+      // Ignore missing, invalid, or unsafe files during best-effort draft capture.
+    }
+  }
+}
+
+export async function populateSandboxStage(
+  sandboxStageDir: string,
+  declaredOutputs: readonly ArtifactDefinition[],
+  artifacts: Readonly<Record<string, string>>,
+): Promise<void> {
+  await rm(sandboxStageDir, { recursive: true, force: true });
+  // DockerNodeSandbox runs `--user=65534:65534` against this readonly bind mount,
+  // while the parent `stageDir` remains `0o700` on the host. Explicitly set
+  // world-readable modes on staged dirs/files so rootless Linux Docker never
+  // hits EACCES even under restrictive process umasks.
+  await mkdir(sandboxStageDir, { recursive: true, mode: 0o755 });
+  await chmod(sandboxStageDir, 0o755);
+  for (const artifact of declaredOutputs) {
+    const content = artifacts[artifact.id];
+    if (typeof content !== 'string') continue;
+    const target = await assertSafePath(sandboxStageDir, artifact.path);
+    const relDir = path.dirname(artifact.path.replaceAll('\\', '/'));
+    if (relDir && relDir !== '.') {
+      let current = sandboxStageDir;
+      for (const segment of relDir.split('/')) {
+        if (!segment || segment === '.') continue;
+        current = path.join(current, segment);
+        await mkdir(current, { recursive: true, mode: 0o755 });
+        await chmod(current, 0o755);
+      }
+    }
+    await writeFile(target, content, { encoding: 'utf8', mode: 0o644 });
+    await chmod(target, 0o644);
+  }
 }
 
 export function buildCodexChildEnv(options: {
@@ -201,6 +283,8 @@ export interface CodexAppServerExecutorOptions {
   modelId?: string;
   manifest?: ModelManifest;
   sandbox?: NodeSandbox;
+  /** Maximum follow-up repair turns for missing/invalid outputs or failed tests (default 4, or CREWOS_CODEX_MAX_REPAIR_TURNS). */
+  maxRepairTurns?: number;
   /** Offline harness override only; production defaults to the pinned @openai/codex binary. */
   command?: string;
   /** Offline harness override only; production passes locked app-server flags. */
@@ -213,12 +297,15 @@ export interface CodexAppServerExecutorOptions {
 
 /** Heavy-lane direct `@openai/codex` App Server JSON-RPC 2.0 executor wired to Bifrost + Egress Ledger. */
 export class CodexAppServerExecutor implements RoleExecutor {
+  readonly budgetRestartMode = 'new-attempt-with-draft' as const;
   private readonly defaultProviderId: string;
   private readonly defaultModelId: string;
+  private readonly maxRepairTurns: number;
 
   constructor(readonly db: CrewDb, readonly options: CodexAppServerExecutorOptions = {}) {
     this.defaultProviderId = options.providerId ?? options.gateway?.providerId ?? 'opencode-go';
     this.defaultModelId = options.modelId ?? 'gpt-6-luna';
+    this.maxRepairTurns = resolveCodexMaxRepairTurns(options.maxRepairTurns);
   }
 
   recoverKnownUsage(input: ExecuteInput, attemptId: string) {
@@ -279,14 +366,79 @@ export class CodexAppServerExecutor implements RoleExecutor {
 
     const context = await buildExternalRoleContext(this.db, input, {
       wikiContext: this.options.wikiContext ?? createExternalRoleWiki(this.db),
-      runtimeInstructions: '当前为 CrewOS 重型 Codex 工作区：只读目录为 inputs/、skills/、wiki/，仅可将声明产物写入 outputs/<声明路径>，临时文件写入 scratch/。不得越出当前工作区、创建符号链接、写入未声明输出或联网。',
-      outputPathForArtifact: (artifact) => `outputs/${artifact.path}`,
+      runtimeInstructions: '当前为 CrewOS 重型 Codex 工作区（与独立测试沙箱 /work 根路径完全对齐）：只读目录为 inputs/、skills/、wiki/、context/（含共享事实板 context/board.json），请直接将声明产物写入工作区根目录下的对应相对路径（如 app/server.mjs、tests/server.test.mjs），临时文件写入 scratch/。不得越出当前工作区、创建符号链接、写入未声明输出或联网。',
+      outputPathForArtifact: (artifact) => artifact.path,
       maxOutputTokens: 8192,
     });
     const toolWorkspace = new RoleToolWorkspace(workspace, pack, node);
+    await toolWorkspace.prepare();
+    const repoRoot = path.resolve(workspace.scratchDir, '../../../../..');
+    const restartRow = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
+      AND kind='budget_attempt_restarted' AND json_extract(payload_json,'$.nodeId')=?
+      AND seq > coalesce((SELECT max(seq) FROM project_events WHERE project_id=?
+        AND kind IN ('step_completed','project_retry_requested')
+        AND json_extract(payload_json,'$.nodeId')=?),0) ORDER BY seq DESC LIMIT 1`)
+      .get(project.id, node.id, project.id, node.id) as { payload_json: string } | undefined;
+    const restart = restartRow ? JSON.parse(restartRow.payload_json) as {
+      draftSha256: string; draftBytes: number; priorAttemptCostUsd: number;
+    } : undefined;
+    const pausedDraft = restart ? inspectBudgetRestartDraft(repoRoot, project.id, node, pack) : undefined;
+    if (restart && (!pausedDraft || pausedDraft.sha256 !== restart.draftSha256 || pausedDraft.bytes !== restart.draftBytes)) {
+      throw new Error('BUDGET_RESTART_DRAFT_CHANGED');
+    }
+    let priorBuilderDraft: ReturnType<typeof inspectBudgetRestartDraft> | undefined;
+    if (!restart) {
+      try {
+        const candidate = inspectBudgetRestartDraft(repoRoot, project.id, node, pack);
+        if (candidate.files.length > 0) priorBuilderDraft = candidate;
+      } catch {
+        // Ignore stale or unreadable scratch drafts when not in an audited budget restart.
+      }
+    }
+    const hydratedFiles = new Map<string, { artifactId: string; path: string; content: string; bytes: number; source: 'budget_restart' | 'prior_draft' | 'published_baseline' }>();
+    const seedFromDraft = (
+      draft: ReturnType<typeof inspectBudgetRestartDraft>,
+      source: 'budget_restart' | 'prior_draft',
+    ) => {
+      for (const file of draft.files) {
+        const decl = context.outputs.find((item) => item.id === file.artifactId);
+        if (!decl) continue;
+        hydratedFiles.set(file.artifactId, {
+          artifactId: file.artifactId,
+          path: decl.path,
+          content: file.content,
+          bytes: file.bytes,
+          source,
+        });
+      }
+    };
+    if (pausedDraft?.files.length) seedFromDraft(pausedDraft, 'budget_restart');
+    else if (priorBuilderDraft?.files.length) seedFromDraft(priorBuilderDraft, 'prior_draft');
+
+    if (context.priorAudit || context.returnFeedback) {
+      for (const output of context.outputs) {
+        if (hydratedFiles.has(output.id)) continue;
+        const baselineBytes = await readGatewayBaseline(workspace.artifactsDir, output.path).catch(() => undefined);
+        if (!baselineBytes || !baselineBytes.length) continue;
+        try {
+          const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(baselineBytes);
+          if (text.trim()) {
+            hydratedFiles.set(output.id, {
+              artifactId: output.id,
+              path: output.path,
+              content: text,
+              bytes: baselineBytes.length,
+              source: 'published_baseline',
+            });
+          }
+        } catch { /* ignore non-UTF-8 baseline */ }
+      }
+    }
+
     const executionNonce = randomUUID();
 
     let stageDir: string | undefined;
+    let workDirPath: string | undefined;
     let meter: CodexAttemptMeter | undefined;
     let client: CodexJsonRpcClient | undefined;
     let threadId: string | undefined;
@@ -316,13 +468,19 @@ export class CodexAppServerExecutor implements RoleExecutor {
       const homeDir = path.join(stageDir, 'home');
       const tmpDir = path.join(stageDir, 'tmp');
       const workDir = path.join(stageDir, 'work');
+      workDirPath = workDir;
+      const sandboxStageDir = path.join(stageDir, 'sandbox-work');
       const inputsDir = path.join(workDir, 'inputs');
       const skillsDir = path.join(workDir, 'skills');
       const wikiDir = path.join(workDir, 'wiki');
-      const outputsDir = path.join(workDir, 'outputs');
+      const contextDir = path.join(workDir, 'context');
       const scratchDir = path.join(workDir, 'scratch');
-      await Promise.all([homeDir, tmpDir, inputsDir, skillsDir, wikiDir, outputsDir, scratchDir]
+      await Promise.all([homeDir, tmpDir, inputsDir, skillsDir, wikiDir, contextDir, scratchDir]
         .map((dir) => mkdir(dir, { recursive: true, mode: 0o700 })));
+      // Keep `stageDir` 0o700 on host, while making the bind-mounted sandbox stage
+      // readable by DockerNodeSandbox's unprivileged `--user=65534:65534` user.
+      await mkdir(sandboxStageDir, { recursive: true, mode: 0o755 });
+      await chmod(sandboxStageDir, 0o755);
 
       await writeFile(path.join(homeDir, 'config.toml'), [
         `sqlite_home = ${JSON.stringify(homeDir)}`,
@@ -354,16 +512,34 @@ export class CodexAppServerExecutor implements RoleExecutor {
         await mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
         await writeFile(dest, page.content, 'utf8');
       }
-      await Promise.all([makeTreeReadOnly(inputsDir), makeTreeReadOnly(skillsDir), makeTreeReadOnly(wikiDir)]);
+      await writeFile(
+        await assertSafePath(contextDir, 'board.json'),
+        `${JSON.stringify(context.scopedFactBoard, null, 2)}\n`,
+        'utf8',
+      );
+      await Promise.all([
+        makeTreeReadOnly(inputsDir),
+        makeTreeReadOnly(skillsDir),
+        makeTreeReadOnly(wikiDir),
+        makeTreeReadOnly(contextDir),
+      ]);
 
       for (const output of context.outputs) {
-        const dest = await assertSafePath(outputsDir, output.path);
+        const normalized = output.path.replaceAll('\\', '/');
+        if (reservedWorkDirs.has(normalized.split('/')[0]!)) {
+          throw new Error('CODEX_OUTPUT_UNSAFE');
+        }
+        const dest = await assertSafePath(workDir, normalized);
         await mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
+        const hydrated = hydratedFiles.get(output.id);
+        if (hydrated) {
+          await writeFile(dest, hydrated.content, 'utf8');
+        }
       }
 
       if (needsTest) {
         try {
-          await this.options.sandbox!.preflight?.(outputsDir, runSignal);
+          await this.options.sandbox!.preflight?.(sandboxStageDir, runSignal);
         } catch (error) {
           if (runSignal.aborted) throw error;
           throw new Error('CODEX_TEST_SANDBOX_UNAVAILABLE');
@@ -475,7 +651,7 @@ export class CodexAppServerExecutor implements RoleExecutor {
           approvalPolicy: 'never',
           sandbox: 'workspace-write',
           ephemeral: true,
-          baseInstructions: `You are an isolated CrewOS role (${role.id}) running inside Codex App Server. Read-only inputs are under inputs/, skills/, wiki/. Write only declared outputs under outputs/. Do not access files outside the workspace or the network.`,
+          baseInstructions: `You are an isolated CrewOS role (${role.id}) running inside Codex App Server. Read-only context is under inputs/, skills/, wiki/, context/ (including context/board.json). Write only declared outputs directly at their workspace-relative paths (matching the /work sandbox root, e.g. app/server.mjs, tests/server.test.mjs). Put temporary files in scratch/. Do not access files outside the workspace or the network.`,
         });
         const threadObj = isRecord(startedThread.thread) ? startedThread.thread : undefined;
         if (typeof threadObj?.id !== 'string' || !threadObj.id) {
@@ -516,16 +692,26 @@ export class CodexAppServerExecutor implements RoleExecutor {
           }
         };
 
-        let nextPrompt = context.prompt;
+        const hydrationNotice = hydratedFiles.size > 0
+          ? [
+            restart
+              ? `负责人已提高预算并重启本节点（上一轮已计费 $${restart.priorAttemptCostUsd.toFixed(4)}）。`
+              : '已将本节点上一轮草稿/已发布产物挂载回当前工作区：',
+            `已挂载的既有声明文件：${[...hydratedFiles.values()].map((f) => `${f.path}（${f.bytes} 字节）`).join('；')}。请先检查现有文件内容，在其基础上定点修复缺陷并保留未受影响的既有行为，不要无故推倒重写；完成后重新运行验证。`,
+          ].join('')
+          : '';
+        let nextPrompt = hydrationNotice ? `${context.prompt}\n\n${hydrationNotice}` : context.prompt;
         let repairAttempts = 0;
         const questionId = node.validatorConfig?.max_three_clarify_questions?.artifactId;
+        const acceptanceOutput = context.outputs.find((artifact) => artifact.path === 'specs/acceptance.json');
 
         while (true) {
           await runTurn(nextPrompt);
-          const collected = await collectCodexOutputs(outputsDir, context.outputs);
+          await persistCodexDraftSnapshot(workDir, context.outputs, toolWorkspace);
+          const collected = await collectCodexOutputs(workDir, context.outputs);
           if (collected.missing.length > 0) {
-            if (++repairAttempts > maxRepairTurns) throw new Error('CODEX_REQUIRED_WORK_MISSING');
-            nextPrompt = `以下声明产物尚未写入 outputs/：${collected.missing.join(', ')}。请补齐全部声明输出（有效非空 UTF-8，且不得写入未声明文件或符号链接）后结束本轮。`;
+            if (++repairAttempts > this.maxRepairTurns) throw new Error('CODEX_REQUIRED_WORK_MISSING');
+            nextPrompt = `以下声明产物尚未写入工作区对应相对路径：${collected.missing.map((id) => `${id} (${pack.manifest.artifacts.find((a) => a.id === id)!.path})`).join(', ')}。请补齐全部声明输出（有效非空 UTF-8，且不得写入未声明文件或符号链接）后结束本轮。`;
             continue;
           }
           artifacts = collected.artifacts;
@@ -534,38 +720,58 @@ export class CodexAppServerExecutor implements RoleExecutor {
             try {
               validateClarifyQuestions(JSON.parse(artifacts[questionId]!) as unknown);
             } catch {
-              if (++repairAttempts > maxRepairTurns) throw new Error('CODEX_DRAFT_VALIDATION_LIMIT');
-              nextPrompt = `声明产物 ${questionId} 未通过澄清题 JSON 校验，请按契约修正 outputs/${pack.manifest.artifacts.find((a) => a.id === questionId)!.path}。`;
+              if (++repairAttempts > this.maxRepairTurns) throw new Error('CODEX_DRAFT_VALIDATION_LIMIT');
+              nextPrompt = `声明产物 ${questionId} 未通过澄清题 JSON 校验，请按契约修正 ${pack.manifest.artifacts.find((a) => a.id === questionId)!.path}。`;
               continue;
             }
           }
 
-          const declaredIssue = node.outputs.flatMap((id) => (node.validators ?? [])
+          const declaredIssue = (node.validators ?? [])
             .filter((name): name is DraftContentValidator => name === 'contains_zod_or_json_schema'
               || name === 'contains_mermaid_block')
-            .map((name) => ({ validator: name, artifactId: id,
-              code: contentValidationFailure(name, id, artifacts[id]!) })))
+            .flatMap((name) => {
+              const targetId = node.validatorConfig?.[name]?.artifactId;
+              const targetIds = targetId ? [targetId] : node.outputs!;
+              return targetIds.map((id) => ({
+                validator: name,
+                artifactId: id,
+                code: contentValidationFailure(name, id, artifacts[id]!),
+              }));
+            })
             .find((item) => item.code);
+          const acceptanceIssue = acceptanceOutput ? (() => {
+            try {
+              validateAcceptanceSpec(JSON.parse(artifacts[acceptanceOutput.id]!) as AcceptanceSpec);
+              return undefined;
+            } catch {
+              return {
+                validator: 'acceptance_spec_json' as const,
+                artifactId: acceptanceOutput.id,
+                code: `ACCEPTANCE_SPEC_INVALID: ${acceptanceOutput.id}`,
+              };
+            }
+          })() : undefined;
           const deliveryIssue = node.outputs.filter((id) => {
             const output = pack.manifest.artifacts.find((artifact) => artifact.id === id);
             return output?.syncFeishuDoc && output.path.endsWith('.md');
           }).map((id) => ({ validator: 'doc_delivery_claim', artifactId: id,
             code: docDeliveryClaimFailure(id, artifacts[id]!) })).find((item) => item.code);
-          const contentIssue = declaredIssue ?? deliveryIssue;
+          const contentIssue = declaredIssue ?? acceptanceIssue ?? deliveryIssue;
           if (contentIssue) {
             this.db.emitEvent(project.id, 'agent_draft_rejected', {
               nodeId: node.id, roleId: role.id, validator: contentIssue.validator,
               artifactId: contentIssue.artifactId, code: contentIssue.code,
             });
-            if (++repairAttempts > maxRepairTurns) throw new Error(`CODEX_DRAFT_VALIDATION_LIMIT: ${contentIssue.code}`);
-            nextPrompt = `outputs 中产物 ${contentIssue.artifactId} 未通过 ${contentIssue.validator}（${contentIssue.code}），请修正后结束本轮。`;
+            if (++repairAttempts > this.maxRepairTurns) throw new Error(`CODEX_DRAFT_VALIDATION_LIMIT: ${contentIssue.code}`);
+            nextPrompt = `声明产物 ${contentIssue.artifactId} 未通过 ${contentIssue.validator}（${contentIssue.code}），请修正后结束本轮。`;
             continue;
           }
 
           if (needsTest) {
+            await populateSandboxStage(sandboxStageDir, context.outputs, artifacts);
             let tested;
             try {
-              tested = await this.options.sandbox!.runTests(outputsDir, testConfig!.testCommand, runSignal);
+              tested = await this.options.sandbox!.runTests(sandboxStageDir, testConfig!.testCommand, runSignal);
             } catch (error) {
               if (runSignal.aborted) throw error;
               throw new Error('CODEX_TEST_SANDBOX_UNAVAILABLE');
@@ -578,8 +784,8 @@ export class CodexAppServerExecutor implements RoleExecutor {
               });
               const diag = safePiTimeoutDiagnostic(tested);
               if (!diag) throw new Error('CODEX_TEST_TIMEOUT_UNDIAGNOSED');
-              if (++repairAttempts > maxRepairTurns) throw new Error('CODEX_TEST_TIMEOUT');
-              nextPrompt = `独立无网沙箱测试超时（未通过）：${diag}。请定位并修复 outputs/ 中的源码或测试后重试。`;
+              if (++repairAttempts > this.maxRepairTurns) throw new Error('CODEX_TEST_TIMEOUT');
+              nextPrompt = `独立无网沙箱测试超时（未通过）：${diag}。请定位并修复声明路径下的源码或测试后重试。`;
               continue;
             }
             if (!Number.isSafeInteger(tested.exitCode) || tested.exitCode < 0 || tested.exitCode > 124) {
@@ -602,10 +808,10 @@ export class CodexAppServerExecutor implements RoleExecutor {
                 nodeId: node.id, roleId: role.id, tool: 'codex_sandbox_test',
                 status: 'failed', exitCode: tested.exitCode, timedOut: false, failureExcerpt,
               });
-              if (++repairAttempts > maxRepairTurns) {
+              if (++repairAttempts > this.maxRepairTurns) {
                 throw new Error(`CODEX_SANDBOX_TEST_FAILED: ${failureReason}`);
               }
-              nextPrompt = `独立无网 Docker 沙箱复跑测试未通过（exitCode=${tested.exitCode}）：\n${failureReason}\n请仅修改 outputs/ 中声明产物以修复上述问题。`;
+              nextPrompt = `独立无网 Docker 沙箱复跑测试未通过（exitCode=${tested.exitCode}）：\n${failureReason}\n请仅修改声明路径下的产物以修复上述问题。`;
               continue;
             }
           }
@@ -664,6 +870,9 @@ export class CodexAppServerExecutor implements RoleExecutor {
         usageProof: proof,
       };
     } catch (error) {
+      if (workDirPath) {
+        await persistCodexDraftSnapshot(workDirPath, context.outputs, toolWorkspace).catch(() => {});
+      }
       if (threadId && activeTurnId && client) {
         await client.interruptTurn(threadId, activeTurnId);
       }

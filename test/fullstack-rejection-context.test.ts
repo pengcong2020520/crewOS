@@ -30,6 +30,7 @@ async function fixture(t: TestContext) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-fullstack-reject-'));
   await cp(path.resolve('crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
   const pack = await loadCrewPack(path.join(root, 'crews/mvp-fullstack-crew'));
+  pack.manifest.roles.find((role) => role.id === 'fullstack-builder')!.runtime = 'pi';
   const gate = pack.workflow.nodes.find(node => node.id === 'gate_release_accept')!;
   assert.ok(gate.releaseEvidence);
   assert.equal(gate.rejectTarget, 'compose_delivery_doc');
@@ -188,9 +189,9 @@ test('a prior BLOCK remains user-layer feedback while the review node receives e
   assert.doesNotMatch(task.system, /独立审阅写 BLOCK 时/);
 
   const review = await f.capture('independent_audit');
-  assert.match(review.system, /独立审阅写 BLOCK 时，须引用被违反的明确需求或契约/);
-  assert.match(review.system, /可复现行为、对应源码或真实回执/);
-  assert.match(review.system, /区分有界错误处理、偏好建议与真实缺陷/);
+  assert.match(review.system, /独立审阅严格执行分级收敛规则/);
+  assert.match(review.system, /仅 P0（安全\/越权\/崩溃\/违反已批准边界）与 P1/);
+  assert.match(review.system, /纯 P2（风格\/可读性\/次要优化建议）不得阻断交付/);
   assert.match(review.system, /前后意见冲突时纠正原判断/);
   assert.match(review.system, /缺少证据时不得虚构通过、执行或外部结果/);
   assert.equal(review.system.includes(feedback), false);

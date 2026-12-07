@@ -105,7 +105,7 @@ export function runtimeChargeDelta(db: CrewDb, context: RuntimeChargeContext): n
 export class DurableRuntimeExecutor implements RoleExecutor {
   private readonly instance = randomUUID();
   get budgetRestartMode(): 'new-attempt-with-draft' | undefined {
-    return this.runtime === 'pi' ? this.inner.budgetRestartMode : undefined;
+    return this.runtime === 'pi' || this.runtime === 'codex' ? this.inner.budgetRestartMode : undefined;
   }
   constructor(readonly db: CrewDb, readonly runtime: string, readonly inner: RoleExecutor) {
     if (runtime !== 'pi' && runtime !== 'codex') throw new Error('DURABLE_RUNTIME_UNSUPPORTED');

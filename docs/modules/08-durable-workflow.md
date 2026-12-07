@@ -262,3 +262,15 @@ PR04 另验：两个群选择不同默认包；改默认后旧项目续跑仍命
 
 ### 4. 验收边界与方案差异
 原生编码桥的既有现场链证据见[历史验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。新运行时接线与线上切换须另做现场验收。
+
+## 五角色生产加固 · PR-2（2026-12-07，离线）
+
+本分支把官方五角色包升级到 `mvp-fullstack-crew@0.3.0`：协调、架构、审计与文档角色继续由 Pi 运行，全栈研发 `fullstack-builder` 改由 `CodexAppServerExecutor` 在重型车道执行。Codex 与 Pi 共用同一个 `external-role-context.ts` 事实上下文构建器，避免两套运行时提示漂移。
+
+- **共享事实板（模块 16）**：`SharedFactBoard` 在关口批准、节点完成、失败和审计收敛时原子重写 `workspace/<projectId>/context/board.json`，包含结构化 `approvedDecisions`、`sourceIndex`、`activeDefects`（仅 P0/P1）、`artifactManifest` 与最近黑盒探针回执。按角色读目录裁剪后再注入 Pi/Codex 提示；它只是只读账本索引，不扩大工具、目录或预算权限。
+- **Codex 生产化**：新增 `priorBuilderDraft` 挂载与 `budgetRestartMode = 'new-attempt-with-draft'`，审计打回或预算重启时把上一轮草稿/已发布基线写回可编辑工作区；`maxRepairTurns` 默认由 2 提升到 4（`CREWOS_CODEX_MAX_REPAIR_TURNS` 可覆盖）；Codex 工作区根与独立测试沙箱 `/work` 对齐，不再使用 `/work/outputs/...` 别名，同时保留符号链接、路径穿越与未声明产出拒绝。
+- **审计收敛**：`qa-security-auditor` 报告首行仍为 `VERDICT: PASS|BLOCK`，并须附 `p0Defects` / `p1Defects` / `p2Suggestions` 结构化元数据。仅 P0/P1 可阻断；仅含 P2 的 `BLOCK` 会收敛为通过并记 `audit_p2_converged`。复审上下文携带事实板中的历史未关闭缺陷。
+- **黑盒预探针与考题捕获**：包声明 `specs/acceptance.json` 且 `WorkflowRunner` 注入 `BlackBoxProbeRunner` 时，在 `independent_audit` 前运行黑盒验收，将客观 pass/fail 写入 `project_events` 与事实板。人审 `/reject`、审计 `BLOCK` 与节点致命失败自动写入脱敏 `eval_candidates` 行。
+- **本地模型讨论韧性**：`ChannelDiscussion` / `RoleDiscussion` 的聊天超时与输出 token 上限改由 `CREWOS_CHAT_TIMEOUT_MS`（默认 `60_000`）和 `CREWOS_CHAT_MAX_TOKENS`（默认 `1200`）配置，避免本地 Ollama 冷加载或 `<think>` 轮次在 15 秒/400 token 处被截断。
+
+离线 harness：`test/codex-prod-and-fact-board.test.ts` 覆盖事实板双运行时注入、Codex 修复轮/草稿重启模式、P2 收敛与 P0 考题捕获、黑盒探针回执进入审计上下文和聊天环境变量；`test/full-mvp-workflow.test.ts`、`test/f2-role-handoff.test.ts`、`test/complexity-tiers.test.ts` 与 `test/codex-app-server-executor.test.ts` 保持通过。以上均为 `$0` 离线合成证据，不代表飞书、Docker 或真实 Codex 模型现场验收。

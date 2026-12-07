@@ -32,6 +32,7 @@ test(`${acceptance.id} v${acceptance.version} (${acceptance.type}): shared role 
   const db = new CrewDb(path.join(root, 'data/state.sqlite'));
   t.after(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
   const pack = await loadCrewPack(path.resolve('crews/mvp-fullstack-crew'));
+  pack.manifest.roles.find((role) => role.id === 'fullstack-builder')!.runtime = 'pi';
   const node = pack.workflow.nodes.find((item) => item.id === 'implement_app')!;
   const project = db.createProject({ title: 'Path contract', demand: '交付合成应用', chatId: 'chat', rootId: 'root',
     ownerId: 'owner', packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir),

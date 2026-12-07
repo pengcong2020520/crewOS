@@ -4,6 +4,6 @@ import { CrewForge as ProductionCrewForge } from '../../apps/server/src/ops/crew
 export class OfflineCrewForge extends ProductionCrewForge {
   constructor(...args: ConstructorParameters<typeof ProductionCrewForge>) {
     super(args[0], args[1], args[2], args[3], args[4], args[5], args[6],
-      new Set(['pi', ...(args[7] ?? [])]));
+      new Set(['pi', 'codex', ...(args[7] ?? [])]));
   }
 }

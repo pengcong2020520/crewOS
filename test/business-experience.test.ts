@@ -101,7 +101,7 @@ async function setup(t: TestContext) {
     const abort = runner.abort.bind(runner);
     runner.abort = projectId => { aborts.push(projectId); abort(projectId); };
     return runner;
-  }, undefined, new Set(['pi']));
+  }, undefined, new Set(['pi', 'codex']));
   runtimes.seedChannel('chat-a', 'feishu', '业务测试群', briefId, 3, 0.5);
   runtimes.seedChannel('chat-b', 'feishu', '其他测试群', briefId, 3, 0.5);
   const configuration = new ChannelConfiguration(db, runtimes, {

@@ -22,12 +22,15 @@ const server = "import http from 'node:http';\nexport function createServer(){re
 const html = '<!doctype html><html><body><h1>报名页</h1></body></html>';
 const tests = "import {test} from 'node:test'; import {createServer} from '../app/server.mjs'; test('works',()=>{createServer().close()});";
 const doc = '# 交付说明\n## 1. 结论\n五角色交付。\n```mermaid\nflowchart LR\nA-->B\n```\n';
+const acceptance = JSON.stringify({ schemaVersion: 1, id: 'fullstack-acceptance', title: '全栈验收清单',
+  phases: [{ name: 'initial', requests: [{ id: 'health', description: '健康检查', method: 'GET', path: '/', expect: { status: 200 } }] }] });
 
 async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-full-mvp-'));
   await mkdir(path.join(root, 'crews'), { recursive: true });
   await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
   const pack = await loadCrewPack(path.join(root, 'crews/mvp-fullstack-crew'));
+  pack.manifest.roles.find((role) => role.id === 'fullstack-builder')!.runtime = 'pi';
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
   const project = db.createProject({ title: '报名页', demand: '做带后端报名页', chatId: 'chat', rootId: 'root', ownerId: 'owner',
     packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir), entryNodeId: pack.workflow.entry,
@@ -40,7 +43,7 @@ async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false
   const executor: RoleExecutor = durablePiMockExecutor(db, async ({ node }) => {
     calls.push(node.id);
     const artifacts: Record<string, string> = node.id === 'clarify_scope' ? { scope_brief: scope, clarify_questions: questions }
-      : node.id === 'design_contract' ? { system_spec: spec }
+      : node.id === 'design_contract' ? { system_spec: spec, acceptance_spec: acceptance }
       : node.id === 'implement_app' ? { app_server: server, app_html: html, app_tests: tests }
       : node.id === 'independent_audit' ? { audit_report: `VERDICT: ${alwaysBlock || (blockFirstAudit && audits++ === 0) ? 'BLOCK' : 'PASS'}\n已读取 ${auditedPaths}；沙箱退出码 0。` }
       : { delivery_handbook: doc };
@@ -206,6 +209,7 @@ test('renamed YAML nodes, artifact IDs and paths still pass sandbox, audit and r
   manifest.id = 'renamed-crew';
   const artifactIds: Record<string, string> = {
     scope_brief: 'scope_note', clarify_questions: 'decisions', system_spec: 'architecture',
+    acceptance_spec: 'acceptance_contract',
     app_server: 'backend', app_html: 'frontend', app_tests: 'checks',
     audit_report: 'findings', delivery_handbook: 'guide',
   };
@@ -216,7 +220,8 @@ test('renamed YAML nodes, artifact IDs and paths still pass sandbox, audit and r
   };
   const paths: Record<string, string> = {
     scope_brief: 'brief/renamed-scope.md', clarify_questions: 'brief/renamed-decisions.json',
-    system_spec: 'specs/renamed-architecture.md', app_server: 'app/renamed-server.mjs',
+    system_spec: 'specs/renamed-architecture.md', acceptance_spec: 'specs/renamed-acceptance.json',
+    app_server: 'app/renamed-server.mjs',
     app_html: 'app/public/renamed-home.html', app_tests: 'tests/renamed-checks.mjs',
     audit_report: 'audit/renamed-findings.md', delivery_handbook: 'docs/renamed-guide.md',
   };
@@ -249,12 +254,13 @@ test('renamed YAML nodes, artifact IDs and paths still pass sandbox, audit and r
   await writeFile(path.join(packDir, 'crew.yaml'), YAML.stringify(manifest));
   await writeFile(path.join(packDir, 'workflow.yaml'), YAML.stringify(workflow));
   const pack = await loadCrewPack(packDir);
+  pack.manifest.roles.find((role) => role.id === 'fullstack-builder')!.runtime = 'pi';
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
   const project = db.createProject({ title: '通用链路', demand: '交付一个示例工具', chatId: 'chat', rootId: 'root', ownerId: 'owner',
     packId: pack.manifest.id, packVersion: pack.manifest.version, packHash: await hashPack(pack.dir), entryNodeId: pack.workflow.entry,
     budgetLimitUsd: 2.5, stepLimitUsd: .45 });
   const contents: Record<string, string> = { scope_brief: scope, clarify_questions: questions, system_spec: spec,
-    app_server: server, app_html: html, app_tests: tests, audit_report: `VERDICT: PASS\n已读取 ${paths.app_server}、${paths.app_html}、${paths.app_tests}。`,
+    acceptance_spec: acceptance, app_server: server, app_html: html, app_tests: tests, audit_report: `VERDICT: PASS\n已读取 ${paths.app_server}、${paths.app_html}、${paths.app_tests}。`,
     delivery_handbook: doc };
   const executor: RoleExecutor = durablePiMockExecutor(db, async ({ node }) => {
     const artifacts = Object.fromEntries((node.outputs ?? []).map((id) => {

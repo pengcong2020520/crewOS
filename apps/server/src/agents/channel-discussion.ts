@@ -12,10 +12,34 @@ import type { PiGatewayClient } from './pi-gateway-client.js';
 
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_TEXT_BYTES = 2048;
-const MAX_OUTPUT_TOKENS = 400;
-const TIMEOUT_MS = 15_000;
+export const DEFAULT_CHAT_MAX_TOKENS = 1200;
+export const DEFAULT_CHAT_TIMEOUT_MS = 60_000;
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const fail = (code: string): never => { throw new Error(code); };
+
+export function resolveChatTimeoutMs(option?: number, env: NodeJS.ProcessEnv = process.env): number {
+  if (option !== undefined) {
+    if (!Number.isSafeInteger(option) || option <= 0) fail('CHANNEL_CHAT_LIMIT_INVALID');
+    return option;
+  }
+  const raw = env.CREWOS_CHAT_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_CHAT_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) fail('CHANNEL_CHAT_LIMIT_INVALID');
+  return parsed;
+}
+
+export function resolveChatMaxTokens(option?: number, env: NodeJS.ProcessEnv = process.env): number {
+  if (option !== undefined) {
+    if (!Number.isSafeInteger(option) || option <= 0) fail('CHANNEL_CHAT_LIMIT_INVALID');
+    return option;
+  }
+  const raw = env.CREWOS_CHAT_MAX_TOKENS?.trim();
+  if (!raw) return DEFAULT_CHAT_MAX_TOKENS;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) fail('CHANNEL_CHAT_LIMIT_INVALID');
+  return parsed;
+}
 const bytes = (value: string) => Buffer.byteLength(value, 'utf8');
 function bounded(value: string, limit: number): string {
   if (bytes(value) <= limit) return value;
@@ -36,6 +60,7 @@ export interface ChannelDiscussionOptions {
   execute?: typeof runRoleChat; fetchImpl?: typeof fetch;
   /** Per-chat UTC-day limit. Unknown requests also block later days until reconciled. */
   dailyBudgetUsd?: number; turnReserveUsd?: number; now?: () => Date;
+  timeoutMs?: number; maxOutputTokens?: number; env?: NodeJS.ProcessEnv;
 }
 export interface ChannelDiscussionBudget {
   dayKey: string; spentUsd: number; reservedUsd: number; dailyLimitUsd: number;
@@ -90,7 +115,7 @@ function systemPrompt(profile: RoleProfile): string {
 
 // Derive the worst input/cache-write/output tariff from the existing verified
 // price table, including its large-context tier. Do not guess unknown prices.
-function worstCost(baseUrl: string, model: string, bodyBytes: number): number {
+function worstCost(baseUrl: string, model: string, bodyBytes: number, maxOutputTokens: number): number {
   let url: URL;
   try { url = new URL(baseUrl); } catch { return fail('CHANNEL_CHAT_ROUTE_UNPRICED'); }
   if (url.protocol !== 'https:' || url.hostname !== 'opencode.ai' || url.port || url.username
@@ -103,7 +128,7 @@ function worstCost(baseUrl: string, model: string, bodyBytes: number): number {
     priceOpenCodeGoUsage(pricingBase, model, { input_tokens: input, output_tokens: output,
       cache_read_input_tokens: read, cache_creation_input_tokens: write })?.costUsd;
   const input = price(count, 0), read = price(0, 0, count), write = price(0, 0, 0, count);
-  const withOutput = price(count, MAX_OUTPUT_TOKENS);
+  const withOutput = price(count, maxOutputTokens);
   if ([input, read, write, withOutput].some(value => value === undefined || !Number.isFinite(value) || value < 0)) {
     return fail('CHANNEL_CHAT_ROUTE_UNPRICED');
   }
@@ -126,6 +151,8 @@ export class ChannelDiscussion {
   private readonly lanes: Lanes;
   private readonly dailyBudgetUsd: number;
   private readonly reserveUsd: number;
+  private readonly timeoutMs: number;
+  private readonly maxOutputTokens: number;
   private readonly active = new Set<{ controller: AbortController; task: Promise<string> }>();
   private readonly tails = new Map<string, Promise<unknown>>();
   private stopping = false;
@@ -133,6 +160,8 @@ export class ChannelDiscussion {
     this.lanes = options.lanes ?? new Lanes();
     this.dailyBudgetUsd = options.dailyBudgetUsd ?? .10;
     this.reserveUsd = options.turnReserveUsd ?? .01;
+    this.timeoutMs = resolveChatTimeoutMs(options.timeoutMs, options.env);
+    this.maxOutputTokens = resolveChatMaxTokens(options.maxOutputTokens, options.env);
     if (![this.dailyBudgetUsd, this.reserveUsd].every(value => Number.isFinite(value) && value > 0)
       || this.reserveUsd > this.dailyBudgetUsd) fail('CHANNEL_CHAT_BUDGET_INVALID');
     db.raw.exec(channelDiscussionSchema);
@@ -217,13 +246,13 @@ export class ChannelDiscussion {
       { role: 'assistant' as const, content: bounded(row.reply, 1024) },
     ]);
     turns.push({ role: 'user', content: input.text.trim() + wikiContext });
-    const body = () => JSON.stringify({ model: this.options.model, max_tokens: MAX_OUTPUT_TOKENS, system, messages: turns });
+    const body = () => JSON.stringify({ model: this.options.model, max_tokens: this.maxOutputTokens, system, messages: turns });
     while (bytes(body()) > MAX_BODY_BYTES && turns.length > 1) turns.splice(0, 2);
     const requestBody = body();
     if (bytes(requestBody) > MAX_BODY_BYTES) fail('CHANNEL_CHAT_CONTEXT_TOO_LARGE');
     if (this.options.gateway ? !isValidModelName(this.options.model) || this.reserveUsd < .005
       : !this.options.apiKey || !this.options.baseUrl ||
-        worstCost(this.options.baseUrl, this.options.model, bytes(requestBody)) > this.reserveUsd) {
+        worstCost(this.options.baseUrl, this.options.model, bytes(requestBody), this.maxOutputTokens) > this.reserveUsd) {
       fail('CHANNEL_CHAT_RESERVE_INSUFFICIENT');
     }
     signal.throwIfAborted();
@@ -253,23 +282,23 @@ export class ChannelDiscussion {
           || init?.method !== 'POST' || init.body !== requestBody) fail('CHANNEL_CHAT_REQUEST_CHANGED');
         return (this.options.fetchImpl ?? fetch)(url, { ...init, redirect: 'error' });
       };
-      const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]);
+      const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]);
       const result = await abortable((this.options.execute ?? runRoleChat)(readOnlyProfile, turns, {
         ...(this.options.gateway ? { gateway: { client: this.options.gateway,
           application: { callerType: 'chat' as const, projectId: `channel.${hash(input.chatId)}`,
             nodeId: 'discussion', attemptId: hash(input.messageId),
             projectRemainingUsd: this.reserveUsd, nodeLimitUsd: this.reserveUsd,
-            maxRequests: 1, maxOutputTokens: MAX_OUTPUT_TOKENS,
+            maxRequests: 1, maxOutputTokens: this.maxOutputTokens,
             maxRequestBytes: 20 * 1024, allowedModels: [this.options.model] } } }
           : { baseUrl: this.options.baseUrl, apiKey: this.options.apiKey, fetchImpl: boundedFetch }),
         model: this.options.model, signal: requestSignal, systemPrompt: system,
-        maxOutputTokens: MAX_OUTPUT_TOKENS, timeoutMs: TIMEOUT_MS,
+        maxOutputTokens: this.maxOutputTokens, timeoutMs: this.timeoutMs,
       }), requestSignal);
       usage = result;
       if (result.usageKnown !== true || result.model !== this.options.model || !Number.isFinite(result.estimatedCostUsd)
         || result.estimatedCostUsd! < 0 || ![result.inputTokens, result.outputTokens, result.cacheReadTokens, result.cacheWriteTokens ?? 0]
           .every(value => Number.isSafeInteger(value) && value >= 0)) fail('CHANNEL_CHAT_USAGE_UNKNOWN');
-      if (result.outputTokens > MAX_OUTPUT_TOKENS || result.estimatedCostUsd! > this.reserveUsd) fail('CHANNEL_CHAT_PROVIDER_LIMIT');
+      if (result.outputTokens > this.maxOutputTokens || result.estimatedCostUsd! > this.reserveUsd) fail('CHANNEL_CHAT_PROVIDER_LIMIT');
       const reply = typeof result.text === 'string' ? bounded(result.text.trim(), MAX_TEXT_BYTES) : '';
       if (!reply) fail('CHANNEL_CHAT_REPLY_EMPTY');
       signal.throwIfAborted();

@@ -27,17 +27,20 @@ nodes:
     role: spec-architect
     skills: [executable-prd-and-contract]
     dependsOnArtifacts: [scope_brief, clarify_questions]
-    outputs: [system_spec]
+    outputs: [system_spec, acceptance_spec]
     validators: [non_empty_outputs, contains_zod_or_json_schema, contains_mermaid_block]
+    validatorConfig:
+      contains_zod_or_json_schema: {artifactId: system_spec}
+      contains_mermaid_block: {artifactId: system_spec}
     instructions: >-
-      系统契约须包含可执行的 z.object(...) 或 JSON Schema 对象约束、闭合的 Mermaid 图和至少五条 Given/When/Then 验收用例；遵守负责人已确认的选项。运行架构固定为 Node.js 24 内置模块的本地 Web 服务：定义 app/server.mjs 的 HTTP 接口、请求与响应约束及服务端磁盘持久化，app/public/index.html 经该服务访问；不得改为纯前端或浏览器本地存储。运行约定不得写死：服务监听 process.env.HOST 与 process.env.PORT（未设置时为 127.0.0.1 与 3000），数据文件位于 process.env.CREWOS_DATA_DIR 指向的目录（未设置时为 app/data），首次写入前自动创建。
+      系统契约（specs/system-contract.md）须包含可执行的 z.object(...) 或 JSON Schema 对象约束、闭合的 Mermaid 图和至少五条 Given/When/Then 验收用例；同时产出可执行黑盒验收清单 specs/acceptance.json（AcceptanceSpec v1 JSON，覆盖正常路径、非法输入/越权拒绝与重启持久化）。遵守负责人已确认的选项。运行架构固定为 Node.js 24 内置模块的本地 Web 服务：定义 app/server.mjs 的 HTTP 接口、请求与响应约束及服务端磁盘持久化，app/public/index.html 经该服务访问；不得改为纯前端或浏览器本地存储。运行约定不得写死：服务监听 process.env.HOST 与 process.env.PORT（未设置时为 127.0.0.1 与 3000），数据文件位于 process.env.CREWOS_DATA_DIR 指向的目录（未设置时为 app/data），首次写入前自动创建。
     next: implement_app
   - id: implement_app
     label: 开发与自动化测试
     type: task
     role: fullstack-builder
     skills: [tdd-slice-implementation]
-    dependsOnArtifacts: [scope_brief, clarify_questions, system_spec]
+    dependsOnArtifacts: [scope_brief, clarify_questions, system_spec, acceptance_spec]
     outputs: [app_server, app_html, app_tests]
     validators: [non_empty_outputs, no_todo_or_mock_hardcode, sandbox_unit_tests_exit_zero]
     validatorConfig:
@@ -52,7 +55,7 @@ nodes:
     type: review
     role: qa-security-auditor
     skills: [adversarial-verify-and-audit]
-    dependsOnArtifacts: [system_spec, app_server, app_html, app_tests]
+    dependsOnArtifacts: [system_spec, acceptance_spec, app_server, app_html, app_tests]
     outputs: [audit_report]
     validators: [non_empty_outputs, auditor_verified_real_files, audit_verdict_pass]
     validatorConfig:
@@ -63,7 +66,7 @@ nodes:
       audit_verdict_pass: {artifactId: audit_report}
     maxAutoRetries: 2
     instructions: >-
-      只读检查已发布源码、测试、架构契约与独立沙箱回执；审计报告首行必须是 VERDICT: PASS 或 VERDICT: BLOCK。发现虚假测试、越权或未满足契约时 BLOCK，并附路径、复现和修复建议，不得修改源码。无论 PASS 或 BLOCK，报告都须逐一写出已核对文件的完整相对路径 app/server.mjs、app/public/index.html 与 tests/server.test.mjs，平台据此核查审计证据。
+      只读检查已发布源码、测试、架构契约、黑盒验收清单、独立沙箱回执与共享事实板中的黑盒探针证据；审计报告首行必须是 VERDICT: PASS 或 VERDICT: BLOCK，并包含 ```json 块声明 {"p0Defects":[...],"p1Defects":[...],"p2Suggestions":[...]}。仅 P0（安全/越权/崩溃/违反已批准边界）与 P1（契约或黑盒测试失败）可触发 BLOCK；纯 P2（风格/优化建议）绝不阻断交付。复审时优先核验历史 activeDefects 是否修复且无新 P0/P1 回归。无论 PASS 或 BLOCK，报告都须逐一写出已核对文件的完整相对路径 app/server.mjs、app/public/index.html 与 tests/server.test.mjs，平台据此核查审计证据。
     onPass: compose_delivery_doc
     onFailRetry: implement_app
   - id: compose_delivery_doc

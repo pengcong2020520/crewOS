@@ -19,6 +19,9 @@ import { commitArtifactRevisions, discardOrphanRevisionSnapshots, discardUncommi
 import { redactSandboxFailureExcerpt, type NodeSandbox } from '../sandbox/docker-node.js';
 import { runtimeChargeDelta } from '../agents/durable-runtime-executor.js';
 import type { RuntimeUsageProof } from '../agents/runtime-error.js';
+import { syncSharedFactBoard, syncSharedFactBoardSync } from '../agents/shared-fact-board.js';
+import { fallbackBlockSummary, isAuditVerdictPassed, parseAuditVerdict } from './audit-verdict.js';
+import { validateAcceptanceSpec, type AcceptanceRunResult, type AcceptanceSpec } from '../eval/delivery-acceptance.js';
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
   inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; attemptId?: string; replayed?: boolean;
@@ -31,6 +34,18 @@ export interface RoleExecutor {
 export interface DeliveryDocSink {
   sync(project: ProjectRow, artifactId: string, markdown: string, contentHash: string, signal?: AbortSignal): Promise<{ docId: string; url: string; revision: number }>;
 }
+export interface BlackBoxProbeInput {
+  project: ProjectRow;
+  node: WorkflowNode;
+  pack: CrewPack;
+  artifactsDir: string;
+  spec: AcceptanceSpec;
+  sourceHash?: string;
+  signal: AbortSignal;
+}
+export interface BlackBoxProbeRunner {
+  run(input: BlackBoxProbeInput): Promise<AcceptanceRunResult>;
+}
 
 function sandboxFailureSummary(output: string, timedOut: boolean): string {
   const titles = [...new Set([...output.matchAll(/(?:^|\n)✖ ([^\n]+)/g)].map((match) => match[1]!.trim()))];
@@ -42,7 +57,8 @@ export class WorkflowRunner {
   private readonly inFlight = new Map<string, Promise<ProjectRow>>();
   private readonly controllers = new Map<string, AbortController>();
   constructor(readonly db: CrewDb, readonly repoRoot: string, readonly pack: CrewPack, readonly executor: RoleExecutor,
-    readonly lanes = new Lanes(), readonly sandbox?: NodeSandbox, readonly docSink?: DeliveryDocSink) {}
+    readonly lanes = new Lanes(), readonly sandbox?: NodeSandbox, readonly docSink?: DeliveryDocSink,
+    readonly blackBoxProbe?: BlackBoxProbeRunner) {}
 
   private artifact(id: string) {
     const declaration = this.pack.manifest.artifacts.find((item) => item.id === id);
@@ -111,10 +127,12 @@ export class WorkflowRunner {
       const node = nodeById(this.pack, project.current_node_id);
       if (node.type === 'done') {
         this.db.transaction(() => { this.db.setProjectState(projectId, node.id, 'done'); this.db.emitEvent(projectId, 'project_done', {}); });
+        await syncSharedFactBoard(this.db, this.repoRoot, projectId, this.pack).catch(() => {});
         return this.db.getProject(projectId)!;
       }
       if (node.type === 'human_gate') {
         this.db.transaction(() => { this.db.setProjectState(projectId, node.id, 'waiting_gate'); this.db.emitEvent(projectId, 'gate_waiting', { nodeId: node.id }, `gate:${projectId}:${node.id}:waiting`); });
+        await syncSharedFactBoard(this.db, this.repoRoot, projectId, this.pack).catch(() => {});
         return this.db.getProject(projectId)!;
       }
       await this.runTask(project, node, signal);
@@ -157,7 +175,7 @@ export class WorkflowRunner {
       const prior = await readFile(await assertSafePath(workspace.artifactsDir, this.artifact(reportId).path), 'utf8').catch(() => '');
       const auditTest = this.db.raw.prepare("SELECT json_extract(payload_json,'$.exitCode') AS code,json_extract(payload_json,'$.sourceHash') AS hash FROM project_events WHERE project_id=? AND kind='audit_sandbox_test' ORDER BY seq DESC LIMIT 1")
         .get(project.id) as { code: number; hash: string } | undefined;
-      reusableCheckpoint = prior.startsWith('VERDICT: PASS') && auditTest?.code === 0
+      reusableCheckpoint = isAuditVerdictPassed(prior) && auditTest?.code === 0
         && auditTest.hash === await this.codeSourceHash(workspace.artifactsDir, this.sourceArtifacts(node, 'auditor_verified_real_files'));
       if (!reusableCheckpoint) this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, node.id);
     }
@@ -171,9 +189,11 @@ export class WorkflowRunner {
     const started = performance.now();
     let result: ExecutionResult;
     try {
+      let auditSourceHash: string | undefined;
       if (auditConfig) {
         if (!this.sandbox) throw new Error('AUDIT_SANDBOX_NOT_CONFIGURED');
         const sourceHash = await this.codeSourceHash(workspace.artifactsDir, this.sourceArtifacts(node, 'auditor_verified_real_files'));
+        auditSourceHash = sourceHash;
         const sourceNode = nodeById(this.pack, auditConfig.sourceNodeId!);
         const command = sourceNode.validatorConfig?.sandbox_unit_tests_exit_zero?.testCommand;
         const tested = await this.sandbox.runTests(workspace.artifactsDir, command, signal);
@@ -184,6 +204,73 @@ export class WorkflowRunner {
             ? { failureExcerpt: redactSandboxFailureExcerpt(tested.output) } : {}),
         });
         if (tested.exitCode !== 0 || tested.timedOut) throw new Error(`AUDIT_SANDBOX_TEST_FAILED: ${sandboxFailureSummary(tested.output, tested.timedOut)}`);
+      }
+      if (node.type === 'review' && this.blackBoxProbe) {
+        const acceptanceDecl = this.pack.manifest.artifacts.find((item) => item.path === 'specs/acceptance.json');
+        if (acceptanceDecl) {
+          let rawSpec: string | undefined;
+          try {
+            rawSpec = await readFile(await assertSafePath(workspace.artifactsDir, acceptanceDecl.path), 'utf8');
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          }
+          if (rawSpec !== undefined) {
+            let parsedSpec: AcceptanceSpec | undefined;
+            try {
+              parsedSpec = JSON.parse(rawSpec) as AcceptanceSpec;
+              validateAcceptanceSpec(parsedSpec);
+            } catch {
+              parsedSpec = undefined;
+            }
+            if (!parsedSpec) {
+              this.db.emitEvent(project.id, 'blackbox_acceptance_probe', {
+                nodeId: node.id,
+                specId: 'invalid',
+                verdict: 'unevaluable',
+                failedRequired: [],
+                checks: [],
+                infrastructureError: 'ACCEPTANCE_SPEC_INVALID',
+                ...(auditSourceHash ? { sourceHash: auditSourceHash } : {}),
+              });
+            } else {
+              const probeResult = await this.blackBoxProbe.run({
+                project,
+                node,
+                pack: this.pack,
+                artifactsDir: workspace.artifactsDir,
+                spec: parsedSpec,
+                sourceHash: auditSourceHash,
+                signal,
+              });
+              signal.throwIfAborted();
+              this.db.emitEvent(project.id, 'blackbox_acceptance_probe', {
+                nodeId: node.id,
+                specId: probeResult.specId,
+                title: probeResult.title,
+                verdict: probeResult.verdict,
+                failedRequired: probeResult.failedRequired,
+                restarts: probeResult.app?.restarts ?? 0,
+                checks: probeResult.checks.slice(0, 20).map((check) => ({
+                  id: check.id,
+                  phase: check.phase,
+                  required: check.required,
+                  status: check.status,
+                  reasonCode: check.reasonCode,
+                  observed: {
+                    method: check.observed.method,
+                    path: check.observed.path,
+                    ...(check.observed.status !== undefined ? { status: check.observed.status } : {}),
+                    durationMs: check.observed.durationMs,
+                    ...(check.observed.sample ? { sample: redactSandboxFailureExcerpt(check.observed.sample, [], 240) } : {}),
+                  },
+                })),
+                ...(probeResult.infrastructureError ? { infrastructureError: probeResult.infrastructureError } : {}),
+                ...(auditSourceHash ? { sourceHash: auditSourceHash } : {}),
+              });
+            }
+            await syncSharedFactBoard(this.db, this.repoRoot, project.id, this.pack);
+          }
+        }
       }
       const lane = role.runtime === 'codex' ? 'heavy' : 'standard';
       result = await this.lanes.runInLane(lane, () => this.executor.execute({
@@ -221,7 +308,19 @@ export class WorkflowRunner {
         }
         this.db.setProjectState(project.id, node.id, 'failed', String(error));
         this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(error), incurredCostUsd: billed });
+        this.db.recordEvalCandidate({
+          projectId: project.id,
+          nodeId: node.id,
+          roleId: role.id,
+          packId: project.pack_id,
+          packVersion: project.pack_version,
+          triggerKind: 'node_failure',
+          demandSnapshot: project.demand_raw,
+          failureExcerpt: String(error),
+          reason: String(error).slice(0, 400),
+        });
       });
+      await syncSharedFactBoard(this.db, this.repoRoot, project.id, this.pack).catch(() => {});
       if (budgetCircuit && !signal.aborted && this.db.getProject(project.id)?.status === 'budget_paused') return;
       throw error;
     }
@@ -272,20 +371,57 @@ export class WorkflowRunner {
         const verdictId = node.validatorConfig?.audit_verdict_pass?.artifactId;
         if (node.type === 'review' && verdictId) {
           const report = result.artifacts[verdictId] ?? '';
-          if (report.startsWith('VERDICT: BLOCK')) {
+          const parsedVerdict = parseAuditVerdict(report);
+          if (parsedVerdict.effectiveVerdict === 'BLOCK') {
             auditBlocked = true;
+            const blockingDefects = [...parsedVerdict.p0Defects, ...parsedVerdict.p1Defects];
+            const defects = blockingDefects.length
+              ? blockingDefects
+              : [{ id: 'P1-1', severity: 'P1' as const, summary: fallbackBlockSummary(report) }];
+            const reasonSummary = defects.map((d) => `[${d.severity}] ${d.summary}`).join('; ');
+            this.db.recordEvalCandidate({
+              projectId: project.id,
+              nodeId: node.id,
+              roleId: role.id,
+              packId: project.pack_id,
+              packVersion: project.pack_version,
+              triggerKind: 'audit_block',
+              demandSnapshot: project.demand_raw,
+              failureExcerpt: report,
+              reason: reasonSummary,
+            });
             const prior = this.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='audit_blocked' AND seq>coalesce((SELECT max(seq) FROM project_events WHERE project_id=? AND kind='audit_manual_repair'),0)")
               .get(project.id, project.id) as { n: number };
             if (prior.n >= (node.maxAutoRetries ?? 0)) {
               this.db.setProjectState(project.id, node.id, 'failed', 'AUDIT_RETRY_EXHAUSTED');
-              this.db.emitEvent(project.id, 'audit_retry_exhausted', { nodeId: node.id });
+              this.db.emitEvent(project.id, 'audit_retry_exhausted', {
+                nodeId: node.id,
+                defects,
+                p0Count: parsedVerdict.p0Defects.length,
+                p1Count: parsedVerdict.p1Defects.length,
+                p2Count: parsedVerdict.p2Suggestions.length,
+              });
               this.markPublicationCommitted(project, node, publication!, result.artifacts, revisions);
               return true;
             }
             next = node.onFailRetry;
             if (next) this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, next);
             this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, node.id);
-            this.db.emitEvent(project.id, 'audit_blocked', { nodeId: node.id, retryNode: next, attempt: prior.n + 1 });
+            this.db.emitEvent(project.id, 'audit_blocked', {
+              nodeId: node.id,
+              retryNode: next,
+              attempt: prior.n + 1,
+              defects,
+              p0Count: parsedVerdict.p0Defects.length,
+              p1Count: parsedVerdict.p1Defects.length,
+              p2Count: parsedVerdict.p2Suggestions.length,
+            });
+          } else {
+            this.db.emitEvent(project.id, parsedVerdict.downgradedFromBlock ? 'audit_p2_converged' : 'audit_passed', {
+              nodeId: node.id,
+              downgradedFromBlock: parsedVerdict.downgradedFromBlock,
+              p2Suggestions: parsedVerdict.p2Suggestions,
+            });
           }
         }
         if (!next) throw new Error(`NO_NEXT_NODE: ${node.id}`);
@@ -317,9 +453,22 @@ export class WorkflowRunner {
         }
         this.db.setProjectState(project.id, node.id, 'failed', String(failure));
         this.db.emitEvent(project.id, 'step_failed', { nodeId: node.id, message: String(failure) });
+        this.db.recordEvalCandidate({
+          projectId: project.id,
+          nodeId: node.id,
+          roleId: role.id,
+          packId: project.pack_id,
+          packVersion: project.pack_version,
+          triggerKind: 'node_failure',
+          demandSnapshot: project.demand_raw,
+          failureExcerpt: String(failure),
+          reason: String(failure).slice(0, 400),
+        });
       });
+      await syncSharedFactBoard(this.db, this.repoRoot, project.id, this.pack).catch(() => {});
       throw failure;
     }
+    await syncSharedFactBoard(this.db, this.repoRoot, project.id, this.pack).catch(() => {});
     await publication.cleanup().catch((error) => {
       this.db.emitEvent(project.id, 'artifact_publish_cleanup_pending', { nodeId: node.id, message: String(error) });
     });
@@ -396,14 +545,18 @@ export class WorkflowRunner {
         }
         validateClarifyQuestions(JSON.parse(contents) as unknown);
       } else if (name === 'contains_zod_or_json_schema') {
-        for (const id of node.outputs ?? []) {
+        const targetId = node.validatorConfig?.[name]?.artifactId;
+        const targetIds = targetId ? [targetId] : (node.outputs ?? []);
+        for (const id of targetIds) {
           const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
           const file = await readFile(await assertSafePath(stageDir, artifact.path), 'utf8');
           const failure = contentValidationFailure(name, id, file);
           if (failure) throw new Error(failure);
         }
       } else if (name === 'contains_mermaid_block') {
-        for (const id of node.outputs ?? []) {
+        const targetId = node.validatorConfig?.[name]?.artifactId;
+        const targetIds = targetId ? [targetId] : (node.outputs ?? []);
+        for (const id of targetIds) {
           const artifact = this.pack.manifest.artifacts.find((item) => item.id === id)!;
           const file = await readFile(await assertSafePath(stageDir, artifact.path), 'utf8');
           const failure = contentValidationFailure(name, id, file);
@@ -464,6 +617,16 @@ export class WorkflowRunner {
       } else {
         throw new Error(`VALIDATOR_NOT_IMPLEMENTED: ${name}`);
       }
+    }
+    for (const id of node.outputs ?? []) {
+      const artifact = this.artifact(id);
+      if (artifact.path !== 'specs/acceptance.json') continue;
+      signal.throwIfAborted();
+      const raw = await readFile(await assertSafePath(stageDir, artifact.path), 'utf8');
+      let parsed: AcceptanceSpec;
+      try { parsed = JSON.parse(raw) as AcceptanceSpec; }
+      catch { throw new Error(`ACCEPTANCE_SPEC_INVALID: ${id}`); }
+      validateAcceptanceSpec(parsed);
     }
   }
 
@@ -559,7 +722,7 @@ export class WorkflowRunner {
             .get(projectId, release.documentArtifactId) as { feishu_doc_id: string; last_synced_ver: number } | undefined;
           if (!binding?.feishu_doc_id || binding.last_synced_ver < 1) throw new Error('RELEASE_DOC_NOT_SYNCED');
           const audit = readFileSync(safePublished(this.artifact(release.auditArtifactId).path), 'utf8');
-          if (!audit.startsWith('VERDICT: PASS')) throw new Error('RELEASE_AUDIT_NOT_PASSED');
+          if (!isAuditVerdictPassed(audit)) throw new Error('RELEASE_AUDIT_NOT_PASSED');
           verifyAuditArtifact(nodeById(this.pack, release.auditNodeId), release.auditArtifactId,
             Buffer.from(audit), 'RELEASE_AUDIT_TAMPERED');
           const doc = readFileSync(safePublished(this.artifact(release.documentArtifactId).path), 'utf8');
@@ -575,7 +738,7 @@ export class WorkflowRunner {
         const verdictId = reviewPredecessor.validatorConfig?.audit_verdict_pass?.artifactId;
         if (!verdictId) throw new Error('GATE_REVIEW_VERDICT_UNDECLARED');
         const verdict = readFileSync(safePublished(this.artifact(verdictId).path), 'utf8');
-        if (!verdict.startsWith('VERDICT: PASS')) throw new Error('GATE_REVIEW_NOT_PASSED');
+        if (!isAuditVerdictPassed(verdict)) throw new Error('GATE_REVIEW_NOT_PASSED');
         verifyAuditArtifact(reviewPredecessor, verdictId, Buffer.from(verdict), 'GATE_REVIEW_ARTIFACT_TAMPERED');
         for (const artifact of this.pack.manifest.artifacts.filter((item) => item.syncFeishuDoc)) {
           const currentHash = createHash('sha256').update(readFileSync(safePublished(artifact.path))).digest('hex');
@@ -595,6 +758,25 @@ export class WorkflowRunner {
       const next = decision === 'approve' ? node.next : node.rejectTarget;
       if (!next) throw new Error(`NO_GATE_TARGET: ${node.id}`);
       if (decision === 'reject') {
+        const targetNode = nodeById(this.pack, next);
+        let rejectedExcerpt = `gate:${node.id}`;
+        const candidateOutputId = (predecessor?.outputs ?? targetNode.outputs ?? [])[0];
+        if (candidateOutputId) {
+          try {
+            rejectedExcerpt = readFileSync(safePublished(this.artifact(candidateOutputId).path), 'utf8');
+          } catch { /* fallback excerpt */ }
+        }
+        this.db.recordEvalCandidate({
+          projectId: project.id,
+          nodeId: targetNode.id,
+          roleId: targetNode.role ?? node.role ?? 'coordinator',
+          packId: project.pack_id,
+          packVersion: project.pack_version,
+          triggerKind: 'human_reject',
+          demandSnapshot: project.demand_raw,
+          failureExcerpt: rejectedExcerpt,
+          reason: feedback || `human_rejected_at:${node.id}`,
+        });
         if (reviewPredecessor) {
           let cursor: string | undefined = next;
           const visited = new Set<string>();
@@ -615,7 +797,9 @@ export class WorkflowRunner {
       }
       this.db.setProjectState(projectId, next, 'queued');
       this.db.emitEvent(projectId, 'gate_decision', { nodeId: node.id, decision, actorId, answers });
-      return this.db.getProject(projectId)!;
+      const updated = this.db.getProject(projectId)!;
+      try { syncSharedFactBoardSync(this.db, this.repoRoot, projectId, this.pack); } catch { /* best-effort inside tx */ }
+      return updated;
     });
   }
 
@@ -682,7 +866,7 @@ export class WorkflowRunner {
       || project.spent_usd + stepCents / 100 >= totalCents / 100) throw new Error('BUDGET_RESTART_LIMIT_INVALID');
     const node = nodeById(this.pack, project.current_node_id);
     const role = this.pack.manifest.roles.find((item) => item.id === node.role);
-    if ((node.type !== 'task' && node.type !== 'review') || role?.runtime !== 'pi') {
+    if ((node.type !== 'task' && node.type !== 'review') || (role?.runtime !== 'pi' && role?.runtime !== 'codex')) {
       throw new Error('BUDGET_RESTART_RUNTIME_UNSUPPORTED');
     }
     const paused = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
@@ -714,7 +898,9 @@ export class WorkflowRunner {
         spentUsd: fresh.spent_usd, priorAttemptCostUsd, draftBytes: draft.bytes, draftSha256: draft.sha256,
       }, dedupKey);
       if (!audited) throw new Error('BUDGET_RESTART_MESSAGE_CONFLICT');
-      return { project: this.db.getProject(projectId)!, priorAttemptCostUsd, duplicate: false };
+      const updated = this.db.getProject(projectId)!;
+      try { syncSharedFactBoardSync(this.db, this.repoRoot, projectId, this.pack); } catch { /* best-effort inside tx */ }
+      return { project: updated, priorAttemptCostUsd, duplicate: false };
     });
   }
 }

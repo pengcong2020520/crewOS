@@ -48,7 +48,7 @@ async function main(): Promise<void> {
   const db = new CrewDb(path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'));
   startupDb = db;
   // Inventory probes do not open a native agent or make a supplier request.
-  const runtimeEnv = { ...process.env, CREWOS_EXTERNAL_RUNTIMES: process.env.CREWOS_EXTERNAL_RUNTIMES ?? 'pi' };
+  const runtimeEnv = { ...process.env, CREWOS_EXTERNAL_RUNTIMES: process.env.CREWOS_EXTERNAL_RUNTIMES ?? 'pi,codex' };
   const external = await createExternalRuntimeAdapters(db, { env: runtimeEnv, repoRoot });
   if (!external.piGatewayReady) throw new Error('PI_GATEWAY_CONFIG_MISSING');
   const configured = new Set(external.availableRuntimeIds);

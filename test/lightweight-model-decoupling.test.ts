@@ -393,7 +393,7 @@ rl.on('line', async (line) => {
       if (r.status !== 200) throw new Error('REPAIR_CALL_FAILED_' + r.status);
       await r.text();
     }
-    const outDir = path.join(process.cwd(), 'outputs');
+    const outDir = process.cwd();
     mkdirSync(path.join(outDir, 'app'), { recursive: true });
     mkdirSync(path.join(outDir, 'tests'), { recursive: true });
     writeFileSync(path.join(outDir, 'app/server.mjs'), turn === 1 ? 'export const v = 0;\\n' : 'export const v = 42;\\n');

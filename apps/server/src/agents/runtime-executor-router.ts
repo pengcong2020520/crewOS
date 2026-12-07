@@ -6,6 +6,11 @@ const gatewayBackedRuntimes = new Set(['pi', 'codex']);
 export class RuntimeExecutorRouter implements RoleExecutor {
   constructor(readonly runtimes: Readonly<Record<string, RoleExecutor>>,
     readonly piGatewayReady = false) {}
+  get budgetRestartMode(): 'new-attempt-with-draft' | undefined {
+    const entries = Object.entries(this.runtimes).filter(([id]) => gatewayBackedRuntimes.has(id));
+    return entries.length > 0 && entries.every(([, exec]) => exec.budgetRestartMode === 'new-attempt-with-draft')
+      ? 'new-attempt-with-draft' : undefined;
+  }
   availableRuntimeIds(): ReadonlySet<string> {
     return new Set(Object.keys(this.runtimes).filter(id => !gatewayBackedRuntimes.has(id) || this.piGatewayReady));
   }

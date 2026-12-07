@@ -11,7 +11,7 @@
 | [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、符号链接祖先检查、目录准备和声明产物读写校验已测；OS 级隔离未做。 |
 | [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 部分：手写 Messages 执行器与原生编码桥已删除，`pi`、重型 `codex`、群聊与正式评测统一经 Bifrost 与出口账本运行，合成回执核对已测；多提供商治理未做。 |
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，`pi` 走 `standard`、`codex` 走 `heavy` 车道已离线测；高并发压力测试未做。 |
-| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：既有五角色与生成包的真实飞书项目已验。`pi` 与 `codex` 的 durable attempt 到出口账本已做离线合成核对；现场链、执行中断电、完整多实例和其它外部 outbox 未验。 |
+| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：既有五角色与生成包的真实飞书项目已验。`pi` 与 `codex` 的 durable attempt 到出口账本、共享事实板、P0/P1 审计收敛、黑盒预探针和 `eval_candidates` 捕获已做离线合成核对；现场链、执行中断电、完整多实例和其它外部 outbox 未验。 |
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型费用入账、群内 `/budget`、发布前熔断及负责人预算重启后的五角色交付已在测试群实测；服务商账单对账未做。 |
 | [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：既有五角色交付与独立管理员造队已实测。新增群聊/显式立项分离、管理员群设置、独立讨论账本及原位摘要，通过自动化和真实卡片 API；新路由/卡片与常驻升级已在登录飞书网页版连续操作；本轮普通群聊引用的无 @ 投递和独立角色账号未验。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 部分：PDF/Word/Excel/图片在真实飞书原话题完成下载、账本及角色引用验收；图片无视觉 provider 时只入 `needs_vision`。现场故障恢复与生产无网隔离待验。 |
@@ -19,7 +19,7 @@
 | [13-docker-manager · 受限计算与预览容器](13-docker-manager.md) | L4 | M2 | 部分：本机 Linux 原生文件系统、双 UID 与双 rootless daemon 常驻隔离已实测；上一轮 P-0017 终审后自动启动预览、原话题回帖、同租约网关重建、W-07 交互及负责人停止后的实际资源释放已验。daemon 故障、自然到期、独立物理主机及跨主机恢复未测。 |
 | [14-safe-fetch · 公网抓取防 SSRF](14-safe-fetch.md) | L4 | M2 | 部分：公网 IP 分类、DNS 答案验证、固定 IP 建连、逐跳重定向核验及大小/超时限制已实现；Fake-IP DoH 与真实网络对抗测试未做。 |
 | [15-feishu-doc-sync · 唯一文档乐观锁同步](15-feishu-doc-sync.md) | L1 | M2 | 部分：局部修订、revision 冲突、Mermaid PNG 已在测试租户实测；生成团队的新项目完成三份 Docx 创建、同话题展示、打回后各按原 ID 更新。旧稿迁移与批注锚点仍待验收。 |
-| [16-board-and-surgery · 公共事实黑板与局部修订](16-board-and-surgery.md) | L4 | M2 | 未开始。 |
+| [16-board-and-surgery · 公共事实黑板与局部修订](16-board-and-surgery.md) | L4 | M2 | 部分：轻量 `SharedFactBoard`（`context/board.json`）已实现，按项目汇总批准决策、来源索引、未关闭 P0/P1 与产物清单，并只读注入 Pi/Codex 角色上下文；画板批注局部修订仍未开始。 |
 | [17-incident-healer · 线上故障聚合与热修](17-incident-healer.md) | L2 | M2 | 部分：故障聚合、去敏黑匣子、通知幂等与管理员热修“批准待发布”入口已测，隔离群实证告警卡、审阅和一次性批准；自动补丁评测、版本发布和续跑未完成。 |
 | [18-agent-wiki · 角色专属知识库](18-agent-wiki.md) | L4 | M3 | 部分：P-0019 五角色各有本角色 external_wiki_retrieval 事件，docs 文末 Wiki refId 与自身命中一致；静态索引/锁定包隔离已测。逐个 Skill 文件读取、模型主动 wiki_search、群讨论路径、Vault/向量/热写未整体实测。 |
 | [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 施工中：业务指挥台的飞书配对、页内控制、群配置与完整账单已实测；独立管理员工坊完成编辑、评测、发布及群激活。上一轮 P-0017 的 W-07 同租约交互、负责人停止及 W-06 同版三份纯正文 SHA 核验均已实测；生产 SSO 未做。 |

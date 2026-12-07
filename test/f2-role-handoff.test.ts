@@ -26,6 +26,8 @@ const server = "import http from 'node:http';\nexport function createServer(){re
 const html = '<!doctype html><html><body><h1>个人记录</h1></body></html>';
 const tests = "import {test} from 'node:test'; import {createServer} from '../app/server.mjs'; test('works',()=>{createServer().close()});";
 const handbook = '# 交付说明\nCSV 仅导出本人记录。\n```mermaid\nflowchart LR\nA-->B\n```';
+const acceptance = JSON.stringify({ schemaVersion: 1, id: 'handoff-acceptance', title: '交接验收清单',
+  phases: [{ name: 'initial', requests: [{ id: 'health', description: '健康检查', method: 'GET', path: '/', expect: { status: 200 } }] }] });
 
 test('five roles carry a scope rejection through repair, BLOCK, document return and restart without duplicate work', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-f2-handoff-'));
@@ -33,6 +35,7 @@ test('five roles carry a scope rejection through repair, BLOCK, document return 
   await mkdir(path.dirname(packDir), { recursive: true });
   await cp(path.resolve('crews/mvp-fullstack-crew'), packDir, { recursive: true });
   const pack = await loadCrewPack(packDir);
+  pack.manifest.roles.find((role) => role.id === 'fullstack-builder')!.runtime = 'pi';
   const dbFile = path.join(root, 'data/state.sqlite');
   let db = new CrewDb(dbFile);
   t.after(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
@@ -61,7 +64,7 @@ test('five roles carry a scope rejection through repair, BLOCK, document return 
       } else if (input.node.id === 'design_contract') {
         assert.match(context.prompt, /CSV 导出边界|CSV 仅导出本人记录/);
         assert.match(context.prompt, /选项=.*"export":"B"/);
-        artifacts = { system_spec: spec };
+        artifacts = { system_spec: spec, acceptance_spec: acceptance };
       } else if (input.node.id === 'implement_app') {
         assert.match(context.prompt, /CSV 仅导出本人记录/);
         artifacts = { app_server: server, app_html: html, app_tests: tests };

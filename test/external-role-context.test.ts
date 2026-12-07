@@ -78,8 +78,8 @@ test('external runtimes receive current project decisions, source context, docum
   assert.match(builder.prompt, /成立缺陷修复复测，不成立用证据说明/);
   assert.match(builder.prompt, /REAL_TAP_FAIL_SENTINEL/);
   const review = await buildExternalRoleContext(f.db, await f.input('independent_audit'));
-  assert.match(review.prompt, /BLOCK须说明违反的明确条款及可复现行为/);
-  assert.match(review.prompt, /保持节点要求的VERDICT首行/);
+  assert.match(review.prompt, /仅 P0\/P1 缺陷可 BLOCK 并须说明违反的明确条款及可复现行为/);
+  assert.match(review.prompt, /保持节点要求的 VERDICT 首行/);
 });
 
 test('independent audit receives a bounded, staged verdict plan without dropping source paths or same-source evidence', async t => {
@@ -98,9 +98,9 @@ test('independent audit receives a bounded, staged verdict plan without dropping
   const customCap = await buildExternalRoleContext(f.db, await f.input('independent_audit'), { maxOutputTokens: 2048 });
   assert.match(customCap.prompt, /单次模型回复上限 2048/);
   assert.match(review.prompt, /VERDICT: PASS.*VERDICT: BLOCK/s);
-  assert.match(review.prompt, /先核对全部声明输入与独立沙箱回执/);
-  assert.match(review.prompt, /短而完整的首版报告/);
-  assert.match(review.prompt, /分轮.*edit/s);
+  assert.match(review.prompt, /先核对全部声明输入、独立沙箱回执与共享事实板/);
+  assert.match(review.prompt, /报告首行只能是 VERDICT: PASS 或 VERDICT: BLOCK/);
+  assert.match(review.prompt, /p0Defects.*p1Defects.*p2Suggestions/s);
   assert.match(review.prompt, new RegExp(sourceHash));
   assert.doesNotMatch(review.prompt, new RegExp('v2:' + 'c'.repeat(64)));
   const builder = await buildExternalRoleContext(f.db, await f.input('implement_app'));

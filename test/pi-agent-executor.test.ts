@@ -821,7 +821,7 @@ test('Pi audit review receives the evidence and report correction protocol', asy
       exitCode: 0, timedOut: false, sourceHash, output: 'ℹ tests 8\nℹ pass 8\nℹ fail 0\n' });
     assert.equal((await failed(state.execute)).message, 'PI_REQUIRED_WORK_MISSING');
     const system = state.factoryInputs[0]!.systemPrompt;
-    assert.match(system, /独立审阅写 BLOCK 时，须引用被违反的明确需求或契约/);
+    assert.match(system, /独立审阅严格执行分级收敛规则/);
     assert.match(system, /前后意见冲突时纠正原判断/);
   } finally { await state.close(); }
 });
