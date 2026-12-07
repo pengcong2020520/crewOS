@@ -34,7 +34,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
   const aborts: string[] = [];
   const runtimes = new PackRuntimeRegistry<WorkflowRunner>(db, root, () => ({ repoRoot: root,
     abort: (id: string) => { aborts.push(id); }, resume: async () => { throw new Error('NO_MODEL_OR_WORKFLOW_IN_THIS_FIXTURE'); },
-  }) as unknown as WorkflowRunner, undefined, new Set(['pi']));
+  }) as unknown as WorkflowRunner, undefined, new Set(['pi', 'codex']));
   runtimes.seedChannel('chat-a', 'feishu', 'A', briefId, 2, .4);
   runtimes.seedChannel('chat-b', 'feishu', 'B', fullId, 3, .5);
   runtimes.seedChannel('not-allowed', 'feishu', 'Private', briefId, 1, .2);
@@ -150,7 +150,7 @@ test('same configuration request is durable and idempotent, while altered actor,
   const secondDb = new CrewDb(file);
   try {
     const restarted = new ChannelConfiguration(secondDb,
-      new PackRuntimeRegistry(secondDb, root, runtimes.createRunner, undefined, new Set(['pi'])), policy);
+      new PackRuntimeRegistry(secondDb, root, runtimes.createRunner, undefined, new Set(['pi', 'codex'])), policy);
     assert.equal((await restarted.update(request)).duplicate, true);
     assert.equal(restarted.snapshot('chat-a').version, 1);
     assert.equal(secondDb.raw.prepare('SELECT count(*) AS n FROM channel_config_changes').get()!.n, 1);

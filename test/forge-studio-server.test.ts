@@ -92,7 +92,8 @@ test('registered no-eval tuple clone gets reviewable node cases, reaches ready, 
   const root = await mkdtemp(path.join(os.tmpdir(), 'crewos-studio-clone-'));
   const db = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
   const actor = { unionId: 'admin-union', chatId: 'ops-chat' };
-  const forge = new CrewForge(db, root, {}, new Set([actor.unionId]));
+  const forge = new CrewForge(db, root, {}, new Set([actor.unionId]), undefined, false, undefined,
+    new Set(['pi', 'codex']));
   let studio: Awaited<ReturnType<typeof startForgeStudioServer>> | undefined;
   try {
     const source = path.resolve('crews/mvp-fullstack-crew');
@@ -156,7 +157,7 @@ test('registered no-eval tuple clone gets reviewable node cases, reaches ready, 
     const jobs = new ForgeEvalJobs(db, forge, root);
     studio = await startForgeStudioServer({ db, forge, jobs, sessions,
       repoRoot: root, adminUnionIds: new Set([actor.unionId]), opsChatIds: new Set([actor.chatId]),
-      businessChatIds: new Set(), configuredAdapters: new Set(['pi']), port: 0,
+      businessChatIds: new Set(), configuredAdapters: new Set(['pi', 'codex']), port: 0,
       hostEnvironment: { crewosVersion: '0.2.0-mvp.1',
         modelCapabilities: { default: ['tool_use', 'structured_output'] },
         mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: [] } });

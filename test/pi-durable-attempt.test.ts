@@ -271,7 +271,8 @@ test('default five-role pack runs its first Pi node through the gateway and ledg
     await session.tool('submit_questions', 'questions-1', { questions: [] });
   } });
   try {
-    assert.ok(f.input.pack.manifest.roles.every(role => role.runtime === 'pi'));
+    assert.ok(f.input.pack.manifest.roles.every(role => role.runtime === 'pi' || role.runtime === 'codex'));
+    assert.equal(f.input.pack.manifest.roles.find(role => role.id === 'fullstack-builder')?.runtime, 'codex');
     const result = await new RuntimeExecutorRouter({ pi: f.durable }, true).execute(f.input);
     assert.equal(result.artifacts.scope_brief, '离线 Pi 范围说明');
     assert.equal(result.artifacts.clarify_questions, '[]');

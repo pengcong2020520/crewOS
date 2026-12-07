@@ -12,6 +12,7 @@ import { loadRoleProfile, type RoleProfile } from './role-profile.js';
 import { loadRoleVisual, rolePrefix } from '../gateway/feishu-gate-cards.js';
 import { compileRoleWiki, searchRoleWiki } from '../memory/agent-wiki.js';
 import type { PiGatewayClient } from './pi-gateway-client.js';
+import { resolveChatMaxTokens, resolveChatTimeoutMs } from './channel-discussion.js';
 
 const roleAliases: Record<string, string> = {
   协调官: 'coordinator', 产品经理: 'coordinator', 架构师: 'spec-architect', 设计师: 'spec-architect',
@@ -51,15 +52,22 @@ function priorTurns(db: CrewDb, project: ProjectRow, roleId: string, excludeMess
 
 export interface RoleDiscussionOptions {
   baseUrl?: string; apiKey?: string; model: string; repoRoot?: string; gateway?: PiGatewayClient;
+  timeoutMs?: number; maxOutputTokens?: number; env?: NodeJS.ProcessEnv;
   execute?: (profile: RoleProfile, turns: ChatTurn[], options: {
     baseUrl?: string; apiKey?: string; model: string; signal: AbortSignal;
+    maxOutputTokens?: number; timeoutMs?: number;
     gateway?: Parameters<typeof runRoleChat>[2]['gateway'];
   }) => Promise<ChatResult>;
 }
 
 export class RoleDiscussion {
   private readonly active = new Map<string, { controller: AbortController; done: Promise<void>; finish: () => void }>();
-  constructor(private readonly db: CrewDb, private readonly options: RoleDiscussionOptions) {}
+  private readonly timeoutMs: number;
+  private readonly maxOutputTokens: number;
+  constructor(private readonly db: CrewDb, private readonly options: RoleDiscussionOptions) {
+    this.timeoutMs = resolveChatTimeoutMs(options.timeoutMs, options.env);
+    this.maxOutputTokens = resolveChatMaxTokens(options.maxOutputTokens, options.env);
+  }
 
   isActive(projectId: string): boolean { return this.active.has(projectId); }
   abort(projectId: string): void { this.active.get(projectId)?.controller.abort(); }
@@ -155,9 +163,9 @@ export class RoleDiscussion {
       const fresh = this.db.getProject(project.id);
       if (!fresh || fresh.status === 'stopped') throw new Error('CHAT_PROJECT_CLOSED');
       if (fresh.pack_hash !== packHash) throw new Error('PACK_PIN_MISMATCH');
-      const maximum = this.options.gateway ? { costUsd: Math.ceil((64 * 1024 * .2 + 1200 * .75) * 1000) / 1e9 }
+      const maximum = this.options.gateway ? { costUsd: Math.ceil((64 * 1024 * .2 + this.maxOutputTokens * .75) * 1000) / 1e9 }
         : priceOpenCodeGoUsage(this.options.baseUrl ?? '', this.options.model,
-          { input_tokens: 50_000, output_tokens: 1200 });
+          { input_tokens: 50_000, output_tokens: this.maxOutputTokens });
       if (!maximum || this.options.gateway && !isValidModelName(this.options.model)) throw new Error('CHAT_PRICE_UNAVAILABLE');
       if (maximum.costUsd > fresh.step_limit_usd || fresh.spent_usd + maximum.costUsd > fresh.budget_limit_usd) {
         throw new Error('CHAT_BUDGET_LIMIT');
@@ -196,16 +204,18 @@ export class RoleDiscussion {
         `role-chat-attempt:${messageId}`)) throw new Error('CHAT_REMOTE_OUTCOME_UNKNOWN');
       let result: ChatResult;
       try {
+        const requestSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(this.timeoutMs)]);
         result = await execute(profile, turns, {
           ...(this.options.gateway ? { gateway: { client: this.options.gateway,
             application: { callerType: 'chat' as const, projectId: project.id,
               nodeId: `role-chat.${roleId}`, attemptId: createHash('sha256').update(messageId).digest('hex'),
               projectStepLimitUsd: fresh.step_limit_usd,
               projectRemainingUsd: fresh.budget_limit_usd - fresh.spent_usd,
-              maxRequests: 1, maxOutputTokens: 1200, maxRequestBytes: 64 * 1024,
+              maxRequests: 1, maxOutputTokens: this.maxOutputTokens, maxRequestBytes: 64 * 1024,
               allowedModels: [this.options.model] } } }
             : { baseUrl: this.options.baseUrl, apiKey: this.options.apiKey }),
-          model: this.options.model, signal: controller.signal,
+          model: this.options.model, signal: requestSignal,
+          maxOutputTokens: this.maxOutputTokens, timeoutMs: this.timeoutMs,
         });
       } catch (error) {
         if (error instanceof RoleChatResponseError && error.usage.usageKnown === true

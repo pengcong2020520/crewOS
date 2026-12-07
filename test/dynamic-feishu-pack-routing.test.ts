@@ -33,7 +33,7 @@ test('transport selects each group default for new roots and pinned runner for p
       db.setProjectState(id, 'gate_scope_confirm', 'waiting_gate');
       return db.getProject(id)!;
     },
-  }) as WorkflowRunner, undefined, new Set(['pi']));
+  }) as WorkflowRunner, undefined, new Set(['pi', 'codex']));
   runtimes.seedChannel('chat-a', 'feishu', 'A', briefId, 3, 0.5);
   runtimes.seedChannel('chat-b', 'feishu', 'B', fullId, 6, 1);
   const initial = await runtimes.forChat('chat-a');

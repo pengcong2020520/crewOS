@@ -1027,7 +1027,7 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
       signature: createHmac('sha256', key).update(JSON.stringify(body)).digest('hex') };
     const reportPath = path.join(reports, 'formal.json');
     await writeFile(reportPath, JSON.stringify(report));
-    const adapters = createForgeReleaseAdapters(root, undefined, new Set(['pi']));
+    const adapters = createForgeReleaseAdapters(root, undefined, new Set(['pi', 'codex']));
     const verified = await adapters.verifyEval(reportPath);
     assert.equal(verified.packHash, body.packHash);
     assert.equal(verified.costUsd, null);
@@ -1040,7 +1040,7 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     await assert.rejects(adapters.publish(packDir, reportPath, '00000000-0000-4000-8000-000000000001',
       { expectedReportSha256: verified.reportSha256 }), /FORGE_REPORT_CHANGED/);
     await assert.rejects(packRelease(packDir, reportPath, path.join(root, 'swapped.crew.zip'),
-      { expectedReportSha256: verified.reportSha256, availableRuntimes: new Set(['pi']) }), /FORGE_REPORT_CHANGED/);
+      { expectedReportSha256: verified.reportSha256, availableRuntimes: new Set(['pi', 'codex']) }), /FORGE_REPORT_CHANGED/);
     await writeFile(reportPath, JSON.stringify(report));
     assert.notEqual(body.packHash, await hashPack(packDir), 'PR09 report hash differs from the runtime directory hash');
     await assert.rejects(adapters.verifyEval(path.join(root, 'outside.json')), /UNSAFE_PATH/);
@@ -1091,9 +1091,9 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     assert.equal(archive.evalPassed, true);
     assert.equal(sha256(unzipSync(await readFile(archive.archivePath))['crewpack.eval.json']!), verified.reportSha256);
     const host = { crewosVersion: '0.2.0', modelCapabilities: { default: ['tool_use', 'structured_output'] },
-      mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'], runtimeCapabilities: ['pi'] };
+      mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'], runtimeCapabilities: ['pi', 'codex'] };
     assert.equal((await doctorArchive(archive.archivePath, host)).ok, true);
-    const registry = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host, new Set(['pi']));
+    const registry = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host, new Set(['pi', 'codex']));
     registry.seedChannel('formal-business-chat', 'feishu', 'Formal team', pack.manifest.id, 3, 0.5);
     const approved = await registry.forChat('formal-business-chat');
     const snapshotDir = path.join(root, 'data/pack-snapshots/formal', session.id, 'crews', pack.manifest.id);
@@ -1153,7 +1153,7 @@ test('CrewForge accepts a PR09 signed report and emits a formal archive through 
     await assert.rejects(registry.forChat('formal-business-chat'), /PACK_RELEASE_SNAPSHOT_MISMATCH/);
     await rm(extraDirectory, { recursive: true });
     db.raw.prepare('DELETE FROM crew_packs WHERE pack_id=? AND pack_hash=?').run(pack.manifest.id, approved.packHash);
-    const recovered = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host, new Set(['pi']));
+    const recovered = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host, new Set(['pi', 'codex']));
     assert.equal((await recovered.forChat('formal-business-chat')).packHash, approved.packHash,
       'a crash after installing the approved snapshot can register the same bytes once');
     assert.equal((await recovered.forChat('formal-business-chat')).packHash, approved.packHash);

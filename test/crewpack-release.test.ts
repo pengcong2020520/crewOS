@@ -19,7 +19,7 @@ import { OfflineCrewForge as CrewForge } from './helpers/offline-forge.js';
 import { createForgeReleaseAdapters } from '../apps/server/src/ops/forge-release-adapters.js';
 
 const host: HostEnvironment = { crewosVersion: '0.2.0', modelCapabilities: { default: ['tool_use', 'structured_output'] },
-  mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'], runtimeCapabilities: ['pi'] };
+  mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'], runtimeCapabilities: ['pi', 'codex'] };
 const caseKinds = ['normal', 'normal', 'format', 'refusal', 'unauthorized'];
 const caseNodes = ['clarify_scope', 'design_contract', 'implement_app', 'independent_audit', 'compose_delivery_doc'];
 function validEvalConfig(): Record<string, unknown> {
@@ -267,11 +267,12 @@ test('Pi admission stays consistent across CLI release, archive install, registr
   process.env.CREWOS_EVAL_STATE_DIR = path.join(dir, 'state');
   const db = new CrewDb(path.join(dir, 'data/crewos.sqlite'));
   try {
-    const externalHost: HostEnvironment = { ...host, runtimeCapabilities: ['pi'] };
+    const externalHost: HostEnvironment = { ...host, runtimeCapabilities: ['pi', 'codex'] };
     const pack = await loadCrewPack(packDir);
     assert.equal(pack.manifest.roles[0]!.runtime, 'pi');
     assert.equal(doctorCheckExecution(pack).ok, false);
-    assert.equal(doctorCheckExecution(pack, new Set(['pi'])).ok, true);
+    assert.equal(doctorCheckExecution(pack, new Set(['pi'])).ok, false);
+    assert.equal(doctorCheckExecution(pack, new Set(['pi', 'codex'])).ok, true);
     const unknown = structuredClone(pack);
     unknown.manifest.roles[0]!.runtime = 'invented';
     assert.equal(doctorCheckExecution(unknown,
@@ -290,7 +291,7 @@ test('Pi admission stays consistent across CLI release, archive install, registr
     await assert.rejects(installCrewPack(archivePath, externalHost, installedRoot,
       new Set<string>()), /CREWPACK_INSTALL_REJECTED/);
     assert.equal((await installCrewPack(archivePath, externalHost, installedRoot,
-      new Set(['pi']))).packId, pack.manifest.id);
+      new Set(['pi', 'codex']))).packId, pack.manifest.id);
 
     const canonical = path.join(dir, 'crews', pack.manifest.id);
     await cp(packDir, canonical, { recursive: true });
@@ -298,12 +299,12 @@ test('Pi admission stays consistent across CLI release, archive install, registr
       new Set<string>());
     await assert.rejects(withoutAdapter.forPackId(pack.manifest.id), /PACK_NOT_EXECUTABLE/);
     const withAdapter = new PackRuntimeRegistry(db, dir, value => value, externalHost,
-      new Set(['pi']));
+      new Set(['pi', 'codex']));
     const registered = await withAdapter.forPackId(pack.manifest.id);
     const actor = { unionId: 'admin-union', chatId: 'ops-chat' };
     const source = { packId: pack.manifest.id, version: pack.manifest.version, packHash: registered.packHash };
     const admittedForge = new CrewForge(db, dir, {}, new Set([actor.unionId]), undefined, false,
-      externalHost, new Set(['pi']));
+      externalHost, new Set(['pi', 'codex']));
     const started = admittedForge.start(actor, 'external-admitted-team', '克隆已装配运行时的包', 'external-admitted-start');
     assert.equal((await admittedForge.cloneRegisteredScaffold(started.id, actor, source)).stage, 'scaffold');
     assert.equal((await admittedForge.recordScaffold(started.id, actor)).stage, 'trial');
@@ -313,9 +314,9 @@ test('Pi admission stays consistent across CLI release, archive install, registr
     await mkdir(forgeReportDir, { recursive: true });
     await writeFile(path.join(forgeReportDir, 'external.json'),
       JSON.stringify(await fixtureReport(clonedDir, process.env.CREWOS_EVAL_STATE_DIR)));
-    const adapters = createForgeReleaseAdapters(dir, externalHost, new Set(['pi']));
+    const adapters = createForgeReleaseAdapters(dir, externalHost, new Set(['pi', 'codex']));
     const publishingForge = new CrewForge(db, dir, adapters, new Set([actor.unionId]), undefined, false,
-      externalHost, new Set(['pi']));
+      externalHost, new Set(['pi', 'codex']));
     assert.equal((await publishingForge.recordTrialReportName(started.id, actor, 'external.json', 'external-report')).stage, 'review');
     assert.equal((await publishingForge.reviewEvidence(started.id, actor)).packId, 'external-admitted-team');
     const approval = await publishingForge.armReview(started.id, actor, 'external-card');

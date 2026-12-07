@@ -81,7 +81,7 @@ test('channel and role discussions use chat leases and exact supplier list_cost'
   const db = new CrewDb(path.join(gateway.root, 'crew.sqlite'));
   try {
     const pack = await loadCrewPack(path.resolve('crews/mvp-fullstack-crew'));
-    assert.ok(pack.manifest.roles.every(role => role.runtime === 'pi'));
+    assert.ok(pack.manifest.roles.every(role => role.runtime === 'pi' || role.runtime === 'codex'));
     const client = new PiGatewayClient(gateway.config);
     const channel = new ChannelDiscussion(db, { gateway: client, model: 'gpt-6-luna', dailyBudgetUsd: .01 });
     const answer = await channel.ask({ chatId: 'chat', actorUnionId: 'user', messageId: 'channel-1', text: '你好', pack });
@@ -100,7 +100,7 @@ test('channel and role discussions use chat leases and exact supplier list_cost'
     const leases = gateway.store.db.prepare('SELECT caller_type,project_id,max_requests,max_output_tokens FROM egress_leases ORDER BY rowid')
       .all() as Array<{ caller_type: string; project_id: string; max_requests: number; max_output_tokens: number }>;
     assert.deepEqual(leases.map(row => [row.caller_type, row.max_requests, row.max_output_tokens]),
-      [['chat', 1, 400], ['chat', 1, 1200]]);
+      [['chat', 1, 1200], ['chat', 1, 1200]]);
     assert.equal(leases[1]?.project_id, project.id);
     assert.equal(gateway.store.db.prepare('SELECT SUM(cost_usd) AS cost FROM egress_receipts').get()!.cost, .00074);
     assert.equal(gateway.supplierCalls(), 2);
@@ -163,9 +163,9 @@ test('formal pack eval signs exact Bifrost and ledger receipts without a raw sup
     const reportPath = path.join(gateway.root, 'report.json');
     const usagePath = path.join(gateway.root, 'usage.json');
     const host = { crewosVersion: '0.2.0-mvp.1', modelCapabilities: { default: ['tool_use', 'structured_output'] },
-      mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'], runtimeCapabilities: ['pi'] };
+      mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'], runtimeCapabilities: ['pi', 'codex'] };
     const result = await evalCrewPack(packDir, host, reportPath, undefined, { gateway: { config: gateway.config, application },
-      availableRuntimes: new Set(['pi']), usagePath });
+      availableRuntimes: new Set(['pi', 'codex']), usagePath });
     assert.equal(result.gatewayEvidence?.costUsd, 5 * .00037);
     assert.equal(result.modelRequests.dispatched, 5);
     const report = JSON.parse(await readFile(reportPath, 'utf8')) as EvalReport;

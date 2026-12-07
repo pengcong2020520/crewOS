@@ -350,6 +350,9 @@ test('deduplicates the idempotency key', async () => { const ctx = await boot();
 test('persists across restart', async () => { const ctx = await boot(); await request(ctx.port, 'POST', '/api/tasks', { id: 'a', title: 'A', priority: 1 }); await ctx.close(); const second = createServer({ dataDir: ctx.dir, ownerToken: 'secret' }); await new Promise((resolve) => second.listen(0, '127.0.0.1', resolve)); try { assert.equal((await (await fetch(base + second.address().port + '/api/tasks/a')).json()).task.id, 'a'); } finally { await new Promise((resolve) => second.close(resolve)); } });
 `;
 
+const acceptance = JSON.stringify({ schemaVersion: 1, id: 'tier-acceptance', title: '分层验收清单',
+  phases: [{ name: 'initial', requests: [{ id: 'health', description: '健康检查', method: 'GET', path: '/', expect: { status: 200 } }] }] });
+
 function localSandbox(): NodeSandbox {
   return {
     runTests: async (sourceDir, command): Promise<SandboxResult> => {
@@ -378,6 +381,7 @@ async function runFixture(input: { prefix: string; fixture: Fixture; auditBlocks
   await mkdir(path.join(root, 'crews'), { recursive: true });
   await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
   const pack = await loadCrewPack(path.join(root, 'crews/mvp-fullstack-crew'));
+  pack.manifest.roles.find((role) => role.id === 'fullstack-builder')!.runtime = 'pi';
   const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
   const project = db.createProject({ title: `F3 ${input.prefix}`, demand: '做合成应用', chatId: 'chat', rootId: 'root',
     ownerId: 'owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
@@ -388,7 +392,7 @@ async function runFixture(input: { prefix: string; fixture: Fixture; auditBlocks
   const executor: RoleExecutor = durablePiMockExecutor(db, async ({ node }) => {
     const artifacts: Record<string, string> = node.id === 'clarify_scope'
       ? { scope_brief: scope, clarify_questions: questions }
-      : node.id === 'design_contract' ? { system_spec: spec }
+      : node.id === 'design_contract' ? { system_spec: spec, acceptance_spec: acceptance }
       : node.id === 'implement_app'
         ? { app_server: input.fixture.server, app_html: input.fixture.html, app_tests: input.fixture.tests }
       : node.id === 'independent_audit'

@@ -58,7 +58,7 @@ async function main(): Promise<void> {
   if (!/^[a-z][a-z0-9-]*$/.test(defaultPackId)) throw new Error('CREWOS_DEFAULT_PACK_ID_INVALID');
   const lanes = new Lanes();
   const sandbox = new DockerNodeSandbox(process.env.CREWOS_SANDBOX_IMAGE);
-  const runtimeEnv: NodeJS.ProcessEnv = { ...process.env, CREWOS_EXTERNAL_RUNTIMES: process.env.CREWOS_EXTERNAL_RUNTIMES ?? 'pi' };
+  const runtimeEnv: NodeJS.ProcessEnv = { ...process.env, CREWOS_EXTERNAL_RUNTIMES: process.env.CREWOS_EXTERNAL_RUNTIMES ?? 'pi,codex' };
   const external = await createExternalRuntimeAdapters(db, { sandbox, env: runtimeEnv, repoRoot });
   const router = new RuntimeExecutorRouter(external.executors, external.piGatewayReady);
   const availableRuntimes = serviceRuntimeCapabilities(host,router.availableRuntimeIds());

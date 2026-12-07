@@ -238,9 +238,11 @@ CREATE TABLE IF NOT EXISTS source_ledger (
 CREATE TABLE IF NOT EXISTS eval_candidates (
   id                  TEXT PRIMARY KEY,
   pack_id             TEXT NOT NULL,
+  pack_version        TEXT NOT NULL DEFAULT '',
   project_id          TEXT NOT NULL,
   failed_node_id      TEXT NOT NULL,
   agent_id            TEXT NOT NULL,
+  trigger_kind        TEXT NOT NULL DEFAULT 'human_reject',
   demand_snapshot     TEXT NOT NULL,
   bad_output_excerpt  TEXT NOT NULL,
   human_reject_reason TEXT NOT NULL,

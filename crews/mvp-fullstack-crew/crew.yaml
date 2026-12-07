@@ -1,8 +1,8 @@
 schemaVersion: 1
 id: mvp-fullstack-crew
 name: 五角色真实交付 MVP
-version: 0.2.8
-description: 从原五角色标杆本体裁出的可执行 Web 交付路线；五角色均经 Pi 网关与出口账本运行
+version: 0.3.0
+description: 五角色真实交付 MVP；协调/架构/审计/文档经 Pi 运行，全栈研发经 Codex App Server 重型车道运行
 
 environmentContract:
   crewosCompat: ">=0.2.0-0"
@@ -27,7 +27,7 @@ roles:
     readDirs: [inputs, context, brief]
     writeDirs: [specs]
   - id: fullstack-builder
-    runtime: pi
+    runtime: codex
     skills: [tdd-slice-implementation]
     readDirs: [inputs, context, brief, specs, audit]
     writeDirs: [app, tests]
@@ -49,6 +49,8 @@ artifacts:
     path: brief/questions.json
   - id: system_spec
     path: specs/system-contract.md
+  - id: acceptance_spec
+    path: specs/acceptance.json
   - id: app_server
     path: app/server.mjs
   - id: app_html

@@ -260,7 +260,7 @@ rl.on('line', async (line) => {
       return;
     }
 
-    const outDir = path.join(cwd, 'outputs');
+    const outDir = cwd;
     mkdirSync(path.join(outDir, 'app'), { recursive: true });
     mkdirSync(path.join(outDir, 'tests'), { recursive: true });
 
@@ -791,7 +791,8 @@ test('pack validation, doctor, serviceRuntimeCapabilities, factory, public error
   assert.equal(referencePack.manifest.roles.find((r) => r.id === 'fullstack-builder')?.runtime, 'codex');
 
   const mvpPack = await loadCrewPack(path.join(process.cwd(), 'crews/mvp-fullstack-crew'));
-  assert.ok(mvpPack.manifest.roles.every((r) => r.runtime === 'pi'));
+  assert.ok(mvpPack.manifest.roles.every((r) => r.runtime === 'pi' || r.runtime === 'codex'));
+  assert.equal(mvpPack.manifest.roles.find((r) => r.id === 'fullstack-builder')?.runtime, 'codex');
 
   // doctor rejects maxToolCalls on codex nodes
   const codexPack = await loadCrewPack(path.join(process.cwd(), 'crews/mvp-brief-spec-crew'));

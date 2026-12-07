@@ -4,6 +4,50 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { alignSqliteWalPermissions } from './sqlite-shared-permissions.js';
 
+export type EvalCandidateTrigger = 'human_reject' | 'audit_block' | 'node_failure';
+
+export interface RecordEvalCandidateInput {
+  projectId: string;
+  nodeId: string;
+  roleId: string;
+  packId: string;
+  packVersion: string;
+  triggerKind: EvalCandidateTrigger;
+  demandSnapshot: string;
+  failureExcerpt: string;
+  reason: string;
+}
+
+export interface EvalCandidateRow {
+  id: string;
+  pack_id: string;
+  pack_version: string;
+  project_id: string;
+  failed_node_id: string;
+  agent_id: string;
+  trigger_kind: string;
+  demand_snapshot: string;
+  bad_output_excerpt: string;
+  human_reject_reason: string;
+  exported_to_yaml: number;
+  created_at: string;
+}
+
+function redactEvalField(raw: string, maxChars: number): string {
+  const safe = raw
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\bAuthorization[ \t]*:[ \t]*[^\r\n]+/gi, 'Authorization: [REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b([A-Za-z0-9_-]*(?:api[_-]?key|secret|token|password))[ \t]*([=:])[ \t]*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1$2[REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1[REDACTED]@')
+    .replace(/\/(?:Users|home|root)\/[^\s:'"()]+/g, '[HOST_PATH]')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .trim();
+  if (!safe) return '(empty)';
+  return safe.length > maxChars ? `${safe.slice(0, maxChars - 1)}…` : safe;
+}
+
 export interface ProjectRow {
   id: string;
   title: string;
@@ -112,6 +156,15 @@ export class CrewDb {
       WHERE message_id IS NOT NULL AND resource_key IS NOT NULL`);
     this.raw.exec(`CREATE INDEX IF NOT EXISTS idx_source_ledger_ready_cache
       ON source_ledger(cache_key) WHERE status='ready' AND cache_key IS NOT NULL`);
+    const evalCandidateColumns = new Set(
+      (this.raw.prepare('PRAGMA table_info(eval_candidates)').all() as Array<{ name: string }>).map((column) => column.name),
+    );
+    if (!evalCandidateColumns.has('pack_version')) {
+      this.raw.exec("ALTER TABLE eval_candidates ADD COLUMN pack_version TEXT NOT NULL DEFAULT ''");
+    }
+    if (!evalCandidateColumns.has('trigger_kind')) {
+      this.raw.exec("ALTER TABLE eval_candidates ADD COLUMN trigger_kind TEXT NOT NULL DEFAULT 'human_reject'");
+    }
   }
   close(): void { this.stopExternalWatch(); this.raw.close(); }
   subscribeEvents(listener: () => void): () => void {
@@ -305,5 +358,32 @@ export class CrewDb {
   }
   eventsAfter(seq: number): Array<{ seq: number; project_id: string; kind: string; payload_json: string }> {
     return this.raw.prepare('SELECT seq,project_id,kind,payload_json FROM project_events WHERE seq>? ORDER BY seq LIMIT 100').all(seq) as unknown as Array<{ seq: number; project_id: string; kind: string; payload_json: string }>;
+  }
+  recordEvalCandidate(input: RecordEvalCandidateInput): string {
+    const id = randomUUID();
+    this.raw.prepare(`INSERT INTO eval_candidates
+      (id,pack_id,pack_version,project_id,failed_node_id,agent_id,trigger_kind,demand_snapshot,bad_output_excerpt,human_reject_reason,exported_to_yaml,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,0,?)`).run(
+      id,
+      input.packId,
+      input.packVersion,
+      input.projectId,
+      input.nodeId,
+      input.roleId,
+      input.triggerKind,
+      redactEvalField(input.demandSnapshot, 2000),
+      redactEvalField(input.failureExcerpt, 4096),
+      redactEvalField(input.reason, 1000),
+      new Date().toISOString(),
+    );
+    return id;
+  }
+  listEvalCandidates(projectId?: string): EvalCandidateRow[] {
+    if (projectId) {
+      return this.raw.prepare('SELECT * FROM eval_candidates WHERE project_id=? ORDER BY created_at ASC, rowid ASC')
+        .all(projectId) as unknown as EvalCandidateRow[];
+    }
+    return this.raw.prepare('SELECT * FROM eval_candidates ORDER BY created_at ASC, rowid ASC')
+      .all() as unknown as EvalCandidateRow[];
   }
 }

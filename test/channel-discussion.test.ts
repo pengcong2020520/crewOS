@@ -38,7 +38,7 @@ test('channel discussion persists an independent intent before fetch, has no too
     assert.equal(row.status, 'started'); assert.equal(row.cost_usd, null); assert.equal(row.reserve_usd, .01);
     assert.equal(lanes.snapshot().control.active, 1);
     const body = JSON.parse(String(init?.body));
-    assert.equal(body.max_tokens, 400); assert.equal(body.tools, undefined);
+    assert.equal(body.max_tokens, 1200); assert.equal(body.tools, undefined);
     assert.match(body.system, /苏明/); assert.match(body.system, /不超过三句话/);
     assert.doesNotMatch(body.system, /项目原需求|已批准选项|已发布产物/);
     assert.ok(Buffer.byteLength(String(init?.body), 'utf8') <= 16 * 1024);
@@ -191,7 +191,7 @@ test('two instances cannot dispatch concurrently in one chat, and a started row 
 });
 
 test('provider token or fee cap breaches keep known costs and prevent subsequent requests', async t => {
-  for (const patch of [{ estimatedCostUsd: .02 }, { outputTokens: 401 }, { usageKnown: false, estimatedCostUsd: .001 }]) {
+  for (const patch of [{ estimatedCostUsd: .02 }, { outputTokens: 1201 }, { usageKnown: false, estimatedCostUsd: .001 }]) {
     const { db, input } = await fixture(t); let calls = 0;
     const chat = new ChannelDiscussion(db, { ...config, execute: async () => { calls++; return { ...response(), ...patch }; } });
     await assert.rejects(chat.ask(input('breach')), /OUTCOME_UNKNOWN/);
@@ -248,8 +248,8 @@ test('UTF-8 bounds reject oversized user text before an intent, cap complete req
   const largePack = await loadCrewPack(packDir);
   const chat = new ChannelDiscussion(db, { ...config, execute: async (_profile, turns, options) => {
     calls++;
-    assert.equal(options.maxOutputTokens, 400); assert.equal(options.timeoutMs, 15000);
-    const payload = JSON.stringify({ model: config.model, max_tokens: 400, system: options.systemPrompt, messages: turns });
+    assert.equal(options.maxOutputTokens, 1200); assert.equal(options.timeoutMs, 60_000);
+    const payload = JSON.stringify({ model: config.model, max_tokens: 1200, system: options.systemPrompt, messages: turns });
     assert.ok(Buffer.byteLength(payload, 'utf8') <= 16 * 1024);
     assert.doesNotMatch(options.systemPrompt!, /\ufffd/);
     return response('答'.repeat(1500));

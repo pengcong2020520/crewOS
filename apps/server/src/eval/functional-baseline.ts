@@ -32,6 +32,8 @@ const outputByNode: Readonly<Record<string, readonly string[]>> = {
 };
 const nodeByArtifact = Object.fromEntries(Object.entries(outputByNode)
   .flatMap(([node, ids]) => ids.map((id) => [id, node]))) as Record<string, string>;
+// New optional artifacts still need a recorded publishing node for redline authorization.
+nodeByArtifact.acceptance_spec = 'design_contract';
 const safeName = /^[a-z][a-z0-9_-]{0,100}$/;
 const safeHash = /^[a-f0-9]{64}$/;
 const safeSourceHash = /^v2:[a-f0-9]{64}$/;

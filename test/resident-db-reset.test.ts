@@ -171,7 +171,7 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
     const obsoleteWorkflow = YAML.parse(await readFile(path.join(obsoleteDir, 'workflow.yaml'), 'utf8')) as
       { entry: string; coordinator: string };
     db = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
-    const runtime = new PackRuntimeRegistry(db, root, (pack) => pack.manifest.id, undefined, new Set(['pi']));
+    const runtime = new PackRuntimeRegistry(db, root, (pack) => pack.manifest.id, undefined, new Set(['pi', 'codex']));
     runtime.seedChannel('chat-live', 'feishu', '研发群', 'mvp-brief-spec-crew', 7, 1);
     runtime.seedChannel('chat-old', 'lark', '旧运行时群', 'obsolete-pack', 8, 1.5);
     db.raw.prepare('UPDATE channels SET channel_context=? WHERE chat_id=?').run('保留完整业务背景', 'chat-live');
@@ -303,7 +303,7 @@ test('cold reset keeps channel settings and runnable snapshots, skips old runtim
       .get('mvp-brief-spec-crew') as { storage_dir: string };
     assert.equal(await hashPack(restoredBrief.storage_dir), brief.packHash);
     assert.equal(readProjectBillingSnapshot(fresh, project.id), undefined);
-    const restarted = new PackRuntimeRegistry(fresh, root, (pack) => pack.manifest.id, undefined, new Set(['pi']));
+    const restarted = new PackRuntimeRegistry(fresh, root, (pack) => pack.manifest.id, undefined, new Set(['pi', 'codex']));
     const live = await restarted.forChat('chat-live');
     const fallback = await restarted.forChat('chat-old');
     assert.equal(live.packHash, brief.packHash);
@@ -382,7 +382,7 @@ test('a published default version and the latest registration survive while olde
     await writeFile(reportPath, JSON.stringify(report));
     const sessionId = randomUUID();
     const archivePath = path.join(root, 'data', 'forge-releases', `${sessionId}.crew.zip`);
-    const release = await packRelease(dir, reportPath, archivePath, { availableRuntimes: new Set(['pi']) });
+    const release = await packRelease(dir, reportPath, archivePath, { availableRuntimes: new Set(['pi', 'codex']) });
     db = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
     db.raw.prepare(`INSERT INTO crewforge_sessions
       (id,display_no,actor_union_id,chat_id,pack_id,goal,stage,pack_hash,eval_json,release_json,created_at,updated_at)
@@ -394,7 +394,7 @@ test('a published default version and the latest registration survive while olde
         JSON.stringify({ archivePath, archiveSha256: release.archiveSha256, evalPassed: true, evaluationScope }), at, at);
     const host = { crewosVersion: '0.2.0', modelCapabilities: { default: ['tool_use', 'structured_output'] },
       mcpTools: ['docker_no_network', 'feishu_docx'], sandboxProfiles: ['py-node-calc'] };
-    const oldRegistry = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host, new Set(['pi']));
+    const oldRegistry = new PackRuntimeRegistry(db, root, (ready) => ready.manifest.id, host, new Set(['pi', 'codex']));
     oldRegistry.seedChannel('formal-chat', 'feishu', '正式团队群', id, 3, 0.5);
     const initial = await oldRegistry.forChat('formal-chat');
     const olderSnapshot = await registerVariant(db, root, initial.pack.dir, id, '0.1.0');
@@ -424,7 +424,7 @@ test('a published default version and the latest registration survive while olde
     assert.deepEqual(await readFile(archivePath), await readFile(path.join(backup, 'old', 'data',
       'forge-releases', `${sessionId}.crew.zip`)));
     fresh = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
-    const restarted = new PackRuntimeRegistry(fresh, root, (ready) => ready.manifest.id, host, new Set(['pi']));
+    const restarted = new PackRuntimeRegistry(fresh, root, (ready) => ready.manifest.id, host, new Set(['pi', 'codex']));
     const active = await restarted.forChat('formal-chat');
     assert.equal(active.packHash, initial.packHash);
     assert.equal(active.pack.manifest.id, id);
@@ -515,7 +515,7 @@ test('snapshot hash mismatch fails before moving the old database', async () => 
     for (const id of ['mvp-fullstack-crew', 'mvp-brief-spec-crew'])
       await cp(path.join(repoRoot, 'crews', id), path.join(root, 'crews', id), { recursive: true });
     db = new CrewDb(file);
-    const registry = new PackRuntimeRegistry(db, root, (pack) => pack.manifest.id, undefined, new Set(['pi']));
+    const registry = new PackRuntimeRegistry(db, root, (pack) => pack.manifest.id, undefined, new Set(['pi', 'codex']));
     registry.seedChannel('chat', 'feishu', 'Team', 'mvp-brief-spec-crew', 2, 0.4);
     const installed = await registry.forChat('chat');
     await writeFile(path.join(installed.pack.dir, 'crew.yaml'), 'tampered snapshot');
