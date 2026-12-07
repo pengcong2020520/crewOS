@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile as execFileCallback, spawnSync } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -91,7 +91,7 @@ function renderExec(outputPath: string, probe: string, writeOutput = true): { ex
   const calls: Array<{ file: string; args: string[] }> = [];
   const exec: RenderExecFile = async (file, args) => {
     calls.push({ file, args: [...args] });
-    if (path.basename(file) === 'ffprobe') return { stdout: probe, stderr: '' };
+    if (path.basename(file) === 'ffprobe' || args.includes('ffprobe')) return { stdout: probe, stderr: '' };
     if (writeOutput) await writeFile(outputPath, Buffer.from('mp4-bytes'));
     return { stdout: '', stderr: '' };
   };
@@ -118,7 +118,7 @@ async function packaged(root: string, replace = true): Promise<{ packaged: Packa
 }
 
 interface RecordedCall { method: string; url: string; body: Buffer; contentType: string }
-type MockMode = 'ok' | 'delete-fails' | 'add-fails' | 'upload-fails' | 'ip-blocked';
+type MockMode = 'ok' | 'delete-fails' | 'add-fails' | 'upload-fails' | 'ip-blocked' | 'ip-blocked-ipv6';
 
 function pathnameOf(url: string): string {
   return new URL(url, 'http://127.0.0.1').pathname;
@@ -136,6 +136,10 @@ async function withWechat(mode: MockMode, title: string, run: (base: string, cal
     res.setHeader('content-type', 'application/json; charset=utf-8');
     if (mode === 'ip-blocked' && pathname === '/cgi-bin/token') {
       res.end(JSON.stringify({ errcode: 40164, errmsg: 'invalid ip 1.2.3.4 not in whitelist, access_token=SHOULD_NOT_LEAK' }));
+      return;
+    }
+    if (mode === 'ip-blocked-ipv6' && pathname === '/cgi-bin/token') {
+      res.end(JSON.stringify({ errcode: 40164, errmsg: 'invalid ip 183.241.206.6 ipv6 ::ffff:183.241.206.6, not in whitelist rid: 6b16c165-15cf5b91-0ac31869' }));
       return;
     }
     if (pathname === '/cgi-bin/token') {
@@ -207,6 +211,10 @@ test('executeEditPlanRender docker mode uses the sandbox argv and rejects shells
     const expected = buildMediaSandboxDockerArgs({
       image, inputsDir: inputs, outputsDir: outputs, commandArgs: ['ffmpeg', ...compiled.renderArgs],
     });
+    const expectedProbe = buildMediaSandboxDockerArgs({
+      image, inputsDir: inputs, outputsDir: outputs, outputsReadOnly: true,
+      commandArgs: ['ffprobe', ...ffprobeArgv(`/outputs/${MEDIA_OUTPUT.video}`)],
+    });
     assert.equal(calls[0]?.file, 'docker');
     assert.deepEqual(calls[0]?.args, expected);
     assert.equal(calls[0]?.args.includes('sh'), false);
@@ -217,8 +225,9 @@ test('executeEditPlanRender docker mode uses the sandbox argv and rejects shells
     assert.equal(calls[0]?.args.includes('--cap-drop=ALL'), true);
     assert.equal(calls[0]?.args.includes('--security-opt=no-new-privileges:true'), true);
     assert.equal(calls[0]?.args.includes('--user=65534:65534'), true);
-    assert.equal(calls[1]?.file, 'ffprobe');
-    assert.deepEqual(calls[1]?.args, ffprobeArgv(outputPath));
+    assert.equal(calls[1]?.file, 'docker');
+    assert.deepEqual(calls[1]?.args, expectedProbe);
+    assert.equal(calls[1]?.args.includes(`type=bind,source=${outputs},target=/outputs,readonly`), true);
     assert.equal(result.mode, 'docker');
     assert.equal(result.outputPath, outputPath);
     assert.equal(result.width, 1920);
@@ -243,7 +252,74 @@ test('executeEditPlanRender docker mode uses the sandbox argv and rejects shells
       editPlan, hostInputsDir: inputs, hostOutputsDir: outputs, mode: 'local', ffprobeBin: 'sh', image,
       execFileImpl: async () => { throw new Error('ran'); },
     }), /MEDIA_RENDER_BINARY/);
+    await assert.rejects(() => executeEditPlanRender({
+      editPlan, hostInputsDir: inputs, hostOutputsDir: outputs, mode: 'docker', dockerBin: '/bin/sh', image,
+      execFileImpl: async () => { throw new Error('ran'); },
+    }), /MEDIA_RENDER_BINARY/);
     assert.deepEqual(shellCalls, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('executeEditPlanRender docker mode manages rootless UID 65534 dir perms, captions perms, and restores on failure', async () => {
+  const { root, inputs, outputs } = await dirs();
+  try {
+    if (process.platform !== 'win32') {
+      await chmod(inputs, 0o700);
+      await chmod(outputs, 0o755);
+    }
+    const outputPath = path.join(outputs, MEDIA_OUTPUT.video);
+    const captionsPath = path.join(outputs, MEDIA_OUTPUT.captions);
+    const subtitledPlan = {
+      ...editPlan,
+      subtitles: [{ startSec: 0, endSec: 0.8, text: 'Rootless caption check' }],
+    };
+    const seenModes: Array<{ step: string; inputsMode: number; outputsMode: number; captionsMode?: number }> = [];
+    const exec: RenderExecFile = async (_file, args) => {
+      const inStat = await lstat(inputs);
+      const outStat = await lstat(outputs);
+      if (args.includes('ffprobe')) {
+        seenModes.push({ step: 'probe', inputsMode: inStat.mode & 0o777, outputsMode: outStat.mode & 0o777 });
+        return { stdout: probeJson(1920, 1080), stderr: '' };
+      }
+      const capStat = await lstat(captionsPath);
+      seenModes.push({
+        step: 'render',
+        inputsMode: inStat.mode & 0o777,
+        outputsMode: outStat.mode & 0o777,
+        captionsMode: capStat.mode & 0o777,
+      });
+      await writeFile(outputPath, Buffer.from('mp4-bytes'));
+      return { stdout: '', stderr: '' };
+    };
+    await executeEditPlanRender({
+      editPlan: subtitledPlan, hostInputsDir: inputs, hostOutputsDir: outputs, mode: 'docker', image, execFileImpl: exec,
+    });
+    if (process.platform !== 'win32') {
+      assert.equal(seenModes[0]?.step, 'render');
+      assert.equal((seenModes[0]!.inputsMode & 0o005), 0o005);
+      assert.equal((seenModes[0]!.outputsMode & 0o007), 0o007);
+      assert.equal(seenModes[0]?.captionsMode, 0o644);
+      assert.equal(seenModes[1]?.step, 'probe');
+      assert.equal((seenModes[1]!.outputsMode & 0o002), 0);
+      assert.equal((await lstat(inputs)).mode & 0o777, 0o700);
+      assert.equal((await lstat(outputs)).mode & 0o777, 0o755);
+    }
+
+    // Probe failure must return MEDIA_RENDER_PROBE and still restore directory modes.
+    const probeFailExec: RenderExecFile = async (_file, args) => {
+      if (args.includes('ffprobe')) throw new Error('EXEC_FAILED');
+      await writeFile(outputPath, Buffer.from('mp4-bytes'));
+      return { stdout: '', stderr: '' };
+    };
+    await assert.rejects(() => executeEditPlanRender({
+      editPlan, hostInputsDir: inputs, hostOutputsDir: outputs, mode: 'docker', image, execFileImpl: probeFailExec,
+    }), /MEDIA_RENDER_PROBE/);
+    if (process.platform !== 'win32') {
+      assert.equal((await lstat(inputs)).mode & 0o777, 0o700);
+      assert.equal((await lstat(outputs)).mode & 0o777, 0o755);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -550,6 +626,20 @@ test('wechat publisher fails closed without network and redacts the IP whitelist
         assert.equal(text.includes(APP_ID), false);
         assert.equal(text.includes('SHOULD_NOT_LEAK'), false);
         assert.equal(text.includes('token-from-mock'), false);
+        return true;
+      });
+    });
+    await withWechat('ip-blocked-ipv6', built.publishSpec.title, async (apiBaseUrl) => {
+      await assert.rejects(() => publishWechatDraft({
+        ...baseInput,
+        apiBaseUrl,
+        fetchImpl: undefined,
+      }), (error: unknown) => {
+        const text = error instanceof Error ? `${error.message}\n${error.stack ?? ''}` : String(error);
+        assert.match(text, /WECHAT_IP_NOT_WHITELISTED:183\.241\.206\.6/);
+        assert.equal(text.includes(APP_SECRET), false);
+        assert.equal(text.includes(APP_ID), false);
+        assert.equal(text.includes('6b16c165'), false);
         return true;
       });
     });

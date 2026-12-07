@@ -168,9 +168,9 @@ function publicIp(value: string): string | undefined {
 
 function throwIfWechatError(payload: WechatRecord): void {
   const errmsg = typeof payload.errmsg === 'string' ? payload.errmsg : '';
-  const matched = /invalid ip\s+(\S+)\s+not in whitelist/i.exec(errmsg);
+  const matched = /invalid ip\s+([^\s,;]+)(?:\s+ipv6\s+[^\s,;]+)?\s*,?\s*not in whitelist/i.exec(errmsg);
   const ip = matched?.[1] ? publicIp(matched[1]) : undefined;
-  if (payload.errcode === 40164 || ip || /invalid ip\s+\S+\s+not in whitelist/i.test(errmsg)) {
+  if (payload.errcode === 40164 || ip || /invalid ip\b[\s\S]*\bnot in whitelist/i.test(errmsg)) {
     fail(ip ? `WECHAT_IP_NOT_WHITELISTED:${ip}` : 'WECHAT_IP_NOT_WHITELISTED');
   }
   if (typeof payload.errcode === 'number' && Number.isFinite(payload.errcode) && payload.errcode !== 0) {
@@ -212,6 +212,13 @@ async function assertRealDirectory(dir: string): Promise<string> {
   if (info.isSymbolicLink()) fail('WECHAT_ASSET_SYMLINK');
   if (!info.isDirectory()) fail('WECHAT_ASSET_MISSING');
   return resolved;
+}
+
+function imageMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.png') return 'image/png';
+  if (ext === '.webp') return 'image/webp';
+  return 'image/jpeg';
 }
 
 function imageExtension(relativePath: string): string {
@@ -392,7 +399,7 @@ export async function publishWechatDraft(input: PublishWechatDraftInput): Promis
     );
 
     const postMedia = async (pathname: string, query: Record<string, string>, filePath: string): Promise<WechatRecord> => {
-      const blob = await openAsBlob(filePath);
+      const blob = await openAsBlob(filePath, { type: imageMimeType(filePath) });
       const form = new FormData();
       form.append('media', blob, path.basename(filePath));
       return requestJson(endpoint(apiBase, pathname, { access_token: accessToken, ...query }), { method: 'POST', body: form });
