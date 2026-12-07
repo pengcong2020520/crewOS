@@ -45,6 +45,32 @@ CrewForge 管家生成的多角色包也使用此评测器。生成时的 `evals
 
 可用 `npm run pack:draft -- crews/my-team ./my-team-draft.crew.zip` 备份草稿；它始终标为 `evalPassed:false`，不可安装。正式报告和 CLI 返回的 `evaluationScope` 为 `pack-declared-model-cases-and-offline-ontology-workflow-graph`。`evalPassed:true` 仅表示团队包**自行声明的模型场景题**通过，且本体加载和工作流图离线检查通过；不证明模型实际遵循所有技能规则，也不代表在飞书、Docker 或完整工作流中端到端验收。这些外部能力仍需独立 harness。
 
+## 外部评测桥接（`eval-trace` 零耦合集成）
+
+`crewpack` 提供三个独立子命令，以纯文件与单行 JSON-Lines 协议对接外部 `eval-trace` 仓库，不引入跨仓代码依赖，也不共享 SQLite 文件：
+
+```bash
+# 1. 只读投影 CrewPack 为 eval-trace Agent Pack（支持 --role 单角色直出或完整多角色工作流）
+npm run crewpack -- export-eval-bundle crews/mvp-fullstack-crew /tmp/crew-v1 --role coordinator
+npm run crewpack -- export-eval-bundle crews/mvp-fullstack-crew /tmp/crew-full
+
+# 2. 只读导出脱敏后的失败/打回考题候选集（.jsonl）
+npm run crewpack -- export-eval-candidates ./data/crewos.db /tmp/candidates.jsonl --limit 50
+
+# 3. 作为 eval-trace 的 EXTERNAL_AGENT_CMD 执行单步（须直接调用编译产物，避免 npm 输出污染 stdout）
+npm run build
+EXTERNAL_AGENT_CMD="node $PWD/dist/packages/cli/src/cli.js eval-bridge --mode harness" \
+  node /path/to/eval-trace/app/scripts/eval-pack-upgrade.mjs \
+    --baseline-dir /tmp/crew-v1 --candidate-dir /tmp/crew-v2 \
+    --dataset /tmp/cases.json --provider external --repeat 1 --output /tmp/upgrade.json
+```
+
+- `export-eval-bundle <packDir> <outDir> [--role <roleId>]`：生成 `agent.json`、`role.md` 与 `skills/<skillId>/SKILL.md`，并在 `agent.json.metadata` 记录 `packId`、`packVersion` 与源包 SHA-256，绝不修改源团队包。
+- `eval-bridge [--pack-dir <dir>] [--mode harness|live]`：从 `stdin` 读取 1 行 JSON、在临时隔离目录执行、向 `stdout` 输出严格 1 行 JSON。`--mode harness` 为离线 `$0` 确定性模式；`--mode live` 读取三元组（`MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_NAME`，支持本机 Ollama `http://127.0.0.1:11434/v1`）执行真实 OpenAI 兼容请求。
+- `export-eval-candidates <dbPath> <outJsonl> [--limit <n>]`：以只读方式打开 SQLite 数据库，剥离凭据、Token 与飞书/个人 ID 后写出 `eval-trace` 兼容 `.jsonl`。
+
+完整跨仓升级门禁配方、协议字段与脱敏范围见 [eval-trace 零耦合桥接设计](../implementation/eval-trace-bridge.md)。
+
 ## 故障定位
 
 - `EVAL_DOCTOR_FAILED`：补齐角色本体、技能、可运行模式和宿主能力。
