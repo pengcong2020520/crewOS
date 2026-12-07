@@ -12,7 +12,7 @@ export function sha256(bytes: Uint8Array): string { return createHash('sha256').
 export function allowedPackFile(rel: string): boolean {
   return rel === 'crew.yaml' || rel === 'workflow.yaml'
     || /^evals\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.ya?ml$/.test(rel)
-    || /^roles\/[a-z][a-z0-9-]*\/(?:IDENTITY\.md|SOUL\.md|AGENTS\.md|skills\/[a-z][a-z0-9-]*\/SKILL\.md|wiki\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.md|avatars\/[a-zA-Z0-9_-]+\.(?:png|svg))$/.test(rel);
+    || /^roles\/[a-z][a-z0-9-]*\/(?:IDENTITY\.md|SOUL\.md|AGENTS\.md|skills\/[a-z][a-z0-9-]*\/(?:SKILL\.md|references\/[a-z0-9][a-z0-9-]*\.md)|wiki\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.md|avatars\/[a-zA-Z0-9_-]+\.(?:png|svg))$/.test(rel);
 }
 
 export interface PackDraftResult { outputPath: string; fileCount: number; archiveSha256: string; evalPassed: false }

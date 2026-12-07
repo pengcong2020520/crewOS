@@ -1,0 +1,62 @@
+schemaVersion: 1
+id: self-media-studio
+name: 自媒体内容生产
+version: 0.1.0
+description: 从原始选题和素材产出可校验的短视频剪辑计划和公众号研究增强稿。公众号写作、六套纯色胶囊和草稿替换规则直接沿用维护者开源技能 wechat-article-publisher，不在本包内重写。
+executionMode: active
+
+environmentContract:
+  crewosCompat: ">=0.2.0-0"
+  requiredModelCapabilities:
+    default: [tool_use, structured_output]
+  requiredMcpTools: []
+
+budget:
+  defaultProjectLimitUsd: 2.50
+  defaultStepLimitUsd: 0.45
+  warnThresholdRatio: 0.80
+
+roles:
+  - id: content-strategist
+    runtime: pi
+    skills: [material-decompose-and-outline]
+    readDirs: [inputs, context]
+    writeDirs: [brief]
+  - id: video-editor
+    runtime: pi
+    skills: [edl-video-assembly]
+    readDirs: [inputs, context, brief, audit]
+    writeDirs: [video]
+  - id: wechat-writer
+    runtime: pi
+    skills: [wechat-article-publisher]
+    readDirs: [inputs, context, brief, video, audit]
+    writeDirs: [article]
+  - id: content-auditor
+    runtime: pi
+    skills: [media-package-audit]
+    readDirs: [inputs, context, brief, video, article]
+    writeDirs: [audit]
+
+artifacts:
+  - id: media_outline
+    path: brief/media-outline.md
+    syncFeishuDoc: false
+  - id: clarify_questions
+    path: brief/questions.json
+    syncFeishuDoc: false
+  - id: video_edl
+    path: video/edit-plan.json
+    syncFeishuDoc: false
+  - id: video_script
+    path: video/shot-list.md
+    syncFeishuDoc: false
+  - id: wechat_draft_md
+    path: article/wechat-draft.md
+    syncFeishuDoc: false
+  - id: wechat_publish_spec
+    path: article/publish-spec.json
+    syncFeishuDoc: false
+  - id: audit_report
+    path: audit/media-audit-verdict.md
+    syncFeishuDoc: false

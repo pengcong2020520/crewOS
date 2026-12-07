@@ -3,7 +3,7 @@ import path from 'node:path';
 import { assertSafePath } from './access.js';
 
 const id = /^[a-z][a-z0-9-]*$/;
-const roleAsset = /^roles\/[a-z][a-z0-9-]*\/(?:IDENTITY\.md|SOUL\.md|AGENTS\.md|skills\/[a-z][a-z0-9-]*\/SKILL\.md|wiki\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.md|avatars\/[a-zA-Z0-9_-]+\.(?:png|svg))$/;
+const roleAsset = /^roles\/[a-z][a-z0-9-]*\/(?:IDENTITY\.md|SOUL\.md|AGENTS\.md|skills\/[a-z][a-z0-9-]*\/(?:SKILL\.md|references\/[a-z0-9][a-z0-9-]*\.md)|wiki\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.md|avatars\/[a-zA-Z0-9_-]+\.(?:png|svg))$/;
 const evalAsset = /^evals\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.ya?ml$/;
 
 // This is the shared write gate for local tooling and the future admin bot.
