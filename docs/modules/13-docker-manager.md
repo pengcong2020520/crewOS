@@ -12,6 +12,12 @@ PR #98 的双网模板检查是历史结果，不代表本轮单网拓扑。本�
 
 ## Spec
 
+### 自媒体单片渲染接线（PR #118）
+
+完成的 `self-media-studio` 项目可选择 `CREWOS_MEDIA_INBOX_DIR` 与 `CREWOS_MEDIA_FFMPEG_IMAGE=<name>@sha256:<digest>`，从已发布的 v1 `video/edit-plan.json` 渲染**一条** `deliveries/self-media/outputs/final-video.mp4`。执行器沿用固定镜像摘要、rootless 非 root 用户、`--network=none`、只读根、受限资源与同镜像 `ffprobe` 校验；结果只在飞书文字回执中报告相对路径、尺寸、时长和字节数。不开镜像或 inbox 时不渲染；微信发布由独立开关控制。
+
+v1 EDL 每段需要音视频流。此接线不支持独立音频主轨配无声 B-roll、不生成三版、不上传 MP4，也不提供中文字体与字幕的成片质量验收。这些能力由后续媒体 PR 分别实现与验证。
+
 - **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L4，里程碑 M2，目标源码 `sandbox/docker-manager.ts`。
 - **责任与外部契约**：经 socket proxy 控制无网计算容器和带 TTL 预览容器；非 root 用户、无特权挂载、Tar 流传文件。
 - **依赖边界**：仅依赖协议层和已验收的上游模块；与飞书、模型、Docker 等外部系统的交互必须通过显式适配器。
@@ -97,6 +103,8 @@ MVP 的 Node 测试应在 20 秒内退出；超时要清理容器并留下完整
 `restart` 阶段需要宿主提供受控重启；缺少时只把依赖重启的持久化项记 `unevaluable`，同阶段不依赖重启的 required 项继续执行，总体保持 `unevaluable`。预览的 tmpfs 数据目录不满足跨重启持久化。真实 guest rootless daemon 已用合成 fixture 烟测镜像/网络/非 root/只读/资源限制与清理；真实生成应用和真实预览网关网络仍未验收。
 
 ## Harness 验收
+
+PR #118 的假执行器测试见 [`self-media-feishu-wiring.test.ts`](../../test/self-media-feishu-wiring.test.ts)；固定摘要镜像在 Lima 中 rootless、无网络真渲染及同镜像 ffprobe 的结果需要单独现场记录，不能由 argv 断言代替。
 
 常驻 Linux 迁移标记的权限回归须独立于测试进程的 `umask`：公开负例在写入合成临时文件后显式设为 `0644`，再验证 `NOT_PRIVATE`；随后 `0600` 正例和符号链接负例保留。验证覆盖 `umask 022/077`，不得放宽生产读取门禁或修改真实标记／父目录权限来让测试通过。
 

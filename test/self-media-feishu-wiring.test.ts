@@ -288,7 +288,7 @@ test('finished self-media workflow delivers once, then replays without rendering
     assertNoLeak(html, root);
     const row = db.raw.prepare(`SELECT payload_json FROM project_events
       WHERE project_id=? AND kind='self_media_delivered' AND dedup_key=?`)
-      .get(project.id, `self-media-delivered:${project.id}`) as { payload_json: string };
+      .get(project.id, `self-media-delivered:${project.id}:success`) as { payload_json: string };
     assertNoLeak(row.payload_json, root);
     assert.equal(JSON.parse(row.payload_json).render.relPath,
       `workspace/${project.id}/deliveries/self-media/outputs/final-video.mp4`);
@@ -364,17 +364,102 @@ test('render can succeed while WeChat is off, and an IP whitelist error stays pu
         .get(blocked.id) as { payload_json: string };
       assertNoLeak(stored.payload_json, root);
       assert.equal(blockedDb.getProject(blocked.id)?.status, 'done');
-      await deliverSelfMediaProject({
+      const retried = await deliverSelfMediaProject({
+        db: blockedDb, project: blockedDb.getProject(blocked.id)!, repoRoot: root,
+        config: config({ renderEnabled: true, wechatPublishEnabled: true, hostInputsDir, ffmpegImage: image }),
+        renderImpl: async () => renderResult(root),
+        publishImpl: async () => { blockedPublishes += 1; return publishedDraft(); },
+      });
+      assert.equal(retried.replayed, false);
+      assert.equal(retried.wechat.status, 'ok');
+      assert.equal(blockedPublishes, 2);
+      const replayed = await deliverSelfMediaProject({
         db: blockedDb, project: blockedDb.getProject(blocked.id)!, repoRoot: root,
         config: config({ renderEnabled: true, wechatPublishEnabled: true, hostInputsDir, ffmpegImage: image }),
         publishImpl: async () => { blockedPublishes += 1; return publishedDraft(); },
       });
-      assert.equal(blockedPublishes, 1);
+      assert.equal(replayed.replayed, true);
+      assert.equal(blockedPublishes, 2);
     } finally { blockedDb.close(); }
   } finally {
     db.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('a legacy failed delivery record permits a retry, then the success is idempotent', async () => {
+  const { root, db, projectId } = await openProject();
+  try {
+    await writeArtifacts(root, projectId);
+    db.setProjectState(projectId, 'done', 'done');
+    const hostInputsDir = await mkdtemp(path.join(root, 'inbox-'));
+    let renders = 0;
+    const input = {
+      db, project: db.getProject(projectId)!, repoRoot: root,
+      config: config({ renderEnabled: true, wechatPublishEnabled: false, hostInputsDir, ffmpegImage: image }),
+      renderImpl: async () => {
+        renders += 1;
+        if (renders === 1) throw new Error(`MEDIA_RENDER_FAILED ${SECRET}`);
+        return renderResult(root);
+      },
+    };
+    const failed = await deliverSelfMediaProject(input);
+    assert.equal(failed.render.status, 'failed');
+    assert.equal(failed.replayed, false);
+    db.raw.prepare(`UPDATE project_events SET dedup_key=?
+      WHERE project_id=? AND kind='self_media_delivered'`)
+      .run(`self-media-delivered:${projectId}`, projectId);
+    const retried = await deliverSelfMediaProject(input);
+    assert.equal(retried.render.status, 'ok');
+    assert.equal(retried.replayed, false);
+    assert.equal(renders, 2);
+    const replayed = await deliverSelfMediaProject(input);
+    assert.equal(replayed.replayed, true);
+    assert.equal(replayed.render.status, 'ok');
+    assert.equal(renders, 2);
+    assert.equal((db.raw.prepare(`SELECT count(*) AS n FROM project_events
+      WHERE project_id=? AND kind='self_media_delivered'`).get(projectId) as { n: number }).n, 2);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('a failed package can be corrected and a successful WeChat step is not repeated', async () => {
+  const { root, db, projectId } = await openProject();
+  try {
+    await writeArtifacts(root, projectId);
+    db.setProjectState(projectId, 'done', 'done');
+    const planFile = path.join(root, 'workspace', projectId, 'artifacts/video/edit-plan.json');
+    await writeFile(planFile, '{broken');
+    const hostInputsDir = await mkdtemp(path.join(root, 'inbox-'));
+    let renders = 0;
+    let publishes = 0;
+    const input = {
+      db, project: db.getProject(projectId)!, repoRoot: root,
+      config: config({ renderEnabled: true, wechatPublishEnabled: true, hostInputsDir, ffmpegImage: image }),
+      renderImpl: async () => {
+        renders += 1;
+        if (renders === 1) throw new Error('MEDIA_RENDER_FAILED');
+        return renderResult(root);
+      },
+      publishImpl: async () => { publishes += 1; return publishedDraft(); },
+    };
+    const badPackage = await deliverSelfMediaProject(input);
+    assert.equal(badPackage.packageCode, 'MEDIA_DELIVERY_ARTIFACT');
+    assert.equal(renders, 0);
+    await writeFile(planFile, `${JSON.stringify(editPlan)}\n`);
+    await writeImages(hostInputsDir);
+    const partlyFailed = await deliverSelfMediaProject(input);
+    assert.equal(partlyFailed.render.status, 'failed');
+    assert.equal(partlyFailed.wechat.status, 'ok');
+    assert.equal(publishes, 1);
+    const recovered = await deliverSelfMediaProject(input);
+    assert.equal(recovered.render.status, 'ok');
+    assert.equal(recovered.wechat.status, 'ok');
+    assert.equal(recovered.replayed, false);
+    assert.equal(renders, 2);
+    assert.equal(publishes, 1);
+    assert.equal((await deliverSelfMediaProject(input)).replayed, true);
+    assert.equal(publishes, 1);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 test('inbox refs are parsed, cached by SHA-256, and traversal is rejected', async () => {

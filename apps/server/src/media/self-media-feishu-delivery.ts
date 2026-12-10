@@ -196,6 +196,10 @@ function dedupKey(projectId: string): string {
   return `self-media-delivered:${projectId}`;
 }
 
+function successDedupKey(projectId: string): string {
+  return `${dedupKey(projectId)}:success`;
+}
+
 function previewRelPath(projectId: string): string {
   return ['workspace', projectId, 'deliveries', 'self-media', 'wechat-preview.html'].join('/');
 }
@@ -327,31 +331,52 @@ function parseStored(payload: string): StoredDelivery | undefined {
   return stored;
 }
 
+function deliverySucceeded(stored: StoredDelivery): boolean {
+  return !stored.packageCode && stored.validationOk
+    && stored.render.status !== 'failed' && stored.wechat.status !== 'failed';
+}
+
 function loadStored(db: CrewDb, projectId: string): SelfMediaDeliveryResult | undefined {
-  const row = db.raw.prepare(`SELECT payload_json FROM project_events
-    WHERE project_id=? AND kind='self_media_delivered' AND dedup_key=? ORDER BY seq DESC LIMIT 1`)
-    .get(projectId, dedupKey(projectId)) as { payload_json: string } | undefined;
-  if (!row) return undefined;
-  const stored = parseStored(row.payload_json);
-  if (!stored) {
-    return {
-      applicable: true,
-      projectId,
-      replayed: true,
-      title: '',
-      authorBlank: false,
-      validationOk: false,
-      previewRelPath: '',
-      packageCode: 'MEDIA_DELIVERY_RECORD_INVALID',
-      render: { status: 'failed', code: 'MEDIA_DELIVERY_RECORD_INVALID' },
-      wechat: skippedWechat(),
-    };
+  const rows = db.raw.prepare(`SELECT payload_json FROM project_events
+    WHERE project_id=? AND kind='self_media_delivered' AND dedup_key IN (?,?) ORDER BY seq DESC`)
+    .all(projectId, dedupKey(projectId), successDedupKey(projectId)) as Array<{ payload_json: string }>;
+  for (const row of rows) {
+    const stored = parseStored(row.payload_json);
+    if (!stored) {
+      return {
+        applicable: true,
+        projectId,
+        replayed: true,
+        title: '',
+        authorBlank: false,
+        validationOk: false,
+        previewRelPath: '',
+        packageCode: 'MEDIA_DELIVERY_RECORD_INVALID',
+        render: { status: 'failed', code: 'MEDIA_DELIVERY_RECORD_INVALID' },
+        wechat: skippedWechat(),
+      };
+    }
+    if (deliverySucceeded(stored)) return asResult(projectId, stored, true);
   }
-  return asResult(projectId, stored, true);
+  return undefined;
+}
+
+function loadPublishedAttempt(db: CrewDb, projectId: string): SelfMediaWechatSummary | undefined {
+  const rows = db.raw.prepare(`SELECT payload_json FROM project_events
+    WHERE project_id=? AND kind='self_media_delivered' ORDER BY seq DESC`)
+    .all(projectId) as Array<{ payload_json: string }>;
+  for (const row of rows) {
+    const stored = parseStored(row.payload_json);
+    if (stored?.wechat.status === 'ok') return stored.wechat;
+  }
+  return undefined;
 }
 
 function remember(db: CrewDb, projectId: string, stored: StoredDelivery): SelfMediaDeliveryResult {
-  const inserted = db.emitEvent(projectId, 'self_media_delivered', stored, dedupKey(projectId));
+  const key = deliverySucceeded(stored)
+    ? successDedupKey(projectId)
+    : `${dedupKey(projectId)}:failed:${randomUUID()}`;
+  const inserted = db.emitEvent(projectId, 'self_media_delivered', stored, key);
   if (!inserted) return loadStored(db, projectId) ?? asResult(projectId, stored, true);
   return asResult(projectId, stored, false);
 }
@@ -497,8 +522,8 @@ async function readOptional(root: string, rel: string): Promise<string | undefin
 }
 
 /**
- * Package a finished self-media project once. A second call returns the stored summary
- * and does not render or publish again. Render and WeChat errors stay inside the summary.
+ * Package a finished self-media project. A completed delivery is replayed without side
+ * effects; failed attempts remain in the ledger and can be retried.
  */
 export async function deliverSelfMediaProject(input: DeliverSelfMediaProjectInput): Promise<SelfMediaDeliveryResult> {
   const projectId = input.project?.id;
@@ -594,8 +619,8 @@ export async function deliverSelfMediaProject(input: DeliverSelfMediaProjectInpu
     }
   }
 
-  let wechat: SelfMediaWechatSummary = skippedWechat();
-  if (input.config.wechatPublishEnabled) {
+  let wechat: SelfMediaWechatSummary = loadPublishedAttempt(input.db, projectId) ?? skippedWechat();
+  if (input.config.wechatPublishEnabled && wechat.status !== 'ok') {
     try {
       if (input.config.wechatConfigCode) fail(input.config.wechatConfigCode);
       const spec: WechatPublishSpec = parseWechatPublishSpec(publishSpecRaw);

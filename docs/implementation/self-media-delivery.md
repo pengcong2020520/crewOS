@@ -92,7 +92,7 @@ token 或其他接口返回 `errcode === 40164`，或 `errmsg` 含有 `invalid i
 
 钩子只认 `pack_id === self-media-studio`，并且三份产物 `video/edit-plan.json`、`article/wechat-draft.md`、`article/publish-spec.json` 都在时才打包。预览 HTML 写到 `workspace/<projectId>/deliveries/self-media/wechat-preview.html`（`0600`，临时文件加 `rename`），不改 `artifacts/`。封面和正文图按 `artifacts/article`、`artifacts`、收件箱的顺序查找真实文件，拒绝符号链接和目录穿越。
 
-幂等键是 `project_events` 的 `self_media_delivered` / `self-media-delivered:<projectId>`。已有记录时返回 `replayed: true`，不再渲染、不再发草稿。渲染或微信失败只把公开代码写进同一条事件和飞书回执（例如 `MEDIA_RENDER_FAILED`、`WECHAT_IP_NOT_WHITELISTED:<ipv4>`），已经是 `done` 的项目保持完成。事件和回执不含宿主绝对路径、AppSecret、AppId 或 access_token。
+完整成功使用 `project_events` 的 `self_media_delivered` / `self-media-delivered:<projectId>:success` 幂等键；再次调用返回 `replayed: true`，不再渲染或发布。旧版 `self-media-delivered:<projectId>` 的成功记录仍可重放。排版、渲染或微信失败各留一条独立失败事件，后续调用可重试；旧版占用原幂等键的失败记录也不阻断重试。若此前微信草稿已创建、但渲染失败，重试沿用该草稿回执，不再次创建草稿。错误只把公开代码写进事件和飞书回执（例如 `MEDIA_RENDER_FAILED`、`WECHAT_IP_NOT_WHITELISTED:<ipv4>`），已经是 `done` 的项目保持完成。事件和回执不含宿主绝对路径、AppSecret、AppId 或 access_token。
 
 收件箱预处理把简报写成 `workspace/<projectId>/inputs/media-brief-<n>.md`（`0444`），缓存键是 `<repo>/data/media-cache/<sha256>.json`。同内容的第二个项目命中缓存，不再调用探针。本钩子默认不注入 ASR 或视觉客户端，因此未单独配置时不会为了预处理去调用模型。
 
