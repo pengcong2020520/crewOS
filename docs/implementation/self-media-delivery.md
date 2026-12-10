@@ -96,4 +96,4 @@ token 或其他接口返回 `errcode === 40164`，或 `errmsg` 含有 `invalid i
 
 收件箱预处理把简报写成 `workspace/<projectId>/inputs/media-brief-<n>.md`（`0444`），缓存键是 `<repo>/data/media-cache/<sha256>.json`。同内容的第二个项目命中缓存，不再调用探针。配置 `CREWOS_MEDIA_FFMPEG_IMAGE` 时，ffprobe 与静音探测在该固定摘要镜像中以 rootless daemon、无网、只读挂载执行，不依赖 guest 宿主 FFmpeg；未配置镜像才使用宿主工具。镜像探测在 rootless daemon 内用映射为宿主普通用户的容器 UID 0 读取私有 inbox 文件，渲染仍以容器 UID 65534 执行。本钩子默认不注入 ASR 或视觉客户端，因此不会为了预处理去调用模型。
 
-本 PR 的证据只到离线测试：`test/self-media-feishu-wiring.test.ts` 覆盖打包回执、二次调用不重复执行、微信未开启、`40164` 出口 IP、收件箱缓存与 `inbox:../` 拒绝，以及飞书线程 mock 里的完成回执。真实飞书群的自媒体验收留在 `crewos-resident`，不在这次离线结果里。
+离线测试 `test/self-media-feishu-wiring.test.ts` 覆盖打包回执、失败后重试、成功后重放、微信未开启、`40164` 出口 IP、收件箱缓存与 `inbox:../` 拒绝，以及飞书线程 mock 里的完成回执。`crewos-resident` 上另以隔离候选实例和飞书测试群做过接线现场检查：真实 `/new` 创建项目、固定收件箱读取合成音视频、固定摘要镜像在 rootless 且无网的容器内探测与渲染、原线程收到仅含文本的回执；再次调用成功投递返回 `replayed: true`，未重新渲染。该完成项目的剪辑计划与公众号稿是操作员提供的受控测试产物，跳过了 Agent 内容生成；单独运行的本地模型项目未通过产物契约，因此此证据只证明本 PR 的接线，不代表自媒体团队端到端内容质量已经现场验收。项目与消息 ID、镜像和成片摘要见 PR 现场记录。
