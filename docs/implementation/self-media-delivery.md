@@ -94,6 +94,6 @@ token 或其他接口返回 `errcode === 40164`，或 `errmsg` 含有 `invalid i
 
 完整成功使用 `project_events` 的 `self_media_delivered` / `self-media-delivered:<projectId>:success` 幂等键；再次调用返回 `replayed: true`，不再渲染或发布。旧版 `self-media-delivered:<projectId>` 的成功记录仍可重放。排版、渲染或微信失败各留一条独立失败事件，后续调用可重试；旧版占用原幂等键的失败记录也不阻断重试。若此前微信草稿已创建、但渲染失败，重试沿用该草稿回执，不再次创建草稿。错误只把公开代码写进事件和飞书回执（例如 `MEDIA_RENDER_FAILED`、`WECHAT_IP_NOT_WHITELISTED:<ipv4>`），已经是 `done` 的项目保持完成。事件和回执不含宿主绝对路径、AppSecret、AppId 或 access_token。
 
-收件箱预处理把简报写成 `workspace/<projectId>/inputs/media-brief-<n>.md`（`0444`），缓存键是 `<repo>/data/media-cache/<sha256>.json`。同内容的第二个项目命中缓存，不再调用探针。本钩子默认不注入 ASR 或视觉客户端，因此未单独配置时不会为了预处理去调用模型。
+收件箱预处理把简报写成 `workspace/<projectId>/inputs/media-brief-<n>.md`（`0444`），缓存键是 `<repo>/data/media-cache/<sha256>.json`。同内容的第二个项目命中缓存，不再调用探针。配置 `CREWOS_MEDIA_FFMPEG_IMAGE` 时，ffprobe 与静音探测在该固定摘要镜像中以 rootless daemon、无网、只读挂载执行，不依赖 guest 宿主 FFmpeg；未配置镜像才使用宿主工具。镜像探测在 rootless daemon 内用映射为宿主普通用户的容器 UID 0 读取私有 inbox 文件，渲染仍以容器 UID 65534 执行。本钩子默认不注入 ASR 或视觉客户端，因此不会为了预处理去调用模型。
 
 本 PR 的证据只到离线测试：`test/self-media-feishu-wiring.test.ts` 覆盖打包回执、二次调用不重复执行、微信未开启、`40164` 出口 IP、收件箱缓存与 `inbox:../` 拒绝，以及飞书线程 mock 里的完成回执。真实飞书群的自媒体验收留在 `crewos-resident`，不在这次离线结果里。

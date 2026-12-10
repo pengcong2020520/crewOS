@@ -6,6 +6,7 @@ import type { CrewDb, ProjectRow } from '../store/db.js';
 import { executeEditPlanRender, type EditPlanRenderResult, type ExecuteEditPlanRenderOptions } from './media-render-executor.js';
 import { MEDIA_OUTPUT } from './render-edl.js';
 import { createLocalProbeRunner, redactHostPaths } from './media-preprocessor.js';
+import { createPinnedDockerProbeRunner } from './self-media-docker-probe.js';
 import {
   packageSelfMediaArtifacts,
   parseWechatPublishSpec,
@@ -713,10 +714,13 @@ export function createSelfMediaChannelHooks(env: NodeJS.ProcessEnv = process.env
   if (inboxRaw) {
     hooks.selfMediaInbox = (request: SelfMediaInboxRequest) => {
       if (!config.hostInputsDir) fail('MEDIA_INBOX_ROOT');
+      if (imageRaw && !config.ffmpegImage) fail('MEDIA_IMAGE_NOT_PINNED');
       return ingestInboxMediaForProject({
         ...request,
         inboxDir: config.hostInputsDir,
-        probeFn: request.probeFn ?? createLocalProbeRunner(),
+        probeFn: request.probeFn ?? (config.ffmpegImage
+          ? createPinnedDockerProbeRunner(config.ffmpegImage, { dockerBin: env.CREWOS_DOCKER_BIN ?? 'docker' })
+          : createLocalProbeRunner()),
       });
     };
   }

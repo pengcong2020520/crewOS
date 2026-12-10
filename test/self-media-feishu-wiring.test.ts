@@ -17,6 +17,7 @@ import {
   type SelfMediaDeliveryConfig,
 } from '../apps/server/src/media/self-media-feishu-delivery.js';
 import { extractInboxMediaRefs, ingestInboxMediaForProject } from '../apps/server/src/media/self-media-inbox-hook.js';
+import { createPinnedDockerProbeRunner } from '../apps/server/src/media/self-media-docker-probe.js';
 import type { PublishedWechatDraft } from '../apps/server/src/media/wechat-draft-publisher.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
 import { WorkflowRunner as WorkflowRunnerClass, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
@@ -192,6 +193,39 @@ test('env flags stay opt-in and only 1 or true enables WeChat', () => {
   assert.equal(publicMediaErrorCode(new Error(`WECHAT_IP_NOT_WHITELISTED:183.241.206.6 ${SECRET}`)),
     'WECHAT_IP_NOT_WHITELISTED:183.241.206.6');
   assert.equal(publicMediaErrorCode(new Error(`MEDIA_RENDER_FAILED ${SECRET}`)), 'MEDIA_RENDER_FAILED');
+});
+
+test('pinned Docker inbox probe uses two network-off image commands', async () => {
+  const calls: Array<{ file: string; args: readonly string[] }> = [];
+  const probe = createPinnedDockerProbeRunner(image, {
+    dockerBin: '/usr/bin/docker',
+    execFileImpl: async (file, args) => {
+      calls.push({ file, args });
+      return args.includes('ffprobe')
+        ? { stdout: JSON.stringify({ format: { duration: '4.000' }, streams: [
+          { codec_type: 'video', codec_name: 'h264', width: 360, height: 640 },
+          { codec_type: 'audio', codec_name: 'aac' },
+        ] }), stderr: '' }
+        : { stdout: '', stderr: 'silence_start: 1\nsilence_end: 1.5\n' };
+    },
+  });
+  const snapshot = await probe('/tmp/crewos-inbox/clips/testsrc-av.mp4');
+  assert.equal(snapshot.kind, 'video');
+  assert.equal(snapshot.durationSec, 4);
+  assert.deepEqual(snapshot.silences, [{ startSec: 1, endSec: 1.5 }]);
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.file, '/usr/bin/docker');
+    assert.ok(call.args.includes('--network=none'));
+    assert.ok(call.args.includes('--read-only'));
+    assert.ok(call.args.includes('--pull=never'));
+    assert.ok(call.args.includes(image));
+    assert.ok(call.args.includes('type=bind,source=/tmp/crewos-inbox/clips,target=/inputs,readonly'));
+    assert.ok(call.args.includes('/inputs/testsrc-av.mp4'));
+  }
+  assert.deepEqual(calls.map((call) => call.args.at(call.args.indexOf(image) + 1)), ['ffprobe', 'ffmpeg']);
+  assert.throws(() => createPinnedDockerProbeRunner('crewos/media-ffmpeg:latest'), /MEDIA_IMAGE_NOT_PINNED/);
+  assert.throws(() => createPinnedDockerProbeRunner(image, { dockerBin: '/bin/sh' }), /MEDIA_PROBE_BINARY/);
 });
 
 test('finished self-media workflow delivers once, then replays without rendering or publishing again', async () => {

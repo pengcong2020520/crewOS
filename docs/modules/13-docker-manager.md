@@ -14,7 +14,7 @@ PR #98 的双网模板检查是历史结果，不代表本轮单网拓扑。本�
 
 ### 自媒体单片渲染接线（PR #118）
 
-完成的 `self-media-studio` 项目可选择 `CREWOS_MEDIA_INBOX_DIR` 与 `CREWOS_MEDIA_FFMPEG_IMAGE=<name>@sha256:<digest>`，从已发布的 v1 `video/edit-plan.json` 渲染**一条** `deliveries/self-media/outputs/final-video.mp4`。执行器沿用固定镜像摘要、rootless 非 root 用户、`--network=none`、只读根、受限资源与同镜像 `ffprobe` 校验；结果只在飞书文字回执中报告相对路径、尺寸、时长和字节数。不开镜像或 inbox 时不渲染；微信发布由独立开关控制。
+完成的 `self-media-studio` 项目可选择 `CREWOS_MEDIA_INBOX_DIR` 与 `CREWOS_MEDIA_FFMPEG_IMAGE=<name>@sha256:<digest>`，从已发布的 v1 `video/edit-plan.json` 渲染**一条** `deliveries/self-media/outputs/final-video.mp4`。素材 brief 的 ffprobe／静音探测也使用这张固定镜像，避免 guest 缺宿主工具时在工作流前失败。探测与渲染均无网络、只读根、受限资源；渲染执行器沿用 rootless 非 root 用户和同镜像 `ffprobe` 校验。结果只在飞书文字回执中报告相对路径、尺寸、时长和字节数。不开镜像或 inbox 时不渲染；微信发布由独立开关控制。
 
 v1 EDL 每段需要音视频流。此接线不支持独立音频主轨配无声 B-roll、不生成三版、不上传 MP4，也不提供中文字体与字幕的成片质量验收。这些能力由后续媒体 PR 分别实现与验证。
 
