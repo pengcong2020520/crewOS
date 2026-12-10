@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { validateEditPlanV2, editPlanV2DurationSec } from '../apps/server/src/media/edl-schema.js';
+import { validateEditPlanV2, editPlanV2DurationSec, type EditPlanV2 } from '../apps/server/src/media/edl-schema.js';
 import { buildMediaSandboxDockerArgs, compileFfmpegArgs } from '../apps/server/src/media/render-edl.js';
 
 const SHA = 'a'.repeat(64);
 const PRIVACY = { requiresMask: false };
+
+function sha256(bytes: string | Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
 
 function rejects(run: () => unknown, code: string): void {
   assert.throws(run, (error: unknown) => error instanceof Error && error.message === code);
@@ -46,13 +51,56 @@ test('EDL v2 accepts separate narration and silent video with fixed output defau
   assert.match(filter, /crop=90:160:110:10/);
   assert.match(filter, /concat=n=2:v=1:a=0/);
   assert.match(filter, /concat=n=1:v=0:a=1/);
-  assert.doesNotMatch(filter, /\[0:a\]|\[1:a\]/);
+  assert.doesNotMatch(filter, /\[1:a\]|\[2:a\]/);
   assert.equal(compiled.renderArgs[compiled.renderArgs.indexOf('-c:v') + 1], 'libx264');
   assert.equal(compiled.renderArgs[compiled.renderArgs.indexOf('-c:a') + 1], 'aac');
   assert.equal(compiled.renderArgs[compiled.renderArgs.indexOf('-pix_fmt') + 1], 'yuv420p');
   assert.equal(compiled.renderArgs[compiled.renderArgs.indexOf('-movflags') + 1], '+faststart');
   assert.equal(compiled.renderArgs.at(-1), '/outputs/final-video.mp4');
   assert.deepEqual((raw.sources as Array<{ path: string }>)[0]?.path, './voice.mp3');
+});
+
+test('EDL v2 validates and compiles a 60-second edit with 20 narration and 20 B-roll cuts', () => {
+  const audioSegments = Array.from({ length: 20 }, (_, index) => ({
+    sourceId: 'voice', sourceInSec: 0, sourceOutSec: 3,
+    outputInSec: index * 3, outputOutSec: (index + 1) * 3,
+  }));
+  const videoSegments = Array.from({ length: 20 }, (_, index) => ({
+    sourceId: index % 2 ? 'detail' : 'wide', sourceInSec: 0, sourceOutSec: 3,
+    outputInSec: index * 3, outputOutSec: (index + 1) * 3,
+    ...(index % 2 ? { fit: 'crop', crop: { x: 110, y: 10, w: 90, h: 160 } } : {}),
+  }));
+  const plan = validateEditPlanV2(v2({
+    audioTrack: { segments: audioSegments }, videoTracks: [{ segments: videoSegments }],
+  }));
+  assert.equal(editPlanV2DurationSec(plan), 60);
+  assert.equal(plan.audioTrack.segments.length, 20);
+  assert.equal(plan.videoTracks[0]?.segments.length, 20);
+  const compiled = compileFfmpegArgs(plan, { inputsDir: '/inputs', outputsDir: '/outputs' });
+  const filter = compiled.renderArgs[compiled.renderArgs.indexOf('-filter_complex') + 1] ?? '';
+  assert.ok(filter.length < 60_000);
+  assert.ok(compiled.renderArgs.length + 1 <= 256);
+  assert.equal(compiled.renderArgs.filter((arg) => arg === '/inputs/voice.mp3').length, 1);
+  assert.match(filter, /asplit=20/);
+  buildMediaSandboxDockerArgs({
+    image: `crewos/media-ffmpeg@sha256:${SHA}`,
+    inputsDir: '/tmp/crewos-edl-v2-inputs', outputsDir: '/tmp/crewos-edl-v2-outputs',
+    commandArgs: ['ffmpeg', ...compiled.renderArgs],
+  });
+  const sixtyFour = Array.from({ length: 64 }, (_, index) => ({
+    sourceId: 'voice', sourceInSec: 0, sourceOutSec: 1,
+    outputInSec: index, outputOutSec: index + 1,
+  }));
+  const atLimit = validateEditPlanV2(v2({
+    audioTrack: { segments: sixtyFour },
+    videoTracks: [{ segments: sixtyFour.map((segment, index) => ({ ...segment, sourceId: index % 2 ? 'detail' : 'wide' })) }],
+  }));
+  const limitArgs = compileFfmpegArgs(atLimit, { inputsDir: '/inputs', outputsDir: '/outputs' }).renderArgs;
+  buildMediaSandboxDockerArgs({
+    image: `crewos/media-ffmpeg@sha256:${SHA}`,
+    inputsDir: '/tmp/crewos-edl-v2-inputs', outputsDir: '/tmp/crewos-edl-v2-outputs',
+    commandArgs: ['ffmpeg', ...limitArgs],
+  });
 });
 
 test('EDL v2 rejects source and output bounds, missing coverage, and unsafe aliases', () => {
@@ -87,6 +135,12 @@ test('EDL v2 rejects source and output bounds, missing coverage, and unsafe alia
     { sourceId: 'detail', sourceInSec: 0, sourceOutSec: 5, outputInSec: 5, outputOutSec: 10,
       fit: 'crop', crop: { x: 250, y: 0, w: 90, h: 160 } },
   ] }] })), 'EDL_V2_INVALID_CROP');
+  const subframe = validateEditPlanV2(v2({ videoTracks: [{ segments: [
+    { sourceId: 'wide', sourceInSec: 0, sourceOutSec: 0.001, outputInSec: 0, outputOutSec: 0.001 },
+    { sourceId: 'detail', sourceInSec: 0, sourceOutSec: 5, outputInSec: 0.001, outputOutSec: 5.001 },
+    { sourceId: 'wide', sourceInSec: 0, sourceOutSec: 4.999, outputInSec: 5.001, outputOutSec: 10 },
+  ] }] }));
+  rejects(() => compileFfmpegArgs(subframe, { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_SEGMENT_TOO_SHORT');
 });
 
 test('EDL v2 hold and track priority are explicit', () => {
@@ -98,21 +152,65 @@ test('EDL v2 hold and track priority are explicit', () => {
     videoHolds: [{ outputInSec: 4, outputOutSec: 10 }],
   }));
   const compiled = compileFfmpegArgs(plan, { inputsDir: '/inputs', outputsDir: '/outputs' });
-  assert.match(compiled.renderArgs.join(' '), /stop_mode=clone/);
-  assert.ok(compiled.renderArgs.filter((arg) => arg === '/inputs/detail.mp4').length >= 2);
+  const filter = compiled.renderArgs[compiled.renderArgs.indexOf('-filter_complex') + 1] ?? '';
+  assert.match(filter, /trim=start_frame=59:end_frame=60/);
+  assert.match(filter, /stop_mode=clone/);
+  assert.equal(compiled.renderArgs.filter((arg) => arg === '/inputs/detail.mp4').length, 1);
   rejects(() => validateEditPlanV2(v2({ videoHolds: [{ outputInSec: 0, outputOutSec: 1 }] })), 'EDL_V2_HOLD_OVERLAP');
 });
 
-test('EDL v2 validates mask references and rejects reserved effects at compile time', () => {
-  const masked = v2();
-  (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true };
-  const noMask = validateEditPlanV2(masked);
-  rejects(() => compileFfmpegArgs(noMask, { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_MASK_REQUIRED');
-  (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true, mask: { manifestId: 'mask-1', sha256: SHA } };
-  compileFfmpegArgs(validateEditPlanV2(masked), { inputsDir: '/inputs', outputsDir: '/outputs' });
-  (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true, mask: { manifestId: 'mask-1', sha256: 'bad' } };
-  rejects(() => validateEditPlanV2(masked), 'EDL_V2_INVALID_SHA');
+test('EDL v2 binds a masked source to C1 files, derivative bytes, PASS QC, and trusted owner approval', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'crewos-edl-v2-mask-'));
+  const inputs = path.join(root, 'inputs');
+  mkdirSync(inputs);
+  try {
+    const sourceSha256 = sha256('original-screen-recording');
+    const derivative = Buffer.from('masked-derivative-fixture');
+    const derivativeSha256 = sha256(derivative);
+    const maskedPath = path.join(inputs, 'wide.mp4');
+    const manifestPath = path.join(root, 'mask-manifest-v1.json');
+    const qcPath = path.join(root, 'mask-qc-v1.json');
+    const manifest = `${JSON.stringify({ schemaVersion: 1, sourceSha256, mask: 'opaque-black', segments: [{ startFrame: 0 }] })}\n`;
+    const qc = `${JSON.stringify({ schemaVersion: 1, status: 'PASS', derivativeSha256, framesChecked: 1 })}\n`;
+    writeFileSync(maskedPath, derivative);
+    writeFileSync(manifestPath, manifest);
+    writeFileSync(qcPath, qc);
+    const mask = { sourceSha256, derivativeSha256, manifestSha256: sha256(manifest), qcSha256: sha256(qc) };
+    const masked = v2();
+    (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true };
+    rejects(() => compileFfmpegArgs(validateEditPlanV2(masked), { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_MASK_REQUIRED');
+    (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true, mask };
+    const plan = validateEditPlanV2(masked);
+    const paths = {
+      inputsDir: '/inputs', outputsDir: '/outputs',
+      v2MaskEvidence: { hostInputsDir: inputs, records: { wide: { manifestPath, qcPath, ownerReviewStatus: 'APPROVED' as const } } },
+    };
+    rejects(() => compileFfmpegArgs(plan, { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_MASK_VERIFICATION_REQUIRED');
+    compileFfmpegArgs(plan, paths);
+    const pending = { ...paths, v2MaskEvidence: { ...paths.v2MaskEvidence, records: {
+      wide: { manifestPath, qcPath, ownerReviewStatus: 'PENDING_OWNER_REVIEW' as const },
+    } } };
+    rejects(() => compileFfmpegArgs(plan, pending), 'EDL_V2_MASK_NOT_APPROVED');
+    (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true, mask: { ...mask, sourceSha256: SHA } };
+    rejects(() => compileFfmpegArgs(validateEditPlanV2(masked), paths), 'EDL_V2_MASK_MISMATCH');
+    (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true, mask: { ...mask, derivativeSha256: SHA } };
+    rejects(() => compileFfmpegArgs(validateEditPlanV2(masked), paths), 'EDL_V2_MASK_MISMATCH');
+    (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true, mask: { ...mask, manifestSha256: SHA } };
+    rejects(() => compileFfmpegArgs(validateEditPlanV2(masked), paths), 'EDL_V2_MASK_MISMATCH');
+    (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true, mask };
+    writeFileSync(maskedPath, 'unmasked-or-swapped-input');
+    rejects(() => compileFfmpegArgs(validateEditPlanV2(masked), paths), 'EDL_V2_MASK_INPUT_MISMATCH');
+    writeFileSync(maskedPath, derivative);
+    const blockedQc = `${JSON.stringify({ schemaVersion: 1, status: 'BLOCK', derivativeSha256 })}\n`;
+    writeFileSync(qcPath, blockedQc);
+    (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true, mask: { ...mask, qcSha256: sha256(blockedQc) } };
+    rejects(() => compileFfmpegArgs(validateEditPlanV2(masked), paths), 'EDL_V2_MASK_MISMATCH');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
+test('EDL v2 rejects reserved effects at compile time', () => {
   const image = { id: 'logo', path: 'logo.png', kind: 'image', width: 100, height: 100, privacy: PRIVACY };
   const base = v2();
   rejects(() => compileFfmpegArgs(validateEditPlanV2(v2({
@@ -133,7 +231,7 @@ test('EDL v2 validates mask references and rejects reserved effects at compile t
 });
 
 const realImage = process.env.CREWOS_EDL_V2_CONTAINER_IMAGE;
-test('rootless container renders synthetic MP3 narration with two silent B-roll sources', { skip: !realImage }, () => {
+test('rootless container keeps narration, irregular video cuts, and low-fps holds frame-aligned', { skip: !realImage }, () => {
   const image = realImage!;
   const root = mkdtempSync(path.join(os.tmpdir(), 'crewos-edl-v2-'));
   const inputs = path.join(root, 'inputs');
@@ -155,15 +253,21 @@ test('rootless container renders synthetic MP3 narration with two silent B-roll 
     generate(['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=10.2', '-c:a', 'libmp3lame', '/inputs/voice.mp3']);
     generate(['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=5.2', '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '/inputs/wide.mp4']);
     generate(['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=5.2', '-vf', 'hue=h=80', '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '/inputs/detail.mp4']);
-    const plan = validateEditPlanV2(v2());
-    const compiled = compileFfmpegArgs(plan, { inputsDir: '/inputs', outputsDir: '/outputs' });
-    execFileSync('docker', buildMediaSandboxDockerArgs({
-      image, inputsDir: inputs, outputsDir: outputs, commandArgs: ['ffmpeg', ...compiled.renderArgs],
-    }), { timeout: 360_000, encoding: 'utf8', stdio: 'pipe' });
-    const probe = JSON.parse(execFileSync('docker', buildMediaSandboxDockerArgs({
-      image, inputsDir: inputs, outputsDir: outputs, outputsReadOnly: true,
-      commandArgs: ['ffprobe', '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', '/outputs/final-video.mp4'],
-    }), { timeout: 30_000, encoding: 'utf8' })) as { format: { duration: string }; streams: Array<{ codec_type: string; width?: number; height?: number; r_frame_rate?: string; codec_name?: string }> };
+    type Probe = { format: { duration: string }; streams: Array<{
+      codec_type: string; width?: number; height?: number; r_frame_rate?: string;
+      codec_name?: string; duration?: string; nb_frames?: string;
+    }> };
+    const renderAndProbe = (plan: EditPlanV2): Probe => {
+      const compiled = compileFfmpegArgs(plan, { inputsDir: '/inputs', outputsDir: '/outputs' });
+      execFileSync('docker', buildMediaSandboxDockerArgs({
+        image, inputsDir: inputs, outputsDir: outputs, commandArgs: ['ffmpeg', ...compiled.renderArgs],
+      }), { timeout: 360_000, encoding: 'utf8', stdio: 'pipe' });
+      return JSON.parse(execFileSync('docker', buildMediaSandboxDockerArgs({
+        image, inputsDir: inputs, outputsDir: outputs, outputsReadOnly: true,
+        commandArgs: ['ffprobe', '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', '/outputs/final-video.mp4'],
+      }), { timeout: 30_000, encoding: 'utf8' })) as Probe;
+    };
+    const probe = renderAndProbe(validateEditPlanV2(v2()));
     const video = probe.streams.find((stream) => stream.codec_type === 'video');
     const audio = probe.streams.find((stream) => stream.codec_type === 'audio');
     assert.equal(video?.width, 1080);
@@ -184,6 +288,42 @@ test('rootless container renders synthetic MP3 narration with two silent B-roll 
     }), { timeout: 120_000, encoding: 'utf8' });
     assert.equal(black.status, 0, black.stderr);
     assert.doesNotMatch(black.stderr, /black_start:/);
+
+    const irregularSegments = Array.from({ length: 20 }, (_, index) => {
+      const startMs = index * 503;
+      const endMs = index === 19 ? 10_000 : (index + 1) * 503;
+      return {
+        sourceId: index % 2 ? 'detail' : 'wide',
+        sourceInSec: 0, sourceOutSec: (endMs - startMs) / 1000,
+        outputInSec: startMs / 1000, outputOutSec: endMs / 1000,
+        ...(index % 2 ? { fit: 'crop', crop: { x: 110, y: 10, w: 90, h: 160 } } : {}),
+      };
+    });
+    const irregular = renderAndProbe(validateEditPlanV2(v2({ videoTracks: [{ segments: irregularSegments }] })));
+    const irregularVideo = irregular.streams.find((stream) => stream.codec_type === 'video');
+    const irregularAudio = irregular.streams.find((stream) => stream.codec_type === 'audio');
+    assert.equal(irregularVideo?.nb_frames, '300');
+    assert.ok(Math.abs(Number(irregularVideo?.duration) - 10) <= 1 / 30 + 0.002);
+    assert.ok(Math.abs(Number(irregularAudio?.duration) - 10) <= 1 / 30 + 0.002);
+    assert.ok(Math.abs(Number(irregularVideo?.duration) - Number(irregularAudio?.duration)) <= 1 / 30 + 0.002);
+
+    generate(['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=6:duration=1', '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '/inputs/low.mp4']);
+    const lowBase = v2();
+    const low = renderAndProbe(validateEditPlanV2(v2({
+      sources: [...lowBase.sources, { id: 'low', path: 'low.mp4', kind: 'video', durationSec: 1, width: 320, height: 180, privacy: PRIVACY }],
+      audioTrack: { segments: [{ sourceId: 'voice', sourceInSec: 0, sourceOutSec: 2, outputInSec: 0, outputOutSec: 2 }] },
+      videoTracks: [{ segments: [{ sourceId: 'low', sourceInSec: 0, sourceOutSec: 1, outputInSec: 0, outputOutSec: 1 }] }],
+      videoHolds: [{ outputInSec: 1, outputOutSec: 2 }],
+    })));
+    const lowVideo = low.streams.find((stream) => stream.codec_type === 'video');
+    assert.equal(lowVideo?.nb_frames, '60');
+    assert.ok(Math.abs(Number(lowVideo?.duration) - 2) <= 1 / 30 + 0.002);
+    const lowBlack = spawnSync('docker', buildMediaSandboxDockerArgs({
+      image, inputsDir: inputs, outputsDir: outputs, outputsReadOnly: true,
+      commandArgs: ['ffmpeg', '-hide_banner', '-nostdin', '-i', '/outputs/final-video.mp4', '-vf', 'blackdetect=d=0.1:pix_th=0.1', '-an', '-f', 'null', '-'],
+    }), { timeout: 120_000, encoding: 'utf8' });
+    assert.equal(lowBlack.status, 0, lowBlack.stderr);
+    assert.doesNotMatch(lowBlack.stderr, /black_start:/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

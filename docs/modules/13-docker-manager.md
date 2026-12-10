@@ -6,16 +6,18 @@
 
 | 字段 | 当前规则 |
 | --- | --- |
-| `sources[]` | 相对 ASCII 别名、素材类型、已探测时长／视频尺寸、逐素材隐私要求；源片段不得越过声明时长。需要遮挡的素材必须附 C1 的 `manifestId` 与 SHA-256 引用，且 `path` 必须指向已遮挡的私有派生件。C3 只校验引用和编译，不生成或核验遮挡像素。 |
+| `sources[]` | 相对 ASCII 别名、素材类型、已探测时长／视频尺寸、逐素材隐私要求；源片段不得越过声明时长。需要遮挡的素材的 `path` 必须指向 C1 已遮挡的私有派生件，且附下述内容哈希绑定；没有可信本机证据时编译器拒绝。 |
 | `audioTrack.segments[]` | 唯一主音轨；每段声明源入／出点与成片入／出点，等速、连续，从 0 覆盖成片。可从纯音频文件剪原声。 |
 | `videoTracks[].segments[]` | 每段声明源入／出点与成片入／出点，等速；同轨不可重叠。跨轨重叠时，数组中靠后的轨道在重叠区可见。所有可见区间合起来必须覆盖成片。 |
 | `videoHolds[]` | 只可填视频轨的空档，复制紧邻前一可见画面的末帧；未声明的画面空档报错，不能退回黑底。 |
 | `fit` | 省略时为 `blur-pad`：将横屏源放大模糊作满屏背景，再把完整前景按比例居中；`crop` 要求明确源像素矩形，矩形须在声明尺寸内，接近 9:16。 |
 | `overlays[]` | 预留图片叠画的源、成片时段与 `x/y/w/h` 盒；校验几何和引用，但 C3 编译时明确报未实现，交 C6。 |
 
-源别名、ID、时码、轨数、片段数和时长均有上限；未知字段拒绝。v2 的 `panZoom`、`transition`、`lut`、`coverFrameSec` 即使格式有效也由编译器明确拒绝，分别留给 C5/C6，不会静默丢弃。C3 的容器实片仅证明独立口播加无声 B-roll 的合成；隐私遮挡本体、文字／封面及自动 QC 各在 C1、C6、C7 验收。
+主音轨和视频轨各至多 64 段。成片时间先从全局零点量化到 30 fps 帧网格，每段按其全局起止帧分配整数帧；声明的毫秒时码不逐段向上取整，最终画面时长与主音轨均须落在成片声明时长的一帧内。hold 从上一可见段的实际末帧复制，不重新猜测源片帧率。源别名、ID、时码、轨数、片段数和时长均有上限；未知字段拒绝。v2 的 `panZoom`、`transition`、`lut`、`coverFrameSec` 即使格式有效也由编译器明确拒绝，分别留给 C5/C6，不会静默丢弃。
 
-2026-12-11 的 C3 harness：`npm test` 为 733 通过、0 失败、2 跳过；`npm run check` 通过。另在本机 `crewos-resident` 的 rootless Docker 内，使用固定 `crewos/media-ffmpeg@sha256:4107eb0dedede2e0bc1b142f73a8f4fc061a58150527f98653263c23bba49c86` 镜像运行 `test/media-edl-v2.test.ts` 的容器用例；输入是临时生成的 10.2 秒 MP3 与两段无声 16:9 合成视频，分别走 `blur-pad` 和明确裁切。`ffprobe` 断言 H.264/AAC、1080×1920、30 fps、时长距 10 秒小于 0.15 秒，`volumedetect` 确认音频非静音，`blackdetect` 未报告黑画区间。临时素材不入仓库；该证据不涵盖首件私有素材、遮挡执行、飞书送达或三版生产链。
+C1→C3 的最小绑定按 C1 当前 `mask-manifest-v1.json` 与 `mask-qc-v1.json` 原样字段定义，不 import 尚未合并的 C1 代码。EDL 的 `privacy.mask` 记录 `sourceSha256`、`derivativeSha256`、`manifestSha256`、`qcSha256` 四个 SHA-256；后两个分别是两份 JSON 文件的**原始字节**哈希。C1 manifest 的 `schemaVersion: 1`、`sourceSha256`、`mask: opaque-black` 与非空 `segments` 必须匹配；C1 QC 的 `schemaVersion: 1`、`status: PASS`、`derivativeSha256` 必须匹配。编译 v2 时，可信调用方另传本机输入目录、两份 C1 文件路径与独立账本中的 `ownerReviewStatus: APPROVED`；编译器读取普通文件、核对四个哈希及实际将挂载的输入文件字节哈希。C1 当前返回 `PENDING_OWNER_REVIEW`，C9 负责在负责人本机批准后提供可信审批记录、在不可变私有目录暂存并于实际执行前复核；模型写在 EDL 里的“已批准”文字不算授权。任一文件、哈希、PASS 状态或审批缺失即拒绝。C3 不生成遮挡像素，也不把原片、预览或证据发出本机；C6、C7 分别负责文字／封面和成片 QC。
+
+2026-12-11 的 C3 harness：本机直接运行 `npm test` 两次，分别有 3 和 2 个无关常驻服务启动用例在高并发下超时；这些用例单独运行通过。用相同构建产物运行 `node --test --test-concurrency=2 dist/test/*.test.js scripts/feishu-user-test-core.test.mjs` 为 735 通过、0 失败、2 跳过；`npm run check`、`npm run check:clean-runtimes` 通过。另在本机 `crewos-resident` 的 rootless Docker 内，使用固定 `crewos/media-ffmpeg@sha256:4107eb0dedede2e0bc1b142f73a8f4fc061a58150527f98653263c23bba49c86` 镜像运行 `test/media-edl-v2.test.ts`，7 例全通过。输入是临时生成的 MP3、两段无声 16:9 视频与一段 6 fps 视频；`ffprobe` 核对 10 秒不对齐切点的 300 帧、音视频时长相差不超过一帧，以及 2 秒 hold 的 60 帧；`blackdetect` 未报告黑画区间。临时素材不入仓库；该证据不涵盖首件私有素材、遮挡执行、飞书送达或三版生产链。
 
 ## 模型网关网络模板（2026-12-05）
 

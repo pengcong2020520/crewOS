@@ -218,12 +218,17 @@ export function validateEditPlan(raw: unknown): EditPlan {
 /** v2 describes independent audio and silent B-roll on a common output timeline. */
 export const EDL_V2_SCHEMA_VERSION = 2 as const;
 export const EDL_V2_MAX_SOURCES = 48;
-export const EDL_V2_MAX_AUDIO_SEGMENTS = 16;
-export const EDL_V2_MAX_VIDEO_SEGMENTS = 32;
+export const EDL_V2_MAX_AUDIO_SEGMENTS = 64;
+export const EDL_V2_MAX_VIDEO_SEGMENTS = 64;
 export const EDL_V2_MAX_VIDEO_TRACKS = 8;
 export const EDL_V2_MAX_OVERLAYS = 16;
 
-export interface EdlV2MaskRef { manifestId: string; sha256: string }
+export interface EdlV2MaskRef {
+  sourceSha256: string;
+  derivativeSha256: string;
+  manifestSha256: string;
+  qcSha256: string;
+}
 export interface EdlV2Privacy { requiresMask: boolean; mask?: EdlV2MaskRef }
 export interface EdlV2Source {
   id: string;
@@ -295,9 +300,15 @@ function v2Source(value: unknown): EdlV2Source {
   if (typeof value.privacy.requiresMask !== 'boolean') fail('EDL_V2_INVALID_PRIVACY');
   const privacy: EdlV2Privacy = { requiresMask: value.privacy.requiresMask };
   if (value.privacy.mask !== undefined) {
+    if (!privacy.requiresMask) fail('EDL_V2_INVALID_PRIVACY');
     if (!isRecord(value.privacy.mask)) fail('EDL_V2_INVALID_MASK');
-    exactKeys(value.privacy.mask, ['manifestId', 'sha256'], 'EDL_V2_INVALID_MASK');
-    privacy.mask = { manifestId: v2Id(value.privacy.mask.manifestId), sha256: v2Sha(value.privacy.mask.sha256) };
+    exactKeys(value.privacy.mask, ['sourceSha256', 'derivativeSha256', 'manifestSha256', 'qcSha256'], 'EDL_V2_INVALID_MASK');
+    privacy.mask = {
+      sourceSha256: v2Sha(value.privacy.mask.sourceSha256),
+      derivativeSha256: v2Sha(value.privacy.mask.derivativeSha256),
+      manifestSha256: v2Sha(value.privacy.mask.manifestSha256),
+      qcSha256: v2Sha(value.privacy.mask.qcSha256),
+    };
   }
   const source: EdlV2Source = { id, path: sourcePath, kind, privacy };
   if (kind === 'image') {
