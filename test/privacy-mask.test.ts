@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -13,7 +15,7 @@ import { buildMediaSandboxDockerArgs } from '../apps/server/src/media/render-edl
 
 const probe: PrivacySourceProbe = {
   width: 160, height: 96, durationSec: 2, frameCount: 12,
-  frameRateNum: 6, frameRateDen: 1, constantFrameRate: true,
+  frameRateNum: 6, frameRateDen: 1, constantFrameRate: true, displayRotationDeg: 0,
 };
 const sourceSha256 = 'a'.repeat(64);
 const fixedRegions = [{ reason: 'browser-chrome' as const, rect: { x: 0, y: 0, width: 160, height: 20 } }];
@@ -47,6 +49,11 @@ test('fixed browser chrome and moving pop-up produce source-coordinate ranges an
   assert.match(filter, /drawbox=/);
   assert.match(filter, /between\(n\\,4\\,8\)/);
   assert.doesNotMatch(filter, /crop|scale|blur/);
+  const rotated = planPrivacyMask({
+    sourceSha256, probe: { ...probe, displayRotationDeg: 180 }, observations: observations(), fixedRegions, paddingPx: 4,
+  });
+  assert.equal(rotated.status, 'PASS');
+  if (rotated.status === 'PASS') assert.match(compilePrivacyMaskFilter(rotated.manifest), /,hflip,vflip$/);
 });
 
 test('low confidence, missing frame, uncertain scan, and broken dynamic track block', () => {
@@ -73,6 +80,9 @@ test('low confidence, missing frame, uncertain scan, and broken dynamic track bl
   assert.deepEqual(planPrivacyMask({ sourceSha256, probe, observations: gap, fixedRegions }), {
     status: 'BLOCK', reasons: ['PRIVACY_TRACK_GAP'],
   });
+  assert.deepEqual(planPrivacyMask({ sourceSha256, probe: { ...probe, displayRotationDeg: 90 as 0 }, observations: observations(), fixedRegions }), {
+    status: 'BLOCK', reasons: ['PRIVACY_ROTATION_UNSUPPORTED'],
+  });
 });
 
 test('raw frames never use a remote VisionClient endpoint', async () => {
@@ -90,8 +100,9 @@ test('raw frames never use a remote VisionClient endpoint', async () => {
     frameIndex: 2, pngBytes: png,
     config: {
       baseUrl: 'http://127.0.0.1:1234/v1', apiKey: 'local', model: 'local-model',
-      fetchImpl: (async (url) => {
+      fetchImpl: (async (url, init) => {
         assert.match(String(url), /^http:\/\/127\.0\.0\.1:1234\//);
+        assert.equal(init?.redirect, 'error');
         return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
           coverage: 'complete', tracking: 'none', candidates: [{
             reason: 'browser-avatar', rect: { x: 8, y: 4, width: 12, height: 12 }, confidence: 0.99,
@@ -107,6 +118,42 @@ test('raw frames never use a remote VisionClient endpoint', async () => {
   }];
   assert.equal(planPrivacyMask({ sourceSha256, probe, observations: vision, visionBaseUrl: 'https://remote.example' }).status, 'BLOCK');
   assert.equal(planPrivacyMask({ sourceSha256, probe, observations: vision }).status, 'BLOCK');
+  assert.equal(planPrivacyMask({ sourceSha256, probe, observations: vision, visionBaseUrl: 'http://host.lima.internal:1234' }).status, 'BLOCK');
+});
+
+test('a loopback 307 cannot forward raw frame bytes to another host', async () => {
+  let firstBytes = 0;
+  let forwardedBytes = 0;
+  const forwarded = createServer((request, response) => {
+    request.on('data', (chunk: Buffer) => { forwardedBytes += chunk.length; });
+    request.on('end', () => response.end('unexpected'));
+  });
+  forwarded.listen(0, '::1');
+  await once(forwarded, 'listening');
+  const forwardedPort = (forwarded.address() as { port: number }).port;
+  const local = createServer((request, response) => {
+    request.on('data', (chunk: Buffer) => { firstBytes += chunk.length; });
+    request.on('end', () => {
+      response.writeHead(307, { location: `http://[::1]:${forwardedPort}/capture` });
+      response.end();
+    });
+  });
+  local.listen(0, '127.0.0.1');
+  await once(local, 'listening');
+  const localPort = (local.address() as { port: number }).port;
+  try {
+    await assert.rejects(inspectPrivacyFrameWithLocalVision({
+      frameIndex: 0, pngBytes: Buffer.from('89504e470d0a1a0a', 'hex'),
+      config: { baseUrl: `http://127.0.0.1:${localPort}/v1`, model: 'local-model', apiKey: 'local' },
+    }), /VISION_UNREACHABLE|PRIVACY_VISION_REDIRECT/);
+    assert.ok(firstBytes > 0);
+    assert.equal(forwardedBytes, 0);
+  } finally {
+    await Promise.all([
+      new Promise<void>((resolve) => local.close(() => resolve())),
+      new Promise<void>((resolve) => forwarded.close(() => resolve())),
+    ]);
+  }
 });
 
 test('a blocked plan creates no derivative and makes no OCR or container call', async () => {
@@ -215,6 +262,39 @@ test('real rootless, network-off container masks a synthetic browser clip and QC
     });
     assert.deepEqual(rejected, { status: 'BLOCK', reasons: ['PRIVACY_QC_OCR'] });
     assert.deepEqual(await readdir(privateOutputRoot), [path.basename(result.runDir)]);
+
+    const taggedOutputs = path.join(root, 'fixture-rotated');
+    await mkdir(taggedOutputs);
+    await chmod(taggedOutputs, 0o777);
+    execFileSync(dockerBin, buildMediaSandboxDockerArgs({
+      image: image!, inputsDir: outputs, outputsDir: taggedOutputs,
+      commandArgs: ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+        '-display_rotation', '180', '-i', '/inputs/synthetic.mp4', '-c', 'copy', '/outputs/rotated.mp4'],
+    }), { timeout: 60_000, stdio: 'pipe' });
+    const rotatedSource = path.join(taggedOutputs, 'rotated.mp4');
+    const rotatedSha = createHash('sha256').update(await readFile(rotatedSource)).digest('hex');
+    const wrongProbe = await executePrivacyMask({
+      sourceFile: rotatedSource, sourceSha256: rotatedSha, probe, observations: observations(), fixedRegions,
+      privateOutputRoot, image: image!, dockerBin, paddingPx: 4,
+      localOcr: { id: 'synthetic-local-ocr', async rescan() { return { readableText: false }; } },
+    });
+    assert.deepEqual(wrongProbe, { status: 'BLOCK', reasons: ['PRIVACY_PROBE_MISMATCH'] });
+    const outputRects: Array<{ x: number; y: number; width: number; height: number }> = [];
+    const rotated = await executePrivacyMask({
+      sourceFile: rotatedSource, sourceSha256: rotatedSha,
+      probe: { ...probe, displayRotationDeg: 180 }, observations: observations(), fixedRegions,
+      privateOutputRoot, image: image!, dockerBin, paddingPx: 4,
+      localOcr: { id: 'synthetic-local-ocr', async rescan(sample) {
+        outputRects.push(sample.outputRect);
+        return { readableText: sample.rgb24.some((byte) => byte > 2) };
+      } },
+    });
+    assert.equal(rotated.status, 'PENDING_OWNER_REVIEW', JSON.stringify(rotated));
+    assert.ok(outputRects.some((rect) => rect.y === 72 && rect.width === 160));
+    if (rotated.status === 'PENDING_OWNER_REVIEW') {
+      const rotatedQc = JSON.parse(await readFile(rotated.qcPath, 'utf8')) as Record<string, unknown>;
+      assert.equal(rotatedQc.framesChecked, 12);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

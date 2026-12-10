@@ -3,7 +3,6 @@ import { execFile as execFileCallback, spawn } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { chmod, copyFile, lstat, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { isLocalLoopbackOrHostUrl } from '../../../../packages/protocol/src/model-manifest.js';
 import { buildMediaSandboxDockerArgs } from './render-edl.js';
 import { resolveVisionTuple, VisionClient, type VisionClientOptions } from './vision-client.js';
 
@@ -18,6 +17,8 @@ export interface PrivacySourceProbe {
   frameRateNum: number;
   frameRateDen: number;
   constantFrameRate: true;
+  /** Display rotation from the source stream matrix. Boxes remain in coded-frame coordinates. */
+  displayRotationDeg: 0 | 180;
 }
 export interface PrivacyCandidate {
   source: PrivacyCandidateSource;
@@ -63,7 +64,7 @@ export interface PlanPrivacyMaskInput {
   fixedRegions?: readonly FixedPrivacyRegion[];
   confidenceThreshold?: number;
   paddingPx?: number;
-  /** Required if any candidate came from a vision model. Must be loopback or a local host alias. */
+  /** Required if any candidate came from a vision model. Only literal loopback IPs are accepted. */
   visionBaseUrl?: string;
 }
 
@@ -76,6 +77,14 @@ const SOURCE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:mp4|mov|mkv|webm|m4v)
 const OUTPUT_NAME = 'privacy-masked.mkv';
 const MAX_FRAMES = 18_000;
 const MAX_PIXELS = 16_000_000;
+
+function privacyLoopbackUrl(value: string): boolean {
+  let url: URL;
+  try { url = new URL(value); } catch { return false; }
+  return (url.protocol === 'http:' || url.protocol === 'https:')
+    && (url.hostname === '127.0.0.1' || url.hostname === '[::1]')
+    && !url.username && !url.password && !url.search && !url.hash;
+}
 
 function finitePositive(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
@@ -124,13 +133,14 @@ export function planPrivacyMask(input: PlanPrivacyMaskInput): PrivacyMaskPlan {
     || Math.abs(probe.durationSec - seconds(probe.frameCount, probe)) > 1 / (probe.frameRateNum / probe.frameRateDen)) {
     return blocked('PRIVACY_PROBE_INVALID');
   }
+  if (probe.displayRotationDeg !== 0 && probe.displayRotationDeg !== 180) return blocked('PRIVACY_ROTATION_UNSUPPORTED');
   if (!SHA.test(input.sourceSha256)) return blocked('PRIVACY_SHA_INVALID');
   const threshold = input.confidenceThreshold ?? 0.9;
   const padding = input.paddingPx ?? 12;
   if (!Number.isFinite(threshold) || threshold < 0.5 || threshold > 1
     || !Number.isSafeInteger(padding) || padding < 0 || padding > 256) return blocked('PRIVACY_POLICY_INVALID');
   if (!Array.isArray(input.observations) || input.observations.length !== probe.frameCount) return blocked('PRIVACY_FRAME_UNLABELLED');
-  if (input.visionBaseUrl !== undefined && !isLocalLoopbackOrHostUrl(input.visionBaseUrl)) return blocked('PRIVACY_VISION_REMOTE');
+  if (input.visionBaseUrl !== undefined && !privacyLoopbackUrl(input.visionBaseUrl)) return blocked('PRIVACY_VISION_REMOTE');
 
   const fixed = input.fixedRegions ?? [];
   if (!Array.isArray(fixed)) return blocked('PRIVACY_FIXED_INVALID');
@@ -215,8 +225,16 @@ export async function inspectPrivacyFrameWithLocalVision(input: {
   config: VisionClientOptions;
 }): Promise<PrivacyFrameObservation> {
   const tuple = resolveVisionTuple(input.config.env ?? process.env, input.config);
-  if (!isLocalLoopbackOrHostUrl(tuple.baseUrl)) throw new Error('PRIVACY_VISION_REMOTE');
-  const client = new VisionClient({ ...input.config, ...tuple });
+  if (!privacyLoopbackUrl(tuple.baseUrl)) throw new Error('PRIVACY_VISION_REMOTE');
+  const underlyingFetch = input.config.fetchImpl ?? fetch;
+  const privacyFetch: typeof fetch = async (url, init) => {
+    if (!privacyLoopbackUrl(String(url))) throw new Error('PRIVACY_VISION_REMOTE');
+    const response = await underlyingFetch(url, { ...init, redirect: 'error' });
+    if (response.redirected || (response.url && !privacyLoopbackUrl(response.url))
+      || (response.status >= 300 && response.status < 400)) throw new Error('PRIVACY_VISION_REDIRECT');
+    return response;
+  };
+  const client = new VisionClient({ ...input.config, ...tuple, fetchImpl: privacyFetch });
   const result = await client.summarizeImage({
     bytes: input.pngBytes, mimeType: 'image/png',
     prompt: 'Return only JSON: {"coverage":"complete|uncertain","tracking":"none|tracked|untracked","candidates":[{"reason":"browser-chrome|browser-avatar|account-name|feishu-workspace|popup|private-text|other-private-ui","rect":{"x":0,"y":0,"width":1,"height":1},"confidence":0.0,"trackId":"optional"}]}. Inspect all account UI and pop-ups. Coordinates are source pixels. Use uncertain if any area cannot be inspected. Never include recognized text.',
@@ -239,7 +257,8 @@ export async function inspectPrivacyFrameWithLocalVision(input: {
 
 export interface MaskOcrSample {
   frameIndex: number;
-  sourceRect: SourceRect;
+  /** Rectangle in displayed derivative coordinates, after the supported 180° rotation. */
+  outputRect: SourceRect;
   width: number;
   height: number;
   /** Grayscale RGB24 pixels cropped from the masked derivative; this callback must run locally. */
@@ -311,6 +330,47 @@ function parseRate(value: unknown): number {
   return numerator && denominator ? numerator / denominator : Number.NaN;
 }
 
+/** Recognize only exact identity and half-turn display matrices; every other affine transform blocks. */
+function displayRotation(video: Record<string, unknown>): 0 | 180 | undefined {
+  const sideData = Array.isArray(video.side_data_list) ? video.side_data_list : [];
+  let matrixRotation: 0 | 180 | undefined;
+  for (const raw of sideData) {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const side = raw as Record<string, unknown>;
+    if (side.side_data_type !== 'Display Matrix') {
+      if (side.rotation !== undefined || side.displaymatrix !== undefined) return undefined;
+      continue;
+    }
+    if (matrixRotation !== undefined || typeof side.displaymatrix !== 'string') return undefined;
+    const lines = side.displaymatrix.trim().split(/\r?\n/);
+    if (lines.length !== 3) return undefined;
+    const values: number[] = [];
+    for (let row = 0; row < 3; row += 1) {
+      const line = lines[row];
+      const parsed = line?.match(/^([0-9a-f]{8}):\s*(-?\d+)\s+(-?\d+)\s+(-?\d+)\s*$/i);
+      if (!parsed || Number.parseInt(parsed[1] ?? '', 16) !== row) return undefined;
+      values.push(Number(parsed[2]), Number(parsed[3]), Number(parsed[4]));
+    }
+    const identity = [65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824];
+    const halfTurn = [-65536, 0, 0, 0, -65536, 0, 0, 0, 1073741824];
+    if (values.every((value, index) => value === identity[index])) matrixRotation = 0;
+    else if (values.every((value, index) => value === halfTurn[index])) matrixRotation = 180;
+    else return undefined;
+    const angle = Number(side.rotation);
+    if (!Number.isFinite(angle) || ((angle % 360) + 360) % 360 !== matrixRotation) return undefined;
+  }
+  const tags = video.tags && typeof video.tags === 'object' ? video.tags as Record<string, unknown> : {};
+  if (tags.rotate !== undefined) {
+    const tagRotation = Number(tags.rotate);
+    if (!Number.isFinite(tagRotation) || !Number.isInteger(tagRotation)) return undefined;
+    const normalized = ((tagRotation % 360) + 360) % 360;
+    if (normalized !== 0 && normalized !== 180) return undefined;
+    if (matrixRotation === undefined && normalized !== 0) return undefined;
+    if (matrixRotation !== undefined && normalized !== matrixRotation) return undefined;
+  }
+  return matrixRotation ?? 0;
+}
+
 function actualProbeMatches(raw: string, expected: PrivacySourceProbe): boolean {
   let parsed: unknown;
   try { parsed = JSON.parse(raw) as unknown; } catch { return false; }
@@ -328,11 +388,24 @@ function actualProbeMatches(raw: string, expected: PrivacySourceProbe): boolean 
   const duration = Number(format.duration);
   const start = Number(format.start_time ?? 0);
   return video.width === expected.width && video.height === expected.height
+    && displayRotation(video) === expected.displayRotationDeg
     && Number.isFinite(avg) && Number.isFinite(nominal)
     && Math.abs(avg - fps) < 0.0001 && Math.abs(nominal - fps) < 0.0001
     && count === expected.frameCount && Number.isFinite(duration)
     && Math.abs(duration - expected.durationSec) <= 1 / fps
     && Number.isFinite(start) && Math.abs(start) <= 0.002;
+}
+
+function outputOrientationMatches(raw: string, expected: PrivacySourceProbe): boolean {
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw) as unknown; } catch { return false; }
+  if (!parsed || typeof parsed !== 'object') return false;
+  const streams = (parsed as Record<string, unknown>).streams;
+  if (!Array.isArray(streams)) return false;
+  const videos = streams.filter((stream) => stream && typeof stream === 'object' && (stream as Record<string, unknown>).codec_type === 'video');
+  if (videos.length !== 1) return false;
+  const video = videos[0] as Record<string, unknown>;
+  return video.width === expected.width && video.height === expected.height && displayRotation(video) === 0;
 }
 
 function actualFrameTimesMatch(raw: string, expected: PrivacySourceProbe): boolean {
@@ -350,7 +423,7 @@ function actualFrameTimesMatch(raw: string, expected: PrivacySourceProbe): boole
   return true;
 }
 
-/** Drawboxes are the first video filter, in source coordinates; no crop or scale is compiled here. */
+/** Drawboxes are first, in coded source coordinates; display rotation follows the masks. */
 export function compilePrivacyMaskFilter(manifest: PrivacyMaskManifest): string {
   if (!manifest || manifest.schemaVersion !== 1 || manifest.mask !== 'opaque-black'
     || !Array.isArray(manifest.segments) || manifest.segments.length === 0
@@ -368,6 +441,8 @@ export function compilePrivacyMaskFilter(manifest: PrivacyMaskManifest): string 
     const r = segment.sourceRect;
     return `drawbox=x=${r.x}:y=${r.y}:w=${r.width}:h=${r.height}:color=black:t=fill:enable=between(n\\,${segment.startFrame}\\,${segment.endFrame})`;
   });
+  if (manifest.probe.displayRotationDeg === 180) filters.push('hflip', 'vflip');
+  else if (manifest.probe.displayRotationDeg !== 0) throw new Error('PRIVACY_ROTATION_UNSUPPORTED');
   const graph = filters.join(',');
   if (!graph || graph.length > 15_000) throw new Error('PRIVACY_MASK_COMPLEXITY');
   return graph;
@@ -376,16 +451,29 @@ export function compilePrivacyMaskFilter(manifest: PrivacyMaskManifest): string 
 function renderArgs(sourceName: string, manifest: PrivacyMaskManifest): string[] {
   return [
     'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-    '-i', `/inputs/${sourceName}`, '-map', '0:v:0', '-vf', compilePrivacyMaskFilter(manifest),
-    '-an', '-sn', '-dn', '-map_metadata', '-1', '-c:v', 'ffv1', '-level', '3',
+    '-display_rotation:v:0', '0', '-noautorotate', '-i', `/inputs/${sourceName}`,
+    '-map', '0:v:0', '-vf', compilePrivacyMaskFilter(manifest),
+    '-an', '-sn', '-dn', '-map_metadata', '-1', '-metadata:s:v:0', 'rotate=0', '-c:v', 'ffv1', '-level', '3',
     '-pix_fmt', 'yuv420p', '-fps_mode', 'passthrough', '-f', 'matroska', `/outputs/${OUTPUT_NAME}`,
   ];
+}
+
+function displayRect(rect: SourceRect, probe: PrivacySourceProbe): SourceRect {
+  if (probe.displayRotationDeg === 180) {
+    return {
+      x: probe.width - rect.x - rect.width,
+      y: probe.height - rect.y - rect.height,
+      width: rect.width, height: rect.height,
+    };
+  }
+  return rect;
 }
 
 function frameRects(manifest: PrivacyMaskManifest): SourceRect[][] {
   const frames: SourceRect[][] = Array.from({ length: manifest.probe.frameCount }, () => []);
   for (const segment of manifest.segments) {
-    for (let frame = segment.startFrame; frame <= segment.endFrame; frame += 1) frames[frame]?.push(segment.sourceRect);
+    const outputRect = displayRect(segment.sourceRect, manifest.probe);
+    for (let frame = segment.startFrame; frame <= segment.endFrame; frame += 1) frames[frame]?.push(outputRect);
   }
   return frames;
 }
@@ -437,7 +525,7 @@ async function verifyEveryFrame(
   const rects = frameRects(manifest);
   const sampled = sampleFrameSet(manifest);
   const argv = dockerArgs(image, inputsDir, outputsDir, [
-    'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', `/outputs/${OUTPUT_NAME}`,
+    'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-noautorotate', '-i', `/outputs/${OUTPUT_NAME}`,
     '-map', '0:v:0', '-an', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1',
   ], true);
   const child = spawn(dockerBin, argv, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -468,7 +556,7 @@ async function verifyEveryFrame(
           if (!rectIsBlack(frame, width, rect)) throw new Error('PRIVACY_QC_PIXEL');
           if (sampled.has(frameIndex)) {
             const result = await localOcr.rescan({
-              frameIndex, sourceRect: rect, width: rect.width, height: rect.height,
+              frameIndex, outputRect: rect, width: rect.width, height: rect.height,
               rgb24: cropRgb(frame, width, rect),
             });
             ocrRegionsChecked += 1;
@@ -505,13 +593,13 @@ async function makePreviews(
     const name = `mask-preview-${String(frame).padStart(6, '0')}.png`;
     const boxes = manifest.segments.filter((segment) => segment.startFrame <= frame && frame <= segment.endFrame)
       .map((segment) => {
-        const r = segment.sourceRect;
+        const r = displayRect(segment.sourceRect, manifest.probe);
         return `drawbox=x=${r.x}:y=${r.y}:w=${r.width}:h=${r.height}:color=red:t=3`;
       });
     const filter = [`select=eq(n\\,${frame})`, ...boxes].join(',');
     await exec(dockerBin, dockerArgs(image, inputsDir, outputsDir, [
       'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-      '-i', `/outputs/${OUTPUT_NAME}`, '-vf', filter, '-frames:v', '1', `/outputs/${name}`,
+      '-noautorotate', '-i', `/outputs/${OUTPUT_NAME}`, '-vf', filter, '-frames:v', '1', `/outputs/${name}`,
     ]), timeout);
     names.push(name);
   }
@@ -522,7 +610,7 @@ async function makePreviews(
   const contactSheetName = 'mask-contact-sheet-2s.png';
   await exec(dockerBin, dockerArgs(image, inputsDir, outputsDir, [
     'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-    '-i', `/outputs/${OUTPUT_NAME}`,
+    '-noautorotate', '-i', `/outputs/${OUTPUT_NAME}`,
     '-vf', `fps=1/2,scale=320:-2,tile=3x${Math.max(1, rows)}:padding=4:margin=4:color=black`,
     '-frames:v', '1', `/outputs/${contactSheetName}`,
   ]), timeout);
@@ -573,6 +661,10 @@ export async function executePrivacyMask(input: ExecutePrivacyMaskInput): Promis
     const derivativePath = path.join(outputsDir, OUTPUT_NAME);
     const stat = await lstat(derivativePath);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0) throw new Error('PRIVACY_DERIVATIVE_INVALID');
+    const outputProbe = await exec(dockerBin, dockerArgs(input.image, inputsDir, outputsDir, [
+      'ffprobe', '-v', 'error', '-print_format', 'json', '-show_streams', `/outputs/${OUTPUT_NAME}`,
+    ], true), timeout);
+    if (!outputOrientationMatches(outputProbe, plan.manifest.probe)) throw new Error('PRIVACY_OUTPUT_ORIENTATION');
     const qc = await verifyEveryFrame(dockerBin, input.image, inputsDir, outputsDir, plan.manifest, input.localOcr, timeout);
     const previews = await makePreviews(dockerBin, input.image, inputsDir, outputsDir, plan.manifest, timeout);
     const manifestPath = path.join(runDir, 'mask-manifest-v1.json');
