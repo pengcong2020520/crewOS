@@ -172,6 +172,12 @@ test('rootless container renders synthetic MP3 narration with two silent B-roll 
     assert.equal(video?.codec_name, 'h264');
     assert.equal(audio?.codec_name, 'aac');
     assert.ok(Math.abs(Number(probe.format.duration) - 10) < 0.15);
+    const sound = spawnSync('docker', buildMediaSandboxDockerArgs({
+      image, inputsDir: inputs, outputsDir: outputs, outputsReadOnly: true,
+      commandArgs: ['ffmpeg', '-hide_banner', '-nostdin', '-i', '/outputs/final-video.mp4', '-af', 'volumedetect', '-vn', '-f', 'null', '-'],
+    }), { timeout: 120_000, encoding: 'utf8' });
+    assert.equal(sound.status, 0, sound.stderr);
+    assert.match(sound.stderr, /max_volume: -?[0-9.]+ dB/);
     const black = spawnSync('docker', buildMediaSandboxDockerArgs({
       image, inputsDir: inputs, outputsDir: outputs, outputsReadOnly: true,
       commandArgs: ['ffmpeg', '-hide_banner', '-nostdin', '-i', '/outputs/final-video.mp4', '-vf', 'blackdetect=d=0.1:pix_th=0.1', '-an', '-f', 'null', '-'],

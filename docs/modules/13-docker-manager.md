@@ -15,7 +15,7 @@
 
 源别名、ID、时码、轨数、片段数和时长均有上限；未知字段拒绝。v2 的 `panZoom`、`transition`、`lut`、`coverFrameSec` 即使格式有效也由编译器明确拒绝，分别留给 C5/C6，不会静默丢弃。C3 的容器实片仅证明独立口播加无声 B-roll 的合成；隐私遮挡本体、文字／封面及自动 QC 各在 C1、C6、C7 验收。
 
-2026-12-11 的 C3 harness：`npm test` 为 733 通过、0 失败、2 跳过；`npm run check` 通过。另在本机 `crewos-resident` 的 rootless Docker 内，使用固定 `crewos/media-ffmpeg@sha256:4107eb0dedede2e0bc1b142f73a8f4fc061a58150527f98653263c23bba49c86` 镜像运行 `test/media-edl-v2.test.ts` 的容器用例；输入是临时生成的 10.2 秒 MP3 与两段无声 16:9 合成视频，分别走 `blur-pad` 和明确裁切。`ffprobe` 断言 H.264/AAC、1080×1920、30 fps、时长距 10 秒小于 0.15 秒，`blackdetect` 未报告黑画区间。临时素材不入仓库；该证据不涵盖首件私有素材、遮挡执行、飞书送达或三版生产链。
+2026-12-11 的 C3 harness：`npm test` 为 733 通过、0 失败、2 跳过；`npm run check` 通过。另在本机 `crewos-resident` 的 rootless Docker 内，使用固定 `crewos/media-ffmpeg@sha256:4107eb0dedede2e0bc1b142f73a8f4fc061a58150527f98653263c23bba49c86` 镜像运行 `test/media-edl-v2.test.ts` 的容器用例；输入是临时生成的 10.2 秒 MP3 与两段无声 16:9 合成视频，分别走 `blur-pad` 和明确裁切。`ffprobe` 断言 H.264/AAC、1080×1920、30 fps、时长距 10 秒小于 0.15 秒，`volumedetect` 确认音频非静音，`blackdetect` 未报告黑画区间。临时素材不入仓库；该证据不涵盖首件私有素材、遮挡执行、飞书送达或三版生产链。
 
 ## 模型网关网络模板（2026-12-05）
 

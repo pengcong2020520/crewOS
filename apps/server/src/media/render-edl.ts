@@ -313,7 +313,7 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: { inputsDir: string; outpu
     const afterFit = `fps=30,format=yuv420p,setsar=1,tpad=stop_mode=clone:stop_duration=${decimal(piece.freezeSourceSec === undefined ? 0.05 : durationSec + 0.05)},trim=duration=${decimal(durationSec)},setpts=PTS-STARTPTS[${label}]`;
     if (piece.segment.fit === 'crop') {
       const crop = piece.segment.crop!;
-      filters.push(`${prefix},crop=${crop.w}:${crop.h}:${crop.x}:${crop.y},scale=1080:1920,${afterFit}`);
+      filters.push(`${prefix},crop=${crop.w}:${crop.h}:${crop.x}:${crop.y}:exact=1,scale=1080:1920,${afterFit}`);
     } else {
       const bg = `v2bg${pieceIndex}`;
       const fg = `v2fg${pieceIndex}`;
