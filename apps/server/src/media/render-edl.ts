@@ -1,5 +1,8 @@
 import path from 'node:path';
-import { editPlanDurationSec, validateEditPlan, type EditClip, type EditPlan, type EditTitleCard } from './edl-schema.js';
+import {
+  editPlanDurationSec, editPlanV2DurationSec, validateEditPlan, validateEditPlanV2,
+  type EditClip, type EditPlan, type EditPlanV2, type EditTitleCard, type EdlV2VideoSegment,
+} from './edl-schema.js';
 
 /** Image contract: the media-ffmpeg rootfs contains this font. The compiler never shells out. */
 export const MEDIA_FFMPEG_FONT = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
@@ -122,7 +125,8 @@ function clipAudio(index: number, clip: EditClip, label: string): string {
  * (`/inputs` and `/outputs` inside the sandbox). Write `captions.srt` before the render argv runs.
  * Pass the result to `execFile('ffmpeg', args)`. Never join it into a shell string.
  */
-export function compileFfmpegArgs(plan: EditPlan, paths: { inputsDir: string; outputsDir: string }): CompiledFfmpegArgs {
+export function compileFfmpegArgs(plan: EditPlan | EditPlanV2, paths: { inputsDir: string; outputsDir: string }): CompiledFfmpegArgs {
+  if (plan.schemaVersion === 2) return compileFfmpegArgsV2(plan, paths);
   const normalized = validateEditPlan(plan);
   const width = normalized.resolution?.width;
   const height = normalized.resolution?.height;
@@ -221,6 +225,138 @@ export function compileFfmpegArgs(plan: EditPlan, paths: { inputsDir: string; ou
     ];
   }
   return compiled;
+}
+
+interface V2VideoPiece {
+  segment: EdlV2VideoSegment;
+  startMs: number;
+  endMs: number;
+  freezeSourceSec?: number;
+}
+
+/** Higher numbered tracks cover lower tracks. Holds clone the last visible frame. */
+function v2VideoPieces(plan: EditPlanV2): V2VideoPiece[] {
+  const durationMs = Math.round(editPlanV2DurationSec(plan) * 1000);
+  const boundaries = new Set<number>([0, durationMs]);
+  for (const track of plan.videoTracks) for (const segment of track.segments) {
+    boundaries.add(Math.round(segment.outputInSec * 1000));
+    boundaries.add(Math.round(segment.outputOutSec * 1000));
+  }
+  for (const hold of plan.videoHolds ?? []) {
+    boundaries.add(Math.round(hold.outputInSec * 1000));
+    boundaries.add(Math.round(hold.outputOutSec * 1000));
+  }
+  const sorted = [...boundaries].sort((a, b) => a - b);
+  const pieces: V2VideoPiece[] = [];
+  let lastVisible: V2VideoPiece | undefined;
+  for (let index = 0; index + 1 < sorted.length; index += 1) {
+    const startMs = sorted[index]!;
+    const endMs = sorted[index + 1]!;
+    if (endMs <= startMs) continue;
+    let active: EdlV2VideoSegment | undefined;
+    for (const track of plan.videoTracks) {
+      const selected = track.segments.find((segment) =>
+        Math.round(segment.outputInSec * 1000) <= startMs && Math.round(segment.outputOutSec * 1000) >= endMs);
+      if (selected) active = selected;
+    }
+    if (active) {
+      lastVisible = { segment: active, startMs, endMs };
+      pieces.push(lastVisible);
+      continue;
+    }
+    if (!lastVisible) fail('EDL_V2_HOLD_WITHOUT_FRAME');
+    const previous = lastVisible;
+    const sourceAtEnd = previous.freezeSourceSec ?? previous.segment.sourceInSec
+      + (previous.endMs / 1000 - previous.segment.outputInSec);
+    const freezeSourceSec = previous.freezeSourceSec
+      ?? Math.max(previous.segment.sourceInSec, sourceAtEnd - 0.05);
+    const piece: V2VideoPiece = { segment: previous.segment, startMs, endMs, freezeSourceSec };
+    pieces.push(piece);
+    lastVisible = piece;
+  }
+  return pieces;
+}
+
+function compileFfmpegArgsV2(plan: EditPlanV2, paths: { inputsDir: string; outputsDir: string }): CompiledFfmpegArgs {
+  const normalized = validateEditPlanV2(plan);
+  for (const source of normalized.sources) {
+    if (source.privacy.requiresMask && !source.privacy.mask) fail('EDL_V2_MASK_REQUIRED');
+  }
+  if (normalized.overlays?.length) fail('EDL_V2_UNSUPPORTED_OVERLAY');
+  if (normalized.coverFrameSec !== undefined) fail('EDL_V2_UNSUPPORTED_COVER');
+  for (const track of normalized.videoTracks) for (const segment of track.segments) {
+    if (segment.panZoom) fail('EDL_V2_UNSUPPORTED_PAN_ZOOM');
+    if (segment.transition) fail('EDL_V2_UNSUPPORTED_TRANSITION');
+    if (segment.lut) fail('EDL_V2_UNSUPPORTED_LUT');
+  }
+  const inputsDir = absoluteDir(paths.inputsDir);
+  const outputsDir = absoluteDir(paths.outputsDir);
+  const sources = new Map(normalized.sources.map((source) => [source.id, source]));
+  const args = ['-y', '-hide_banner', '-nostdin'];
+  const filters: string[] = [];
+  const videoLabels: string[] = [];
+  const audioLabels: string[] = [];
+  let inputIndex = 0;
+  const videoPieces = v2VideoPieces(normalized);
+  for (const [pieceIndex, piece] of videoPieces.entries()) {
+    const source = sources.get(piece.segment.sourceId);
+    if (!source) fail('EDL_V2_INVALID_VIDEO_SOURCE');
+    args.push('-i', containedFile(inputsDir, source.path));
+    const label = `v2v${pieceIndex}`;
+    const durationSec = (piece.endMs - piece.startMs) / 1000;
+    const sourceIn = piece.freezeSourceSec ?? piece.segment.sourceInSec
+      + (piece.startMs / 1000 - piece.segment.outputInSec);
+    const sourceOut = piece.freezeSourceSec === undefined
+      ? sourceIn + durationSec
+      : Math.min(source.durationSec!, sourceIn + 0.05);
+    const prefix = `[${inputIndex}:v]trim=start=${decimal(sourceIn)}:end=${decimal(sourceOut)},setpts=PTS-STARTPTS`;
+    const afterFit = `fps=30,format=yuv420p,setsar=1,tpad=stop_mode=clone:stop_duration=${decimal(piece.freezeSourceSec === undefined ? 0.05 : durationSec + 0.05)},trim=duration=${decimal(durationSec)},setpts=PTS-STARTPTS[${label}]`;
+    if (piece.segment.fit === 'crop') {
+      const crop = piece.segment.crop!;
+      filters.push(`${prefix},crop=${crop.w}:${crop.h}:${crop.x}:${crop.y},scale=1080:1920,${afterFit}`);
+    } else {
+      const bg = `v2bg${pieceIndex}`;
+      const fg = `v2fg${pieceIndex}`;
+      const blur = `v2blur${pieceIndex}`;
+      const front = `v2front${pieceIndex}`;
+      filters.push(`${prefix},split=2[${bg}][${fg}]`);
+      filters.push(`[${bg}]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=12:2,scale=1080:1920[${blur}]`);
+      filters.push(`[${fg}]scale=1080:1920:force_original_aspect_ratio=decrease[${front}]`);
+      filters.push(`[${blur}][${front}]overlay=(W-w)/2:(H-h)/2:shortest=1,${afterFit}`);
+    }
+    videoLabels.push(label);
+    inputIndex += 1;
+  }
+  for (const [segmentIndex, segment] of normalized.audioTrack.segments.entries()) {
+    const source = sources.get(segment.sourceId);
+    if (!source) fail('EDL_V2_INVALID_AUDIO_SOURCE');
+    args.push('-i', containedFile(inputsDir, source.path));
+    const label = `v2a${segmentIndex}`;
+    filters.push(`[${inputIndex}:a]atrim=start=${decimal(segment.sourceInSec)}:end=${decimal(segment.sourceOutSec)},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=duration=${decimal(segment.outputOutSec - segment.outputInSec)}[${label}]`);
+    audioLabels.push(label);
+    inputIndex += 1;
+  }
+  filters.push(`${videoLabels.map((label) => `[${label}]`).join('')}concat=n=${videoLabels.length}:v=1:a=0[v2out]`);
+  filters.push(`${audioLabels.map((label) => `[${label}]`).join('')}concat=n=${audioLabels.length}:v=0:a=1[a2out]`);
+  const filterComplex = filters.join(';');
+  if (filterComplex.length > 16_000 || args.length + 26 > 255) fail('EDL_V2_FILTER_TOO_LARGE');
+  const videoPath = outputFile(outputsDir, MEDIA_OUTPUT.video);
+  args.push(
+    '-filter_complex', filterComplex,
+    '-map', '[v2out]', '-map', '[a2out]',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+    '-pix_fmt', 'yuv420p', '-r', '30',
+    '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2',
+    '-movflags', '+faststart', videoPath,
+  );
+  const durationSec = editPlanV2DurationSec(normalized);
+  const thumb = thumbnailSize(1080, 1920);
+  const contactSheetArgs = [
+    '-y', '-hide_banner', '-nostdin', '-an', '-i', videoPath,
+    '-vf', `fps=${decimal(9 / durationSec)},scale=${thumb.width}:${thumb.height}:force_original_aspect_ratio=decrease,pad=${thumb.width}:${thumb.height}:(ow-iw)/2:(oh-ih)/2:color=black,tile=3x3:padding=4:margin=4:color=black`,
+    '-frames:v', '1', '-q:v', '3', outputFile(outputsDir, MEDIA_OUTPUT.contactSheet),
+  ];
+  return { renderArgs: args, contactSheetArgs };
 }
 
 function memoryFlag(limit: string | undefined): string {

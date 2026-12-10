@@ -215,6 +215,295 @@ export function validateEditPlan(raw: unknown): EditPlan {
   return plan;
 }
 
+/** v2 describes independent audio and silent B-roll on a common output timeline. */
+export const EDL_V2_SCHEMA_VERSION = 2 as const;
+export const EDL_V2_MAX_SOURCES = 48;
+export const EDL_V2_MAX_AUDIO_SEGMENTS = 16;
+export const EDL_V2_MAX_VIDEO_SEGMENTS = 32;
+export const EDL_V2_MAX_VIDEO_TRACKS = 8;
+export const EDL_V2_MAX_OVERLAYS = 16;
+
+export interface EdlV2MaskRef { manifestId: string; sha256: string }
+export interface EdlV2Privacy { requiresMask: boolean; mask?: EdlV2MaskRef }
+export interface EdlV2Source {
+  id: string;
+  path: string;
+  kind: 'audio' | 'video' | 'image';
+  durationSec?: number;
+  width?: number;
+  height?: number;
+  privacy: EdlV2Privacy;
+}
+export interface EdlV2Range {
+  sourceId: string;
+  sourceInSec: number;
+  sourceOutSec: number;
+  outputInSec: number;
+  outputOutSec: number;
+}
+export interface EdlV2Rect { x: number; y: number; w: number; h: number }
+export interface EdlV2AudioSegment extends EdlV2Range {}
+export interface EdlV2VideoSegment extends EdlV2Range {
+  fit: 'blur-pad' | 'crop';
+  crop?: EdlV2Rect;
+  panZoom?: { startRect: EdlV2Rect; endRect: EdlV2Rect };
+  transition?: 'cut' | 'crossfade';
+  lut?: { source: string; sha256: string };
+}
+export interface EdlV2VideoTrack { segments: EdlV2VideoSegment[] }
+export interface EdlV2Hold { outputInSec: number; outputOutSec: number }
+export interface EdlV2Overlay { sourceId: string; outputInSec: number; outputOutSec: number; box: EdlV2Rect }
+export interface EditPlanV2 {
+  schemaVersion: typeof EDL_V2_SCHEMA_VERSION;
+  resolution: { width: 1080; height: 1920 };
+  fps: 30;
+  sources: EdlV2Source[];
+  audioTrack: { segments: EdlV2AudioSegment[] };
+  videoTracks: EdlV2VideoTrack[];
+  videoHolds?: EdlV2Hold[];
+  overlays?: EdlV2Overlay[];
+  coverFrameSec?: number;
+}
+
+const V2_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SHA256 = /^[a-f0-9]{64}$/;
+
+function v2Id(value: unknown): string {
+  if (typeof value !== 'string' || !V2_ID.test(value)) fail('EDL_V2_INVALID_ID');
+  return value;
+}
+
+function v2Sha(value: unknown): string {
+  if (typeof value !== 'string' || !SHA256.test(value)) fail('EDL_V2_INVALID_SHA');
+  return value;
+}
+
+function v2Dimension(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 2 || value > 8192) fail('EDL_V2_INVALID_DIMENSION');
+  return value;
+}
+
+function v2Source(value: unknown): EdlV2Source {
+  if (!isRecord(value)) fail('EDL_V2_INVALID_SOURCE');
+  exactKeys(value, ['id', 'path', 'kind', 'durationSec', 'width', 'height', 'privacy'], 'EDL_V2_INVALID_SOURCE');
+  const id = v2Id(value.id);
+  const sourcePath = assertRelativeMediaPath(value.path);
+  if (value.kind !== 'audio' && value.kind !== 'video' && value.kind !== 'image') fail('EDL_V2_INVALID_SOURCE');
+  const kind = value.kind;
+  if (!isRecord(value.privacy)) fail('EDL_V2_INVALID_PRIVACY');
+  exactKeys(value.privacy, ['requiresMask', 'mask'], 'EDL_V2_INVALID_PRIVACY');
+  if (typeof value.privacy.requiresMask !== 'boolean') fail('EDL_V2_INVALID_PRIVACY');
+  const privacy: EdlV2Privacy = { requiresMask: value.privacy.requiresMask };
+  if (value.privacy.mask !== undefined) {
+    if (!isRecord(value.privacy.mask)) fail('EDL_V2_INVALID_MASK');
+    exactKeys(value.privacy.mask, ['manifestId', 'sha256'], 'EDL_V2_INVALID_MASK');
+    privacy.mask = { manifestId: v2Id(value.privacy.mask.manifestId), sha256: v2Sha(value.privacy.mask.sha256) };
+  }
+  const source: EdlV2Source = { id, path: sourcePath, kind, privacy };
+  if (kind === 'image') {
+    if (value.durationSec !== undefined) fail('EDL_V2_INVALID_SOURCE');
+  } else {
+    const durationMs = millis(value.durationSec, 'EDL_V2_INVALID_SOURCE');
+    if (durationMs <= 0) fail('EDL_V2_INVALID_SOURCE');
+    source.durationSec = seconds(durationMs);
+  }
+  if (kind === 'audio') {
+    if (value.width !== undefined || value.height !== undefined) fail('EDL_V2_INVALID_SOURCE');
+  } else {
+    source.width = v2Dimension(value.width);
+    source.height = v2Dimension(value.height);
+  }
+  return source;
+}
+
+function v2Range(value: Record<string, unknown>, source: EdlV2Source, code: string): EdlV2Range {
+  const sourceInMs = millis(value.sourceInSec, code);
+  const sourceOutMs = millis(value.sourceOutSec, code);
+  const outputInMs = millis(value.outputInSec, code);
+  const outputOutMs = millis(value.outputOutSec, code);
+  if (sourceOutMs <= sourceInMs || outputOutMs <= outputInMs
+    || sourceOutMs > Math.round((source.durationSec ?? 0) * 1000)
+    || sourceOutMs - sourceInMs !== outputOutMs - outputInMs) fail(code);
+  return {
+    sourceId: source.id,
+    sourceInSec: seconds(sourceInMs), sourceOutSec: seconds(sourceOutMs),
+    outputInSec: seconds(outputInMs), outputOutSec: seconds(outputOutMs),
+  };
+}
+
+function v2Rect(value: unknown, width: number, height: number, code: string): EdlV2Rect {
+  if (!isRecord(value)) fail(code);
+  exactKeys(value, ['x', 'y', 'w', 'h'], code);
+  const { x, y, w, h } = value;
+  if ([x, y, w, h].some((part) => typeof part !== 'number' || !Number.isInteger(part))) fail(code);
+  const rect = { x: x as number, y: y as number, w: w as number, h: h as number };
+  if (rect.x < 0 || rect.y < 0 || rect.w < 2 || rect.h < 2
+    || rect.x + rect.w > width || rect.y + rect.h > height) fail(code);
+  return rect;
+}
+
+function v2AudioSegment(value: unknown, sources: Map<string, EdlV2Source>): EdlV2AudioSegment {
+  if (!isRecord(value)) fail('EDL_V2_INVALID_AUDIO');
+  exactKeys(value, ['sourceId', 'sourceInSec', 'sourceOutSec', 'outputInSec', 'outputOutSec'], 'EDL_V2_INVALID_AUDIO');
+  const source = sources.get(v2Id(value.sourceId));
+  if (source?.kind !== 'audio') fail('EDL_V2_INVALID_AUDIO_SOURCE');
+  return v2Range(value, source, 'EDL_V2_INVALID_AUDIO');
+}
+
+function v2VideoSegment(value: unknown, sources: Map<string, EdlV2Source>): EdlV2VideoSegment {
+  if (!isRecord(value)) fail('EDL_V2_INVALID_VIDEO');
+  exactKeys(value, ['sourceId', 'sourceInSec', 'sourceOutSec', 'outputInSec', 'outputOutSec', 'fit', 'crop', 'panZoom', 'transition', 'lut'], 'EDL_V2_INVALID_VIDEO');
+  const source = sources.get(v2Id(value.sourceId));
+  if (source?.kind !== 'video') fail('EDL_V2_INVALID_VIDEO_SOURCE');
+  const range = v2Range(value, source, 'EDL_V2_INVALID_VIDEO');
+  const fit = value.fit === undefined ? 'blur-pad' : value.fit;
+  if (fit !== 'blur-pad' && fit !== 'crop') fail('EDL_V2_INVALID_FIT');
+  const segment: EdlV2VideoSegment = { ...range, fit };
+  if (fit === 'crop') {
+    const crop = v2Rect(value.crop, source.width!, source.height!, 'EDL_V2_INVALID_CROP');
+    if (Math.abs(crop.w / crop.h - 9 / 16) > 0.01) fail('EDL_V2_INVALID_CROP');
+    segment.crop = crop;
+  } else if (value.crop !== undefined) fail('EDL_V2_INVALID_CROP');
+  if (value.panZoom !== undefined) {
+    if (!isRecord(value.panZoom)) fail('EDL_V2_INVALID_PAN_ZOOM');
+    exactKeys(value.panZoom, ['startRect', 'endRect'], 'EDL_V2_INVALID_PAN_ZOOM');
+    segment.panZoom = {
+      startRect: v2Rect(value.panZoom.startRect, source.width!, source.height!, 'EDL_V2_INVALID_PAN_ZOOM'),
+      endRect: v2Rect(value.panZoom.endRect, source.width!, source.height!, 'EDL_V2_INVALID_PAN_ZOOM'),
+    };
+  }
+  if (value.transition !== undefined) {
+    if (value.transition !== 'cut' && value.transition !== 'crossfade') fail('EDL_V2_INVALID_TRANSITION');
+    segment.transition = value.transition;
+  }
+  if (value.lut !== undefined) {
+    if (!isRecord(value.lut)) fail('EDL_V2_INVALID_LUT');
+    exactKeys(value.lut, ['source', 'sha256'], 'EDL_V2_INVALID_LUT');
+    segment.lut = { source: assertRelativeMediaPath(value.lut.source), sha256: v2Sha(value.lut.sha256) };
+  }
+  return segment;
+}
+
+function v2OutputRange(value: Record<string, unknown>, durationMs: number, code: string): { outputInSec: number; outputOutSec: number } {
+  const start = millis(value.outputInSec, code);
+  const end = millis(value.outputOutSec, code);
+  if (end <= start || end > durationMs) fail(code);
+  return { outputInSec: seconds(start), outputOutSec: seconds(end) };
+}
+
+/** Validate v2 without mutating caller data. The compiler separately rejects reserved effects. */
+export function validateEditPlanV2(raw: unknown): EditPlanV2 {
+  if (!isRecord(raw)) fail('EDL_INVALID_PLAN');
+  exactKeys(raw, ['schemaVersion', 'resolution', 'fps', 'sources', 'audioTrack', 'videoTracks', 'videoHolds', 'overlays', 'coverFrameSec'], 'EDL_INVALID_FIELD');
+  if (raw.schemaVersion !== EDL_V2_SCHEMA_VERSION) fail('EDL_INVALID_SCHEMA_VERSION');
+  if (raw.resolution !== undefined) {
+    if (!isRecord(raw.resolution)) fail('EDL_INVALID_RESOLUTION');
+    exactKeys(raw.resolution, ['width', 'height'], 'EDL_INVALID_RESOLUTION');
+    if (raw.resolution.width !== 1080 || raw.resolution.height !== 1920) fail('EDL_INVALID_RESOLUTION');
+  }
+  if (raw.fps !== undefined && raw.fps !== 30) fail('EDL_INVALID_FPS');
+  if (!Array.isArray(raw.sources) || raw.sources.length === 0 || raw.sources.length > EDL_V2_MAX_SOURCES) fail('EDL_V2_INVALID_SOURCES');
+  const sources = raw.sources.map(v2Source);
+  const sourceMap = new Map<string, EdlV2Source>();
+  for (const source of sources) {
+    if (sourceMap.has(source.id)) fail('EDL_V2_DUPLICATE_SOURCE');
+    sourceMap.set(source.id, source);
+  }
+  if (!isRecord(raw.audioTrack)) fail('EDL_V2_INVALID_AUDIO_TRACK');
+  exactKeys(raw.audioTrack, ['segments'], 'EDL_V2_INVALID_AUDIO_TRACK');
+  if (!Array.isArray(raw.audioTrack.segments) || raw.audioTrack.segments.length === 0
+    || raw.audioTrack.segments.length > EDL_V2_MAX_AUDIO_SEGMENTS) fail('EDL_V2_INVALID_AUDIO_TRACK');
+  const audioSegments = raw.audioTrack.segments.map((value) => v2AudioSegment(value, sourceMap));
+  let audioEndMs = 0;
+  for (const segment of audioSegments) {
+    if (Math.round(segment.outputInSec * 1000) !== audioEndMs) fail('EDL_V2_AUDIO_GAP_OR_OVERLAP');
+    audioEndMs = Math.round(segment.outputOutSec * 1000);
+  }
+  if (audioEndMs <= 0 || audioEndMs > EDL_MAX_DURATION_MS) fail('EDL_INVALID_DURATION');
+  if (!Array.isArray(raw.videoTracks) || raw.videoTracks.length === 0
+    || raw.videoTracks.length > EDL_V2_MAX_VIDEO_TRACKS) fail('EDL_V2_INVALID_VIDEO_TRACKS');
+  let videoCount = 0;
+  const videoTracks = raw.videoTracks.map((entry): EdlV2VideoTrack => {
+    if (!isRecord(entry)) fail('EDL_V2_INVALID_VIDEO_TRACKS');
+    exactKeys(entry, ['segments'], 'EDL_V2_INVALID_VIDEO_TRACKS');
+    if (!Array.isArray(entry.segments) || entry.segments.length === 0) fail('EDL_V2_INVALID_VIDEO_TRACKS');
+    const segments = entry.segments.map((value) => v2VideoSegment(value, sourceMap));
+    videoCount += segments.length;
+    let previousEnd = 0;
+    for (const segment of segments) {
+      const start = Math.round(segment.outputInSec * 1000);
+      const end = Math.round(segment.outputOutSec * 1000);
+      if (start < previousEnd) fail('EDL_V2_VIDEO_TRACK_OVERLAP');
+      if (end > audioEndMs) fail('EDL_V2_INVALID_VIDEO');
+      previousEnd = end;
+    }
+    return { segments };
+  });
+  if (videoCount > EDL_V2_MAX_VIDEO_SEGMENTS) fail('EDL_V2_INVALID_VIDEO_TRACKS');
+  const plan: EditPlanV2 = {
+    schemaVersion: EDL_V2_SCHEMA_VERSION, resolution: { width: 1080, height: 1920 }, fps: 30,
+    sources, audioTrack: { segments: audioSegments }, videoTracks,
+  };
+  if (raw.videoHolds !== undefined) {
+    if (!Array.isArray(raw.videoHolds) || raw.videoHolds.length > EDL_V2_MAX_VIDEO_SEGMENTS) fail('EDL_V2_INVALID_HOLDS');
+    plan.videoHolds = raw.videoHolds.map((entry): EdlV2Hold => {
+      if (!isRecord(entry)) fail('EDL_V2_INVALID_HOLDS');
+      exactKeys(entry, ['outputInSec', 'outputOutSec'], 'EDL_V2_INVALID_HOLDS');
+      return v2OutputRange(entry, audioEndMs, 'EDL_V2_INVALID_HOLDS');
+    });
+  }
+  if (raw.overlays !== undefined) {
+    if (!Array.isArray(raw.overlays) || raw.overlays.length > EDL_V2_MAX_OVERLAYS) fail('EDL_V2_INVALID_OVERLAYS');
+    plan.overlays = raw.overlays.map((entry): EdlV2Overlay => {
+      if (!isRecord(entry)) fail('EDL_V2_INVALID_OVERLAYS');
+      exactKeys(entry, ['sourceId', 'outputInSec', 'outputOutSec', 'box'], 'EDL_V2_INVALID_OVERLAYS');
+      const source = sourceMap.get(v2Id(entry.sourceId));
+      if (source?.kind !== 'image') fail('EDL_V2_INVALID_OVERLAYS');
+      return {
+        sourceId: source.id,
+        ...v2OutputRange(entry, audioEndMs, 'EDL_V2_INVALID_OVERLAYS'),
+        box: v2Rect(entry.box, 1080, 1920, 'EDL_V2_INVALID_OVERLAYS'),
+      };
+    });
+  }
+  if (raw.coverFrameSec !== undefined) {
+    const coverMs = millis(raw.coverFrameSec, 'EDL_INVALID_COVER');
+    if (coverMs >= audioEndMs) fail('EDL_INVALID_COVER');
+    plan.coverFrameSec = seconds(coverMs);
+  }
+
+  const boundaries = new Set<number>([0, audioEndMs]);
+  for (const track of videoTracks) for (const segment of track.segments) {
+    boundaries.add(Math.round(segment.outputInSec * 1000));
+    boundaries.add(Math.round(segment.outputOutSec * 1000));
+  }
+  for (const hold of plan.videoHolds ?? []) {
+    boundaries.add(Math.round(hold.outputInSec * 1000));
+    boundaries.add(Math.round(hold.outputOutSec * 1000));
+  }
+  const ordered = [...boundaries].sort((a, b) => a - b);
+  let hasPreviousFrame = false;
+  for (let index = 0; index + 1 < ordered.length; index += 1) {
+    const start = ordered[index]!;
+    const end = ordered[index + 1]!;
+    if (end <= start) continue;
+    const videos = videoTracks.flatMap((track) => track.segments).filter((segment) =>
+      Math.round(segment.outputInSec * 1000) <= start && Math.round(segment.outputOutSec * 1000) >= end);
+    const holds = (plan.videoHolds ?? []).filter((hold) =>
+      Math.round(hold.outputInSec * 1000) <= start && Math.round(hold.outputOutSec * 1000) >= end);
+    if (holds.length > 1 || (holds.length && videos.length)) fail('EDL_V2_HOLD_OVERLAP');
+    if (videos.length === 0 && holds.length === 0) fail('EDL_V2_VIDEO_GAP');
+    if (holds.length && !hasPreviousFrame) fail('EDL_V2_HOLD_WITHOUT_FRAME');
+    if (videos.length) hasPreviousFrame = true;
+  }
+  return plan;
+}
+
+export function editPlanV2DurationSec(plan: EditPlanV2): number {
+  const normalized = validateEditPlanV2(plan);
+  return normalized.audioTrack.segments.at(-1)!.outputOutSec;
+}
+
 export function editPlanDurationSec(plan: EditPlan): number {
   const normalized = validateEditPlan(plan);
   let totalMs = 0;

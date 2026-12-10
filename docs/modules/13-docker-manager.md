@@ -1,5 +1,22 @@
 # 13-docker-manager · 受限计算与预览容器
 
+## EDL v2 多轨渲染契约（C3）
+
+`apps/server/src/media/edl-schema.ts` 保留 v1 的 `clips[]` 契约；v1 继续走原有逐片音画拼接。v2 用独立的 `sources`、一条 `audioTrack`、一到多条 `videoTracks`，成片固定为 9:16，默认 1080×1920、30 fps；编译器输出 H.264/AAC、`yuv420p`、`faststart` 的 ffmpeg 参数数组，不拼 shell 命令。当前调用方可用 `validateEditPlanV2` 校验 v2，再用 `compileFfmpegArgs` 编译；现有 v1 入口保持原样，生产三版接线留给 C9。
+
+| 字段 | 当前规则 |
+| --- | --- |
+| `sources[]` | 相对 ASCII 别名、素材类型、已探测时长／视频尺寸、逐素材隐私要求；源片段不得越过声明时长。需要遮挡的素材必须附 C1 的 `manifestId` 与 SHA-256 引用，且 `path` 必须指向已遮挡的私有派生件。C3 只校验引用和编译，不生成或核验遮挡像素。 |
+| `audioTrack.segments[]` | 唯一主音轨；每段声明源入／出点与成片入／出点，等速、连续，从 0 覆盖成片。可从纯音频文件剪原声。 |
+| `videoTracks[].segments[]` | 每段声明源入／出点与成片入／出点，等速；同轨不可重叠。跨轨重叠时，数组中靠后的轨道在重叠区可见。所有可见区间合起来必须覆盖成片。 |
+| `videoHolds[]` | 只可填视频轨的空档，复制紧邻前一可见画面的末帧；未声明的画面空档报错，不能退回黑底。 |
+| `fit` | 省略时为 `blur-pad`：将横屏源放大模糊作满屏背景，再把完整前景按比例居中；`crop` 要求明确源像素矩形，矩形须在声明尺寸内，接近 9:16。 |
+| `overlays[]` | 预留图片叠画的源、成片时段与 `x/y/w/h` 盒；校验几何和引用，但 C3 编译时明确报未实现，交 C6。 |
+
+源别名、ID、时码、轨数、片段数和时长均有上限；未知字段拒绝。v2 的 `panZoom`、`transition`、`lut`、`coverFrameSec` 即使格式有效也由编译器明确拒绝，分别留给 C5/C6，不会静默丢弃。C3 的容器实片仅证明独立口播加无声 B-roll 的合成；隐私遮挡本体、文字／封面及自动 QC 各在 C1、C6、C7 验收。
+
+2026-12-11 的 C3 harness：`npm test` 为 733 通过、0 失败、2 跳过；`npm run check` 通过。另在本机 `crewos-resident` 的 rootless Docker 内，使用固定 `crewos/media-ffmpeg@sha256:4107eb0dedede2e0bc1b142f73a8f4fc061a58150527f98653263c23bba49c86` 镜像运行 `test/media-edl-v2.test.ts` 的容器用例；输入是临时生成的 10.2 秒 MP3 与两段无声 16:9 合成视频，分别走 `blur-pad` 和明确裁切。`ffprobe` 断言 H.264/AAC、1080×1920、30 fps、时长距 10 秒小于 0.15 秒，`blackdetect` 未报告黑画区间。临时素材不入仓库；该证据不涵盖首件私有素材、遮挡执行、飞书送达或三版生产链。
+
 ## 模型网关网络模板（2026-12-05）
 
 本轮把 Bifrost Compose 改为「Bifrost 只接 `model-internal`；出口记账件同时接 `model-internal` 与 `model-egress`」。前者标记 `internal: true`，Bifrost 没有默认网桥、公网出口或宿主机端口；真实供应商密钥只在出口记账件环境中，Bifrost 仅有内部令牌和自己的 setup token。出口记账件把私有 SQLite WAL 库放在独立持久卷，控制 API 仅发布宿主机回环端口并要求独立管理员令牌。未来模型容器只接 `model-internal`，不得同时接 `model-egress`、预览网络或默认可出网网络。现有计算沙箱与预览租约网络不在本 PR 迁移，也不把它们接到 Bifrost。
