@@ -21,7 +21,7 @@ export interface InboundGroupMessage {
 
 export type IngressResult =
   | { kind: 'ignored'; reason: string }
-  | { kind: 'slash'; text: string; resumeProjectId?: string }
+  | { kind: 'slash'; text: string; resumeProjectId?: string; retryDeliveryProjectId?: string }
   | { kind: 'project'; project: ProjectRow; isRoot: boolean; inThread: boolean; shouldReply: boolean };
 
 export interface IngressConfig {
@@ -32,6 +32,8 @@ export interface IngressConfig {
   stepBudgetUsd?: number;
   channelContext?: string;
   runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> & Partial<Pick<WorkflowRunner, 'abort' | 'restartBudgetPaused'>>;
+  selfMediaDeliveryEnabled?: boolean;
+  selfMediaDeliveryRequirements?: { render?: boolean; wechat?: boolean };
 }
 
 export function finalReleaseGateIds(pack: CrewPack): ReadonlySet<string> {
@@ -61,9 +63,13 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
   const slash = (message.mentionedBusinessBot || text.startsWith('/') || Boolean(inThread && current))
     ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: inThread ? threadRoot : undefined, messageId: message.messageId,
       actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id),
-      releaseGateIds: finalReleaseGateIds(config.pack), runner: config.runner })
+      releaseGateIds: finalReleaseGateIds(config.pack), runner: config.runner,
+      selfMediaDeliveryEnabled: config.selfMediaDeliveryEnabled,
+      selfMediaDeliveryRequirements: config.selfMediaDeliveryRequirements })
     : { handled: false as const };
-  if (slash.handled) return { kind: 'slash', text: slash.text ?? '', ...(slash.resumeProjectId ? { resumeProjectId: slash.resumeProjectId } : {}) };
+  if (slash.handled) return { kind: 'slash', text: slash.text ?? '',
+    ...(slash.resumeProjectId ? { resumeProjectId: slash.resumeProjectId } : {}),
+    ...(slash.retryDeliveryProjectId ? { retryDeliveryProjectId: slash.retryDeliveryProjectId } : {}) };
   if (!text) return { kind: 'ignored', reason: 'EMPTY_DEMAND' };
 
   if (inThread) {

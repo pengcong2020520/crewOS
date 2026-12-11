@@ -25,7 +25,7 @@ import type { BusinessExperience } from './business-experience.js';
 import type { ConsoleActor, ConsoleCommand, ConsoleControlResult } from '../web/console-sessions.js';
 import { larkTransportSettings } from './lark-transport-settings.js';
 import { renderDiscussionBudgetCard } from './business-cards.js';
-import { formatSelfMediaDeliveryReceipt, publicMediaErrorCode, type SelfMediaDeliveryHook } from '../media/self-media-feishu-delivery.js';
+import { formatSelfMediaDeliveryReceipt, publicMediaErrorCode, selfMediaDeliveryAttemptState, type SelfMediaDeliveryHook } from '../media/self-media-feishu-delivery.js';
 import { extractInboxMediaRefs, type SelfMediaInboxHook } from '../media/self-media-inbox-hook.js';
 
 const MAX_MESSAGE_ATTACHMENTS = 8;
@@ -636,6 +636,67 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       return code;
     }
   };
+  const mediaRequirements = { render: options.selfMediaDelivery?.renderRequired,
+    wechat: options.selfMediaDelivery?.wechatRequired };
+  const mediaAttempt = (projectId: string) => selfMediaDeliveryAttemptState(options.db, projectId, mediaRequirements);
+  const mediaNeedsAttention = (projectId: string): boolean => {
+    const attempt = mediaAttempt(projectId);
+    if (attempt.status === 'failed') return true;
+    if (attempt.status !== 'success' || !attempt.successKey) return false;
+    // Older success rows predate receipt identities; their send outcome is
+    // ambiguous, so startup must not manufacture a duplicate receipt.
+    if (attempt.successKey === `self-media-delivered:${projectId}`
+      || attempt.successKey === `self-media-delivered:${projectId}:success`) return false;
+    return !options.db.raw.prepare('SELECT 1 FROM project_events WHERE project_id=? AND dedup_key=?')
+      .get(projectId, `self-media-receipt:${attempt.successKey}`);
+  };
+  const deliverCompletedSelfMedia = async (project: ProjectRow): Promise<void> => {
+    if (!options.selfMediaDelivery || project.status !== 'done' || project.pack_id !== 'self-media-studio') return;
+    const reply = projectReplyOptions(options.db, project.feishu_chat_id, project.id);
+    let receipt: string | undefined;
+    try {
+      const delivered = await options.selfMediaDelivery({ db: options.db, project, repoRoot: options.runner.repoRoot });
+      if (!delivered.applicable) return;
+      receipt = formatSelfMediaDeliveryReceipt(delivered);
+    } catch (error) {
+      const code = publicMediaErrorCode(error);
+      options.db.emitEvent(project.id, 'self_media_delivered', {
+        schemaVersion: 1, title: '', authorBlank: false, validationOk: false, previewRelPath: '',
+        packageCode: code, render: { status: 'failed', code }, wechat: { status: 'skipped' },
+      });
+      receipt = `自媒体投递未完成（${code}）。项目结果已保留。`;
+    }
+    if (!receipt) return;
+    const attempt = mediaAttempt(project.id);
+    if (attempt.status === 'success' && attempt.successKey) {
+      const receiptKey = `self-media-receipt:${attempt.successKey}`;
+      if (options.db.raw.prepare('SELECT 1 FROM project_events WHERE project_id=? AND dedup_key=?')
+        .get(project.id, receiptKey)) return;
+      await sendDurableReply(project.feishu_chat_id, receipt,
+        reply, durableReplyUuid('self-media-receipt', project.id, attempt.successKey), (messageId) => {
+          options.db.emitEvent(project.id, 'self_media_receipt_sent', { messageId, deliveryKey: attempt.successKey }, receiptKey);
+        });
+    } else if (receipt) {
+      await channel.send(project.feishu_chat_id, { text: receipt }, reply);
+    }
+  };
+  const scheduleSelfMediaDelivery = (projectId: string, chatId: string) => {
+    if (stopping || !options.selfMediaDelivery) return;
+    const project = options.db.getProject(projectId);
+    if (project?.status !== 'done' || project.pack_id !== 'self-media-studio' || project.feishu_chat_id !== chatId
+      || !mediaNeedsAttention(projectId)) return;
+    const prior = active.get(projectId) ?? Promise.resolve();
+    const execute = async () => {
+      const current = options.db.getProject(projectId);
+      if (stopping || current?.status !== 'done' || !mediaNeedsAttention(projectId)) return;
+      await deliverCompletedSelfMedia(current);
+    };
+    const task = prior.catch(() => {}).then(() => options.workGate ? options.workGate.runWork(execute) : execute())
+      .catch(() => { console.error('CrewOS self-media delivery retry failed: MEDIA_DELIVERY_RETRY_FAILED'); })
+      .finally(() => { if (active.get(projectId) === task) active.delete(projectId); });
+    active.set(projectId, task);
+    options.lifecycle?.track(task);
+  };
   const schedule = (projectId: string, chatId: string, retrying = false) => {
     if (stopping) return;
     if (!shouldDispatch(projectId)) return;
@@ -712,19 +773,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       if (stopping || options.db.getProject(projectId)?.status === 'stopped') return;
       const current = options.db.getProject(projectId);
       if (options.businessExperience) void syncSummary(projectId);
-      let status = await projectStatusText(projectId);
-      let selfMediaReceipt: string | undefined;
-      if (current?.status === 'done' && current.pack_id === 'self-media-studio' && options.selfMediaDelivery) {
-        try {
-          const delivered = await options.selfMediaDelivery({
-            db: options.db, project: current, repoRoot: options.runner.repoRoot,
-          });
-          if (delivered.applicable) selfMediaReceipt = formatSelfMediaDeliveryReceipt(delivered);
-        } catch (error) {
-          selfMediaReceipt = `自媒体投递未完成（${publicMediaErrorCode(error)}）。项目结果已保留。`;
-        }
-        if (selfMediaReceipt) status = `${status}\n\n${selfMediaReceipt}`;
-      }
+      const status = await projectStatusText(projectId);
       if (gateCards && current?.status === 'waiting_gate') {
         try {
           const pack = options.runtimes ? (await options.runtimes.forProject(projectId)).pack : options.ingress.pack;
@@ -735,8 +784,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         }
       }
       if (!options.businessExperience) await channel.send(chatId, { text: status }, reply);
-      else if (selfMediaReceipt) {
-        try { await channel.send(chatId, { text: selfMediaReceipt }, reply); }
+      if (current?.status === 'done' && current.pack_id === 'self-media-studio') {
+        try { await deliverCompletedSelfMedia(current); }
         catch { console.error('CrewOS self-media receipt failed: MEDIA_DELIVERY_REPLY_FAILED'); }
       }
     };
@@ -953,6 +1002,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     const { result, firstIntent } = options.db.transaction(() => {
       const result = ingestBusinessMessage(options.db, options.lanes, {
         ...options.ingress, pack: runtime.pack, packHash: runtime.packHash, runner: runtime.runner,
+        selfMediaDeliveryEnabled: Boolean(options.selfMediaDelivery),
+        selfMediaDeliveryRequirements: mediaRequirements,
         ...(channelSettings ? { projectBudgetUsd: channelSettings.default_budget_usd, stepBudgetUsd: channelSettings.step_budget_usd,
           channelContext: channelSettings.channel_context } : {}),
       }, inbound);
@@ -1002,6 +1053,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         console.error('CrewOS slash control acknowledgement unavailable: CONTROL_ACK_UNAVAILABLE');
       } finally {
         if (result.resumeProjectId) schedule(result.resumeProjectId, message.chatId);
+        if (result.retryDeliveryProjectId) scheduleSelfMediaDelivery(result.retryDeliveryProjectId, message.chatId);
       }
     } else if (result.kind === 'project') {
       if (result.isRoot) {
@@ -1205,6 +1257,20 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         WHERE project_id=? AND node_id=? AND state='sending'`).get(project.id, project.current_node_id)) {
         schedule(project.id, project.feishu_chat_id); // Read-only reconciliation; publish() never resends an ambiguous card.
       }
+    }
+  }
+  // Completed projects are not in listActiveProjects. Recover failed delivery
+  // separately without resuming the team; cap automatic retries per project.
+  if (options.selfMediaDelivery) for (const chatId of options.ingress.allowedGroupChats) {
+    const done = options.db.raw.prepare(`SELECT id FROM projects WHERE feishu_chat_id=?
+      AND pack_id='self-media-studio' AND status='done'`).all(chatId) as Array<{ id: string }>;
+    for (const row of done) {
+      if (!mediaNeedsAttention(row.id)) continue;
+      const automatic = options.db.raw.prepare(`SELECT count(*) AS count FROM project_events
+        WHERE project_id=? AND kind='self_media_delivery_auto_retry'`).get(row.id) as { count: number };
+      if (automatic.count >= 2) continue;
+      options.db.emitEvent(row.id, 'self_media_delivery_auto_retry', { attempt: automatic.count + 1 });
+      scheduleSelfMediaDelivery(row.id, chatId);
     }
   }
   // Lease events come from the separate preview gateway account; relay them into project threads.

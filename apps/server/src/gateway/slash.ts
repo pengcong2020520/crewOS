@@ -3,11 +3,14 @@ import type { Lanes } from '../engine/lanes.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
 import { publicFailureSummary } from './public-error.js';
 import { readUnsettledRuntimeBilling } from '../web/project-billing.js';
+import { selfMediaDeliveryAttemptState } from '../media/self-media-feishu-delivery.js';
 
 export interface SlashInput { text: string; chatId: string; rootId?: string; messageId?: string; actorId: string; currentProject?: ProjectRow; roles?: string[];
   releaseGateIds?: ReadonlySet<string>;
+  selfMediaDeliveryEnabled?: boolean;
+  selfMediaDeliveryRequirements?: { render?: boolean; wechat?: boolean };
   runner?: Pick<WorkflowRunner, 'submitGate' | 'retryFailed'> & Partial<Pick<WorkflowRunner, 'abort' | 'restartBudgetPaused'>> }
-export interface SlashResponse { handled: boolean; text?: string; resumeProjectId?: string }
+export interface SlashResponse { handled: boolean; text?: string; resumeProjectId?: string; retryDeliveryProjectId?: string }
 
 const roleAliases: Record<string, string> = {
   协调官: 'coordinator', 产品经理: 'coordinator',
@@ -132,6 +135,20 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
   if (cmd === 'retry') {
     const target = match[2] ? db.resolveProjectRef(match[2]) : current;
     if (!target || target.feishu_chat_id !== input.chatId) return { handled: true, text: '未找到失败项目。' };
+    if (target.status === 'done' && target.pack_id === 'self-media-studio') {
+      if (!input.selfMediaDeliveryEnabled) return { handled: true, text: '自媒体投递通路尚未连接，不能重试。' };
+      if (!input.rootId || input.rootId !== target.feishu_root_id) return { handled: true, text: '请在项目原话题发送 /retry。' };
+      if (target.owner_union_id !== input.actorId) return { handled: true, text: '只有项目负责人可以重试投递。' };
+      if (!input.messageId) return { handled: true, text: '重试指令缺少可信消息 ID，未执行。' };
+      if (selfMediaDeliveryAttemptState(db, target.id, input.selfMediaDeliveryRequirements).status !== 'failed') {
+        return { handled: true, text: '该项目没有待重试的投递；成功回执不会重复发送。' };
+      }
+      const accepted = db.emitEvent(target.id, 'self_media_delivery_retry_command',
+        { messageId: input.messageId, actorId: input.actorId }, `self-media-delivery-retry-command:${input.messageId}`);
+      return accepted
+        ? { handled: true, text: `${db.projectLabel(target)}：只重试成片投递，团队工作流不会重新执行。`, retryDeliveryProjectId: target.id }
+        : { handled: true, text: '这条投递重试指令已处理；不会重复执行。' };
+    }
     if (!input.runner) return { handled: true, text: '正式工作流尚未连接，不能重试。' };
     if (!input.messageId) return { handled: true, text: '重试指令缺少可信消息 ID，未执行。' };
     try {

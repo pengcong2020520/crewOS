@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -170,6 +170,10 @@ test('env flags stay opt-in and only 1 or true enables WeChat', () => {
   assert.deepEqual(createSelfMediaChannelHooks({}), {});
   assert.equal(createSelfMediaDeliveryConfigFromEnv({ CREWOS_WECHAT_PUBLISH_ENABLED: 'yes' }).wechatPublishEnabled, false);
   assert.deepEqual(Object.keys(createSelfMediaChannelHooks({ CREWOS_WECHAT_PUBLISH_ENABLED: '0' })), []);
+  assert.deepEqual(createSelfMediaChannelHooks({ CREWOS_MEDIA_FFMPEG_IMAGE: image }), {});
+  assert.deepEqual(createSelfMediaChannelHooks({ CREWOS_MEDIA_INBOX_DIR: path.resolve('/tmp/crewos-media-inbox') }), {});
+  assert.deepEqual(createSelfMediaChannelHooks({ CREWOS_MEDIA_INBOX_DIR: path.resolve('/tmp/crewos-media-inbox'),
+    CREWOS_WECHAT_PUBLISH_ENABLED: 'true' }), {});
   const publishOnly = createSelfMediaChannelHooks({ CREWOS_WECHAT_PUBLISH_ENABLED: 'true' });
   assert.equal(typeof publishOnly.selfMediaDelivery, 'function');
   assert.equal(publishOnly.selfMediaInbox, undefined);
@@ -196,11 +200,22 @@ test('env flags stay opt-in and only 1 or true enables WeChat', () => {
 });
 
 test('pinned Docker inbox probe uses two network-off image commands', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'crewos-probe-test-'));
+  const inbox = path.join(root, 'inbox');
+  await mkdir(inbox);
+  await writeFile(path.join(inbox, 'testsrc-av.mp4'), 'target-bytes');
+  await writeFile(path.join(inbox, 'sibling-private.mp4'), 'private-bytes');
   const calls: Array<{ file: string; args: readonly string[] }> = [];
   const probe = createPinnedDockerProbeRunner(image, {
     dockerBin: '/usr/bin/docker',
+    stagingRoot: path.join(root, 'stage'),
     execFileImpl: async (file, args) => {
       calls.push({ file, args });
+      const mount = args[args.indexOf('--mount') + 1]!;
+      const source = mount.match(/source=([^,]+)/)?.[1];
+      assert.ok(source);
+      assert.deepEqual(await readdir(source), ['testsrc-av.mp4']);
+      assert.equal(await readFile(path.join(source, 'testsrc-av.mp4'), 'utf8'), 'target-bytes');
       return args.includes('ffprobe')
         ? { stdout: JSON.stringify({ format: { duration: '4.000' }, streams: [
           { codec_type: 'video', codec_name: 'h264', width: 360, height: 640 },
@@ -209,7 +224,7 @@ test('pinned Docker inbox probe uses two network-off image commands', async () =
         : { stdout: '', stderr: 'silence_start: 1\nsilence_end: 1.5\n' };
     },
   });
-  const snapshot = await probe('/tmp/crewos-inbox/clips/testsrc-av.mp4');
+  const snapshot = await probe(path.join(inbox, 'testsrc-av.mp4'));
   assert.equal(snapshot.kind, 'video');
   assert.equal(snapshot.durationSec, 4);
   assert.deepEqual(snapshot.silences, [{ startSec: 1, endSec: 1.5 }]);
@@ -218,14 +233,19 @@ test('pinned Docker inbox probe uses two network-off image commands', async () =
     assert.equal(call.file, '/usr/bin/docker');
     assert.ok(call.args.includes('--network=none'));
     assert.ok(call.args.includes('--read-only'));
+    assert.ok(call.args.includes('--cap-drop=ALL'));
+    assert.ok(call.args.includes('--user=65534:65534'));
     assert.ok(call.args.includes('--pull=never'));
     assert.ok(call.args.includes(image));
-    assert.ok(call.args.includes('type=bind,source=/tmp/crewos-inbox/clips,target=/inputs,readonly'));
+    assert.ok(call.args.some((arg) => arg.startsWith(`type=bind,source=${root}/stage/probe-`)
+      && arg.endsWith(',target=/inputs,readonly')));
+    assert.equal(call.args.some((arg) => arg.includes(inbox)), false);
     assert.ok(call.args.includes('/inputs/testsrc-av.mp4'));
   }
   assert.deepEqual(calls.map((call) => call.args.at(call.args.indexOf(image) + 1)), ['ffprobe', 'ffmpeg']);
   assert.throws(() => createPinnedDockerProbeRunner('crewos/media-ffmpeg:latest'), /MEDIA_IMAGE_NOT_PINNED/);
   assert.throws(() => createPinnedDockerProbeRunner(image, { dockerBin: '/bin/sh' }), /MEDIA_PROBE_BINARY/);
+  await rm(root, { recursive: true, force: true });
 });
 
 test('finished self-media workflow delivers once, then replays without rendering or publishing again', async () => {
@@ -322,13 +342,15 @@ test('finished self-media workflow delivers once, then replays without rendering
     assertNoLeak(html, root);
     const row = db.raw.prepare(`SELECT payload_json FROM project_events
       WHERE project_id=? AND kind='self_media_delivered' AND dedup_key=?`)
-      .get(project.id, `self-media-delivered:${project.id}:success`) as { payload_json: string };
+      .get(project.id, `self-media-delivered:${project.id}:success:ok:ok`) as { payload_json: string };
     assertNoLeak(row.payload_json, root);
     assert.equal(JSON.parse(row.payload_json).render.relPath,
       `workspace/${project.id}/deliveries/self-media/outputs/final-video.mp4`);
     assert.deepEqual(await artifactHashes(root, project.id), before);
     assert.equal(db.getProject(project.id)?.status, 'done');
 
+    db.raw.prepare(`UPDATE project_events SET dedup_key=? WHERE project_id=? AND kind='self_media_delivered'`)
+      .run(`self-media-delivered:${project.id}:success`, project.id);
     const second = await deliverSelfMediaProject(input);
     assert.equal(second.replayed, true);
     assert.equal(calls.render, 1);
@@ -454,6 +476,56 @@ test('a legacy failed delivery record permits a retry, then the success is idemp
     assert.equal((db.raw.prepare(`SELECT count(*) AS n FROM project_events
       WHERE project_id=? AND kind='self_media_delivered'`).get(projectId) as { n: number }).n, 2);
   } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('a render-skipped success cannot seal a later complete media configuration', async () => {
+  const { root, db, projectId } = await openProject();
+  try {
+    await writeArtifacts(root, projectId);
+    db.setProjectState(projectId, 'done', 'done');
+    const inbox = await mkdtemp(path.join(root, 'inbox-'));
+    await writeImages(inbox);
+    const base = { db, project: db.getProject(projectId)!, repoRoot: root };
+    const partial = await deliverSelfMediaProject({ ...base,
+      config: config({ renderEnabled: false, wechatPublishEnabled: false, ffmpegImage: image }),
+    });
+    assert.equal(partial.render.status, 'skipped');
+    let renders = 0;
+    const complete = await deliverSelfMediaProject({ ...base,
+      config: config({ renderEnabled: true, wechatPublishEnabled: false, hostInputsDir: inbox, ffmpegImage: image }),
+      renderImpl: async () => { renders += 1; return renderResult(root); },
+    });
+    assert.equal(complete.replayed, false);
+    assert.equal(complete.render.status, 'ok');
+    assert.equal(renders, 1);
+    assert.equal((await deliverSelfMediaProject({ ...base,
+      config: config({ renderEnabled: true, wechatPublishEnabled: false, hostInputsDir: inbox, ffmpegImage: image }),
+      renderImpl: async () => { renders += 1; return renderResult(root); },
+    })).replayed, true);
+    assert.equal(renders, 1);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('contract-valid titles with absolute paths are hidden in Feishu receipts', async () => {
+  for (const title of ['Private /mnt/private/footage.mp4', '私有/mnt/private/footage.mp4',
+    'Private/mnt/private/footage.mp4', '"/mnt/private/footage.mp4"']) {
+    const { root, db, projectId } = await openProject();
+    try {
+      await writeArtifacts(root, projectId);
+      await writeFile(path.join(root, 'workspace', projectId, 'artifacts/article/publish-spec.json'),
+        JSON.stringify({ ...publishSpec, title }));
+      const inbox = await mkdtemp(path.join(root, 'inbox-'));
+      await writeImages(inbox);
+      db.setProjectState(projectId, 'done', 'done');
+      const result = await deliverSelfMediaProject({ db, project: db.getProject(projectId)!, repoRoot: root,
+        config: config({ hostInputsDir: inbox, renderEnabled: false, wechatPublishEnabled: false }),
+      });
+      assert.equal(result.packageCode, undefined);
+      const receipt = formatSelfMediaDeliveryReceipt(result);
+      assert.equal(receipt.includes('/mnt/private/footage.mp4'), false);
+      assert.match(receipt, /标题：\[路径已隐藏\]/);
+    } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+  }
 });
 
 test('a failed package can be corrected and a successful WeChat step is not repeated', async () => {
@@ -692,6 +764,168 @@ test('a done self-media project posts the delivery receipt, and other packs do n
     assert.equal(quietSent.some((text) => text.includes('自媒体投递回执')), false);
     assert.match(quietSent.join('\n'), /工作流已完成/);
   } finally { await quiet.disconnect(); quietDb.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('the original thread retries failed delivery only and sends one durable success receipt', async () => {
+  const { root, db, projectId } = await openProject();
+  const pack = await loadCrewPack(path.resolve('crews/self-media-studio'));
+  const packHash = await hashPack(pack.dir);
+  const inbox = await mkdtemp(path.join(root, 'inbox-'));
+  await writeArtifacts(root, projectId);
+  await writeImages(inbox);
+  db.setProjectState(projectId, 'done', 'done');
+  const mediaConfig = config({ renderEnabled: true, wechatPublishEnabled: false, hostInputsDir: inbox, ffmpegImage: image });
+  const sent: Array<{ text: string; replyTo?: string }> = [];
+  let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
+  let resumes = 0;
+  let renders = 0;
+  const channel = {
+    on: (_name: string, handler: typeof onMessage) => { onMessage = handler; return () => {}; },
+    connect: async () => {}, disconnect: async () => {},
+    send: async (_chat: string, input: { text: string }, opts?: { replyTo?: string }) => {
+      sent.push({ text: input.text, replyTo: opts?.replyTo }); return { messageId: `bot-${sent.length}` };
+    },
+  } as unknown as LarkChannel;
+  const runner = { repoRoot: root, resume: async () => { resumes += 1; throw new Error('TEAM_MUST_NOT_RERUN'); } } as unknown as WorkflowRunner;
+  const connection = await connectBusinessChannel({ appId: 'app', appSecret: 'secret', domain: 'feishu', db,
+    lanes: new Lanes(), runner, ingress: { allowedGroupChats: new Set(['chat']), pack, packHash },
+    channelFactory: (() => channel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel,
+    selfMediaDelivery: (request) => deliverSelfMediaProject({ ...request, config: mediaConfig,
+      renderImpl: async () => { renders += 1; return renderResult(root); } }),
+  });
+  const message = (id: string, text: string, actor = 'owner', rootId = 'root'): NormalizedMessage => ({
+    messageId: id, chatId: 'chat', chatType: 'group', rootId, senderId: actor, content: text,
+    rawContentType: 'text', resources: [], mentions: [], mentionAll: false, mentionedBot: false,
+    createTime: Date.now(), raw: { sender: { sender_id: { union_id: actor } } },
+  });
+  try {
+    const failed = await deliverSelfMediaProject({ db, project: db.getProject(projectId)!, repoRoot: root,
+      config: mediaConfig, renderImpl: async () => { throw new Error('MEDIA_RENDER_FAILED'); } });
+    assert.equal(failed.render.status, 'failed');
+    await onMessage!(message('retry-outsider', '/retry', 'outsider'));
+    await onMessage!(message('retry-main', `/retry ${db.projectLabel(db.getProject(projectId)!)}`, 'owner', 'retry-main'));
+    await connection.drain();
+    assert.equal(renders, 0);
+    await onMessage!(message('retry-one', '/retry'));
+    await connection.drain();
+    assert.equal(renders, 1);
+    assert.equal(resumes, 0);
+    assert.equal(sent.filter((item) => item.text.includes('自媒体投递回执')).length, 1);
+    assert.equal(sent.find((item) => item.text.includes('自媒体投递回执'))?.replyTo, 'root');
+    await onMessage!(message('retry-one', '/retry'));
+    await onMessage!(message('retry-two', '/retry'));
+    await connection.drain();
+    assert.equal(renders, 1);
+    assert.equal(sent.filter((item) => item.text.includes('自媒体投递回执')).length, 1);
+    assert.equal((db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='self_media_receipt_sent'`)
+      .get(projectId) as { n: number }).n, 1);
+  } finally { await connection.disconnect(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('startup recovers a failed completed delivery once without resuming the team', async () => {
+  const { root, db, projectId } = await openProject();
+  const pack = await loadCrewPack(path.resolve('crews/self-media-studio'));
+  const packHash = await hashPack(pack.dir);
+  const inbox = await mkdtemp(path.join(root, 'inbox-'));
+  await writeArtifacts(root, projectId);
+  await writeImages(inbox);
+  db.setProjectState(projectId, 'done', 'done');
+  const mediaConfig = config({ renderEnabled: true, wechatPublishEnabled: false, hostInputsDir: inbox, ffmpegImage: image });
+  await deliverSelfMediaProject({ db, project: db.getProject(projectId)!, repoRoot: root,
+    config: mediaConfig, renderImpl: async () => { throw new Error('MEDIA_RENDER_FAILED'); } });
+  let resumes = 0;
+  let renders = 0;
+  const sent: string[] = [];
+  const connect = () => connectBusinessChannel({ appId: 'app', appSecret: 'secret', domain: 'feishu', db,
+    lanes: new Lanes(), runner: { repoRoot: root, resume: async () => { resumes += 1; throw new Error('TEAM_MUST_NOT_RERUN'); } } as unknown as WorkflowRunner,
+    ingress: { allowedGroupChats: new Set(['chat']), pack, packHash },
+    channelFactory: (() => ({ on: () => () => {}, connect: async () => {}, disconnect: async () => {},
+      send: async (_chat: string, input: { text: string }) => { sent.push(input.text); return { messageId: `bot-${sent.length}` }; },
+    } as unknown as LarkChannel)) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel,
+    selfMediaDelivery: (request) => deliverSelfMediaProject({ ...request, config: mediaConfig,
+      renderImpl: async () => { renders += 1; return renderResult(root); } }),
+  });
+  try {
+    const first = await connect();
+    await first.drain();
+    await first.disconnect();
+    assert.equal(renders, 1);
+    assert.equal(resumes, 0);
+    assert.equal(sent.filter((text) => text.includes('自媒体投递回执')).length, 1);
+    const second = await connect();
+    await second.drain();
+    await second.disconnect();
+    assert.equal(renders, 1);
+    assert.equal(sent.filter((text) => text.includes('自媒体投递回执')).length, 1);
+    assert.equal((db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='self_media_delivery_auto_retry'`)
+      .get(projectId) as { n: number }).n, 1);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('startup delivery retries stop after two failed recovery attempts', async () => {
+  const { root, db, projectId } = await openProject();
+  const pack = await loadCrewPack(path.resolve('crews/self-media-studio'));
+  const packHash = await hashPack(pack.dir);
+  const inbox = await mkdtemp(path.join(root, 'inbox-'));
+  await writeArtifacts(root, projectId);
+  await writeImages(inbox);
+  db.setProjectState(projectId, 'done', 'done');
+  const mediaConfig = config({ renderEnabled: true, wechatPublishEnabled: false, hostInputsDir: inbox, ffmpegImage: image });
+  let renders = 0;
+  const failRender = async () => { renders += 1; throw new Error('MEDIA_RENDER_FAILED'); };
+  await deliverSelfMediaProject({ db, project: db.getProject(projectId)!, repoRoot: root,
+    config: mediaConfig, renderImpl: failRender });
+  const connect = () => connectBusinessChannel({ appId: 'app', appSecret: 'secret', domain: 'feishu', db,
+    lanes: new Lanes(), runner: { repoRoot: root, resume: async () => { throw new Error('TEAM_MUST_NOT_RERUN'); } } as unknown as WorkflowRunner,
+    ingress: { allowedGroupChats: new Set(['chat']), pack, packHash },
+    channelFactory: (() => ({ on: () => () => {}, connect: async () => {}, disconnect: async () => {},
+      send: async () => ({ messageId: 'notice' }),
+    } as unknown as LarkChannel)) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel,
+    selfMediaDelivery: (request) => deliverSelfMediaProject({ ...request, config: mediaConfig, renderImpl: failRender }),
+  });
+  try {
+    for (let index = 0; index < 3; index += 1) {
+      const channel = await connect();
+      await channel.drain();
+      await channel.disconnect();
+    }
+    assert.equal(renders, 3); // initial attempt plus two startup retries
+    assert.equal((db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='self_media_delivery_auto_retry'`)
+      .get(projectId) as { n: number }).n, 2);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('startup upgrades a legacy render-skipped delivery after media configuration is completed', async () => {
+  const { root, db, projectId } = await openProject();
+  const pack = await loadCrewPack(path.resolve('crews/self-media-studio'));
+  const packHash = await hashPack(pack.dir);
+  const inbox = await mkdtemp(path.join(root, 'inbox-'));
+  await writeArtifacts(root, projectId);
+  await writeImages(inbox);
+  db.setProjectState(projectId, 'done', 'done');
+  const skipped = await deliverSelfMediaProject({ db, project: db.getProject(projectId)!, repoRoot: root,
+    config: config({ wechatPublishEnabled: false }) });
+  assert.equal(skipped.render.status, 'skipped');
+  let renders = 0;
+  const mediaConfig = config({ renderEnabled: true, wechatPublishEnabled: false, hostInputsDir: inbox, ffmpegImage: image });
+  const hook = Object.assign((request: Parameters<NonNullable<ReturnType<typeof createSelfMediaChannelHooks>['selfMediaDelivery']>>[0]) =>
+    deliverSelfMediaProject({ ...request, config: mediaConfig,
+      renderImpl: async () => { renders += 1; return renderResult(root); } }), { renderRequired: true });
+  try {
+    const channel = await connectBusinessChannel({ appId: 'app', appSecret: 'secret', domain: 'feishu', db,
+      lanes: new Lanes(), runner: { repoRoot: root, resume: async () => { throw new Error('TEAM_MUST_NOT_RERUN'); } } as unknown as WorkflowRunner,
+      ingress: { allowedGroupChats: new Set(['chat']), pack, packHash },
+      channelFactory: (() => ({ on: () => () => {}, connect: async () => {}, disconnect: async () => {},
+        send: async () => ({ messageId: 'notice' }),
+      } as unknown as LarkChannel)) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel,
+      selfMediaDelivery: hook,
+    });
+    await channel.drain();
+    await channel.disconnect();
+    assert.equal(renders, 1);
+    assert.equal((db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='self_media_delivered'`)
+      .get(projectId) as { n: number }).n, 2);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 test('an invalid inbox ref fails before the workflow resumes', async () => {

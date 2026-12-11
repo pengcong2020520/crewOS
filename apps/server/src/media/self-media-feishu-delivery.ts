@@ -5,7 +5,7 @@ import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
 import type { CrewDb, ProjectRow } from '../store/db.js';
 import { executeEditPlanRender, type EditPlanRenderResult, type ExecuteEditPlanRenderOptions } from './media-render-executor.js';
 import { MEDIA_OUTPUT } from './render-edl.js';
-import { createLocalProbeRunner, redactHostPaths } from './media-preprocessor.js';
+import { redactHostPaths } from './media-preprocessor.js';
 import { createPinnedDockerProbeRunner } from './self-media-docker-probe.js';
 import {
   packageSelfMediaArtifacts,
@@ -80,7 +80,11 @@ export interface SelfMediaDeliveryRequest {
   repoRoot: string;
 }
 
-export type SelfMediaDeliveryHook = (input: SelfMediaDeliveryRequest) => Promise<SelfMediaDeliveryResult>;
+export interface SelfMediaDeliveryHook {
+  (input: SelfMediaDeliveryRequest): Promise<SelfMediaDeliveryResult>;
+  renderRequired?: boolean;
+  wechatRequired?: boolean;
+}
 
 export interface DeliverSelfMediaProjectInput extends SelfMediaDeliveryRequest {
   config: SelfMediaDeliveryConfig;
@@ -181,6 +185,17 @@ function scrub(text: string, secrets: readonly string[]): string {
   return out;
 }
 
+// Feishu text must not contain host paths, including paths embedded in Chinese
+// prose or quotes. Mount-prefix redaction alone cannot cover arbitrary titles.
+function safeReceiptText(value: string): string {
+  return /\/[^\s"'<>，。；：、）】]+|[A-Za-z]:[\\/][^\s"'<>]+|\\\\[^\s"'<>]+/u.test(value)
+    ? '[路径已隐藏]' : value;
+}
+
+function safePreviewPath(value: string, projectId: string): string {
+  return value === previewRelPath(projectId) ? value : '[路径已隐藏]';
+}
+
 function publicToken(value: unknown, secrets: readonly string[]): string | undefined {
   if (typeof value !== 'string') return undefined;
   const text = scrub(value.trim(), secrets);
@@ -197,8 +212,8 @@ function dedupKey(projectId: string): string {
   return `self-media-delivered:${projectId}`;
 }
 
-function successDedupKey(projectId: string): string {
-  return `${dedupKey(projectId)}:success`;
+function successDedupKey(projectId: string, stored: StoredDelivery): string {
+  return `${dedupKey(projectId)}:success:${stored.render.status}:${stored.wechat.status}`;
 }
 
 function previewRelPath(projectId: string): string {
@@ -337,10 +352,11 @@ function deliverySucceeded(stored: StoredDelivery): boolean {
     && stored.render.status !== 'failed' && stored.wechat.status !== 'failed';
 }
 
-function loadStored(db: CrewDb, projectId: string): SelfMediaDeliveryResult | undefined {
+function loadStored(db: CrewDb, projectId: string, config: SelfMediaDeliveryConfig): SelfMediaDeliveryResult | undefined {
   const rows = db.raw.prepare(`SELECT payload_json FROM project_events
-    WHERE project_id=? AND kind='self_media_delivered' AND dedup_key IN (?,?) ORDER BY seq DESC`)
-    .all(projectId, dedupKey(projectId), successDedupKey(projectId)) as Array<{ payload_json: string }>;
+    WHERE project_id=? AND kind='self_media_delivered' AND (dedup_key=? OR dedup_key LIKE ?)
+    ORDER BY seq DESC`)
+    .all(projectId, dedupKey(projectId), `${dedupKey(projectId)}:success%`) as Array<{ payload_json: string }>;
   for (const row of rows) {
     const stored = parseStored(row.payload_json);
     if (!stored) {
@@ -357,7 +373,8 @@ function loadStored(db: CrewDb, projectId: string): SelfMediaDeliveryResult | un
         wechat: skippedWechat(),
       };
     }
-    if (deliverySucceeded(stored)) return asResult(projectId, stored, true);
+    if (deliverySucceeded(stored) && (!config.renderEnabled || stored.render.status === 'ok')
+      && (!config.wechatPublishEnabled || stored.wechat.status === 'ok')) return asResult(projectId, stored, true);
   }
   return undefined;
 }
@@ -373,13 +390,28 @@ function loadPublishedAttempt(db: CrewDb, projectId: string): SelfMediaWechatSum
   return undefined;
 }
 
-function remember(db: CrewDb, projectId: string, stored: StoredDelivery): SelfMediaDeliveryResult {
+function remember(db: CrewDb, projectId: string, stored: StoredDelivery, config: SelfMediaDeliveryConfig): SelfMediaDeliveryResult {
   const key = deliverySucceeded(stored)
-    ? successDedupKey(projectId)
+    ? successDedupKey(projectId, stored)
     : `${dedupKey(projectId)}:failed:${randomUUID()}`;
   const inserted = db.emitEvent(projectId, 'self_media_delivered', stored, key);
-  if (!inserted) return loadStored(db, projectId) ?? asResult(projectId, stored, true);
+  if (!inserted) return loadStored(db, projectId, config) ?? asResult(projectId, stored, true);
   return asResult(projectId, stored, false);
+}
+
+export function selfMediaDeliveryAttemptState(db: CrewDb, projectId: string,
+  required: { render?: boolean; wechat?: boolean } = {}): {
+  status: 'none' | 'failed' | 'success'; successKey?: string;
+} {
+  const latest = db.raw.prepare(`SELECT dedup_key,payload_json FROM project_events
+    WHERE project_id=? AND kind='self_media_delivered' ORDER BY seq DESC LIMIT 1`)
+    .get(projectId) as { dedup_key: string | null; payload_json: string } | undefined;
+  if (!latest) return { status: 'none' };
+  const stored = parseStored(latest.payload_json);
+  return stored && deliverySucceeded(stored) && (!required.render || stored.render.status === 'ok')
+    && (!required.wechat || stored.wechat.status === 'ok')
+    ? { status: 'success', ...(latest.dedup_key ? { successKey: latest.dedup_key } : {}) }
+    : { status: 'failed' };
 }
 
 async function ensureRepoDir(repoReal: string, parts: readonly string[]): Promise<string> {
@@ -510,7 +542,7 @@ function acceptPublished(published: PublishedWechatDraft, secrets: readonly stri
 
 function publicTitle(value: string, secrets: readonly string[]): string {
   const text = scrub(value, secrets).replace(/[\u0000-\u001f]/g, ' ').trim();
-  return [...text].slice(0, 64).join('');
+  return safeReceiptText([...text].slice(0, 64).join(''));
 }
 
 async function readOptional(root: string, rel: string): Promise<string | undefined> {
@@ -529,7 +561,7 @@ async function readOptional(root: string, rel: string): Promise<string | undefin
 export async function deliverSelfMediaProject(input: DeliverSelfMediaProjectInput): Promise<SelfMediaDeliveryResult> {
   const projectId = input.project?.id;
   if (!projectId || !PROJECT_ID.test(projectId)) fail('MEDIA_DELIVERY_PROJECT');
-  const existing = loadStored(input.db, projectId);
+  const existing = loadStored(input.db, projectId, input.config);
   if (existing) return existing;
   let repoReal: string;
   try {
@@ -562,7 +594,7 @@ export async function deliverSelfMediaProject(input: DeliverSelfMediaProjectInpu
     packageCode: code,
     render: skippedRender(),
     wechat: skippedWechat(),
-  });
+  }, input.config);
 
   let editPlan: unknown;
   let publishSpecRaw: unknown;
@@ -655,7 +687,7 @@ export async function deliverSelfMediaProject(input: DeliverSelfMediaProjectInpu
     previewRelPath: relPreview,
     render,
     wechat,
-  });
+  }, input.config);
 }
 
 export function formatSelfMediaDeliveryReceipt(result: SelfMediaDeliveryResult): string {
@@ -669,9 +701,9 @@ export function formatSelfMediaDeliveryReceipt(result: SelfMediaDeliveryResult):
     return lines.join('\n');
   }
   lines.push('排版校验：通过');
-  lines.push(`标题：${result.title}`);
+  lines.push(`标题：${safeReceiptText(result.title)}`);
   lines.push(result.authorBlank ? '作者：留空' : '作者：未留空');
-  lines.push(`预览：${result.previewRelPath}`);
+  lines.push(`预览：${safePreviewPath(result.previewRelPath, result.projectId)}`);
   if (result.render.status === 'ok') {
     const width = result.render.width ?? 0;
     const height = result.render.height ?? 0;
@@ -685,8 +717,8 @@ export function formatSelfMediaDeliveryReceipt(result: SelfMediaDeliveryResult):
   }
   if (result.wechat.status === 'ok') {
     const replaced = result.wechat.replacedDraftIds?.length ?? 0;
-    lines.push(`公众号草稿箱：已创建，mediaId=${result.wechat.mediaId ?? ''}，替换旧草稿 ${replaced} 篇`);
-    if (result.wechat.warnings?.length) lines.push(`提示：${result.wechat.warnings.join('、')}`);
+    lines.push(`公众号草稿箱：已创建，mediaId=${safeReceiptText(result.wechat.mediaId ?? '')}，替换旧草稿 ${replaced} 篇`);
+    if (result.wechat.warnings?.length) lines.push(`提示：${result.wechat.warnings.map(safeReceiptText).join('、')}`);
   } else if (result.wechat.status === 'failed') {
     const code = result.wechat.code ?? 'WECHAT_PUBLISH_FAILED';
     if (code.startsWith('WECHAT_IP_NOT_WHITELISTED:')) {
@@ -700,27 +732,25 @@ export function formatSelfMediaDeliveryReceipt(result: SelfMediaDeliveryResult):
   return lines.join('\n');
 }
 
-/** Build the Feishu hooks only when an operator set one of the opt-in variables. */
+/** Install media hooks only for a complete pinned render configuration, or WeChat publishing alone. */
 export function createSelfMediaChannelHooks(env: NodeJS.ProcessEnv = process.env): SelfMediaChannelHooks {
   const config = createSelfMediaDeliveryConfigFromEnv(env);
-  const inboxRaw = typeof env.CREWOS_MEDIA_INBOX_DIR === 'string' ? env.CREWOS_MEDIA_INBOX_DIR.trim() : '';
-  const imageRaw = typeof env.CREWOS_MEDIA_FFMPEG_IMAGE === 'string' ? env.CREWOS_MEDIA_FFMPEG_IMAGE.trim() : '';
-  const publishRaw = typeof env.CREWOS_WECHAT_PUBLISH_ENABLED === 'string' ? env.CREWOS_WECHAT_PUBLISH_ENABLED.trim().toLowerCase() : '';
-  const enabled = Boolean(inboxRaw || imageRaw || publishRaw === '1' || publishRaw === 'true');
+  const mediaRequested = Boolean(env.CREWOS_MEDIA_INBOX_DIR?.trim() || env.CREWOS_MEDIA_FFMPEG_IMAGE?.trim());
+  if (mediaRequested && !config.renderEnabled) return {};
   const hooks: SelfMediaChannelHooks = {};
-  if (enabled) {
-    hooks.selfMediaDelivery = (request) => deliverSelfMediaProject({ ...request, config, env });
+  if (config.renderEnabled || config.wechatPublishEnabled) {
+    hooks.selfMediaDelivery = Object.assign(
+      (request: SelfMediaDeliveryRequest) => deliverSelfMediaProject({ ...request, config, env }),
+      { renderRequired: config.renderEnabled, wechatRequired: config.wechatPublishEnabled });
   }
-  if (inboxRaw) {
+  if (config.renderEnabled) {
     hooks.selfMediaInbox = (request: SelfMediaInboxRequest) => {
-      if (!config.hostInputsDir) fail('MEDIA_INBOX_ROOT');
-      if (imageRaw && !config.ffmpegImage) fail('MEDIA_IMAGE_NOT_PINNED');
+      if (!config.hostInputsDir || !config.ffmpegImage) fail('MEDIA_INBOX_ROOT');
       return ingestInboxMediaForProject({
         ...request,
         inboxDir: config.hostInputsDir,
-        probeFn: request.probeFn ?? (config.ffmpegImage
-          ? createPinnedDockerProbeRunner(config.ffmpegImage, { dockerBin: env.CREWOS_DOCKER_BIN ?? 'docker' })
-          : createLocalProbeRunner()),
+        probeFn: request.probeFn ?? createPinnedDockerProbeRunner(config.ffmpegImage,
+          { dockerBin: env.CREWOS_DOCKER_BIN ?? 'docker', stagingRoot: path.join(request.repoRoot, 'data', 'media-probe-staging') }),
       });
     };
   }
