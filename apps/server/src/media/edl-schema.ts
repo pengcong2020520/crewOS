@@ -247,12 +247,21 @@ export interface EdlV2Range {
   outputOutSec: number;
 }
 export interface EdlV2Rect { x: number; y: number; w: number; h: number }
+export function edlV2BlurPadForegroundSize(viewport: EdlV2Rect): { width: number; height: number } {
+  const ratio = viewport.w / viewport.h;
+  if (ratio >= 1080 / 1920) return { width: 1080, height: Math.max(2, Math.round(1080 / ratio / 2) * 2) };
+  return { width: Math.max(2, Math.round(1920 * ratio / 2) * 2), height: 1920 };
+}
 export interface EdlV2AudioSegment extends EdlV2Range {}
+export type EdlV2TransitionType = 'cut' | 'dissolve' | 'fade-through-black' | 'slide-left';
+export type EdlV2Grade = 'neutral' | 'warm' | 'cool' | 'crisp';
 export interface EdlV2VideoSegment extends EdlV2Range {
   fit: 'blur-pad' | 'crop';
   crop?: EdlV2Rect;
-  panZoom?: { startRect: EdlV2Rect; endRect: EdlV2Rect };
-  transition?: 'cut' | 'crossfade';
+  panZoom?: { startRect: EdlV2Rect; endRect: EdlV2Rect; easing: 'linear' | 'ease-in-out' };
+  subjectBox?: EdlV2Rect;
+  transition?: { type: EdlV2TransitionType; durationFrames: number };
+  grade?: EdlV2Grade;
   lut?: { source: string; sha256: string };
 }
 export interface EdlV2VideoTrack { segments: EdlV2VideoSegment[] }
@@ -264,6 +273,7 @@ export interface EditPlanV2 {
   fps: 30;
   sources: EdlV2Source[];
   audioTrack: { segments: EdlV2AudioSegment[] };
+  narrationSeamFadeMs: number;
   videoTracks: EdlV2VideoTrack[];
   videoHolds?: EdlV2Hold[];
   overlays?: EdlV2Overlay[];
@@ -363,7 +373,7 @@ function v2AudioSegment(value: unknown, sources: Map<string, EdlV2Source>): EdlV
 
 function v2VideoSegment(value: unknown, sources: Map<string, EdlV2Source>): EdlV2VideoSegment {
   if (!isRecord(value)) fail('EDL_V2_INVALID_VIDEO');
-  exactKeys(value, ['sourceId', 'sourceInSec', 'sourceOutSec', 'outputInSec', 'outputOutSec', 'fit', 'crop', 'panZoom', 'transition', 'lut'], 'EDL_V2_INVALID_VIDEO');
+  exactKeys(value, ['sourceId', 'sourceInSec', 'sourceOutSec', 'outputInSec', 'outputOutSec', 'fit', 'crop', 'panZoom', 'subjectBox', 'transition', 'grade', 'lut'], 'EDL_V2_INVALID_VIDEO');
   const source = sources.get(v2Id(value.sourceId));
   if (source?.kind !== 'video') fail('EDL_V2_INVALID_VIDEO_SOURCE');
   const range = v2Range(value, source, 'EDL_V2_INVALID_VIDEO');
@@ -371,21 +381,68 @@ function v2VideoSegment(value: unknown, sources: Map<string, EdlV2Source>): EdlV
   if (fit !== 'blur-pad' && fit !== 'crop') fail('EDL_V2_INVALID_FIT');
   const segment: EdlV2VideoSegment = { ...range, fit };
   if (fit === 'crop') {
-    const crop = v2Rect(value.crop, source.width!, source.height!, 'EDL_V2_INVALID_CROP');
-    if (Math.abs(crop.w / crop.h - 9 / 16) > 0.01) fail('EDL_V2_INVALID_CROP');
-    segment.crop = crop;
+    if (value.crop !== undefined) {
+      const crop = v2Rect(value.crop, source.width!, source.height!, 'EDL_V2_INVALID_CROP');
+      if (Math.abs(crop.w / crop.h - 9 / 16) > 0.01) fail('EDL_V2_INVALID_CROP');
+      segment.crop = crop;
+    } else if (value.panZoom === undefined) fail('EDL_V2_INVALID_CROP');
   } else if (value.crop !== undefined) fail('EDL_V2_INVALID_CROP');
   if (value.panZoom !== undefined) {
     if (!isRecord(value.panZoom)) fail('EDL_V2_INVALID_PAN_ZOOM');
-    exactKeys(value.panZoom, ['startRect', 'endRect'], 'EDL_V2_INVALID_PAN_ZOOM');
+    exactKeys(value.panZoom, ['startRect', 'endRect', 'easing'], 'EDL_V2_INVALID_PAN_ZOOM');
+    const easing = value.panZoom.easing ?? 'linear';
+    if (easing !== 'linear' && easing !== 'ease-in-out') fail('EDL_V2_INVALID_PAN_ZOOM');
+    const startRect = v2Rect(value.panZoom.startRect, source.width!, source.height!, 'EDL_V2_INVALID_PAN_ZOOM');
+    const endRect = v2Rect(value.panZoom.endRect, source.width!, source.height!, 'EDL_V2_INVALID_PAN_ZOOM');
+    if (Math.abs(startRect.w / startRect.h - endRect.w / endRect.h) > 0.005
+      || (fit === 'crop' && (Math.abs(startRect.w / startRect.h - 9 / 16) > 0.01
+        || Math.abs(endRect.w / endRect.h - 9 / 16) > 0.01))) fail('EDL_V2_INVALID_PAN_ZOOM');
+    if (segment.crop && Object.keys(segment.crop).some((key) =>
+      segment.crop![key as keyof EdlV2Rect] !== startRect[key as keyof EdlV2Rect])) fail('EDL_V2_INVALID_PAN_ZOOM');
     segment.panZoom = {
-      startRect: v2Rect(value.panZoom.startRect, source.width!, source.height!, 'EDL_V2_INVALID_PAN_ZOOM'),
-      endRect: v2Rect(value.panZoom.endRect, source.width!, source.height!, 'EDL_V2_INVALID_PAN_ZOOM'),
+      startRect, endRect, easing,
     };
   }
+  if (value.subjectBox !== undefined) {
+    segment.subjectBox = v2Rect(value.subjectBox, source.width!, source.height!, 'EDL_V2_INVALID_SUBJECT_BOX');
+    const startFrame = Math.round(segment.outputInSec * 30);
+    const endFrame = Math.round(segment.outputOutSec * 30);
+    if (endFrame <= startFrame) fail('EDL_V2_SEGMENT_TOO_SHORT');
+    for (let frame = startFrame; frame < endFrame; frame += 1) {
+      const progress = endFrame - startFrame <= 1 ? 0 : (frame - startFrame) / (endFrame - startFrame - 1);
+      const eased = segment.panZoom?.easing === 'ease-in-out' ? progress * progress * (3 - 2 * progress) : progress;
+      const from = segment.panZoom?.startRect ?? segment.crop ?? { x: 0, y: 0, w: source.width!, h: source.height! };
+      const to = segment.panZoom?.endRect ?? from;
+      const viewport = {
+        x: from.x + (to.x - from.x) * eased, y: from.y + (to.y - from.y) * eased,
+        w: from.w + (to.w - from.w) * eased, h: from.h + (to.h - from.h) * eased,
+      };
+      const foreground = fit === 'crop' ? { width: 1080, height: 1920 } : edlV2BlurPadForegroundSize(from);
+      const scaleX = foreground.width / viewport.w;
+      const scaleY = foreground.height / viewport.h;
+      const offsetX = (1080 - foreground.width) / 2;
+      const offsetY = (1920 - foreground.height) / 2;
+      const box = segment.subjectBox;
+      const left = offsetX + (box.x - viewport.x) * scaleX;
+      const top = offsetY + (box.y - viewport.y) * scaleY;
+      const right = offsetX + (box.x + box.w - viewport.x) * scaleX;
+      const bottom = offsetY + (box.y + box.h - viewport.y) * scaleY;
+      if (left < 0 || top < 0 || right > 1080 || bottom > 1440) fail('EDL_V2_SUBJECT_UNSAFE');
+    }
+  }
   if (value.transition !== undefined) {
-    if (value.transition !== 'cut' && value.transition !== 'crossfade') fail('EDL_V2_INVALID_TRANSITION');
-    segment.transition = value.transition;
+    if (!isRecord(value.transition)) fail('EDL_V2_INVALID_TRANSITION');
+    exactKeys(value.transition, ['type', 'durationFrames'], 'EDL_V2_INVALID_TRANSITION');
+    const type = value.transition.type;
+    const durationFrames = value.transition.durationFrames;
+    if (type !== 'cut' && type !== 'dissolve' && type !== 'fade-through-black' && type !== 'slide-left') fail('EDL_V2_INVALID_TRANSITION');
+    if (typeof durationFrames !== 'number' || !Number.isInteger(durationFrames)
+      || (type === 'cut' ? durationFrames !== 0 : durationFrames < 2 || durationFrames > 30)) fail('EDL_V2_INVALID_TRANSITION');
+    segment.transition = { type, durationFrames };
+  }
+  if (value.grade !== undefined) {
+    if (value.grade !== 'neutral' && value.grade !== 'warm' && value.grade !== 'cool' && value.grade !== 'crisp') fail('EDL_V2_INVALID_GRADE');
+    segment.grade = value.grade;
   }
   if (value.lut !== undefined) {
     if (!isRecord(value.lut)) fail('EDL_V2_INVALID_LUT');
@@ -402,10 +459,10 @@ function v2OutputRange(value: Record<string, unknown>, durationMs: number, code:
   return { outputInSec: seconds(start), outputOutSec: seconds(end) };
 }
 
-/** Validate v2 without mutating caller data. The compiler separately rejects reserved effects. */
+/** Validate v2 without mutating caller data. The compiler separately rejects reserved overlays, covers, and LUT files. */
 export function validateEditPlanV2(raw: unknown): EditPlanV2 {
   if (!isRecord(raw)) fail('EDL_INVALID_PLAN');
-  exactKeys(raw, ['schemaVersion', 'resolution', 'fps', 'sources', 'audioTrack', 'videoTracks', 'videoHolds', 'overlays', 'coverFrameSec'], 'EDL_INVALID_FIELD');
+  exactKeys(raw, ['schemaVersion', 'resolution', 'fps', 'sources', 'audioTrack', 'narrationSeamFadeMs', 'videoTracks', 'videoHolds', 'overlays', 'coverFrameSec'], 'EDL_INVALID_FIELD');
   if (raw.schemaVersion !== EDL_V2_SCHEMA_VERSION) fail('EDL_INVALID_SCHEMA_VERSION');
   if (raw.resolution !== undefined) {
     if (!isRecord(raw.resolution)) fail('EDL_INVALID_RESOLUTION');
@@ -431,6 +488,9 @@ export function validateEditPlanV2(raw: unknown): EditPlanV2 {
     audioEndMs = Math.round(segment.outputOutSec * 1000);
   }
   if (audioEndMs <= 0 || audioEndMs > EDL_MAX_DURATION_MS) fail('EDL_INVALID_DURATION');
+  const narrationSeamFadeMs = raw.narrationSeamFadeMs ?? 5;
+  if (typeof narrationSeamFadeMs !== 'number' || !Number.isInteger(narrationSeamFadeMs)
+    || narrationSeamFadeMs < 0 || narrationSeamFadeMs > 10) fail('EDL_V2_INVALID_SEAM_FADE');
   if (!Array.isArray(raw.videoTracks) || raw.videoTracks.length === 0
     || raw.videoTracks.length > EDL_V2_MAX_VIDEO_TRACKS) fail('EDL_V2_INVALID_VIDEO_TRACKS');
   let videoCount = 0;
@@ -453,7 +513,7 @@ export function validateEditPlanV2(raw: unknown): EditPlanV2 {
   if (videoCount > EDL_V2_MAX_VIDEO_SEGMENTS) fail('EDL_V2_INVALID_VIDEO_TRACKS');
   const plan: EditPlanV2 = {
     schemaVersion: EDL_V2_SCHEMA_VERSION, resolution: { width: 1080, height: 1920 }, fps: 30,
-    sources, audioTrack: { segments: audioSegments }, videoTracks,
+    sources, audioTrack: { segments: audioSegments }, narrationSeamFadeMs, videoTracks,
   };
   if (raw.videoHolds !== undefined) {
     if (!Array.isArray(raw.videoHolds) || raw.videoHolds.length > EDL_V2_MAX_VIDEO_SEGMENTS) fail('EDL_V2_INVALID_HOLDS');
