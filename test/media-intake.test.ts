@@ -382,8 +382,11 @@ test('parseSilenceDetectStderr and ffprobe argv stay free of a shell', async () 
     streams: [{ codec_type: 'audio', codec_name: 'mp3' }],
   });
   assert.equal(audio.kind, 'audio');
+  assert.equal(audio.hasAudio, true);
   assert.equal(audio.durationSec, 4);
   assert.equal(audio.width, undefined);
+  assert.equal(summarizeFfprobe({ format: { duration: '2' },
+    streams: [{ codec_type: 'video', codec_name: 'h264', width: 320, height: 180 }] }).hasAudio, false);
   assert.throws(() => createLocalProbeRunner({ ffprobeBin: '/bin/sh' }), /MEDIA_PROBE_BINARY/);
 
   const calls: string[][] = [];
@@ -407,6 +410,7 @@ test('parseSilenceDetectStderr and ffprobe argv stay free of a shell', async () 
   });
   const snapshot = await runner('/tmp/clip.mp4');
   assert.equal(snapshot.kind, 'video');
+  assert.equal(snapshot.hasAudio, true);
   assert.equal(snapshot.durationSec, 3.5);
   assert.equal(snapshot.width, 1280);
   assert.deepEqual(snapshot.silences, [{ startSec: 0.2, endSec: 0.8 }]);
