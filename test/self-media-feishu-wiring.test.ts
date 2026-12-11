@@ -617,6 +617,13 @@ test('a done self-media project posts the delivery receipt, and other packs do n
     const project = db.getProjectByThread('chat', 'root-1');
     assert.equal(project?.status, 'done');
     assert.equal(project?.pack_id, 'self-media-studio');
+    const receiptCount = sent.filter((text) => text.includes('自媒体投递回执')).length;
+    await onMessage(message('root-1', '/new 把素材剪成竖屏并写成公众号'));
+    await connection.drain();
+    assert.equal(resumed, 1);
+    assert.equal(renders, 1);
+    assert.equal(publishes, 1);
+    assert.equal(sent.filter((text) => text.includes('自媒体投递回执')).length, receiptCount);
   } finally { await connection.disconnect(); }
 
   const otherRoot = await mkdtemp(path.join(root, 'other-'));
