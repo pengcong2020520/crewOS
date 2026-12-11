@@ -17,6 +17,10 @@ export const MEDIA_OUTPUT = {
 
 export interface CompiledFfmpegArgs {
   renderArgs: string[];
+  /** v2 only: run these in order before renderArgs, in the same sandbox mounts. */
+  stageArgs?: string[][];
+  /** v2 only: write these UTF-8 files before the final concat command. */
+  manifestFiles?: Array<{ path: string; contents: string }>;
   contactSheetArgs: string[];
   coverArgs?: string[];
 }
@@ -32,6 +36,8 @@ export interface EdlV2MaskEvidence {
 export interface MediaCompilePaths {
   inputsDir: string;
   outputsDir: string;
+  /** Immediate child of outputsDir. The executor creates and cleans this private directory. */
+  stageDir?: string;
   v2MaskEvidence?: EdlV2MaskEvidence;
 }
 export interface MediaSandboxSpec {
@@ -384,9 +390,9 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
   }
   const inputsDir = absoluteDir(paths.inputsDir);
   const outputsDir = absoluteDir(paths.outputsDir);
+  const stageDir = absoluteDir(paths.stageDir ?? path.join(outputsDir, '.edl-v2-stage'));
+  if (path.dirname(stageDir) !== outputsDir) fail('EDL_V2_STAGE_DIR_INVALID');
   const sources = new Map(normalized.sources.map((source) => [source.id, source]));
-  const args = ['-y', '-hide_banner', '-nostdin', '-filter_complex_threads', '1'];
-  const filters: string[] = [];
   const videoPieces = v2VideoPieces(normalized);
   const frameCounts = videoPieces.map((piece) => {
     // Both endpoints are rounded from global time zero; per-piece ceil would drift.
@@ -399,96 +405,76 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
   if (frameCounts.reduce((sum, count) => sum + count, 0) !== Math.round(durationMs * 30 / 1000)) {
     fail('EDL_V2_FRAME_GRID_INVALID');
   }
-
-  // Open each source once. split/asplit gives every segment an independent trim chain.
-  const useCounts = new Map<string, number>();
-  for (const piece of videoPieces) if (piece.holdOf === undefined) {
-    useCounts.set(piece.segment.sourceId, (useCounts.get(piece.segment.sourceId) ?? 0) + 1);
-  }
-  for (const segment of normalized.audioTrack.segments) {
-    useCounts.set(segment.sourceId, (useCounts.get(segment.sourceId) ?? 0) + 1);
-  }
-  const sourcePads = new Map<string, string[]>();
-  let inputIndex = 0;
-  for (const source of normalized.sources) {
-    const count = useCounts.get(source.id) ?? 0;
-    if (count === 0) continue;
-    args.push('-i', containedFile(inputsDir, source.path));
-    const kind = source.kind === 'audio' ? 'a' : 'v';
-    if (count === 1) {
-      sourcePads.set(source.id, [`[${inputIndex}:${kind}]`]);
-    } else {
-      const pads = Array.from({ length: count }, (_, n) => `[v2s${inputIndex}_${n}]`);
-      filters.push(`[${inputIndex}:${kind}]${kind === 'a' ? 'asplit' : 'split'}=${count}${pads.join('')}`);
-      sourcePads.set(source.id, pads);
-    }
-    inputIndex += 1;
-  }
-  const takePad = (sourceId: string): string => {
-    const pad = sourcePads.get(sourceId)?.shift();
-    if (!pad) fail('MEDIA_FILTER_INVALID');
-    return pad;
-  };
-
+  const stageArgs: string[][] = [];
+  const videoName = (index: number): string => `v${String(index).padStart(3, '0')}.mp4`;
+  const audioName = (index: number): string => `a${String(index).padStart(3, '0')}.wav`;
+  // Each command has one decoder and one video filter chain, so a long edit does
+  // not keep many full-resolution branches or split queues alive at once.
   for (const [pieceIndex, piece] of videoPieces.entries()) {
-    if (piece.holdOf !== undefined) continue;
-    const source = sources.get(piece.segment.sourceId);
-    if (!source) fail('EDL_V2_INVALID_VIDEO_SOURCE');
-    const sourceIn = piece.segment.sourceInSec + (piece.startMs / 1000 - piece.segment.outputInSec);
-    const sourceOut = sourceIn + (piece.endMs - piece.startMs) / 1000;
-    const prefix = `${takePad(source.id)}trim=start=${decimal(sourceIn)}:end=${decimal(sourceOut)},setpts=PTS-STARTPTS`;
-    const afterFit = `fps=30,format=yuv420p,setsar=1,tpad=stop_mode=clone:stop_duration=${decimal(frameCounts[pieceIndex]! / 30 + 0.034)},trim=end_frame=${frameCounts[pieceIndex]},setpts=N/(30*TB)[v2raw${pieceIndex}]`;
-    if (piece.segment.fit === 'crop') {
-      const crop = piece.segment.crop!;
-      filters.push(`${prefix},crop=${crop.w}:${crop.h}:${crop.x}:${crop.y}:exact=1,scale=1080:1920,${afterFit}`);
+    const count = frameCounts[pieceIndex]!;
+    let input: string;
+    let filter: string;
+    if (piece.holdOf !== undefined) {
+      input = path.join(stageDir, videoName(piece.holdOf));
+      const heldFrames = frameCounts[piece.holdOf]!;
+      filter = `[0:v]trim=start_frame=${heldFrames - 1}:end_frame=${heldFrames},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=${decimal((count + 1) / 30)},trim=end_frame=${count},setpts=N/(30*TB)[vout]`;
     } else {
-      const bg = `v2bg${pieceIndex}`;
-      const fg = `v2fg${pieceIndex}`;
-      const blur = `v2blur${pieceIndex}`;
-      const front = `v2front${pieceIndex}`;
-      filters.push(`${prefix},split=2[${bg}][${fg}]`);
-      filters.push(`[${bg}]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=12:2,scale=1080:1920[${blur}]`);
-      filters.push(`[${fg}]scale=1080:1920:force_original_aspect_ratio=decrease[${front}]`);
-      filters.push(`[${blur}][${front}]overlay=(W-w)/2:(H-h)/2:shortest=1,${afterFit}`);
+      const source = sources.get(piece.segment.sourceId);
+      if (!source) fail('EDL_V2_INVALID_VIDEO_SOURCE');
+      input = containedFile(inputsDir, source.path);
+      const sourceIn = piece.segment.sourceInSec + (piece.startMs / 1000 - piece.segment.outputInSec);
+      const sourceOut = sourceIn + (piece.endMs - piece.startMs) / 1000;
+      const prefix = `[0:v]trim=start=${decimal(sourceIn)}:end=${decimal(sourceOut)},setpts=PTS-STARTPTS`;
+      const afterFit = `fps=30,format=yuv420p,setsar=1,tpad=stop_mode=clone:stop_duration=${decimal(count / 30 + 0.034)},trim=end_frame=${count},setpts=N/(30*TB)[vout]`;
+      if (piece.segment.fit === 'crop') {
+        const crop = piece.segment.crop!;
+        filter = `${prefix},crop=${crop.w}:${crop.h}:${crop.x}:${crop.y}:exact=1,scale=1080:1920,${afterFit}`;
+      } else {
+        filter = [
+          `${prefix},split=2[bg][fg]`,
+          '[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=12:2,scale=1080:1920[blur]',
+          '[fg]scale=1080:1920:force_original_aspect_ratio=decrease[front]',
+          `[blur][front]overlay=(W-w)/2:(H-h)/2:shortest=1,${afterFit}`,
+        ].join(';');
+      }
     }
-    const holds = videoPieces.flatMap((candidate, index) => candidate.holdOf === pieceIndex ? [index] : []);
-    if (holds.length) {
-      filters.push(`[v2raw${pieceIndex}]split=${holds.length + 1}[v2v${pieceIndex}]${holds.map((index) => `[v2holdsrc${index}]`).join('')}`);
-    } else {
-      filters.push(`[v2raw${pieceIndex}]null[v2v${pieceIndex}]`);
-    }
+    stageArgs.push([
+      '-y', '-hide_banner', '-nostdin', '-filter_complex_threads', '1',
+      '-threads', '2', '-i', input, '-filter_complex', filter, '-map', '[vout]', '-an',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-threads', '2',
+      '-pix_fmt', 'yuv420p', '-r', '30', '-g', '30', '-bf', '0',
+      '-video_track_timescale', '30000', '-frames:v', String(count),
+      path.join(stageDir, videoName(pieceIndex)),
+    ]);
   }
-  for (const [pieceIndex, piece] of videoPieces.entries()) {
-    if (piece.holdOf === undefined) continue;
-    const heldFrames = frameCounts[piece.holdOf]!;
-    const outputFrames = frameCounts[pieceIndex]!;
-    filters.push(`[v2holdsrc${pieceIndex}]trim=start_frame=${heldFrames - 1}:end_frame=${heldFrames},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=${decimal((outputFrames + 1) / 30)},trim=end_frame=${outputFrames},setpts=N/(30*TB)[v2v${pieceIndex}]`);
-  }
-
-  const audioLabels: string[] = [];
   for (const [segmentIndex, segment] of normalized.audioTrack.segments.entries()) {
     const source = sources.get(segment.sourceId);
     if (!source) fail('EDL_V2_INVALID_AUDIO_SOURCE');
-    const label = `v2a${segmentIndex}`;
     const segmentMs = Math.round((segment.outputOutSec - segment.outputInSec) * 1000);
-    filters.push(`${takePad(source.id)}atrim=start=${decimal(segment.sourceInSec)}:end=${decimal(segment.sourceOutSec)},asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur=${decimal(segmentMs / 1000 + 0.001)},atrim=end_sample=${segmentMs * 48},asetpts=N/(48000*TB)[${label}]`);
-    audioLabels.push(label);
+    stageArgs.push([
+      '-y', '-hide_banner', '-nostdin', '-threads', '2', '-i', containedFile(inputsDir, source.path),
+      '-vn', '-af', `atrim=start=${decimal(segment.sourceInSec)}:end=${decimal(segment.sourceOutSec)},asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur=${decimal(segmentMs / 1000 + 0.001)},atrim=end_sample=${segmentMs * 48},asetpts=N/(48000*TB)`,
+      '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', '-f', 'wav',
+      path.join(stageDir, audioName(segmentIndex)),
+    ]);
   }
-  const videoLabels = videoPieces.map((_, index) => `v2v${index}`);
-  filters.push(`${videoLabels.map((label) => `[${label}]`).join('')}concat=n=${videoLabels.length}:v=1:a=0[v2out]`);
-  filters.push(`${audioLabels.map((label) => `[${label}]`).join('')}concat=n=${audioLabels.length}:v=0:a=1[a2cat]`);
-  filters.push(`[a2cat]apad=whole_dur=${decimal(durationMs / 1000 + 0.001)},atrim=end_sample=${durationMs * 48},asetpts=N/(48000*TB)[a2out]`);
-  const filterComplex = filters.join(';');
+  const manifestFiles = [
+    { path: path.join(stageDir, 'video.ffconcat'), contents: `ffconcat version 1.0\n${videoPieces.map((_, index) => `file '${videoName(index)}'\n`).join('')}` },
+    { path: path.join(stageDir, 'audio.ffconcat'), contents: `ffconcat version 1.0\n${normalized.audioTrack.segments.map((_, index) => `file '${audioName(index)}'\n`).join('')}` },
+  ];
   const videoPath = outputFile(outputsDir, MEDIA_OUTPUT.video);
-  args.push(
-    '-filter_complex', filterComplex,
-    '-map', '[v2out]', '-map', '[a2out]',
-    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-threads', '2',
-    '-pix_fmt', 'yuv420p', '-r', '30',
+  const renderArgs = [
+    '-y', '-hide_banner', '-nostdin', '-threads', '2',
+    '-f', 'concat', '-safe', '1', '-i', manifestFiles[0]!.path,
+    '-f', 'concat', '-safe', '1', '-i', manifestFiles[1]!.path,
+    '-map', '0:v:0', '-map', '1:a:0',
+    '-c:v', 'copy',
+    '-af', `aresample=48000:async=1:first_pts=0,apad=whole_dur=${decimal(durationMs / 1000 + 0.001)},atrim=end_sample=${durationMs * 48},asetpts=N/(48000*TB)`,
     '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2',
     '-movflags', '+faststart', '-t', decimal(durationMs / 1000), videoPath,
-  );
-  if (filterComplex.length > 60_000 || args.length + 1 > 256) fail('EDL_V2_FILTER_TOO_LARGE');
+  ];
+  if ([...stageArgs, renderArgs].some((command) => command.length + 1 > 256
+    || command.some((arg) => arg.length > 16_000))) fail('EDL_V2_FILTER_TOO_LARGE');
   const durationSec = durationMs / 1000;
   const thumb = thumbnailSize(1080, 1920);
   const contactSheetArgs = [
@@ -496,7 +482,7 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
     '-vf', `fps=${decimal(9 / durationSec)},scale=${thumb.width}:${thumb.height}:force_original_aspect_ratio=decrease,pad=${thumb.width}:${thumb.height}:(ow-iw)/2:(oh-ih)/2:color=black,tile=3x3:padding=4:margin=4:color=black`,
     '-frames:v', '1', '-q:v', '3', outputFile(outputsDir, MEDIA_OUTPUT.contactSheet),
   ];
-  return { renderArgs: args, contactSheetArgs };
+  return { renderArgs, stageArgs, manifestFiles, contactSheetArgs };
 }
 
 function memoryFlag(limit: string | undefined): string {
