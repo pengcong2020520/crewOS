@@ -1,8 +1,8 @@
 # 媒体预处理：本地收件箱、时间轴 ASR 与视觉分镜
 
-本变更只增加离线可测的媒体原语。它不改工作流引擎、角色运行时、数据库或 Crew 包。飞书小附件仍走 `apps/server/src/gateway/intake/`（文档约 20 MiB，图片约 10 MiB）。大于该上限的原始音视频放在本机目录 `CREWOS_MEDIA_INBOX_DIR`，由下面的收件箱解析器按相对路径取出。模型只读时间轴 JSON / Markdown，不读多兆视频字节。
+本页记录基础媒体原语与 C2 可选剪辑简报库；C2 不改工作流引擎、角色运行时、数据库、Crew 包或飞书钩子。飞书小附件仍走 `apps/server/src/gateway/intake/`（文档约 20 MiB，图片约 10 MiB）。大于该上限的原始音视频放在本机目录 `CREWOS_MEDIA_INBOX_DIR`，由收件箱解析器按相对路径取出。当前飞书钩子只做探测，不读取 C2 时间轴或视频帧。
 
-没有新的 npm 依赖。测试使用本地 HTTP 桩和注入的 `ffprobe` / `whisper` 执行器，不访问付费云，也不要求本机安装 ffmpeg。
+没有新的 npm 依赖。基础单测使用本地 HTTP 桩和注入的执行器；C2 另有可选的真实固定镜像合成视频测试。本机 ASR 推理使用外部 Python 环境中的开源 FunASR，不访问云 ASR。
 
 ## 收件箱 `resolveInboxMediaFile`
 
@@ -27,10 +27,11 @@
 
 ## ASR
 
-`AsrTranscript` 一律是 `{ segments: [{ startSec, endSec, text }], srt, plainText }`。`segmentsToSrt` 使用 `HH:MM:SS,mmm`。
+`AsrTranscript` 至少包含 `{ segments: [{ startSec, endSec, text }], srt, plainText }`；词级提供者还返回 `words[]`（可选 `confidence`）与本地引擎／模型版本。`segmentsToSrt` 使用 `HH:MM:SS,mmm`。
 
-- `OpenAiCompatibleAsrClient` 使用 `ASR_BASE_URL`、`ASR_API_KEY`、`ASR_MODEL`。回环主机同样可以把密钥默认成 `local`。上传是 `multipart/form-data` 的 `/v1/audio/transcriptions`，`response_format=verbose_json`。文件用 `openAsBlob`，不先整文件读入内存。
+- `OpenAiCompatibleAsrClient` 使用 `ASR_BASE_URL`、`ASR_API_KEY`、`ASR_MODEL`。回环主机同样可以把密钥默认成 `local`。上传是 `multipart/form-data` 的 `/v1/audio/transcriptions`，`response_format=verbose_json`，请求句段和词时间戳。文件用 `openAsBlob`，不先整文件读入内存。C2 的剪辑简报不接受此 HTTP 实现。
 - `WhisperCliAsrClient` 用 `execFile` 的 argv 数组调用本机 `whisper-cli`（`-m -f -oj -of`）或 OpenAI `whisper`（位置参数加 `--output_format json`）。禁止 shell 程序名，也禁止参数 `-c` / `--command`。stdout 若已是 JSON 或 SRT 就直接解析，否则读取临时目录里的 `.json` / `.srt`。支持 `segments[].start/end` 和 whisper.cpp 的 `transcription[].timestamps`。
+- `LocalWordCliAsrClient` 用配置提供的可执行文件、argv 模板和引擎／模型版本运行本机 JSON 词时间戳命令；只替换唯一的 `{input}`，不走 shell 或 HTTP。仓库的 [`local-word-asr.py`](../../scripts/local-word-asr.py) 是可选的 FunASR 本地桥，三个模型目录必须预先存在。它把模型原始句段和词时间戳输出为 JSON；无法一一对齐词与时间戳时失败，不推算词时码。FunASR 软件为 [MIT](https://github.com/modelscope/FunASR/blob/main/LICENSE)；本机验证的 SeACo Paraformer [模型卡](https://modelscope.cn/models/iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch) 标为 Apache-2.0，VAD 和标点模型各自模型卡也标为 Apache-2.0。模型权重不在仓库中。
 
 ## 预处理缓存
 
@@ -44,6 +45,12 @@
 
 `createLocalProbeRunner` 依次 `execFile('ffprobe', …)` 和 `execFile('ffmpeg', silencedetect …)`，argv 不经过 shell。单测注入执行器，不启动真实 ffmpeg。
 
+## C2 剪辑简报库
+
+`preprocessMediaAssetForEditing` 是独立的可选入口；当前飞书 `inbox:` 钩子仍只调用上述基础预处理。调用方提供已验证 SHA、`LocalWordAsrTranscriber`、本机 probe，以及视频的 `SandboxedKeyframeAnalyzer`、Vision 三元组和明确的隐私判定。需要遮挡时，读取 C1 的 manifest／QC 文件，核对源 SHA、QC `PASS`、派生文件 SHA 与负责人 `APPROVED` 后才从派生件提帧；默认只向回环或 Lima/Docker 宿主视觉端点发送帧。显式允许远端时也只可发已遮挡帧，且拒绝重定向。音频原声仍在本机转写，不经视觉端点。
+
+新简报保存源 SHA 对应的词、句段、镜头起止与关键帧时码；每帧记录 [FFmpeg `blurdetect`、`signalstats`、`scdet`](https://ffmpeg.org/ffmpeg-filters.html) 指标和结构化主体／人脸／屏幕字摘要。`blurdetect` 对无边缘的平色帧可返回 `nan`，结果保留为“不可测”，不误判清晰。C2 缓存文件名由源 SHA 和版本化分析键组成，分析键覆盖 ASR 模型、视觉模型、固定镜像／滤镜参数以及遮挡 manifest／QC／派生件 SHA；复跑命中后不再调用 probe、ASR、提帧或视觉。
+
 ## 验证
 
 ```bash
@@ -54,7 +61,7 @@ npm test
 npm audit --omit=dev
 ```
 
-单测不调用 Ollama，CI 也不依赖本机模型。
+单测不调用 Ollama，CI 也不依赖本机模型。`test/local-keyframes-sandbox.test.ts` 在设置 `CREWOS_MEDIA_FFMPEG_IMAGE` 后，于同一固定 rootless、无网镜像生成三段平色合成视频并验证 1 秒、2 秒切点；未设置时跳过。C2 真机验证只涉及本机库，不代表飞书现场接线。
 
 ## 本机 Ollama 抽查
 

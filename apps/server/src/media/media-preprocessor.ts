@@ -1,8 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile as execFileCallback } from 'node:child_process';
+import { createReadStream } from 'node:fs';
 import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { AsrTranscript, AsrTranscriber, WhisperExecFile } from './asr-client.js';
+import { isLocalLoopbackOrHostUrl } from '../../../../packages/protocol/src/model-manifest.js';
+import type { AsrTranscript, AsrTranscriber, LocalWordAsrTranscriber, WhisperExecFile } from './asr-client.js';
+import type { FrameQuality, KeyframeAnalyzer, SourceShot } from './local-keyframes.js';
+import { resolveVisionTuple, VisionClient, type VisionClientOptions } from './vision-client.js';
 
 export interface SilenceInterval {
   startSec: number;
@@ -21,6 +25,11 @@ export interface MediaProbeSnapshot {
 export interface MediaKeyframe {
   timeSec: number;
   summary: string;
+  sourceSha256?: string;
+  quality?: FrameQuality;
+  subject?: string;
+  facesPresent?: boolean;
+  onScreenTextSummary?: string;
 }
 
 export interface MediaBrief {
@@ -30,6 +39,18 @@ export interface MediaBrief {
   resolution?: { width: number; height: number };
   silences: SilenceInterval[];
   transcript?: AsrTranscript;
+  shots?: SourceShot[];
+  analysis?: {
+    schemaVersion: 2;
+    cacheKey: string;
+    asr?: NonNullable<AsrTranscript['engine']>;
+    keyframeVersion?: string;
+    visionModel?: { id: string; version: string };
+    frameSource: 'none' | 'masked' | 'reviewed-safe';
+    maskedDerivativeSha256?: string;
+    maskManifestSha256?: string;
+    maskQcSha256?: string;
+  };
   keyframes: MediaKeyframe[];
   markdownSummary: string;
 }
@@ -52,6 +73,22 @@ export interface PreprocessMediaInput {
   asr?: AsrTranscriber;
   vision?: VisionFrameSummarizer;
   extractKeyframesFn?: (filePath: string) => Promise<ExtractedKeyframe[]>;
+  signal?: AbortSignal;
+}
+
+export type EditingPrivacyDecision =
+  | { status: 'reviewed-safe'; verifiedNoMaskRequired: true }
+  | { status: 'masked'; derivativePath: string; manifestPath: string; qcPath: string; ownerReviewStatus: 'APPROVED' };
+
+export interface EditingMediaInput {
+  filePath: string;
+  sha256: string;
+  cacheDir: string;
+  probeFn: (filePath: string) => Promise<MediaProbeSnapshot>;
+  asr?: LocalWordAsrTranscriber;
+  keyframes?: KeyframeAnalyzer;
+  privacy: EditingPrivacyDecision;
+  vision?: VisionClientOptions & { modelVersion?: string; allowRemote?: boolean };
   signal?: AbortSignal;
 }
 
@@ -242,10 +279,32 @@ export function renderMediaMarkdown(brief: Omit<MediaBrief, 'markdownSummary'>):
     : `- silences: ${brief.silences.map((interval) => `${interval.startSec.toFixed(3)}-${interval.endSec.toFixed(3)}`).join(', ')}`);
   if (brief.transcript) {
     lines.push('', '## Transcript', '', brief.transcript.plainText || '(empty)');
+    if (brief.transcript.words) {
+      lines.push('', '### Source words', '');
+      for (const word of brief.transcript.words) {
+        lines.push(`- ${word.startSec.toFixed(3)}-${word.endSec.toFixed(3)}s ${word.text}${word.confidence === undefined ? '' : ` (confidence ${word.confidence.toFixed(3)})`}`);
+      }
+    }
+    if (brief.transcript.engine) {
+      const engine = brief.transcript.engine;
+      lines.push('', `- ASR: ${engine.engineId} ${engine.engineVersion}; ${engine.modelId} ${engine.modelVersion}`);
+    }
+    if (brief.transcript.timingCaution) {
+      lines.push(`- Timing caution: word ends may lead audio by ~${brief.transcript.timingCaution.wordEndMayLeadSec.toFixed(1)}s; fillers may extend ~${brief.transcript.timingCaution.fillerMayExtendSec.toFixed(1)}s. Original timestamps retained.`);
+    }
+  }
+  if (brief.shots) {
+    lines.push('', '## Shots', '');
+    for (const [index, shot] of brief.shots.entries()) lines.push(`- ${index + 1}: ${shot.startSec.toFixed(3)}-${shot.endSec.toFixed(3)}s [${shot.sourceSha256}]`);
   }
   if (brief.keyframes.length > 0) {
     lines.push('', '## Keyframes', '');
-    for (const frame of brief.keyframes) lines.push(`- ${frame.timeSec.toFixed(3)}s: ${frame.summary}`);
+    for (const frame of brief.keyframes) {
+      lines.push(`- ${frame.timeSec.toFixed(3)}s: ${frame.summary}`);
+      if (frame.quality) lines.push(`  - blurdetect: ${frame.quality.blurScore ?? 'unmeasurable'}; exposure YAVG: ${frame.quality.exposureYAvg} (${frame.quality.exposure})`);
+      if (frame.subject !== undefined) lines.push(`  - subject: ${frame.subject}; faces: ${frame.facesPresent ? 'yes' : 'no'}; screen text: ${frame.onScreenTextSummary ?? ''}`);
+      if (frame.sourceSha256) lines.push(`  - source sha256: ${frame.sourceSha256}`);
+    }
   }
   lines.push('');
   return lines.join('\n');
@@ -262,29 +321,97 @@ function assertSilences(value: unknown): SilenceInterval[] {
   });
 }
 
-function assertKeyframes(value: unknown): MediaKeyframe[] {
+function assertKeyframes(value: unknown, sha256: string): MediaKeyframe[] {
   if (!Array.isArray(value)) fail('MEDIA_CACHE_CORRUPT');
   return value.map((entry) => {
     if (!isRecord(entry) || typeof entry.summary !== 'string') fail('MEDIA_CACHE_CORRUPT');
     const timeSec = finiteNumber(entry.timeSec, 'MEDIA_CACHE_CORRUPT');
     if (timeSec < 0) fail('MEDIA_CACHE_CORRUPT');
-    return { timeSec, summary: entry.summary };
+    let quality: FrameQuality | undefined;
+    if (entry.quality !== undefined) {
+      if (!isRecord(entry.quality)) fail('MEDIA_CACHE_CORRUPT');
+      const blur = entry.quality.blurScore;
+      if (blur !== null && (typeof blur !== 'number' || !Number.isFinite(blur) || blur < 0)) fail('MEDIA_CACHE_CORRUPT');
+      const yavg = finiteNumber(entry.quality.exposureYAvg, 'MEDIA_CACHE_CORRUPT');
+      if (yavg < 0 || yavg > 255 || (entry.quality.exposure !== 'dark' && entry.quality.exposure !== 'balanced' && entry.quality.exposure !== 'bright')) fail('MEDIA_CACHE_CORRUPT');
+      quality = { blurScore: blur, exposureYAvg: yavg, exposure: entry.quality.exposure };
+    }
+    if (entry.sourceSha256 !== undefined && entry.sourceSha256 !== sha256) fail('MEDIA_CACHE_CORRUPT');
+    if (entry.subject !== undefined && typeof entry.subject !== 'string') fail('MEDIA_CACHE_CORRUPT');
+    if (entry.facesPresent !== undefined && typeof entry.facesPresent !== 'boolean') fail('MEDIA_CACHE_CORRUPT');
+    if (entry.onScreenTextSummary !== undefined && typeof entry.onScreenTextSummary !== 'string') fail('MEDIA_CACHE_CORRUPT');
+    return {
+      timeSec, summary: entry.summary,
+      ...(entry.sourceSha256 ? { sourceSha256: entry.sourceSha256 } : {}),
+      ...(quality ? { quality } : {}),
+      ...(entry.subject !== undefined ? { subject: entry.subject } : {}),
+      ...(entry.facesPresent !== undefined ? { facesPresent: entry.facesPresent } : {}),
+      ...(entry.onScreenTextSummary !== undefined ? { onScreenTextSummary: entry.onScreenTextSummary } : {}),
+    };
   });
 }
 
-function assertTranscript(value: unknown): AsrTranscript {
+function assertTranscript(value: unknown, sha256: string): AsrTranscript {
   if (!isRecord(value) || !Array.isArray(value.segments) || typeof value.srt !== 'string' || typeof value.plainText !== 'string') {
     fail('MEDIA_CACHE_CORRUPT');
   }
-  const segments = value.segments.map((entry) => {
+  const parseItem = (entry: unknown) => {
     if (!isRecord(entry) || typeof entry.text !== 'string') fail('MEDIA_CACHE_CORRUPT');
+    const confidence = entry.confidence === undefined ? undefined : finiteNumber(entry.confidence, 'MEDIA_CACHE_CORRUPT');
+    if (confidence !== undefined && (confidence < 0 || confidence > 1)) fail('MEDIA_CACHE_CORRUPT');
+    if (entry.sourceSha256 !== undefined && entry.sourceSha256 !== sha256) fail('MEDIA_CACHE_CORRUPT');
     return {
       startSec: finiteNumber(entry.startSec, 'MEDIA_CACHE_CORRUPT'),
       endSec: finiteNumber(entry.endSec, 'MEDIA_CACHE_CORRUPT'),
       text: entry.text,
+      ...(confidence !== undefined ? { confidence } : {}),
+      ...(entry.sourceSha256 !== undefined ? { sourceSha256: sha256 } : {}),
     };
+  };
+  const segments = value.segments.map(parseItem);
+  const words = value.words === undefined ? undefined : Array.isArray(value.words) ? value.words.map(parseItem) : fail('MEDIA_CACHE_CORRUPT');
+  let engine: AsrTranscript['engine'];
+  if (value.engine !== undefined) {
+    if (!isRecord(value.engine) || value.engine.execution !== 'local'
+      || ['engineId', 'engineVersion', 'modelId', 'modelVersion'].some((key) => typeof (value.engine as Record<string, unknown>)[key] !== 'string')) fail('MEDIA_CACHE_CORRUPT');
+    engine = value.engine as unknown as NonNullable<AsrTranscript['engine']>;
+  }
+  let timingCaution: AsrTranscript['timingCaution'];
+  if (value.timingCaution !== undefined) {
+    if (!isRecord(value.timingCaution)) fail('MEDIA_CACHE_CORRUPT');
+    timingCaution = {
+      wordEndMayLeadSec: finiteNumber(value.timingCaution.wordEndMayLeadSec, 'MEDIA_CACHE_CORRUPT'),
+      fillerMayExtendSec: finiteNumber(value.timingCaution.fillerMayExtendSec, 'MEDIA_CACHE_CORRUPT'),
+    };
+  }
+  return { segments, ...(words ? { words } : {}), ...(engine ? { engine } : {}),
+    ...(timingCaution ? { timingCaution } : {}), srt: value.srt, plainText: value.plainText };
+}
+
+function assertShots(value: unknown, sha256: string): SourceShot[] {
+  if (!Array.isArray(value)) fail('MEDIA_CACHE_CORRUPT');
+  return value.map((entry) => {
+    if (!isRecord(entry) || entry.sourceSha256 !== sha256) fail('MEDIA_CACHE_CORRUPT');
+    const startSec = finiteNumber(entry.startSec, 'MEDIA_CACHE_CORRUPT');
+    const endSec = finiteNumber(entry.endSec, 'MEDIA_CACHE_CORRUPT');
+    if (startSec < 0 || endSec <= startSec) fail('MEDIA_CACHE_CORRUPT');
+    return { sourceSha256: sha256, startSec, endSec };
   });
-  return { segments, srt: value.srt, plainText: value.plainText };
+}
+
+function assertAnalysis(value: unknown): NonNullable<MediaBrief['analysis']> {
+  if (!isRecord(value) || value.schemaVersion !== 2 || typeof value.cacheKey !== 'string' || !/^[a-f0-9]{64}$/.test(value.cacheKey)
+    || (value.frameSource !== 'none' && value.frameSource !== 'masked' && value.frameSource !== 'reviewed-safe')) fail('MEDIA_CACHE_CORRUPT');
+  if (value.keyframeVersion !== undefined && typeof value.keyframeVersion !== 'string') fail('MEDIA_CACHE_CORRUPT');
+  if (value.maskedDerivativeSha256 !== undefined && (typeof value.maskedDerivativeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.maskedDerivativeSha256))) fail('MEDIA_CACHE_CORRUPT');
+  if (value.maskManifestSha256 !== undefined && (typeof value.maskManifestSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.maskManifestSha256))) fail('MEDIA_CACHE_CORRUPT');
+  if (value.maskQcSha256 !== undefined && (typeof value.maskQcSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.maskQcSha256))) fail('MEDIA_CACHE_CORRUPT');
+  if (value.frameSource === 'masked' && (value.maskedDerivativeSha256 === undefined
+    || value.maskManifestSha256 === undefined || value.maskQcSha256 === undefined)) fail('MEDIA_CACHE_CORRUPT');
+  if (value.asr !== undefined && (!isRecord(value.asr) || value.asr.execution !== 'local'
+    || ['engineId', 'engineVersion', 'modelId', 'modelVersion'].some((key) => typeof (value.asr as Record<string, unknown>)[key] !== 'string'))) fail('MEDIA_CACHE_CORRUPT');
+  if (value.visionModel !== undefined && (!isRecord(value.visionModel) || typeof value.visionModel.id !== 'string' || typeof value.visionModel.version !== 'string')) fail('MEDIA_CACHE_CORRUPT');
+  return value as unknown as NonNullable<MediaBrief['analysis']>;
 }
 
 function assertBrief(value: unknown, sha256: string): MediaBrief {
@@ -305,8 +432,10 @@ function assertBrief(value: unknown, sha256: string): MediaBrief {
     ...(durationSec !== undefined ? { durationSec } : {}),
     ...(resolution ? { resolution } : {}),
     silences: assertSilences(value.silences),
-    ...(value.transcript !== undefined ? { transcript: assertTranscript(value.transcript) } : {}),
-    keyframes: assertKeyframes(value.keyframes),
+    ...(value.transcript !== undefined ? { transcript: assertTranscript(value.transcript, sha256) } : {}),
+    ...(value.shots !== undefined ? { shots: assertShots(value.shots, sha256) } : {}),
+    ...(value.analysis !== undefined ? { analysis: assertAnalysis(value.analysis) } : {}),
+    keyframes: assertKeyframes(value.keyframes, sha256),
     markdownSummary: value.markdownSummary,
   };
 }
@@ -317,18 +446,44 @@ function redactBrief(brief: MediaBrief, secrets: readonly string[]): MediaBrief 
     plainText: redactText(brief.transcript.plainText, secrets),
     srt: redactText(brief.transcript.srt, secrets),
     segments: brief.transcript.segments.map((segment) => ({ ...segment, text: redactText(segment.text, secrets) })),
+    ...(brief.transcript.words ? { words: brief.transcript.words.map((word) => ({ ...word, text: redactText(word.text, secrets) })) } : {}),
+    ...(brief.transcript.engine ? { engine: {
+      ...brief.transcript.engine,
+      engineId: redactText(brief.transcript.engine.engineId, secrets),
+      engineVersion: redactText(brief.transcript.engine.engineVersion, secrets),
+      modelId: redactText(brief.transcript.engine.modelId, secrets),
+      modelVersion: redactText(brief.transcript.engine.modelVersion, secrets),
+    } } : {}),
   } : undefined;
-  const keyframes = brief.keyframes.map((frame) => ({ ...frame, summary: redactText(frame.summary, secrets, true) }));
+  const keyframes = brief.keyframes.map((frame) => ({ ...frame,
+    summary: redactText(frame.summary, secrets, true),
+    ...(frame.subject !== undefined ? { subject: redactText(frame.subject, secrets, true) } : {}),
+    ...(frame.onScreenTextSummary !== undefined ? { onScreenTextSummary: redactText(frame.onScreenTextSummary, secrets, true) } : {}),
+  }));
   const redacted: MediaBrief = {
     ...brief,
     ...(transcript ? { transcript } : {}),
+    ...(brief.analysis ? { analysis: { ...brief.analysis,
+      ...(brief.analysis.asr ? { asr: {
+        ...brief.analysis.asr,
+        engineId: redactText(brief.analysis.asr.engineId, secrets),
+        engineVersion: redactText(brief.analysis.asr.engineVersion, secrets),
+        modelId: redactText(brief.analysis.asr.modelId, secrets),
+        modelVersion: redactText(brief.analysis.asr.modelVersion, secrets),
+      } } : {}),
+      ...(brief.analysis.keyframeVersion ? { keyframeVersion: redactText(brief.analysis.keyframeVersion, secrets) } : {}),
+      ...(brief.analysis.visionModel ? { visionModel: {
+        id: redactText(brief.analysis.visionModel.id, secrets),
+        version: redactText(brief.analysis.visionModel.version, secrets),
+      } } : {}),
+    } } : {}),
     keyframes,
     markdownSummary: redactText(brief.markdownSummary, secrets),
   };
   return redacted;
 }
 
-async function readCache(cacheFile: string, sha256: string, secrets: readonly string[]): Promise<MediaBrief | undefined> {
+async function readCache(cacheFile: string, sha256: string, secrets: readonly string[], analysisKey?: string): Promise<MediaBrief | undefined> {
   let stat;
   try {
     stat = await lstat(cacheFile);
@@ -346,11 +501,13 @@ async function readCache(cacheFile: string, sha256: string, secrets: readonly st
   } catch {
     fail('MEDIA_CACHE_CORRUPT');
   }
-  return redactBrief(assertBrief(parsed, sha256), secrets);
+  const brief = assertBrief(parsed, sha256);
+  if (analysisKey !== undefined && brief.analysis?.cacheKey !== analysisKey) fail('MEDIA_CACHE_CORRUPT');
+  return redactBrief(brief, secrets);
 }
 
-async function writeCache(cacheDir: string, sha256: string, brief: MediaBrief): Promise<void> {
-  const dest = path.join(cacheDir, `${sha256}.json`);
+async function writeCache(cacheDir: string, sha256: string, brief: MediaBrief, analysisKey?: string): Promise<void> {
+  const dest = path.join(cacheDir, `${sha256}${analysisKey ? `-${analysisKey}` : ''}.json`);
   const tmp = path.join(cacheDir, `.${sha256}.${randomUUID()}.tmp`);
   await writeFile(tmp, `${JSON.stringify(brief)}\n`, { mode: 0o600, flag: 'wx' });
   try {
@@ -419,5 +576,189 @@ export async function preprocessMediaAsset(input: PreprocessMediaInput): Promise
   const brief = redactBrief(withMarkdown, secrets);
   brief.markdownSummary = renderMediaMarkdown(brief);
   await writeCache(input.cacheDir, sha256, brief);
+  return brief;
+}
+
+async function sha256File(filePath: string): Promise<string> {
+  const stat = await lstat(filePath);
+  if (!stat.isFile() || stat.isSymbolicLink()) fail('MEDIA_EDITING_FILE_INVALID');
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+async function localEvidence(filePath: string): Promise<Record<string, unknown>> {
+  const stat = await lstat(filePath);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1_000_000) fail('MEDIA_MASK_EVIDENCE_INVALID');
+  let value: unknown;
+  try { value = JSON.parse(await readFile(filePath, 'utf8')) as unknown; }
+  catch { fail('MEDIA_MASK_EVIDENCE_INVALID'); }
+  if (!isRecord(value)) fail('MEDIA_MASK_EVIDENCE_INVALID');
+  return value;
+}
+
+function parseFrameUnderstanding(text: string): { summary: string; subject: string; facesPresent: boolean; onScreenTextSummary: string } {
+  let value: unknown;
+  const trimmed = text.trim();
+  const fenced = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
+  try { value = JSON.parse(fenced?.[1] ?? trimmed) as unknown; } catch { fail('MEDIA_VISION_RESPONSE_INVALID'); }
+  if (!isRecord(value) || typeof value.summary !== 'string' || typeof value.subject !== 'string'
+    || typeof value.facesPresent !== 'boolean' || typeof value.onScreenTextSummary !== 'string'
+    || !value.summary.trim() || !value.subject.trim()
+    || [value.summary, value.subject, value.onScreenTextSummary].some((item) => (item as string).length > MAX_SUMMARY_CHARS)) {
+    fail('MEDIA_VISION_RESPONSE_INVALID');
+  }
+  return { summary: value.summary.trim(), subject: value.subject.trim(),
+    facesPresent: value.facesPresent, onScreenTextSummary: value.onScreenTextSummary.trim() };
+}
+
+const EDITING_VISION_PROMPT = 'Return only JSON with keys summary, subject, facesPresent (boolean), onScreenTextSummary. Describe visible subjects and setting briefly. Summarize on-screen text without transcribing names or accounts. If face presence is uncertain, report an error instead of guessing.';
+
+/**
+ * Opt-in, reviewable source-timecode brief. The live Feishu inbox continues to call
+ * `preprocessMediaAsset`; C9 will wire this library after C1 owner review.
+ */
+export async function preprocessMediaAssetForEditing(input: EditingMediaInput): Promise<MediaBrief> {
+  const sha256 = input.sha256?.trim().toLowerCase();
+  if (!sha256 || !/^[a-f0-9]{64}$/.test(sha256)) fail('MEDIA_PREPROCESS_HASH');
+  if (!input.filePath || input.filePath.includes('\0') || !input.cacheDir || input.cacheDir.includes('\0')) fail('MEDIA_PREPROCESS_PATH');
+  if (await sha256File(input.filePath) !== sha256) fail('MEDIA_EDITING_SHA_MISMATCH');
+  const privacy = input.privacy;
+  if (!privacy || (privacy.status !== 'reviewed-safe' && privacy.status !== 'masked')) fail('MEDIA_PRIVACY_UNDECIDED');
+  let framePath = input.filePath;
+  let maskedDerivativeSha256: string | undefined;
+  let maskManifestSha256: string | undefined;
+  let maskQcSha256: string | undefined;
+  if (privacy.status === 'reviewed-safe') {
+    if (privacy.verifiedNoMaskRequired !== true) fail('MEDIA_PRIVACY_UNDECIDED');
+  } else {
+    if (privacy.ownerReviewStatus !== 'APPROVED' || !privacy.derivativePath || !privacy.manifestPath || !privacy.qcPath
+      || path.resolve(privacy.derivativePath) === path.resolve(input.filePath)) {
+      fail('MEDIA_MASK_REQUIRED');
+    }
+    const manifest = await localEvidence(privacy.manifestPath);
+    const qc = await localEvidence(privacy.qcPath);
+    maskedDerivativeSha256 = await sha256File(privacy.derivativePath);
+    maskManifestSha256 = await sha256File(privacy.manifestPath);
+    maskQcSha256 = await sha256File(privacy.qcPath);
+    if (manifest.schemaVersion !== 1 || manifest.sourceSha256 !== sha256 || manifest.mask !== 'opaque-black'
+      || !Array.isArray(manifest.segments) || manifest.segments.length === 0
+      || qc.schemaVersion !== 1 || qc.status !== 'PASS' || qc.derivativeSha256 !== maskedDerivativeSha256) {
+      fail('MEDIA_MASK_REQUIRED');
+    }
+    framePath = privacy.derivativePath;
+  }
+  const asrId = input.asr?.identity;
+  if (input.asr && (!asrId || asrId.execution !== 'local')) fail('MEDIA_ASR_LOCAL_REQUIRED');
+  const tuple = input.vision ? resolveVisionTuple(input.vision.env ?? process.env, input.vision) : undefined;
+  const visionVersion = input.vision?.modelVersion?.trim() || tuple?.model;
+  if (visionVersion?.includes('\0')) fail('MEDIA_VISION_VERSION_REQUIRED');
+  const localVision = tuple ? isLocalLoopbackOrHostUrl(tuple.baseUrl) : false;
+  if (tuple && !localVision && (input.vision?.allowRemote !== true || privacy.status !== 'masked')) fail('MEDIA_VISION_REMOTE');
+  const keyframeVersion = input.keyframes?.version;
+  if (input.keyframes && (!keyframeVersion || keyframeVersion.includes('\0'))) fail('MEDIA_KEYFRAME_VERSION_REQUIRED');
+  const cacheKey = createHash('sha256').update(JSON.stringify({
+    schemaVersion: 2, sha256, asr: asrId ?? null,
+    keyframeVersion: keyframeVersion ?? null,
+    visionBaseUrl: tuple?.baseUrl ?? null, visionModel: tuple?.model ?? null,
+    visionVersion: visionVersion ?? null,
+    frameSource: privacy.status,
+    maskedDerivativeSha256: maskedDerivativeSha256 ?? null,
+    maskManifestSha256: maskManifestSha256 ?? null,
+    maskQcSha256: maskQcSha256 ?? null,
+  })).digest('hex');
+  await mkdir(input.cacheDir, { recursive: true });
+  const cacheStat = await lstat(input.cacheDir);
+  if (cacheStat.isSymbolicLink() || !cacheStat.isDirectory()) fail('MEDIA_CACHE_SYMLINK');
+  const secrets = absoluteSecrets([input.filePath, path.resolve(input.filePath), path.dirname(path.resolve(input.filePath)),
+    input.cacheDir, path.resolve(input.cacheDir), framePath, path.resolve(framePath), path.dirname(path.resolve(framePath)),
+    ...(privacy.status === 'masked' ? [privacy.manifestPath, privacy.qcPath] : [])]);
+  const cached = await readCache(path.join(input.cacheDir, `${sha256}-${cacheKey}.json`), sha256, secrets, cacheKey);
+  if (cached) return cached;
+
+  const probe = await input.probeFn(input.filePath);
+  const kind = inferKind(input.filePath, probe);
+  if (kind === 'image') fail('MEDIA_EDITING_KIND_UNSUPPORTED');
+  const durationSec = probe.durationSec;
+  if (durationSec === undefined || !Number.isFinite(durationSec) || durationSec <= 0) fail('MEDIA_EDITING_DURATION_INVALID');
+  if ((kind === 'audio' || kind === 'video') && !input.asr) fail('MEDIA_ASR_LOCAL_REQUIRED');
+  if (kind === 'video' && (!input.keyframes || !tuple)) fail('MEDIA_VIDEO_ANALYSIS_REQUIRED');
+  if (kind === 'audio' && privacy.status === 'masked') fail('MEDIA_PRIVACY_DECISION_INVALID');
+  const transcript = await input.asr!.transcribe({ filePath: input.filePath, ...(input.signal ? { signal: input.signal } : {}) });
+  if (!transcript.words || !transcript.engine || transcript.engine.execution !== 'local'
+    || transcript.engine.engineId !== asrId!.engineId || transcript.engine.engineVersion !== asrId!.engineVersion
+    || transcript.engine.modelId !== asrId!.modelId || transcript.engine.modelVersion !== asrId!.modelVersion) {
+    fail('MEDIA_ASR_WORDS_REQUIRED');
+  }
+  if (transcript.segments.length > 0 && transcript.words.length === 0) fail('MEDIA_ASR_WORDS_REQUIRED');
+  for (const item of [...transcript.segments, ...transcript.words]) {
+    if (!Number.isFinite(item.startSec) || !Number.isFinite(item.endSec) || item.startSec < 0
+      || item.endSec < item.startSec || item.endSec > durationSec + 0.25
+      || (item.confidence !== undefined && (!Number.isFinite(item.confidence) || item.confidence < 0 || item.confidence > 1))) {
+      fail('MEDIA_ASR_TIMING_INVALID');
+    }
+  }
+  const sourcedTranscript: AsrTranscript = {
+    ...transcript,
+    segments: transcript.segments.map((segment) => ({ ...segment, sourceSha256: sha256 })),
+    words: transcript.words.map((word) => ({ ...word, sourceSha256: sha256 })),
+  };
+  const shots: SourceShot[] = [];
+  const keyframes: MediaKeyframe[] = [];
+  if (kind === 'video' && input.keyframes && tuple && input.vision) {
+    const underlyingFetch = input.vision.fetchImpl ?? fetch;
+    const permittedOrigin = new URL(tuple.baseUrl).origin;
+    const guardedFetch: typeof fetch = async (url, init) => {
+      const target = new URL(String(url));
+      if (target.origin !== permittedOrigin || (!localVision && (input.vision?.allowRemote !== true || privacy.status !== 'masked'))
+        || (localVision && !isLocalLoopbackOrHostUrl(target.toString()))) fail('MEDIA_VISION_REMOTE');
+      const response = await underlyingFetch(url, { ...init, redirect: 'error' });
+      if (response.redirected || (response.url && new URL(response.url).origin !== permittedOrigin)
+        || (response.status >= 300 && response.status < 400)) fail('MEDIA_VISION_REDIRECT');
+      return response;
+    };
+    const client = new VisionClient({ ...input.vision, ...tuple, env: {}, fetchImpl: guardedFetch });
+    const analyzed = await input.keyframes.analyze({ filePath: framePath, sourceSha256: sha256, durationSec,
+      ...(input.signal ? { signal: input.signal } : {}) });
+    if (!Array.isArray(analyzed.shots) || !Array.isArray(analyzed.frames) || analyzed.frames.length > 256) fail('MEDIA_KEYFRAME_INVALID');
+    for (const shot of analyzed.shots) {
+      if (shot.sourceSha256 !== sha256 || !Number.isFinite(shot.startSec) || !Number.isFinite(shot.endSec)
+        || shot.startSec < 0 || shot.endSec <= shot.startSec || shot.endSec > durationSec + 0.001) fail('MEDIA_SHOT_INVALID');
+      shots.push(shot);
+    }
+    if (shots.length === 0 || Math.abs(shots[0]!.startSec) > 0.001
+      || Math.abs(shots[shots.length - 1]!.endSec - durationSec) > 0.01
+      || shots.some((shot, index) => index > 0 && Math.abs(shot.startSec - shots[index - 1]!.endSec) > 0.001)) {
+      fail('MEDIA_SHOT_INVALID');
+    }
+    for (const frame of analyzed.frames) {
+      if (frame.sourceSha256 !== sha256 || frame.frameSourceSha256 !== (maskedDerivativeSha256 ?? sha256)
+        || !Number.isFinite(frame.timeSec) || frame.timeSec < 0 || frame.timeSec >= durationSec
+        || !Buffer.isBuffer(frame.bytes) || frame.mimeType !== 'image/png' || !frame.quality
+        || (frame.quality.blurScore !== null && (!Number.isFinite(frame.quality.blurScore) || frame.quality.blurScore < 0))
+        || !Number.isFinite(frame.quality.exposureYAvg) || frame.quality.exposureYAvg < 0
+        || frame.quality.exposureYAvg > 255) fail('MEDIA_KEYFRAME_INVALID');
+      const result = await client.summarizeImage({ bytes: frame.bytes, mimeType: frame.mimeType,
+        prompt: EDITING_VISION_PROMPT, ...(input.signal ? { signal: input.signal } : {}) });
+      const understood = parseFrameUnderstanding(result.summary);
+      keyframes.push({ timeSec: frame.timeSec, sourceSha256: sha256, quality: frame.quality, ...understood });
+    }
+    if (shots.some((shot) => !keyframes.some((frame) => Math.abs(frame.timeSec - shot.startSec) <= 0.001))) fail('MEDIA_KEYFRAME_MISSING_SHOT');
+  }
+  const draft: Omit<MediaBrief, 'markdownSummary'> = {
+    sha256, kind, durationSec: round3(durationSec),
+    ...(probe.width && probe.height ? { resolution: { width: Math.round(probe.width), height: Math.round(probe.height) } } : {}),
+    silences: probe.silences ?? parseSilenceDetectStderr(probe.silenceStderr ?? ''), transcript: sourcedTranscript,
+    ...(kind === 'video' ? { shots } : {}), keyframes,
+    analysis: { schemaVersion: 2, cacheKey, asr: asrId, ...(keyframeVersion ? { keyframeVersion } : {}),
+      ...(tuple && visionVersion ? { visionModel: { id: tuple.model, version: visionVersion } } : {}),
+      frameSource: kind === 'audio' ? 'none' : privacy.status,
+      ...(maskedDerivativeSha256 ? { maskedDerivativeSha256 } : {}),
+      ...(maskManifestSha256 ? { maskManifestSha256 } : {}),
+      ...(maskQcSha256 ? { maskQcSha256 } : {}) },
+  };
+  const brief = redactBrief({ ...draft, markdownSummary: renderMediaMarkdown(draft) }, secrets);
+  brief.markdownSummary = renderMediaMarkdown(brief);
+  await writeCache(input.cacheDir, sha256, brief, cacheKey);
   return brief;
 }

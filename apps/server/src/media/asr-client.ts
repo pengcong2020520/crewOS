@@ -16,10 +16,26 @@ export interface AsrSegment {
   startSec: number;
   endSec: number;
   text: string;
+  confidence?: number;
+  sourceSha256?: string;
+}
+
+export interface AsrWord extends AsrSegment {}
+
+export interface AsrEngineIdentity {
+  engineId: string;
+  engineVersion: string;
+  modelId: string;
+  modelVersion: string;
+  execution: 'local';
 }
 
 export interface AsrTranscript {
   segments: AsrSegment[];
+  words?: AsrWord[];
+  engine?: AsrEngineIdentity;
+  /** Observed editing risk, never applied as an automatic timestamp offset. */
+  timingCaution?: { wordEndMayLeadSec: number; fillerMayExtendSec: number };
   srt: string;
   plainText: string;
 }
@@ -33,6 +49,11 @@ export interface AsrTranscribeInput {
 
 export interface AsrTranscriber {
   transcribe(input: AsrTranscribeInput): Promise<AsrTranscript>;
+}
+
+/** Local word-level implementation accepted by the C2 brief and reusable by C7. */
+export interface LocalWordAsrTranscriber extends AsrTranscriber {
+  readonly identity: AsrEngineIdentity;
 }
 
 export interface AsrTuple {
@@ -68,6 +89,15 @@ export interface WhisperCliOptions {
   flavor?: 'cpp' | 'openai';
   model?: string;
   extraArgs?: readonly string[];
+  timeoutMs?: number;
+  execFileImpl?: WhisperExecFile;
+}
+
+export interface LocalWordCliOptions {
+  binary: string;
+  /** Use `{input}` exactly once. Other args are passed verbatim without a shell. */
+  args: readonly string[];
+  identity: AsrEngineIdentity;
   timeoutMs?: number;
   execFileImpl?: WhisperExecFile;
 }
@@ -182,24 +212,42 @@ function segmentsFromItems(items: readonly unknown[]): AsrSegment[] {
     const start = boundarySeconds(record, 'start');
     const end = boundarySeconds(record, 'end');
     if (start === undefined || end === undefined) fail('ASR_INVALID_SEGMENT');
-    segments.push({ startSec: start, endSec: end, text });
+    const confidence = numberValue(record.confidence ?? record.conf);
+    segments.push({ startSec: start, endSec: end, text, ...(confidence !== undefined ? { confidence } : {}) });
   }
   return segments;
 }
 
-export function transcriptFromSegments(segments: readonly AsrSegment[]): AsrTranscript {
+function normalizedItems(segments: readonly AsrSegment[], preserveText = false): AsrSegment[] {
   const normalized = segments.map((segment) => ({
     startSec: round3(segment.startSec),
     endSec: round3(segment.endSec),
-    text: segment.text.replace(/\s+/g, ' ').trim(),
-  })).filter((segment) => segment.text.length > 0);
+    text: preserveText ? segment.text : segment.text.replace(/\s+/g, ' ').trim(),
+    ...(segment.confidence !== undefined ? { confidence: segment.confidence } : {}),
+  })).filter((segment) => segment.text.trim().length > 0);
   for (const segment of normalized) {
-    if (segment.startSec < 0 || segment.endSec < segment.startSec) fail('ASR_INVALID_SEGMENT');
+    if (!Number.isFinite(segment.startSec) || !Number.isFinite(segment.endSec)
+      || segment.startSec < 0 || segment.endSec < segment.startSec
+      || (segment.confidence !== undefined && (!Number.isFinite(segment.confidence) || segment.confidence < 0 || segment.confidence > 1))) {
+      fail('ASR_INVALID_SEGMENT');
+    }
+  }
+  return normalized;
+}
+
+export function transcriptFromSegments(segments: readonly AsrSegment[], words?: readonly AsrWord[]): AsrTranscript {
+  const normalized = normalizedItems(segments, true);
+  const normalizedWords = words === undefined ? undefined : normalizedItems(words);
+  if (normalizedWords) {
+    for (let index = 1; index < normalizedWords.length; index += 1) {
+      if (normalizedWords[index]!.startSec < normalizedWords[index - 1]!.startSec) fail('ASR_INVALID_WORD');
+    }
   }
   return {
     segments: normalized,
+    ...(normalizedWords ? { words: normalizedWords } : {}),
     srt: segmentsToSrt(normalized),
-    plainText: normalized.map((segment) => segment.text).join('\n'),
+    plainText: normalized.map((segment) => segment.text.replace(/\s+/g, ' ').trim()).join('\n'),
   };
 }
 
@@ -223,8 +271,14 @@ export function transcriptFromPayload(payload: unknown): AsrTranscript {
   if (Array.isArray(payload)) return transcriptFromSegments(segmentsFromItems(payload));
   const record = asRecord(payload);
   if (!record) fail('ASR_OUTPUT_INVALID');
-  if (Array.isArray(record.segments)) return transcriptFromSegments(segmentsFromItems(record.segments));
-  if (Array.isArray(record.transcription)) return transcriptFromSegments(segmentsFromItems(record.transcription));
+  if (Array.isArray(record.segments)) return transcriptFromSegments(
+    segmentsFromItems(record.segments),
+    Array.isArray(record.words) ? segmentsFromItems(record.words) : undefined,
+  );
+  if (Array.isArray(record.transcription)) return transcriptFromSegments(
+    segmentsFromItems(record.transcription),
+    Array.isArray(record.words) ? segmentsFromItems(record.words) : undefined,
+  );
   const text = typeof record.text === 'string' ? record.text.trim() : '';
   if (!text) return transcriptFromSegments([]);
   const duration = numberValue(record.duration) ?? 0;
@@ -325,6 +379,7 @@ export class OpenAiCompatibleAsrClient implements AsrTranscriber {
     form.append('model', this.tuple.model);
     form.append('response_format', 'verbose_json');
     form.append('timestamp_granularities[]', 'segment');
+    form.append('timestamp_granularities[]', 'word');
     if (input.language?.trim()) form.append('language', input.language.trim());
     const endpoint = resolveVersionedRoute(this.tuple.baseUrl, '/v1/audio/transcriptions');
     let response: Response;
@@ -358,6 +413,53 @@ export class OpenAiCompatibleAsrClient implements AsrTranscriber {
       if (error instanceof Error && error.message.startsWith('ASR_')) throw error;
       fail('ASR_RESPONSE_INVALID');
     }
+  }
+}
+
+/** Executes a configured local JSON-word ASR command, never an HTTP endpoint or a shell. */
+export class LocalWordCliAsrClient implements LocalWordAsrTranscriber {
+  readonly identity: AsrEngineIdentity;
+  private readonly binary: string;
+  private readonly args: readonly string[];
+  private readonly timeoutMs: number;
+  private readonly execFileImpl: WhisperExecFile;
+
+  constructor(options: LocalWordCliOptions) {
+    assertDirectBinary(options.binary);
+    const args = assertArgv(options.args);
+    if (args.filter((arg) => arg === '{input}').length !== 1) fail('ASR_ARGV_INVALID');
+    const identity = options.identity;
+    if (!identity || identity.execution !== 'local'
+      || [identity.engineId, identity.engineVersion, identity.modelId, identity.modelVersion]
+        .some((value) => typeof value !== 'string' || value.trim().length === 0 || value.includes('\0'))) {
+      fail('ASR_IDENTITY_INVALID');
+    }
+    this.identity = { ...identity };
+    this.binary = options.binary;
+    this.args = args;
+    this.timeoutMs = assertTimeout(options.timeoutMs ?? 600_000, 'ASR_TIMEOUT_INVALID');
+    this.execFileImpl = options.execFileImpl ?? defaultWhisperExec;
+  }
+
+  async transcribe(input: AsrTranscribeInput): Promise<AsrTranscript> {
+    if (typeof input.filePath !== 'string' || input.filePath.length === 0 || input.filePath.includes('\0')) fail('ASR_FILE_INVALID');
+    const args = this.args.map((arg) => arg === '{input}' ? input.filePath : arg);
+    let stdout: string;
+    try {
+      ({ stdout } = await this.execFileImpl(this.binary, args, {
+        timeout: this.timeoutMs, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+        ...(input.signal ? { signal: input.signal } : {}),
+      }));
+    } catch {
+      fail('ASR_LOCAL_FAILED');
+    }
+    const transcript = parseAsrOutput(stdout);
+    if (!transcript.words || (transcript.segments.length > 0 && transcript.words.length === 0)) fail('ASR_WORDS_MISSING');
+    return {
+      ...transcript,
+      engine: this.identity,
+      timingCaution: { wordEndMayLeadSec: 0.2, fillerMayExtendSec: 0.5 },
+    };
   }
 }
 
