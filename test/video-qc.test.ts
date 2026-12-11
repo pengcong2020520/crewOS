@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import type { AsrTranscriber } from '../apps/server/src/media/asr-client.js';
-import { buildMediaSandboxDockerArgs } from '../apps/server/src/media/render-edl.js';
+import { buildMediaSandboxDockerArgs, compileFfmpegArgs, MEDIA_OUTPUT } from '../apps/server/src/media/render-edl.js';
 import {
-  finalizeVideoQcReport, inspectOpaqueRgb, measureSeamPcm, parseDetectIntervals, parseEbur128,
+  fadeBlackIntervals, finalizeVideoQcReport, inspectOpaqueRgb, measureSeamPcm, parseDetectIntervals, parseEbur128,
   parseLoudnormPass1, runVideoQc, VIDEO_QC_GATE_IDS, type VideoQcGate, type VideoQcGateId,
 } from '../apps/server/src/media/video-qc.js';
 
@@ -36,7 +36,25 @@ test('versioned report requires an explicit set of passing gates', () => {
   }
   assert.throws(() => verdict(gates(), []), /VIDEO_QC_REQUIRED_GATES/);
   assert.throws(() => verdict(gates(), ['spec', 'spec']), /VIDEO_QC_REQUIRED_GATES/);
+  const missingTranscript = gates();
+  missingTranscript.find((item) => item.id === 'transcript')!.verdict = 'NOT_RUN';
+  assert.throws(() => verdict(missingTranscript, ['spec']), /VIDEO_QC_REQUIRED_GATES/);
   assert.throws(() => verdict([...gates(), gates()[0]!]), /VIDEO_QC_DUPLICATE_GATE/);
+});
+
+test('delivery API rejects a diagnostic subset before a missing transcriber could pass', async () => {
+  await assert.rejects(runVideoQc({ editPlan: plan(3), hostInputsDir: '/unused', hostOutputsDir: '/unused',
+    inputName: 'cut.mp4', image: `crewos/media-ffmpeg@sha256:${'a'.repeat(64)}`,
+    requiredGates: ['spec'], subtitlePolicy: 'none' }), /VIDEO_QC_REQUIRED_GATES/);
+});
+
+test('fade black exception is bounded to the declared C5 transition frames', () => {
+  const edit = plan(3, { videoTracks: [{ segments: [
+    { sourceId: 'moving', sourceInSec: 0, sourceOutSec: 1.5, outputInSec: 0, outputOutSec: 1.5 },
+    { sourceId: 'moving', sourceInSec: 1.5, sourceOutSec: 3, outputInSec: 1.5, outputOutSec: 3,
+      transition: { type: 'fade-through-black', durationFrames: 30 } },
+  ] }] });
+  assert.deepEqual(fadeBlackIntervals(edit as never), [{ startSec: 1, endSec: 2, reason: 'EDL_FADE_THROUGH_BLACK' }]);
 });
 
 test('loudnorm and ebur128 keep the actual first and final measurements', () => {
@@ -109,6 +127,23 @@ function generate(image: string, generationDir: string, inputsDir: string, video
     { timeout: 360_000, stdio: 'pipe' });
 }
 
+function renderFixture(image: string, fixturePlan: ReturnType<typeof plan>, inputsDir: string, renderDir: string,
+  maskEvidence?: Record<string, { manifestPath: string; qcPath: string; ownerReviewStatus: 'APPROVED' }>): void {
+  renameSync(path.join(inputsDir, 'cut.mp4'), path.join(inputsDir, 'moving.mp4'));
+  (fixturePlan.sources[0] as Record<string, unknown>).path = 'moving.mp4';
+  mkdirSync(renderDir, { mode: 0o777 }); chmodSync(renderDir, 0o777);
+  const stageDir = path.join(renderDir, '.edl-v2-stage');
+  mkdirSync(stageDir, { mode: 0o777 }); chmodSync(stageDir, 0o777);
+  const compiled = compileFfmpegArgs(fixturePlan as never, { inputsDir: '/inputs', outputsDir: '/outputs',
+    stageDir: '/outputs/.edl-v2-stage', ...(maskEvidence ? { v2MaskEvidence: { hostInputsDir: inputsDir, records: maskEvidence } } : {}) });
+  for (const args of compiled.stageArgs ?? []) execFileSync(DOCKER, buildMediaSandboxDockerArgs({ image,
+    inputsDir, outputsDir: renderDir, commandArgs: ['ffmpeg', ...args] }), { timeout: 360_000, stdio: 'pipe' });
+  for (const manifest of compiled.manifestFiles ?? []) writeFileSync(path.join(stageDir, path.basename(manifest.path)), manifest.contents);
+  execFileSync(DOCKER, buildMediaSandboxDockerArgs({ image, inputsDir, outputsDir: renderDir,
+    commandArgs: ['ffmpeg', ...compiled.renderArgs] }), { timeout: 360_000, stdio: 'pipe' });
+  copyFileSync(path.join(renderDir, MEDIA_OUTPUT.video), path.join(inputsDir, 'cut.mp4'));
+}
+
 test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { skip: !IMAGE || !SHARED_ROOT }, async () => {
   const root = mkdtempSync(path.join(SHARED_ROOT!, 'video-qc-'));
   chmodSync(root, 0o755);
@@ -119,10 +154,16 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
       { sourceId: 'voice', sourceInSec: 0, sourceOutSec: 1.5, outputInSec: 0, outputOutSec: 1.5 },
       { sourceId: 'voice', sourceInSec: 1.5, sourceOutSec: 3, outputInSec: 1.5, outputOutSec: 3 },
     ] } };
+    const splitVideo = (type: 'dissolve' | 'fade-through-black' | 'slide-left') => ({ videoTracks: [{ segments: [
+      { sourceId: 'moving', sourceInSec: 0, sourceOutSec: 1.5, outputInSec: 0, outputOutSec: 1.5 },
+      { sourceId: 'moving', sourceInSec: 1.5, sourceOutSec: 3, outputInSec: 1.5, outputOutSec: 3,
+        transition: { type, durationFrames: 30 } },
+    ] }] });
     const cases: Array<{ name: string; video: string; audio: string; expected?: VideoQcGateId;
       settings?: { audioDurationSec?: number; width?: number; height?: number; fps?: number; faststart?: boolean };
       patch?: Record<string, unknown>; transcriber?: AsrTranscriber; noTranscriber?: boolean;
-      mask?: 'covered' | 'uncovered'; preMaster?: 'loud' | 'quiet'; breakMastering?: boolean; breakFaststart?: boolean;
+      mask?: 'covered' | 'uncovered'; renderPlan?: boolean; leakFrame?: number;
+      preMaster?: 'loud' | 'quiet'; breakMastering?: boolean; breakFaststart?: boolean;
       subtitlePolicy?: 'none' | 'required'; subtitleBoxes?: Array<{ x: number; y: number; w: number; h: number }> }> = [
       { name: 'clean', video: 'null', audio: 'anull' },
       { name: 'wrong-resolution', video: 'null', audio: 'anull', expected: 'spec', settings: { width: 720, height: 1280 } },
@@ -134,6 +175,9 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
       { name: 'loud-before-master', video: 'null', audio: 'volume=5', preMaster: 'loud' },
       { name: 'broken-mastering', video: 'null', audio: 'anull', expected: 'loudness', breakMastering: true },
       { name: 'black-gap', video: 'drawbox=x=0:y=0:w=iw:h=ih:c=black:t=fill:enable=between(t\\,1.0\\,1.35)', audio: 'anull', expected: 'black' },
+      { name: 'fade-through-black', video: 'null', audio: 'anull', patch: splitVideo('fade-through-black'), renderPlan: true },
+      { name: 'fade-black-plus-gap', video: 'drawbox=x=0:y=0:w=iw:h=ih:c=black:t=fill:enable=between(t\\,2.25\\,2.55)',
+        audio: 'anull', patch: splitVideo('fade-through-black'), renderPlan: true, expected: 'black' },
       { name: 'freeze', video: 'trim=duration=2.2,tpad=stop_mode=clone:stop_duration=0.8', audio: 'anull', expected: 'freeze' },
       { name: 'intentional-hold', video: 'trim=duration=2.2,tpad=stop_mode=clone:stop_duration=0.8', audio: 'anull',
         patch: { videoTracks: [{ segments: [{ sourceId: 'moving', sourceInSec: 0, sourceOutSec: 2.2,
@@ -141,8 +185,28 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
       { name: 'silence', video: 'null', audio: 'volume=0:enable=between(t\\,1.0\\,1.7)', expected: 'silence' },
       { name: 'seam-click', video: 'null', audio: 'aeval=val(0)+0.8*between(t\\,1.5\\,1.503),aformat=channel_layouts=mono',
         patch: splitAudio, expected: 'seam' },
-      { name: 'mask-covered', video: 'drawbox=x=100:y=100:w=200:h=200:c=black:t=fill', audio: 'anull', mask: 'covered' },
+      { name: 'mask-covered', video: 'drawbox=x=88:y=88:w=224:h=224:c=black:t=fill', audio: 'anull', mask: 'covered' },
       { name: 'mask-uncovered', video: 'null', audio: 'anull', mask: 'uncovered', expected: 'privacy' },
+      { name: 'mask-frame-40-leak', video: 'drawbox=x=88:y=88:w=224:h=224:c=black:t=fill', audio: 'anull',
+        mask: 'covered', leakFrame: 40, expected: 'privacy' },
+      { name: 'mask-pan-zoom', video: 'drawbox=x=88:y=88:w=224:h=224:c=black:t=fill', audio: 'anull',
+        mask: 'covered', patch: { videoTracks: [{ segments: [{ sourceId: 'moving', sourceInSec: 0, sourceOutSec: 3,
+          outputInSec: 0, outputOutSec: 3, fit: 'crop', crop: { x: 0, y: 0, w: 540, h: 960 },
+          panZoom: { startRect: { x: 0, y: 0, w: 540, h: 960 }, endRect: { x: 100, y: 100, w: 540, h: 960 }, easing: 'linear' } }] }] } },
+      { name: 'mask-blur-pad-pan-zoom', video: 'drawbox=x=88:y=88:w=224:h=224:c=black:t=fill', audio: 'anull',
+        mask: 'covered', settings: { width: 1920, height: 1080 }, patch: {
+          sources: [{ ...plan(3).sources[0] }, { ...plan(3).sources[1], width: 1920, height: 1080 }],
+          videoTracks: [{ segments: [{ sourceId: 'moving', sourceInSec: 0, sourceOutSec: 3,
+            outputInSec: 0, outputOutSec: 3, fit: 'blur-pad',
+            panZoom: { startRect: { x: 0, y: 0, w: 1600, h: 900 }, endRect: { x: 320, y: 180, w: 1600, h: 900 }, easing: 'ease-in-out' } }] }],
+        } },
+      { name: 'mask-hold', video: 'drawbox=x=88:y=88:w=224:h=224:c=black:t=fill', audio: 'anull',
+        mask: 'covered', patch: { videoTracks: [{ segments: [{ sourceId: 'moving', sourceInSec: 0, sourceOutSec: 2.2,
+          outputInSec: 0, outputOutSec: 2.2 }] }], videoHolds: [{ outputInSec: 2.2, outputOutSec: 3 }] } },
+      ...(['dissolve', 'fade-through-black', 'slide-left'] as const).map((type) => ({
+        name: `mask-${type}`, video: 'drawbox=x=88:y=88:w=224:h=224:c=black:t=fill', audio: 'anull',
+        mask: 'covered' as const, patch: splitVideo(type),
+      })),
       { name: 'overlay', video: 'null', audio: 'anull', expected: 'overlay', patch: {
         sources: [...plan(3).sources, { id: 'logo', path: 'logo.png', kind: 'image', width: 100, height: 100, privacy: { requiresMask: false } }],
         overlays: [{ sourceId: 'logo', outputInSec: 1, outputOutSec: 2, box: { x: 0, y: 0, w: 100, h: 100 } }],
@@ -164,12 +228,13 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
       chmodSync(inputsDir, 0o777); chmodSync(outputsDir, 0o777);
       generate(IMAGE!, generationDir, inputsDir, fixture.video, fixture.audio, fixture.settings);
       const fixturePlan = plan(3, fixture.patch);
-      let maskEvidence: Record<string, { manifestPath: string; qcPath: string }> | undefined;
+      let maskEvidence: Record<string, { manifestPath: string; qcPath: string; ownerReviewStatus: 'APPROVED' }> | undefined;
       if (fixture.mask) {
         const derivativeSha256 = checksum(readFileSync(path.join(inputsDir, 'cut.mp4')));
         const sourceSha256 = 'a'.repeat(64);
         const manifest = `${JSON.stringify({ schemaVersion: 1, sourceSha256, mask: 'opaque-black',
-          probe: { width: 1080, height: 1920, durationSec: 3, frameCount: 90, frameRateNum: 30,
+          probe: { width: fixture.settings?.width ?? 1080, height: fixture.settings?.height ?? 1920,
+            durationSec: 3, frameCount: 90, frameRateNum: 30,
             frameRateDen: 1, constantFrameRate: true, displayRotationDeg: 0 },
           paddingPx: 12, confidenceThreshold: 1, segments: [{ startFrame: 0, endFrame: 89,
             startSec: 0, endSec: 3, sourceRect: { x: 100, y: 100, width: 200, height: 200 },
@@ -178,11 +243,34 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
         const manifestPath = path.join(fixtureRoot, 'mask-manifest-v1.json');
         const qcPath = path.join(fixtureRoot, 'mask-qc-v1.json');
         writeFileSync(manifestPath, manifest); writeFileSync(qcPath, qc);
-        (fixturePlan.sources[1] as Record<string, unknown>).path = 'cut.mp4';
         (fixturePlan.sources[1] as Record<string, unknown>).privacy = { requiresMask: true, mask: {
           sourceSha256, derivativeSha256, manifestSha256: checksum(manifest), qcSha256: checksum(qc),
         } };
-        maskEvidence = { moving: { manifestPath, qcPath } };
+        maskEvidence = { moving: { manifestPath, qcPath, ownerReviewStatus: 'APPROVED' } };
+      }
+      if (fixture.mask || fixture.renderPlan) {
+        const renderDir = path.join(fixtureRoot, 'rendered');
+        renderFixture(IMAGE!, fixturePlan, inputsDir, renderDir, maskEvidence);
+        if (fixture.leakFrame !== undefined) {
+          execFileSync(DOCKER, buildMediaSandboxDockerArgs({ image: IMAGE!, inputsDir, outputsDir: renderDir,
+            commandArgs: ['ffmpeg', '-y', '-hide_banner', '-nostdin', '-loglevel', 'error', '-i', '/inputs/cut.mp4',
+              '-vf', `drawbox=x=100:y=100:w=200:h=200:c=white:t=fill:enable=eq(n\\,${fixture.leakFrame})`,
+              '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p',
+              '-c:a', 'copy', '-movflags', '+faststart', '/outputs/tampered.mp4'] }),
+          { timeout: 360_000, stdio: 'pipe' });
+          copyFileSync(path.join(renderDir, 'tampered.mp4'), path.join(inputsDir, 'cut.mp4'));
+          if (fixture.name === 'mask-frame-40-leak') {
+            const measured = [39, 40, 41].map((frame) => {
+              const pixels = execFileSync(DOCKER, buildMediaSandboxDockerArgs({ image: IMAGE!, inputsDir,
+                outputsDir: renderDir, outputsReadOnly: true, commandArgs: ['ffmpeg', '-hide_banner', '-loglevel', 'error',
+                  '-nostdin', '-i', '/inputs/cut.mp4', '-vf', `select=eq(n\\,${frame})`, '-frames:v', '1',
+                  '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'] }), { timeout: 360_000, maxBuffer: 8 * 1024 * 1024 });
+              return inspectOpaqueRgb(pixels, 1080, 1920, { x: 150, y: 150, width: 20, height: 20 }).maxChannel;
+            });
+            assert.ok(measured[0]! <= 12 && measured[1]! >= 200 && measured[2]! <= 12,
+              `frame-40 fixture pixels: ${measured.join(',')}`);
+          }
+        }
       }
       const report = await runVideoQc({ editPlan: fixturePlan, hostInputsDir: inputsDir, hostOutputsDir: outputsDir,
         inputName: 'cut.mp4', image: IMAGE!, requiredGates: VIDEO_QC_GATE_IDS,
@@ -209,7 +297,14 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
       assert.ok(report.mastering.pass1);
       if (fixture.preMaster === 'quiet') assert.ok(report.mastering.pass1.inputI < -25);
       if (fixture.preMaster === 'loud') assert.ok(report.mastering.pass1.inputI > -15);
-      if (fixture.mask === 'covered') assert.ok((report.gates.find((item) => item.id === 'privacy')?.rawValue.samples as unknown[]).length > 0);
+      if (fixture.mask === 'covered' && fixture.leakFrame === undefined) {
+        const privacy = report.gates.find((item) => item.id === 'privacy');
+        assert.equal(privacy?.rawValue.framesChecked, 90);
+        assert.ok((privacy?.rawValue.samples as unknown[]).length > 0);
+      }
+      if (fixture.leakFrame !== undefined) assert.ok((report.gates.find((item) => item.id === 'privacy')?.rawValue.mismatchFrames as number[]).includes(fixture.leakFrame));
+      if (fixture.name === 'fade-through-black') assert.ok((report.gates.find((item) => item.id === 'black')?.exceptions.length ?? 0) > 0);
+      if (fixture.name === 'fade-black-plus-gap') assert.ok(report.gates.find((item) => item.id === 'black')?.timecodes.some((time) => time.startSec > 2));
       if (fixture.name === 'intentional-hold') assert.ok((report.gates.find((item) => item.id === 'freeze')?.exceptions.length ?? 0) > 0);
       if (fixture.noTranscriber) assert.equal(report.gates.find((item) => item.id === 'transcript')?.verdict, 'NOT_RUN');
       if (fixture.name === 'missing-subtitle-box') assert.equal(report.gates.find((item) => item.id === 'overlay')?.verdict, 'NOT_RUN');

@@ -1,10 +1,10 @@
 import { execFile as execFileCallback } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { chmod, lstat, open, readFile, readdir, realpath, unlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { editPlanV2DurationSec, validateEditPlanV2, type EditPlanV2, type EdlV2Rect, type EdlV2VideoSegment } from './edl-schema.js';
-import { buildMediaSandboxDockerArgs } from './render-edl.js';
+import { editPlanV2DurationSec, edlV2BlurPadForegroundSize, validateEditPlanV2, type EditPlanV2, type EdlV2Rect, type EdlV2VideoSegment } from './edl-schema.js';
+import { buildMediaSandboxDockerArgs, compileFfmpegArgs, MEDIA_OUTPUT } from './render-edl.js';
 import type { AsrTranscript, AsrTranscriber } from './asr-client.js';
 import type { PrivacyMaskManifest, SourceRect } from './privacy-mask.js';
 
@@ -44,7 +44,7 @@ export interface VideoQcExpectedNarration {
   /** Output-timeline words or phrases, used to locate a swallowed word. */
   segments?: Array<{ startSec: number; endSec: number; text: string }>;
 }
-export interface VideoQcMaskEvidence { manifestPath: string; qcPath: string }
+export interface VideoQcMaskEvidence { manifestPath: string; qcPath: string; ownerReviewStatus: 'APPROVED' | 'PENDING_OWNER_REVIEW' | 'REJECTED' }
 export interface VideoQcOptions {
   editPlan: unknown;
   hostInputsDir: string;
@@ -81,7 +81,7 @@ const THRESHOLDS: Record<VideoQcGateId, Record<string, unknown>> = {
   freeze: { noiseDb: -50, minDurationSec: 0.5 },
   silence: { noiseDbfs: -40, minDurationSec: 0.5 },
   seam: { windowSec: 0.005, minStepFullScale: 0.15, minMedianRatio: 8 },
-  privacy: { sampleSpacingSec: 2, maxRgbChannel: 12, edgeInsetOutputPx: 12, minimumMappedBoxPixels: 16 },
+  privacy: { frameCoverage: 'all decoded output frames by EDL replay', maxRgbChannel: 12, edgeInsetOutputPx: 12, minimumMappedBoxPixels: 16 },
   overlay: { leftPx: 86.4, rightPx: 993.6, topPx: 230.4, bottomPx: 1440 },
   transcript: { maxMissingTokens: 0, maxExtraTokens: 0 },
 };
@@ -93,12 +93,12 @@ function gate(id: VideoQcGateId, verdict: VideoQcGateVerdict, rawValue: Record<s
 
 /** Pure verdict logic; missing required gates block just as NOT_RUN does. */
 export function finalizeVideoQcReport(report: Omit<VideoQcReport, 'verdict'>): VideoQcReport {
-  if (!Array.isArray(report.requiredGates) || report.requiredGates.length === 0
+  if (!Array.isArray(report.requiredGates) || report.requiredGates.length !== VIDEO_QC_GATE_IDS.length
     || new Set(report.requiredGates).size !== report.requiredGates.length
     || report.requiredGates.some((id) => !VIDEO_QC_GATE_IDS.includes(id))) throw new Error('VIDEO_QC_REQUIRED_GATES');
   if (new Set(report.gates.map((item) => item.id)).size !== report.gates.length) throw new Error('VIDEO_QC_DUPLICATE_GATE');
   const byId = new Map(report.gates.map((item) => [item.id, item]));
-  const passed = report.mastering.verdict === 'PASS'
+  const passed = report.gates.length === VIDEO_QC_GATE_IDS.length && report.mastering.verdict === 'PASS'
     && report.reviewArtifacts === 'PASS'
     && report.toolVersions.ffmpeg !== 'UNKNOWN' && report.toolVersions.ffprobe !== 'UNKNOWN'
     && report.requiredGates.every((id) => byId.get(id)?.verdict === 'PASS');
@@ -205,7 +205,7 @@ export function parseDetectIntervals(stderr: string, kind: 'black' | 'freeze' | 
 function classifyIntervals(id: 'black' | 'freeze' | 'silence', intervals: Interval[], plan: EditPlanV2): VideoQcGate {
   const allowed = id === 'freeze' ? (plan.videoHolds ?? []).map((hold) => ({
     startSec: hold.outputInSec, endSec: hold.outputOutSec, reason: 'EDL_VIDEO_HOLD',
-  })) : [];
+  })) : id === 'black' ? fadeBlackIntervals(plan) : [];
   const exceptions: VideoQcGate['exceptions'] = [];
   const violations: VideoQcTimecode[] = [];
   for (const interval of intervals) {
@@ -214,6 +214,25 @@ function classifyIntervals(id: 'black' | 'freeze' | 'silence', intervals: Interv
     else violations.push(timecode(interval.startSec, interval.endSec));
   }
   return gate(id, violations.length ? 'FAIL' : 'PASS', { intervals }, violations, exceptions);
+}
+
+/** C5 replaces precisely these global frames with the fadeblack transition stage. */
+export function fadeBlackIntervals(plan: EditPlanV2): Array<VideoQcTimecode & { reason: string }> {
+  const intervals: Array<VideoQcTimecode & { reason: string }> = [];
+  for (const track of plan.videoTracks) for (const entering of track.segments) {
+    const transition = entering.transition;
+    if (transition?.type !== 'fade-through-black') continue;
+    const boundaryFrame = Math.round(entering.outputInSec * 30);
+    const outgoing = visibleSegment(plan, (boundaryFrame - 0.5) / 30);
+    const incoming = visibleSegment(plan, (boundaryFrame + 0.5) / 30);
+    if (!outgoing || incoming !== entering || outgoing === entering
+      || (plan.videoHolds ?? []).some((hold) => hold.outputInSec < entering.outputInSec
+        && hold.outputOutSec >= entering.outputInSec)) continue;
+    const startFrame = boundaryFrame - Math.floor(transition.durationFrames / 2);
+    const endFrame = boundaryFrame + Math.ceil(transition.durationFrames / 2);
+    intervals.push({ ...timecode(startFrame / 30, endFrame / 30), reason: 'EDL_FADE_THROUGH_BLACK' });
+  }
+  return intervals;
 }
 
 function parseRate(value: unknown): number {
@@ -401,6 +420,7 @@ async function loadMaskRecords(plan: EditPlanV2, options: VideoQcOptions, inputs
     const evidence = options.maskEvidence?.[source.id];
     const ref = source.privacy.mask;
     if (!evidence || !ref) throw new Error('VIDEO_QC_MASK_EVIDENCE_MISSING');
+    if (evidence.ownerReviewStatus !== 'APPROVED') throw new Error('VIDEO_QC_MASK_OWNER_REVIEW');
     await ordinaryFile(evidence.manifestPath);
     await ordinaryFile(evidence.qcPath);
     if (await sha256(evidence.manifestPath) !== ref.manifestSha256 || await sha256(evidence.qcPath) !== ref.qcSha256) {
@@ -436,23 +456,35 @@ function intersect(rect: SourceRect, crop: EdlV2Rect): SourceRect | undefined {
   const bottom = Math.min(rect.y + rect.height, crop.y + crop.h);
   return right > left && bottom > top ? { x: left, y: top, width: right - left, height: bottom - top } : undefined;
 }
-function mappedMaskRect(sourceRect: SourceRect, segment: EdlV2VideoSegment, sourceWidth: number, sourceHeight: number): SourceRect | undefined {
-  if (segment.panZoom || segment.transition === 'crossfade') throw new Error('VIDEO_QC_MASK_GEOMETRY_UNSUPPORTED');
-  let crop: EdlV2Rect;
-  if (segment.fit === 'crop' && segment.crop) crop = segment.crop;
-  else crop = { x: 0, y: 0, w: sourceWidth, h: sourceHeight };
+function mappedMaskRect(sourceRect: SourceRect, segment: EdlV2VideoSegment, sourceWidth: number, sourceHeight: number,
+  frameNumber: number): SourceRect | undefined {
+  let crop: EdlV2Rect = segment.crop ?? { x: 0, y: 0, w: sourceWidth, h: sourceHeight };
+  if (segment.panZoom) {
+    const first = Math.round(segment.outputInSec * 30);
+    const frames = Math.round(segment.outputOutSec * 30) - first;
+    const progress = frames <= 1 ? 0 : Math.max(0, Math.min(1, (frameNumber - first) / (frames - 1)));
+    const eased = segment.panZoom.easing === 'ease-in-out' ? progress * progress * (3 - 2 * progress) : progress;
+    const start = segment.panZoom.startRect;
+    const end = segment.panZoom.endRect;
+    crop = { x: start.x + (end.x - start.x) * eased, y: start.y + (end.y - start.y) * eased,
+      w: start.w + (end.w - start.w) * eased, h: start.h + (end.h - start.h) * eased };
+  }
   const clipped = intersect(sourceRect, crop);
   if (!clipped) return undefined;
-  const scale = segment.fit === 'crop' ? 1080 / crop.w : Math.min(1080 / sourceWidth, 1920 / sourceHeight);
-  const offsetX = segment.fit === 'crop' ? 0 : (1080 - sourceWidth * scale) / 2;
-  const offsetY = segment.fit === 'crop' ? 0 : (1920 - sourceHeight * scale) / 2;
+  const foreground = segment.fit === 'crop' ? { width: 1080, height: 1920 }
+    : segment.panZoom ? edlV2BlurPadForegroundSize(segment.panZoom.startRect)
+      : edlV2BlurPadForegroundSize(crop);
+  const scaleX = foreground.width / crop.w;
+  const scaleY = foreground.height / crop.h;
+  const offsetX = (1080 - foreground.width) / 2;
+  const offsetY = (1920 - foreground.height) / 2;
   // H.264 chroma subsampling and deblocking can tint pixels immediately beside a hard mask edge.
   // C1 pads sensitive regions; checking the interior avoids treating codec edge ringing as leaked UI.
   const inset = 12;
-  const x = Math.ceil(offsetX + (clipped.x - crop.x) * scale + inset);
-  const y = Math.ceil(offsetY + (clipped.y - crop.y) * scale + inset);
-  const right = Math.floor(offsetX + (clipped.x + clipped.width - crop.x) * scale - inset);
-  const bottom = Math.floor(offsetY + (clipped.y + clipped.height - crop.y) * scale - inset);
+  const x = Math.ceil(offsetX + (clipped.x - crop.x) * scaleX + inset);
+  const y = Math.ceil(offsetY + (clipped.y - crop.y) * scaleY + inset);
+  const right = Math.floor(offsetX + (clipped.x + clipped.width - crop.x) * scaleX - inset);
+  const bottom = Math.floor(offsetY + (clipped.y + clipped.height - crop.y) * scaleY - inset);
   if (right <= x || bottom <= y) throw new Error('VIDEO_QC_MASK_BOX_TOO_SMALL');
   return { x, y, width: right - x, height: bottom - y };
 }
@@ -467,13 +499,72 @@ export function inspectOpaqueRgb(frame: Buffer, frameWidth: number, frameHeight:
   return { maxChannel, pixelsChecked: rect.width * rect.height };
 }
 
+function frameHashes(text: string): string[] {
+  const hashes = text.split(/\r?\n/).filter((line) => !line.startsWith('#') && line.trim() !== '').map((line) => {
+    const match = /^\s*\d+,\s*-?\d+,\s*-?\d+,\s*\d+,\s*\d+,\s*([a-f0-9]{32})\s*$/i.exec(line);
+    if (!match) throw new Error('VIDEO_QC_FRAME_HASH_PARSE');
+    return match[1]!.toLowerCase();
+  });
+  if (!hashes.length) throw new Error('VIDEO_QC_FRAME_HASH_EMPTY');
+  return hashes;
+}
+
+/** Rebuild the C5 picture from the SHA-bound masked source, then compare every decoded frame. */
+async function replayFrameProof(plan: EditPlanV2, options: VideoQcOptions, sandbox: Sandbox,
+  inputsDir: string, outputsDir: string, durationSec: number): Promise<{ framesChecked: number; mismatchFrames: number[] }> {
+  const stageName = '.qc-replay';
+  const stageHostDir = path.join(outputsDir, stageName);
+  const replayHostPath = path.join(outputsDir, MEDIA_OUTPUT.video);
+  await mkdir(stageHostDir, { mode: 0o777 });
+  await chmod(stageHostDir, 0o777);
+  try {
+    const compiled = compileFfmpegArgs(plan, { inputsDir: '/inputs', outputsDir: '/outputs',
+      stageDir: `/outputs/${stageName}`, v2MaskEvidence: { hostInputsDir: inputsDir,
+        records: options.maskEvidence ?? {} } });
+    if (!compiled.stageArgs || !compiled.manifestFiles) throw new Error('VIDEO_QC_REPLAY_COMPILE');
+    for (const args of compiled.stageArgs) await sandbox.run(['ffmpeg', ...args], false);
+    for (const manifest of compiled.manifestFiles) {
+      if (path.dirname(manifest.path) !== `/outputs/${stageName}`) throw new Error('VIDEO_QC_REPLAY_MANIFEST');
+      await writeFile(path.join(stageHostDir, path.basename(manifest.path)), manifest.contents, { mode: 0o644 });
+    }
+    await sandbox.run(['ffmpeg', ...compiled.renderArgs], false);
+    await ordinaryFile(replayHostPath);
+    const digest = async (input: string) => frameHashes(asText((await sandbox.run([
+      'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', input,
+      '-map', '0:v:0', '-f', 'framemd5', '-',
+    ])).stdout));
+    const [actual, expected] = await Promise.all([
+      digest(`/inputs/${safeName(options.inputName)}`), digest(`/outputs/${MEDIA_OUTPUT.video}`),
+    ]);
+    const targetFrames = Math.round(durationSec * 30);
+    const mismatchFrames: number[] = [];
+    for (let frame = 0; frame < Math.max(targetFrames, actual.length, expected.length); frame += 1) {
+      if (actual[frame] === undefined || expected[frame] === undefined || actual[frame] !== expected[frame]) {
+        mismatchFrames.push(frame);
+      }
+    }
+    return { framesChecked: Math.min(actual.length, expected.length), mismatchFrames };
+  } finally {
+    await rm(stageHostDir, { recursive: true, force: true });
+    await rm(replayHostPath, { force: true });
+  }
+}
+
 async function privacyGate(plan: EditPlanV2, options: VideoQcOptions, sandbox: Sandbox,
-  inputDir: string, durationSec: number): Promise<VideoQcGate> {
+  inputDir: string, outputDir: string, durationSec: number): Promise<VideoQcGate> {
   const masked = plan.sources.filter((source) => source.privacy.requiresMask);
   if (!masked.length) return gate('privacy', 'PASS', { masksChecked: 0, samples: [] });
   const records = await loadMaskRecords(plan, options, inputDir);
+  const proof = await replayFrameProof(plan, options, sandbox, inputDir, outputDir, durationSec);
+  const transitionRanges = plan.videoTracks.flatMap((track) => track.segments)
+    .filter((segment) => segment.transition && segment.transition.type !== 'cut')
+    .map((segment) => {
+      const boundary = Math.round(segment.outputInSec * 30);
+      return { start: boundary - Math.floor(segment.transition!.durationFrames / 2),
+        end: boundary + Math.ceil(segment.transition!.durationFrames / 2) };
+    });
   const samples: Array<{ sourceId: string; timeSec: number; box: SourceRect; maxChannel: number; pixelsChecked: number }> = [];
-  const violations: VideoQcTimecode[] = [];
+  const violations: VideoQcTimecode[] = proof.mismatchFrames.map((frame) => timecode(frame / 30, (frame + 1) / 30));
   const frameCache = new Map<number, Buffer>();
   for (const record of records) {
     const source = plan.sources.find((item) => item.id === record.sourceId)!;
@@ -496,6 +587,7 @@ async function privacyGate(plan: EditPlanV2, options: VideoQcOptions, sandbox: S
     }
     for (const frameNumber of [...frameNumbers].sort((a, b) => a - b)) {
       if (frameNumber < 0 || frameNumber >= durationSec * 30) continue;
+      if (transitionRanges.some((range) => frameNumber >= range.start && frameNumber < range.end)) continue;
       const sec = (frameNumber + 0.5) / 30;
       const visible = visibleSegment(plan, sec);
       if (!visible || visible.sourceId !== source.id) continue;
@@ -518,7 +610,7 @@ async function privacyGate(plan: EditPlanV2, options: VideoQcOptions, sandbox: S
           width: rect.width, height: rect.height,
         };
         else if (manifest.probe.displayRotationDeg !== 0) throw new Error('VIDEO_QC_MASK_ROTATION');
-        const box = mappedMaskRect(rect, visible, source.width!, source.height!);
+        const box = mappedMaskRect(rect, visible, source.width!, source.height!, frameNumber);
         if (!box) continue;
         if (box.width * box.height < 16) throw new Error('VIDEO_QC_MASK_BOX_TOO_SMALL');
         const measured = inspectOpaqueRgb(frame, 1080, 1920, box);
@@ -527,8 +619,10 @@ async function privacyGate(plan: EditPlanV2, options: VideoQcOptions, sandbox: S
       }
     }
   }
-  if (!samples.length) return gate('privacy', 'PASS', { masksChecked: 0, hiddenOrOutOfRangeSources: records.length, samples });
-  return gate('privacy', violations.length ? 'FAIL' : 'PASS', { masksChecked: records.length, samples }, violations);
+  return gate('privacy', violations.length ? 'FAIL' : 'PASS', {
+    masksChecked: records.length, framesChecked: proof.framesChecked, mismatchFrames: proof.mismatchFrames,
+    samples, ...(samples.length ? {} : { hiddenOrOutOfRangeSources: records.length }),
+  }, violations);
 }
 
 function safeReason(error: unknown): string {
@@ -549,7 +643,7 @@ export async function runVideoQc(options: VideoQcOptions): Promise<VideoQcReport
   const plan = validateEditPlanV2(options.editPlan);
   const targetDurationSec = editPlanV2DurationSec(plan);
   const requiredGates = [...options.requiredGates];
-  if (!requiredGates.length || new Set(requiredGates).size !== requiredGates.length
+  if (requiredGates.length !== VIDEO_QC_GATE_IDS.length || new Set(requiredGates).size !== requiredGates.length
     || requiredGates.some((id) => !VIDEO_QC_GATE_IDS.includes(id))) throw new Error('VIDEO_QC_REQUIRED_GATES');
   const inputName = safeName(options.inputName);
   const inputsInfo = await ordinaryDir(options.hostInputsDir);
@@ -656,7 +750,7 @@ export async function runVideoQc(options: VideoQcOptions): Promise<VideoQcReport
           clicks.map((item) => timecode(item.stepTimeSec))));
       } catch (error) { gates.set('seam', notRun('seam', safeReason(error))); }
 
-      try { gates.set('privacy', await privacyGate(plan, options, sandbox, inputsInfo.path, durationSec)); }
+      try { gates.set('privacy', await privacyGate(plan, options, sandbox, inputsInfo.path, outputsInfo.path, targetDurationSec)); }
       catch (error) { gates.set('privacy', notRun('privacy', safeReason(error))); }
       try { gates.set('overlay', overlayGate(plan, options.subtitleBoxes, options.subtitlePolicy)); }
       catch (error) { gates.set('overlay', notRun('overlay', safeReason(error))); }
