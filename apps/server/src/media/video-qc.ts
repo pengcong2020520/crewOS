@@ -1,4 +1,4 @@
-import { execFile as execFileCallback } from 'node:child_process';
+import { execFile as execFileCallback, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rm, unlink, writeFile } from 'node:fs/promises';
@@ -153,6 +153,51 @@ class Sandbox {
     const result = await this.exec(this.dockerBin, args, { timeout: this.timeout, maxBuffer: 32 * 1024 * 1024, windowsHide: true });
     return { stdout: asBytes(result.stdout), stderr: asText(result.stderr) };
   }
+
+  /** One reusable cropped RGB frame; stdout is consumed with backpressure, never buffered by execFile. */
+  async inspectVideoFrames(input: string, crop: SourceRect, onFrame: (index: number, rgb: Buffer) => void): Promise<number> {
+    const args = buildMediaSandboxDockerArgs({ image: this.image, inputsDir: this.inputsDir,
+      outputsDir: this.outputsDir, outputsReadOnly: true, commandArgs: [
+        'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', input,
+        '-map', '0:v:0', '-an', '-vsync', '0', '-vf',
+        `format=rgb24,crop=${crop.width}:${crop.height}:${crop.x}:${crop.y}:exact=1`,
+        '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-',
+      ] });
+    const child = spawn(this.dockerBin, args, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    let processError: Error | undefined;
+    child.once('error', (error) => { processError = error; });
+    const closed = new Promise<number | null>((resolve) => child.once('close', (code) => resolve(code)));
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, this.timeout);
+    const frameBytes = crop.width * crop.height * 3;
+    const frame = Buffer.allocUnsafe(frameBytes);
+    let filled = 0;
+    let count = 0;
+    try {
+      for await (const chunk of child.stdout) {
+        let offset = 0;
+        while (offset < chunk.length) {
+          const bytes = Math.min(frameBytes - filled, chunk.length - offset);
+          chunk.copy(frame, filled, offset, offset + bytes);
+          filled += bytes;
+          offset += bytes;
+          if (filled === frameBytes) {
+            onFrame(count, frame);
+            count += 1;
+            filled = 0;
+          }
+        }
+      }
+      const code = await closed;
+      if (timedOut || processError || code !== 0) throw new Error('VIDEO_QC_SANDBOX_EXEC');
+      if (filled !== 0) throw new Error('VIDEO_QC_FRAME_INVALID');
+      return count;
+    } catch (error) {
+      child.kill('SIGKILL');
+      await closed;
+      throw error;
+    } finally { clearTimeout(timer); }
+  }
 }
 
 export function parseLoudnormPass1(stderr: string): NonNullable<VideoQcReport['mastering']['pass1']> {
@@ -209,7 +254,8 @@ function classifyIntervals(id: 'black' | 'freeze' | 'silence', intervals: Interv
   const exceptions: VideoQcGate['exceptions'] = [];
   const violations: VideoQcTimecode[] = [];
   for (const interval of intervals) {
-    const match = allowed.find((hold) => interval.startSec >= hold.startSec - FRAME_SEC && interval.endSec <= hold.endSec + FRAME_SEC);
+    const slack = id === 'freeze' ? FRAME_SEC : 0.000001;
+    const match = allowed.find((hold) => interval.startSec >= hold.startSec - slack && interval.endSec <= hold.endSec + slack);
     if (match) exceptions.push({ ...timecode(interval.startSec, interval.endSec), reason: match.reason });
     else violations.push(timecode(interval.startSec, interval.endSec));
   }
@@ -565,7 +611,7 @@ async function privacyGate(plan: EditPlanV2, options: VideoQcOptions, sandbox: S
     });
   const samples: Array<{ sourceId: string; timeSec: number; box: SourceRect; maxChannel: number; pixelsChecked: number }> = [];
   const violations: VideoQcTimecode[] = proof.mismatchFrames.map((frame) => timecode(frame / 30, (frame + 1) / 30));
-  const frameCache = new Map<number, Buffer>();
+  const planned = new Map<number, Array<{ sourceId: string; timeSec: number; box: SourceRect }>>();
   for (const record of records) {
     const source = plan.sources.find((item) => item.id === record.sourceId)!;
     const manifest = record.manifest;
@@ -595,14 +641,6 @@ async function privacyGate(plan: EditPlanV2, options: VideoQcOptions, sandbox: S
       const sourceFrame = Math.floor(sourceSec * sourceFps + 1e-6);
       const active = manifest.segments.filter((segment) => sourceFrame >= segment.startFrame && sourceFrame <= segment.endFrame);
       if (!active.length) continue;
-      let frame = frameCache.get(frameNumber);
-      if (!frame) {
-        const result = await sandbox.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-ss', (frameNumber / 30).toFixed(6),
-          '-i', `/outputs/${MASTERED_NAME}`, '-frames:v', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-']);
-        frame = result.stdout;
-        if (frame.length !== 1080 * 1920 * 3) throw new Error('VIDEO_QC_FRAME_INVALID');
-        frameCache.set(frameNumber, frame);
-      }
       for (const mask of active) {
         let rect = mask.sourceRect;
         if (manifest.probe.displayRotationDeg === 180) rect = {
@@ -613,15 +651,34 @@ async function privacyGate(plan: EditPlanV2, options: VideoQcOptions, sandbox: S
         const box = mappedMaskRect(rect, visible, source.width!, source.height!, frameNumber);
         if (!box) continue;
         if (box.width * box.height < 16) throw new Error('VIDEO_QC_MASK_BOX_TOO_SMALL');
-        const measured = inspectOpaqueRgb(frame, 1080, 1920, box);
-        samples.push({ sourceId: source.id, timeSec: round(sec), box, ...measured });
-        if (measured.maxChannel > 12) violations.push(timecode(sec));
+        const tasks = planned.get(frameNumber) ?? [];
+        tasks.push({ sourceId: source.id, timeSec: round(sec), box });
+        planned.set(frameNumber, tasks);
       }
     }
   }
+  let left = 1080; let top = 1920; let right = 0; let bottom = 0;
+  for (const tasks of planned.values()) for (const task of tasks) {
+    left = Math.min(left, task.box.x);
+    top = Math.min(top, task.box.y);
+    right = Math.max(right, task.box.x + task.box.width);
+    bottom = Math.max(bottom, task.box.y + task.box.height);
+  }
+  const crop = planned.size ? { x: left, y: top, width: right - left, height: bottom - top }
+    : { x: 0, y: 0, width: 1080, height: 1920 };
+  const decodedFrames = planned.size ? await sandbox.inspectVideoFrames(`/outputs/${MASTERED_NAME}`, crop, (frameNumber, frame) => {
+    for (const task of planned.get(frameNumber) ?? []) {
+      const box = { ...task.box, x: task.box.x - crop.x, y: task.box.y - crop.y };
+      const measured = inspectOpaqueRgb(frame, crop.width, crop.height, box);
+      samples.push({ ...task, ...measured });
+      if (measured.maxChannel > 12) violations.push(timecode(task.timeSec));
+    }
+  }) : 0;
+  if (planned.size && (decodedFrames !== Math.round(durationSec * 30)
+    || [...planned.keys()].some((frameNumber) => frameNumber >= decodedFrames))) throw new Error('VIDEO_QC_FRAME_COUNT');
   return gate('privacy', violations.length ? 'FAIL' : 'PASS', {
     masksChecked: records.length, framesChecked: proof.framesChecked, mismatchFrames: proof.mismatchFrames,
-    samples, ...(samples.length ? {} : { hiddenOrOutOfRangeSources: records.length }),
+    rgbFramesDecoded: decodedFrames, samples, ...(samples.length ? {} : { hiddenOrOutOfRangeSources: records.length }),
   }, violations);
 }
 

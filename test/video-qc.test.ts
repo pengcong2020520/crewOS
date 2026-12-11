@@ -162,7 +162,7 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
     const cases: Array<{ name: string; video: string; audio: string; expected?: VideoQcGateId;
       settings?: { audioDurationSec?: number; width?: number; height?: number; fps?: number; faststart?: boolean };
       patch?: Record<string, unknown>; transcriber?: AsrTranscriber; noTranscriber?: boolean;
-      mask?: 'covered' | 'uncovered'; renderPlan?: boolean; leakFrame?: number;
+      mask?: 'covered' | 'uncovered'; renderPlan?: boolean; leakFrame?: number; postRenderBlackFrames?: [number, number];
       preMaster?: 'loud' | 'quiet'; breakMastering?: boolean; breakFaststart?: boolean;
       subtitlePolicy?: 'none' | 'required'; subtitleBoxes?: Array<{ x: number; y: number; w: number; h: number }> }> = [
       { name: 'clean', video: 'null', audio: 'anull' },
@@ -178,6 +178,10 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
       { name: 'fade-through-black', video: 'null', audio: 'anull', patch: splitVideo('fade-through-black'), renderPlan: true },
       { name: 'fade-black-plus-gap', video: 'drawbox=x=0:y=0:w=iw:h=ih:c=black:t=fill:enable=between(t\\,2.25\\,2.55)',
         audio: 'anull', patch: splitVideo('fade-through-black'), renderPlan: true, expected: 'black' },
+      { name: 'fade-black-before-edge', video: 'null', audio: 'anull', patch: splitVideo('fade-through-black'),
+        renderPlan: true, postRenderBlackFrames: [29, 33], expected: 'black' },
+      { name: 'fade-black-after-edge', video: 'null', audio: 'anull', patch: splitVideo('fade-through-black'),
+        renderPlan: true, postRenderBlackFrames: [57, 61], expected: 'black' },
       { name: 'freeze', video: 'trim=duration=2.2,tpad=stop_mode=clone:stop_duration=0.8', audio: 'anull', expected: 'freeze' },
       { name: 'intentional-hold', video: 'trim=duration=2.2,tpad=stop_mode=clone:stop_duration=0.8', audio: 'anull',
         patch: { videoTracks: [{ segments: [{ sourceId: 'moving', sourceInSec: 0, sourceOutSec: 2.2,
@@ -251,10 +255,13 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
       if (fixture.mask || fixture.renderPlan) {
         const renderDir = path.join(fixtureRoot, 'rendered');
         renderFixture(IMAGE!, fixturePlan, inputsDir, renderDir, maskEvidence);
-        if (fixture.leakFrame !== undefined) {
+        if (fixture.leakFrame !== undefined || fixture.postRenderBlackFrames) {
+          const videoFilter = fixture.leakFrame !== undefined
+            ? `drawbox=x=100:y=100:w=200:h=200:c=white:t=fill:enable=eq(n\\,${fixture.leakFrame})`
+            : `drawbox=x=0:y=0:w=iw:h=ih:c=black:t=fill:enable=between(n\\,${fixture.postRenderBlackFrames![0]}\\,${fixture.postRenderBlackFrames![1]})`;
           execFileSync(DOCKER, buildMediaSandboxDockerArgs({ image: IMAGE!, inputsDir, outputsDir: renderDir,
             commandArgs: ['ffmpeg', '-y', '-hide_banner', '-nostdin', '-loglevel', 'error', '-i', '/inputs/cut.mp4',
-              '-vf', `drawbox=x=100:y=100:w=200:h=200:c=white:t=fill:enable=eq(n\\,${fixture.leakFrame})`,
+              '-vf', videoFilter,
               '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p',
               '-c:a', 'copy', '-movflags', '+faststart', '/outputs/tampered.mp4'] }),
           { timeout: 360_000, stdio: 'pipe' });
@@ -305,6 +312,8 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
       if (fixture.leakFrame !== undefined) assert.ok((report.gates.find((item) => item.id === 'privacy')?.rawValue.mismatchFrames as number[]).includes(fixture.leakFrame));
       if (fixture.name === 'fade-through-black') assert.ok((report.gates.find((item) => item.id === 'black')?.exceptions.length ?? 0) > 0);
       if (fixture.name === 'fade-black-plus-gap') assert.ok(report.gates.find((item) => item.id === 'black')?.timecodes.some((time) => time.startSec > 2));
+      if (fixture.name === 'fade-black-before-edge') assert.ok(report.gates.find((item) => item.id === 'black')?.timecodes.some((time) => time.startSec < 1));
+      if (fixture.name === 'fade-black-after-edge') assert.ok(report.gates.find((item) => item.id === 'black')?.timecodes.some((time) => time.endSec > 2));
       if (fixture.name === 'intentional-hold') assert.ok((report.gates.find((item) => item.id === 'freeze')?.exceptions.length ?? 0) > 0);
       if (fixture.noTranscriber) assert.equal(report.gates.find((item) => item.id === 'transcript')?.verdict, 'NOT_RUN');
       if (fixture.name === 'missing-subtitle-box') assert.equal(report.gates.find((item) => item.id === 'overlay')?.verdict, 'NOT_RUN');
@@ -330,3 +339,60 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('rootless Lima 60-second moving-mask cut inspects 1800 frames with bounded host RSS',
+  { skip: !IMAGE || !SHARED_ROOT || process.env.CREWOS_VIDEO_QC_LONG !== '1' }, async () => {
+    const root = mkdtempSync(path.join(SHARED_ROOT!, 'video-qc-long-'));
+    chmodSync(root, 0o755);
+    const generationDir = path.join(root, 'generation');
+    const inputsDir = path.join(root, 'inputs');
+    const outputsDir = path.join(root, 'outputs');
+    mkdirSync(generationDir, { mode: 0o755 });
+    mkdirSync(inputsDir, { mode: 0o777 }); chmodSync(inputsDir, 0o777);
+    mkdirSync(outputsDir, { mode: 0o777 }); chmodSync(outputsDir, 0o777);
+    try {
+      generate(IMAGE!, generationDir, inputsDir, 'drawbox=x=88:y=88:w=224:h=224:c=black:t=fill', 'anull',
+        { durationSec: 60 });
+      const derivativeSha256 = checksum(readFileSync(path.join(inputsDir, 'cut.mp4')));
+      const sourceSha256 = 'a'.repeat(64);
+      const maskSegments = Array.from({ length: 30 }, (_, frame) => ({
+        startFrame: frame, endFrame: frame, startSec: frame / 30, endSec: (frame + 1) / 30,
+        sourceRect: { x: 100 + frame * 3, y: 100, width: 100, height: 100 },
+        confidence: 1, reason: 'browser-avatar', source: 'fixed-geometry',
+      }));
+      const manifest = `${JSON.stringify({ schemaVersion: 1, sourceSha256, mask: 'opaque-black',
+        probe: { width: 1080, height: 1920, durationSec: 60, frameCount: 1800, frameRateNum: 30,
+          frameRateDen: 1, constantFrameRate: true, displayRotationDeg: 0 },
+        paddingPx: 12, confidenceThreshold: 1, segments: maskSegments })}\n`;
+      const qc = `${JSON.stringify({ schemaVersion: 1, status: 'PASS', derivativeSha256 })}\n`;
+      const manifestPath = path.join(root, 'mask-manifest-v1.json');
+      const qcPath = path.join(root, 'mask-qc-v1.json');
+      writeFileSync(manifestPath, manifest); writeFileSync(qcPath, qc);
+      const edit = plan(60, { videoTracks: [{ segments: Array.from({ length: 60 }, (_, second) => ({
+        sourceId: 'moving', sourceInSec: 0, sourceOutSec: 1, outputInSec: second, outputOutSec: second + 1,
+      })) }] });
+      (edit.sources[1] as Record<string, unknown>).privacy = { requiresMask: true, mask: {
+        sourceSha256, derivativeSha256, manifestSha256: checksum(manifest), qcSha256: checksum(qc),
+      } };
+      const maskEvidence = { moving: { manifestPath, qcPath, ownerReviewStatus: 'APPROVED' as const } };
+      renderFixture(IMAGE!, edit, inputsDir, path.join(root, 'rendered'), maskEvidence);
+      let peakRss = process.memoryUsage().rss;
+      const sampleRss = () => { peakRss = Math.max(peakRss, process.memoryUsage().rss); };
+      const sampler = setInterval(sampleRss, 20);
+      let report: Awaited<ReturnType<typeof runVideoQc>>;
+      try {
+        report = await runVideoQc({ editPlan: edit, hostInputsDir: inputsDir, hostOutputsDir: outputsDir,
+          inputName: 'cut.mp4', image: IMAGE!, requiredGates: VIDEO_QC_GATE_IDS, subtitlePolicy: 'none',
+          dockerBin: DOCKER, expectedNarration: { text: 'hello world' }, transcriber: fakeTranscriber('hello world'),
+          maskEvidence });
+      } finally { clearInterval(sampler); sampleRss(); }
+      const peakRssMiB = Math.ceil(peakRss / (1024 * 1024));
+      console.log(`VIDEO_QC_60S_PEAK_RSS_MIB=${peakRssMiB}`);
+      assert.ok(peakRssMiB <= 512, `host process peak RSS ${peakRssMiB} MiB exceeds 512 MiB`);
+      const privacy = report.gates.find((item) => item.id === 'privacy')!;
+      assert.equal(report.verdict, 'PASS', JSON.stringify(report.gates));
+      assert.equal(privacy.rawValue.framesChecked, 1800);
+      assert.equal(privacy.rawValue.rgbFramesDecoded, 1800);
+      assert.equal((privacy.rawValue.samples as unknown[]).length, 1800);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
