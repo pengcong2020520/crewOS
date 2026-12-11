@@ -803,7 +803,8 @@ test('the original thread retries failed delivery only and sends one durable suc
       config: mediaConfig, renderImpl: async () => { throw new Error('MEDIA_RENDER_FAILED'); } });
     assert.equal(failed.render.status, 'failed');
     await onMessage!(message('retry-outsider', '/retry', 'outsider'));
-    await onMessage!(message('retry-main', `/retry ${db.projectLabel(db.getProject(projectId)!)}`, 'owner', 'retry-main'));
+    await onMessage!(message('retry-main', `/retry ${db.projectCode(projectId)}`, 'owner', 'retry-main'));
+    assert.match(sent.at(-1)?.text ?? '', /请在项目原话题发送 \/retry/);
     await connection.drain();
     assert.equal(renders, 0);
     await onMessage!(message('retry-one', '/retry'));
@@ -925,6 +926,66 @@ test('startup upgrades a legacy render-skipped delivery after media configuratio
     assert.equal(renders, 1);
     assert.equal((db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='self_media_delivered'`)
       .get(projectId) as { n: number }).n, 2);
+  } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('configuration rollback never resends an acknowledged compatible success receipt', async () => {
+  const { root, db, projectId } = await openProject();
+  const pack = await loadCrewPack(path.resolve('crews/self-media-studio'));
+  const packHash = await hashPack(pack.dir);
+  const inbox = await mkdtemp(path.join(root, 'inbox-'));
+  await writeImages(inbox);
+  let resumes = 0;
+  let renders = 0;
+  const sent: string[] = [];
+  const renderImpl = async () => { renders += 1; return renderResult(root); };
+  const connect = (wechatEnabled: boolean) => connectBusinessChannel({
+    appId: 'app', appSecret: 'secret', domain: 'feishu', db, lanes: new Lanes(),
+    runner: { repoRoot: root, resume: async (id: string) => {
+      resumes += 1;
+      await writeArtifacts(root, id);
+      db.setProjectState(id, 'done', 'done');
+      return db.getProject(id)!;
+    } } as unknown as WorkflowRunner,
+    ingress: { allowedGroupChats: new Set(['chat']), pack, packHash },
+    channelFactory: (() => ({ on: () => () => {}, connect: async () => {}, disconnect: async () => {},
+      send: async (_chat: string, input: { text: string }) => {
+        sent.push(input.text); return { messageId: `bot-${sent.length}` };
+      },
+    } as unknown as LarkChannel)) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel,
+    selfMediaDelivery: Object.assign((request: Parameters<NonNullable<ReturnType<typeof createSelfMediaChannelHooks>['selfMediaDelivery']>>[0]) =>
+      deliverSelfMediaProject({ ...request, config: config({ renderEnabled: true, wechatPublishEnabled: wechatEnabled,
+        hostInputsDir: inbox, ffmpegImage: image }), renderImpl,
+        publishImpl: async () => { throw new Error('WECHAT_PUBLISH_FAILED'); },
+      }), { renderRequired: true, wechatRequired: wechatEnabled }),
+  });
+  try {
+    const first = await connect(false);
+    await first.drain();
+    await first.disconnect();
+    assert.equal(resumes, 1);
+    assert.equal(renders, 1);
+    assert.equal(sent.filter((text) => text.includes('自媒体投递回执') && text.includes('成片渲染：成功')).length, 1);
+    assert.equal((db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='self_media_receipt_sent'`)
+      .get(projectId) as { n: number }).n, 1);
+
+    const wechatFailed = await deliverSelfMediaProject({ db, project: db.getProject(projectId)!, repoRoot: root,
+      config: config({ renderEnabled: true, wechatPublishEnabled: true, hostInputsDir: inbox, ffmpegImage: image }),
+      renderImpl, publishImpl: async () => { throw new Error('WECHAT_PUBLISH_FAILED'); },
+    });
+    assert.equal(wechatFailed.wechat.status, 'failed');
+    assert.equal(renders, 2);
+
+    for (let restart = 0; restart < 2; restart += 1) {
+      const channel = await connect(false);
+      await channel.drain();
+      await channel.disconnect();
+    }
+    assert.equal(resumes, 1);
+    assert.equal(renders, 2);
+    assert.equal(sent.filter((text) => text.includes('自媒体投递回执') && text.includes('成片渲染：成功')).length, 1);
+    assert.equal((db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='self_media_receipt_sent'`)
+      .get(projectId) as { n: number }).n, 1);
   } finally { db.close(); await rm(root, { recursive: true, force: true }); }
 });
 

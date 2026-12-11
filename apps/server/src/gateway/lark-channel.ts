@@ -654,10 +654,13 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     if (!options.selfMediaDelivery || project.status !== 'done' || project.pack_id !== 'self-media-studio') return;
     const reply = projectReplyOptions(options.db, project.feishu_chat_id, project.id);
     let receipt: string | undefined;
+    let successful = false;
     try {
       const delivered = await options.selfMediaDelivery({ db: options.db, project, repoRoot: options.runner.repoRoot });
       if (!delivered.applicable) return;
       receipt = formatSelfMediaDeliveryReceipt(delivered);
+      successful = !delivered.packageCode && delivered.validationOk
+        && delivered.render.status !== 'failed' && delivered.wechat.status !== 'failed';
     } catch (error) {
       const code = publicMediaErrorCode(error);
       options.db.emitEvent(project.id, 'self_media_delivered', {
@@ -668,7 +671,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     }
     if (!receipt) return;
     const attempt = mediaAttempt(project.id);
-    if (attempt.status === 'success' && attempt.successKey) {
+    if (successful) {
+      if (attempt.status !== 'success' || !attempt.successKey) throw new Error('MEDIA_DELIVERY_RECORD_MISSING');
       const receiptKey = `self-media-receipt:${attempt.successKey}`;
       if (options.db.raw.prepare('SELECT 1 FROM project_events WHERE project_id=? AND dedup_key=?')
         .get(project.id, receiptKey)) return;
@@ -676,7 +680,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
         reply, durableReplyUuid('self-media-receipt', project.id, attempt.successKey), (messageId) => {
           options.db.emitEvent(project.id, 'self_media_receipt_sent', { messageId, deliveryKey: attempt.successKey }, receiptKey);
         });
-    } else if (receipt) {
+    } else {
       await channel.send(project.feishu_chat_id, { text: receipt }, reply);
     }
   };

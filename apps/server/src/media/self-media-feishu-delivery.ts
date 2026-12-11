@@ -352,31 +352,43 @@ function deliverySucceeded(stored: StoredDelivery): boolean {
     && stored.render.status !== 'failed' && stored.wechat.status !== 'failed';
 }
 
-function loadStored(db: CrewDb, projectId: string, config: SelfMediaDeliveryConfig): SelfMediaDeliveryResult | undefined {
-  const rows = db.raw.prepare(`SELECT payload_json FROM project_events
+function compatibleSuccess(stored: StoredDelivery, required: { render?: boolean; wechat?: boolean }): boolean {
+  return deliverySucceeded(stored) && (!required.render || stored.render.status === 'ok')
+    && (!required.wechat || stored.wechat.status === 'ok');
+}
+
+// Replay and receipt recovery must select the same successful row. A newer
+// failure from another configuration cannot replace its receipt identity.
+function compatibleSuccessRow(db: CrewDb, projectId: string,
+  required: { render?: boolean; wechat?: boolean }): { stored: StoredDelivery; key: string } | 'invalid' | undefined {
+  const rows = db.raw.prepare(`SELECT dedup_key,payload_json FROM project_events
     WHERE project_id=? AND kind='self_media_delivered' AND (dedup_key=? OR dedup_key LIKE ?)
     ORDER BY seq DESC`)
-    .all(projectId, dedupKey(projectId), `${dedupKey(projectId)}:success%`) as Array<{ payload_json: string }>;
+    .all(projectId, dedupKey(projectId), `${dedupKey(projectId)}:success%`) as Array<{ dedup_key: string; payload_json: string }>;
   for (const row of rows) {
     const stored = parseStored(row.payload_json);
-    if (!stored) {
-      return {
-        applicable: true,
-        projectId,
-        replayed: true,
-        title: '',
-        authorBlank: false,
-        validationOk: false,
-        previewRelPath: '',
-        packageCode: 'MEDIA_DELIVERY_RECORD_INVALID',
-        render: { status: 'failed', code: 'MEDIA_DELIVERY_RECORD_INVALID' },
-        wechat: skippedWechat(),
-      };
-    }
-    if (deliverySucceeded(stored) && (!config.renderEnabled || stored.render.status === 'ok')
-      && (!config.wechatPublishEnabled || stored.wechat.status === 'ok')) return asResult(projectId, stored, true);
+    if (!stored) return 'invalid';
+    if (compatibleSuccess(stored, required)) return { stored, key: row.dedup_key };
   }
   return undefined;
+}
+
+function loadStored(db: CrewDb, projectId: string, config: SelfMediaDeliveryConfig): SelfMediaDeliveryResult | undefined {
+  const row = compatibleSuccessRow(db, projectId,
+    { render: config.renderEnabled, wechat: config.wechatPublishEnabled });
+  if (row === 'invalid') return {
+    applicable: true,
+    projectId,
+    replayed: true,
+    title: '',
+    authorBlank: false,
+    validationOk: false,
+    previewRelPath: '',
+    packageCode: 'MEDIA_DELIVERY_RECORD_INVALID',
+    render: { status: 'failed', code: 'MEDIA_DELIVERY_RECORD_INVALID' },
+    wechat: skippedWechat(),
+  };
+  return row ? asResult(projectId, row.stored, true) : undefined;
 }
 
 function loadPublishedAttempt(db: CrewDb, projectId: string): SelfMediaWechatSummary | undefined {
@@ -403,15 +415,11 @@ export function selfMediaDeliveryAttemptState(db: CrewDb, projectId: string,
   required: { render?: boolean; wechat?: boolean } = {}): {
   status: 'none' | 'failed' | 'success'; successKey?: string;
 } {
-  const latest = db.raw.prepare(`SELECT dedup_key,payload_json FROM project_events
-    WHERE project_id=? AND kind='self_media_delivered' ORDER BY seq DESC LIMIT 1`)
-    .get(projectId) as { dedup_key: string | null; payload_json: string } | undefined;
-  if (!latest) return { status: 'none' };
-  const stored = parseStored(latest.payload_json);
-  return stored && deliverySucceeded(stored) && (!required.render || stored.render.status === 'ok')
-    && (!required.wechat || stored.wechat.status === 'ok')
-    ? { status: 'success', ...(latest.dedup_key ? { successKey: latest.dedup_key } : {}) }
-    : { status: 'failed' };
+  const matching = compatibleSuccessRow(db, projectId, required);
+  if (matching && matching !== 'invalid') return { status: 'success', successKey: matching.key };
+  const latest = db.raw.prepare(`SELECT 1 FROM project_events
+    WHERE project_id=? AND kind='self_media_delivered' LIMIT 1`).get(projectId);
+  return latest ? { status: 'failed' } : { status: 'none' };
 }
 
 async function ensureRepoDir(repoReal: string, parts: readonly string[]): Promise<string> {
