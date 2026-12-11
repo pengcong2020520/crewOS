@@ -140,13 +140,17 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
       if (!input.rootId || input.rootId !== target.feishu_root_id) return { handled: true, text: '请在项目原话题发送 /retry。' };
       if (target.owner_union_id !== input.actorId) return { handled: true, text: '只有项目负责人可以重试投递。' };
       if (!input.messageId) return { handled: true, text: '重试指令缺少可信消息 ID，未执行。' };
-      if (selfMediaDeliveryAttemptState(db, target.id, input.selfMediaDeliveryRequirements).status !== 'failed') {
+      const delivery = selfMediaDeliveryAttemptState(db, target.id, input.selfMediaDeliveryRequirements);
+      const receiptPending = delivery.status === 'success' && Boolean(delivery.successKey?.includes(':success:'))
+        && !db.raw.prepare('SELECT 1 FROM project_events WHERE project_id=? AND dedup_key=?')
+          .get(target.id, `self-media-receipt:${delivery.successKey}`);
+      if (delivery.status !== 'failed' && !receiptPending) {
         return { handled: true, text: '该项目没有待重试的投递；成功回执不会重复发送。' };
       }
       const accepted = db.emitEvent(target.id, 'self_media_delivery_retry_command',
         { messageId: input.messageId, actorId: input.actorId }, `self-media-delivery-retry-command:${input.messageId}`);
       return accepted
-        ? { handled: true, text: `${db.projectLabel(target)}：只重试成片投递，团队工作流不会重新执行。`, retryDeliveryProjectId: target.id }
+        ? { handled: true, text: `${db.projectLabel(target)}：只恢复投递或回执，团队工作流不会重新执行。`, retryDeliveryProjectId: target.id }
         : { handled: true, text: '这条投递重试指令已处理；不会重复执行。' };
     }
     if (!input.runner) return { handled: true, text: '正式工作流尚未连接，不能重试。' };

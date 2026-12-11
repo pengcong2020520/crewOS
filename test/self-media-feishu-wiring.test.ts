@@ -928,6 +928,48 @@ test('startup upgrades a legacy render-skipped delivery after media configuratio
   } finally { db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+test('thread retry recovers an unconfirmed success receipt without rendering again', async () => {
+  const { root, db, projectId } = await openProject();
+  const pack = await loadCrewPack(path.resolve('crews/self-media-studio'));
+  const packHash = await hashPack(pack.dir);
+  const inbox = await mkdtemp(path.join(root, 'inbox-'));
+  await writeArtifacts(root, projectId);
+  await writeImages(inbox);
+  db.setProjectState(projectId, 'done', 'done');
+  const mediaConfig = config({ renderEnabled: true, wechatPublishEnabled: false, hostInputsDir: inbox, ffmpegImage: image });
+  let renders = 0;
+  await deliverSelfMediaProject({ db, project: db.getProject(projectId)!, repoRoot: root,
+    config: mediaConfig, renderImpl: async () => { renders += 1; return renderResult(root); } });
+  db.emitEvent(projectId, 'self_media_delivery_auto_retry', { attempt: 1 });
+  db.emitEvent(projectId, 'self_media_delivery_auto_retry', { attempt: 2 });
+  const sent: string[] = [];
+  let onMessage: ((message: NormalizedMessage) => Promise<void>) | undefined;
+  const hook = Object.assign((request: Parameters<NonNullable<ReturnType<typeof createSelfMediaChannelHooks>['selfMediaDelivery']>>[0]) =>
+    deliverSelfMediaProject({ ...request, config: mediaConfig,
+      renderImpl: async () => { renders += 1; return renderResult(root); } }), { renderRequired: true });
+  const channel = await connectBusinessChannel({ appId: 'app', appSecret: 'secret', domain: 'feishu', db,
+    lanes: new Lanes(), runner: { repoRoot: root, resume: async () => { throw new Error('TEAM_MUST_NOT_RERUN'); } } as unknown as WorkflowRunner,
+    ingress: { allowedGroupChats: new Set(['chat']), pack, packHash },
+    channelFactory: (() => ({ on: (_name: string, handler: typeof onMessage) => { onMessage = handler; return () => {}; },
+      connect: async () => {}, disconnect: async () => {},
+      send: async (_chat: string, input: { text: string }) => { sent.push(input.text); return { messageId: `bot-${sent.length}` }; },
+    } as unknown as LarkChannel)) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel,
+    selfMediaDelivery: hook,
+  });
+  try {
+    await onMessage!({ messageId: 'receipt-retry', chatId: 'chat', chatType: 'group', rootId: 'root',
+      senderId: 'owner', content: '/retry', rawContentType: 'text', resources: [], mentions: [],
+      mentionAll: false, mentionedBot: false, createTime: Date.now(),
+      raw: { sender: { sender_id: { union_id: 'owner' } } },
+    });
+    await channel.drain();
+    assert.equal(renders, 1);
+    assert.equal(sent.filter((text) => text.includes('自媒体投递回执')).length, 1);
+    assert.equal((db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='self_media_receipt_sent'`)
+      .get(projectId) as { n: number }).n, 1);
+  } finally { await channel.disconnect(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
 test('an invalid inbox ref fails before the workflow resumes', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-feishu-inbox-'));
   const db = new CrewDb(path.join(root, 'crewos.sqlite'));
