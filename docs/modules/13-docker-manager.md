@@ -1,5 +1,26 @@
 # 13-docker-manager · 受限计算与预览容器
 
+## 成片母带与自动质量门（C7）
+
+`apps/server/src/media/video-qc.ts` 是独立的后渲染库入口；调用方交入 EDL v2、原始成片、预期口播、C1 manifest 的受信路径、固定 `media-ffmpeg@sha256` 镜像和必需门列表。它先在与渲染器相同的 rootless、非 root、无网络、只读根、受限 CPU／内存容器中执行两遍 `loudnorm`：第一遍保存 `input_i/input_lra/input_tp/input_thresh/target_offset`，第二遍按第一遍读数修正到 **-14 LUFS integrated、真峰值不高于 -2 dBTP**。输出使用 `-c:v copy`、AAC 48 kHz 和 `+faststart`，不重编码画面。原片、母带和报告分别保存 SHA-256；若母带或任何必需检查失败，产物不能交付。C9 负责实际调用与可恢复账本；此库不改渲染器或 EDL schema。
+
+| 门 ID | 阈值与原始证据 | 例外 |
+| --- | --- | --- |
+| `spec` | ffprobe：1080×1920、H.264 `yuv420p`、恒定 30 fps、AAC 48 kHz、1:1 SAR、`moov` 在 `mdat` 前；容器时长距 EDL 目标 ≤0.10 秒。逐项保存探测值。 | 无。 |
+| `av_sync` | 原始成片与母带后的音频、视频流时长差均 ≤1/30 秒；保存两次的流时长和差值。母带按 EDL 样本数收口，原片的不同步不会被修正结果掩盖。 | 无。 |
+| `loudness` | 母带后 `ebur128=peak=true` 独立测得 integrated LUFS 在 -14±0.5，true peak ≤-2 dBTP；保存第一遍和最终原始读数。 | 无。 |
+| `black` | `blackdetect`：亮度阈值 0.10，连续 ≥0.10 秒；任何未声明区间阻断。 | 当前 EDL v2 没有黑场声明字段，故无豁免；以后仅从 EDL 的明确区间导入。 |
+| `freeze` | `freezedetect`：噪声阈值 -50 dB，连续 ≥0.50 秒；保存每段起止。 | `videoHolds[]` 中完全覆盖的静帧区间。 |
+| `silence` | `silencedetect`：-40 dBFS、连续 ≥0.50 秒；保存每段起止。 | 当前 EDL v2 的音轨连续且无静音声明字段，故无豁免。 |
+| `seam` | 每个 EDL 口播拼接点周围 ±5 ms 的 PCM 样本阶跃：绝对跳变 >0.15 满幅且 >附近样本差中位数 8 倍即阻断；保存每缝峰值、比值和时码。 | 只有真正的口播分段边界参与。 |
+| `privacy` | 对每个在可见轨的 C1 `opaque-black` 源框，按源时码与 EDL crop／blur-pad 前景映射到成片；抽查每 2 秒及框／镜头边界邻近帧，避开 H.264 边缘振铃的内缩 12 px 区域 RGB 每通道 ≤12。核对 manifest 原字节 SHA、源 SHA 与派生件 SHA；映射不确定或样帧不可读为 `NOT_RUN`。 | 无。C1 的全源逐帧覆盖证据仍须独立通过；本门检查成片二次变换。 |
+| `overlay` | EDL 每个 overlay 盒与 C6 提供的字幕实际像素盒必须位于 x∈[86.4,993.6]、y∈[230.4,1440] 的 1080×1920 安全区（左右 8%、顶部 12%、底部 25% 预留字幕）；逐盒保存坐标。调用方必须明确 `subtitlePolicy: none|required`，选择 `required` 却没有字幕盒为 `NOT_RUN`。 | 无。当前 EDL v2 尚无字幕盒字段，由 C6 的实际布局结果注入。 |
+| `transcript` | 在同一沙箱从母带抽出临时 16 kHz 单声道 WAV，注入 `AsrTranscriber` 重转写最终音轨，随后删除 WAV；按中文字符／英文词序列对照预期口播，任何缺词或多词阻断，保留差异及可定位时码。 | 没配置 transcriber、没有预期文本或 ASR 失败为 `NOT_RUN`。 |
+
+`requiredGates` 必须显式列出上述门 ID，不能用默认的暗含“可选检查”；只有全部必需门为 `PASS`、母带与审阅图生成成功且工具版本可记录，总判决才是 `PASS`，`FAIL`／`NOT_RUN` 一律 `BLOCK`。每门 JSON 记录阈值、原始值、违规时码、适用的 EDL 例外和判决；报告有 schema 版本、工具版本、镜像摘要、输入／母带 SHA-256 与相对文件名，不含宿主绝对路径。每 2 秒生成联系表帧，且每个音画接缝导出全分辨率关键帧，供 C9/C11 和本机人工复核。所有 FFmpeg／ffprobe 调用必须复用 `buildMediaSandboxDockerArgs`；输出目录必须是空的普通目录，报告写入前核对所有生成文件为本地普通文件。生产转写由 C2 接线，本 PR 的 fake transcriber 只证明协议和失败语义，不代表真实中文 ASR 验收。
+
+2026-12-11 C7 harness：`npm test` 为 744 通过、0 失败、5 跳过；`npm run check` 与 `npm run check:clean-runtimes` 通过。将编译后的库与测试复制到本机 `crewos-resident`，使用 guest 的 rootless Docker 与固定 `crewos/media-ffmpeg@sha256:4107eb0dedede2e0bc1b142f73a8f4fc061a58150527f98653263c23bba49c86` 跑 `node --test dist/test/video-qc.test.js`，5 个测试通过，包含 22 种临时合成成片配置：干净片、规格／A/V 故障、母带前高低响度与被故意绕过的第二遍、黑／冻／静音／点击、C1 格式遮挡框的覆盖与漏盖、图文盒、安全 hold、吞字与缺转写器。每个故障配置只触发预期门；缺转写器和缺字幕盒为 `NOT_RUN`／总 `BLOCK`。干净片的原始与母带视频流哈希相同，联系表存在、接缝 JPEG 为 1080×1920；测试临时媒体已删除，未进入仓库。这只证明合成片和 fake ASR，尚未验证首件私有素材、C2 生产转写、C5 动态 pan/zoom／交叠转场或 C6 实际字幕盒；遮挡源遇到未核实的 pan/zoom／交叠转场会 `NOT_RUN` 并阻断。
+
 ## EDL v2 多轨渲染契约（C3）
 
 `apps/server/src/media/edl-schema.ts` 保留 v1 的 `clips[]` 契约；v1 继续走原有逐片音画拼接。v2 用独立的 `sources`、一条 `audioTrack`、一到多条 `videoTracks`，成片固定为 9:16，默认 1080×1920、30 fps；编译器输出 H.264/AAC、`yuv420p`、`faststart` 的 ffmpeg 参数数组，不拼 shell 命令。当前调用方可用 `validateEditPlanV2` 校验 v2，再用 `compileFfmpegArgs` 编译；v2 必须顺序运行返回的逐段 `stageArgs`，先写入返回的 concat 清单，再运行最终 `renderArgs`。视频 stage 是固定帧数的 H.264 MP4，口播 stage 是固定采样数的 PCM WAV；最终命令按清单流式复制视频、一次编码整条 AAC。每个 stage 只打开一个源并在固定 2 GiB／2 CPU、无网络的 rootless 容器里处理一个可见画面段或口播段，不能让 20 组全分辨率滤镜同时驻留内存。stage 必须放在本机私有成片目录的临时子目录，失败或完成均清理，且任何 stage 失败即不得运行最终命令。现有 v1 入口保持原样，生产三版接线留给 C9。
