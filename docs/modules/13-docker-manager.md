@@ -1,5 +1,24 @@
 # 13-docker-manager · 受限计算与预览容器
 
+## EDL v2 多轨渲染契约（C3）
+
+`apps/server/src/media/edl-schema.ts` 保留 v1 的 `clips[]` 契约；v1 继续走原有逐片音画拼接。v2 用独立的 `sources`、一条 `audioTrack`、一到多条 `videoTracks`，成片固定为 9:16，默认 1080×1920、30 fps；编译器输出 H.264/AAC、`yuv420p`、`faststart` 的 ffmpeg 参数数组，不拼 shell 命令。当前调用方可用 `validateEditPlanV2` 校验 v2，再用 `compileFfmpegArgs` 编译；v2 必须顺序运行返回的逐段 `stageArgs`，先写入返回的 concat 清单，再运行最终 `renderArgs`。视频 stage 是固定帧数的 H.264 MP4，口播 stage 是固定采样数的 PCM WAV；最终命令按清单流式复制视频、一次编码整条 AAC。每个 stage 只打开一个源并在固定 2 GiB／2 CPU、无网络的 rootless 容器里处理一个可见画面段或口播段，不能让 20 组全分辨率滤镜同时驻留内存。stage 必须放在本机私有成片目录的临时子目录，失败或完成均清理，且任何 stage 失败即不得运行最终命令。现有 v1 入口保持原样，生产三版接线留给 C9。
+
+| 字段 | 当前规则 |
+| --- | --- |
+| `sources[]` | 相对 ASCII 别名、素材类型、已探测时长／视频尺寸、逐素材隐私要求；源片段不得越过声明时长。需要遮挡的素材的 `path` 必须指向 C1 已遮挡的私有派生件，且附下述内容哈希绑定；没有可信本机证据时编译器拒绝。 |
+| `audioTrack.segments[]` | 唯一主音轨；每段声明源入／出点与成片入／出点，等速、连续，从 0 覆盖成片。可从纯音频文件剪原声。 |
+| `videoTracks[].segments[]` | 每段声明源入／出点与成片入／出点，等速；同轨不可重叠。跨轨重叠时，数组中靠后的轨道在重叠区可见。所有可见区间合起来必须覆盖成片。 |
+| `videoHolds[]` | 只可填视频轨的空档，复制紧邻前一可见画面的末帧；未声明的画面空档报错，不能退回黑底。 |
+| `fit` | 省略时为 `blur-pad`：将横屏源放大模糊作满屏背景，再把完整前景按比例居中；`crop` 要求明确源像素矩形，矩形须在声明尺寸内，接近 9:16。 |
+| `overlays[]` | 预留图片叠画的源、成片时段与 `x/y/w/h` 盒；校验几何和引用，但 C3 编译时明确报未实现，交 C6。 |
+
+主音轨和视频轨各至多 64 段。成片时间先从全局零点量化到 30 fps 帧网格，每段按其全局起止帧分配整数帧；声明的毫秒时码不逐段向上取整，最终画面时长与主音轨均须落在成片声明时长的一帧内。hold 从上一可见段的实际末帧复制，不重新猜测源片帧率。源别名、ID、时码、轨数、片段数和时长均有上限；未知字段拒绝。v2 的 `panZoom`、`transition`、`lut`、`coverFrameSec` 即使格式有效也由编译器明确拒绝，分别留给 C5/C6，不会静默丢弃。
+
+C1→C3 的最小绑定按 C1 已合并的 `mask-manifest-v1.json` 与 `mask-qc-v1.json` 原样字段定义，不 import C1 实现。EDL 的 `privacy.mask` 记录 `sourceSha256`、`derivativeSha256`、`manifestSha256`、`qcSha256` 四个 SHA-256；后两个分别是两份 JSON 文件的**原始字节**哈希。C1 manifest 的 `schemaVersion: 1`、`sourceSha256`、`mask: opaque-black` 与非空 `segments` 必须匹配；C1 QC 的 `schemaVersion: 1`、`status: PASS`、`derivativeSha256` 必须匹配。编译 v2 时，可信调用方另传本机输入目录、两份 C1 文件路径与独立账本中的 `ownerReviewStatus: APPROVED`；编译器读取普通文件、核对四个哈希及实际将挂载的输入文件字节哈希。C1 当前返回 `PENDING_OWNER_REVIEW`，C9 负责在负责人本机批准后提供可信审批记录、在不可变私有目录暂存并于实际执行前复核；模型写在 EDL 里的“已批准”文字不算授权。任一文件、哈希、PASS 状态或审批缺失即拒绝。C3 不生成遮挡像素，也不把原片、预览或证据发出本机；C6、C7 分别负责文字／封面和成片 QC。
+
+2026-12-11 的 C3 harness：本轮 `npm test` 为 735 通过、0 失败、3 跳过；`npm run check`、`npm run check:clean-runtimes` 通过。另在本机 `crewos-resident` 的 rootless Docker 内，使用固定 `crewos/media-ffmpeg@sha256:4107eb0dedede2e0bc1b142f73a8f4fc061a58150527f98653263c23bba49c86` 镜像运行 `test/media-edl-v2.test.ts`，8 例全通过。除原有 10 秒不对齐切点与 6 fps hold 外，新增 60 秒实片：输入为临时生成的 MP3 和两段无声 1920×1080 视频，分别剪出 20 段口播、20 段 B-roll；各段及最终拼接都经 `--memory=2g --cpus=2 --network=none` 沙箱执行，全部退出码为 0。`ffprobe` 核对成片 1080×1920、30 fps、H.264/AAC、1800 帧及音画时长距声明 60 秒不超过一帧；`blackdetect` 未报告黑画区间。临时素材和 stage 均清理、不入仓库；该证据不涵盖首件私有素材、遮挡执行、飞书送达或三版生产链。
+
 ## 模型网关网络模板（2026-12-05）
 
 本轮把 Bifrost Compose 改为「Bifrost 只接 `model-internal`；出口记账件同时接 `model-internal` 与 `model-egress`」。前者标记 `internal: true`，Bifrost 没有默认网桥、公网出口或宿主机端口；真实供应商密钥只在出口记账件环境中，Bifrost 仅有内部令牌和自己的 setup token。出口记账件把私有 SQLite WAL 库放在独立持久卷，控制 API 仅发布宿主机回环端口并要求独立管理员令牌。未来模型容器只接 `model-internal`，不得同时接 `model-egress`、预览网络或默认可出网网络。现有计算沙箱与预览租约网络不在本 PR 迁移，也不把它们接到 Bifrost。

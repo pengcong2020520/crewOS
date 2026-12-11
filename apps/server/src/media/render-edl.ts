@@ -1,5 +1,10 @@
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import { editPlanDurationSec, validateEditPlan, type EditClip, type EditPlan, type EditTitleCard } from './edl-schema.js';
+import {
+  editPlanDurationSec, editPlanV2DurationSec, validateEditPlan, validateEditPlanV2,
+  type EditClip, type EditPlan, type EditPlanV2, type EditTitleCard, type EdlV2Source, type EdlV2VideoSegment,
+} from './edl-schema.js';
 
 /** Image contract: the media-ffmpeg rootfs contains this font. The compiler never shells out. */
 export const MEDIA_FFMPEG_FONT = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
@@ -12,8 +17,28 @@ export const MEDIA_OUTPUT = {
 
 export interface CompiledFfmpegArgs {
   renderArgs: string[];
+  /** v2 only: run these in order before renderArgs, in the same sandbox mounts. */
+  stageArgs?: string[][];
+  /** v2 only: write these UTF-8 files before the final concat command. */
+  manifestFiles?: Array<{ path: string; contents: string }>;
   contactSheetArgs: string[];
   coverArgs?: string[];
+}
+/** Host-only evidence supplied by a trusted C9 ledger, never by model-authored EDL JSON. */
+export interface EdlV2MaskEvidence {
+  hostInputsDir: string;
+  records: Record<string, {
+    manifestPath: string;
+    qcPath: string;
+    ownerReviewStatus: 'APPROVED' | 'PENDING_OWNER_REVIEW' | 'REJECTED';
+  }>;
+}
+export interface MediaCompilePaths {
+  inputsDir: string;
+  outputsDir: string;
+  /** Immediate child of outputsDir. The executor creates and cleans this private directory. */
+  stageDir?: string;
+  v2MaskEvidence?: EdlV2MaskEvidence;
 }
 export interface MediaSandboxSpec {
   image: string;
@@ -88,6 +113,80 @@ function containedFile(root: string, relativePath: string): string {
   return full;
 }
 
+function hashedRegularFile(file: string, maxBytes: number, keepBytes = false): { sha256: string; bytes?: Buffer } {
+  try {
+    if (typeof file !== 'string' || !path.isAbsolute(file)) fail('EDL_V2_MASK_EVIDENCE_INVALID');
+    const before = lstatSync(file);
+    if (!before.isFile() || before.isSymbolicLink() || before.size <= 0 || before.size > maxBytes) fail('EDL_V2_MASK_EVIDENCE_INVALID');
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) fail('EDL_V2_MASK_EVIDENCE_INVALID');
+      const hash = createHash('sha256');
+      const buffer = Buffer.allocUnsafe(64 * 1024);
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for (;;) {
+        const count = readSync(fd, buffer, 0, buffer.length, null);
+        if (count === 0) break;
+        total += count;
+        if (total > maxBytes) fail('EDL_V2_MASK_EVIDENCE_INVALID');
+        hash.update(buffer.subarray(0, count));
+        if (keepBytes) chunks.push(Buffer.from(buffer.subarray(0, count)));
+      }
+      if (total !== before.size) fail('EDL_V2_MASK_EVIDENCE_INVALID');
+      return { sha256: hash.digest('hex'), ...(keepBytes ? { bytes: Buffer.concat(chunks) } : {}) };
+    } finally { closeSync(fd); }
+  } catch (error) {
+    if (error instanceof Error && error.message === 'EDL_V2_MASK_EVIDENCE_INVALID') throw error;
+    fail('EDL_V2_MASK_EVIDENCE_INVALID');
+  }
+}
+
+function evidenceJson(file: string, expectedSha: string): Record<string, unknown> {
+  const result = hashedRegularFile(file, 1_000_000, true);
+  if (result.sha256 !== expectedSha) fail('EDL_V2_MASK_MISMATCH');
+  try {
+    const parsed: unknown = JSON.parse(result.bytes!.toString('utf8'));
+    const record = asRecord(parsed);
+    if (!record) fail('EDL_V2_MASK_EVIDENCE_INVALID');
+    return record;
+  } catch (error) {
+    if (error instanceof Error && error.message === 'EDL_V2_MASK_EVIDENCE_INVALID') throw error;
+    fail('EDL_V2_MASK_EVIDENCE_INVALID');
+  }
+}
+
+function verifyV2MaskedSource(source: EdlV2Source, evidence: EdlV2MaskEvidence | undefined): void {
+  const mask = source.privacy.mask;
+  if (!mask) fail('EDL_V2_MASK_REQUIRED');
+  if (!evidence || !Object.hasOwn(evidence.records ?? {}, source.id)) fail('EDL_V2_MASK_VERIFICATION_REQUIRED');
+  const record = evidence.records[source.id]!;
+  if (!record || typeof record !== 'object') fail('EDL_V2_MASK_VERIFICATION_REQUIRED');
+  if (record.ownerReviewStatus !== 'APPROVED') fail('EDL_V2_MASK_NOT_APPROVED');
+  const manifest = evidenceJson(record.manifestPath, mask.manifestSha256);
+  const qc = evidenceJson(record.qcPath, mask.qcSha256);
+  if (manifest.schemaVersion !== 1 || manifest.sourceSha256 !== mask.sourceSha256
+    || manifest.mask !== 'opaque-black' || !Array.isArray(manifest.segments) || manifest.segments.length === 0
+    || qc.schemaVersion !== 1 || qc.status !== 'PASS' || qc.derivativeSha256 !== mask.derivativeSha256) {
+    fail('EDL_V2_MASK_MISMATCH');
+  }
+  try {
+    const root = absoluteDir(evidence.hostInputsDir);
+    if (!lstatSync(root).isDirectory() || lstatSync(root).isSymbolicLink()) fail('EDL_V2_MASK_EVIDENCE_INVALID');
+    const rootReal = realpathSync(root);
+    const actualInput = containedFile(root, source.path);
+    const relative = path.relative(rootReal, realpathSync(actualInput));
+    if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      fail('EDL_V2_MASK_EVIDENCE_INVALID');
+    }
+    if (hashedRegularFile(actualInput, 2_147_483_648).sha256 !== mask.derivativeSha256) fail('EDL_V2_MASK_INPUT_MISMATCH');
+  } catch (error) {
+    if (error instanceof Error && /^EDL_V2_MASK_/.test(error.message)) throw error;
+    fail('EDL_V2_MASK_EVIDENCE_INVALID');
+  }
+}
+
 function outputFile(outputsDir: string, name: string): string {
   return path.join(absoluteDir(outputsDir), name);
 }
@@ -122,7 +221,8 @@ function clipAudio(index: number, clip: EditClip, label: string): string {
  * (`/inputs` and `/outputs` inside the sandbox). Write `captions.srt` before the render argv runs.
  * Pass the result to `execFile('ffmpeg', args)`. Never join it into a shell string.
  */
-export function compileFfmpegArgs(plan: EditPlan, paths: { inputsDir: string; outputsDir: string }): CompiledFfmpegArgs {
+export function compileFfmpegArgs(plan: EditPlan | EditPlanV2, paths: MediaCompilePaths): CompiledFfmpegArgs {
+  if (plan.schemaVersion === 2) return compileFfmpegArgsV2(plan, paths);
   const normalized = validateEditPlan(plan);
   const width = normalized.resolution?.width;
   const height = normalized.resolution?.height;
@@ -223,6 +323,168 @@ export function compileFfmpegArgs(plan: EditPlan, paths: { inputsDir: string; ou
   return compiled;
 }
 
+interface V2VideoPiece {
+  segment: EdlV2VideoSegment;
+  startMs: number;
+  endMs: number;
+  holdOf?: number;
+}
+
+/** Higher numbered tracks cover lower tracks. Holds clone the last visible frame. */
+function v2VideoPieces(plan: EditPlanV2): V2VideoPiece[] {
+  const durationMs = Math.round(editPlanV2DurationSec(plan) * 1000);
+  const boundaries = new Set<number>([0, durationMs]);
+  for (const track of plan.videoTracks) for (const segment of track.segments) {
+    boundaries.add(Math.round(segment.outputInSec * 1000));
+    boundaries.add(Math.round(segment.outputOutSec * 1000));
+  }
+  for (const hold of plan.videoHolds ?? []) {
+    boundaries.add(Math.round(hold.outputInSec * 1000));
+    boundaries.add(Math.round(hold.outputOutSec * 1000));
+  }
+  const sorted = [...boundaries].sort((a, b) => a - b);
+  const pieces: V2VideoPiece[] = [];
+  let lastVisibleIndex: number | undefined;
+  for (let index = 0; index + 1 < sorted.length; index += 1) {
+    const startMs = sorted[index]!;
+    const endMs = sorted[index + 1]!;
+    if (endMs <= startMs) continue;
+    let active: EdlV2VideoSegment | undefined;
+    for (const track of plan.videoTracks) {
+      const selected = track.segments.find((segment) =>
+        Math.round(segment.outputInSec * 1000) <= startMs && Math.round(segment.outputOutSec * 1000) >= endMs);
+      if (selected) active = selected;
+    }
+    if (active) {
+      const previous = pieces.at(-1);
+      if (previous?.segment === active && previous.holdOf === undefined && previous.endMs === startMs) {
+        previous.endMs = endMs;
+      } else {
+        pieces.push({ segment: active, startMs, endMs });
+      }
+      lastVisibleIndex = pieces.length - 1;
+      continue;
+    }
+    if (lastVisibleIndex === undefined) fail('EDL_V2_HOLD_WITHOUT_FRAME');
+    const previous = pieces.at(-1);
+    if (previous?.holdOf === lastVisibleIndex && previous.endMs === startMs) {
+      previous.endMs = endMs;
+    } else {
+      pieces.push({ segment: pieces[lastVisibleIndex]!.segment, startMs, endMs, holdOf: lastVisibleIndex });
+    }
+  }
+  return pieces;
+}
+
+function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): CompiledFfmpegArgs {
+  const normalized = validateEditPlanV2(plan);
+  for (const source of normalized.sources) {
+    if (source.privacy.requiresMask) verifyV2MaskedSource(source, paths.v2MaskEvidence);
+  }
+  if (normalized.overlays?.length) fail('EDL_V2_UNSUPPORTED_OVERLAY');
+  if (normalized.coverFrameSec !== undefined) fail('EDL_V2_UNSUPPORTED_COVER');
+  for (const track of normalized.videoTracks) for (const segment of track.segments) {
+    if (segment.panZoom) fail('EDL_V2_UNSUPPORTED_PAN_ZOOM');
+    if (segment.transition) fail('EDL_V2_UNSUPPORTED_TRANSITION');
+    if (segment.lut) fail('EDL_V2_UNSUPPORTED_LUT');
+  }
+  const inputsDir = absoluteDir(paths.inputsDir);
+  const outputsDir = absoluteDir(paths.outputsDir);
+  const stageDir = absoluteDir(paths.stageDir ?? path.join(outputsDir, '.edl-v2-stage'));
+  if (path.dirname(stageDir) !== outputsDir) fail('EDL_V2_STAGE_DIR_INVALID');
+  const sources = new Map(normalized.sources.map((source) => [source.id, source]));
+  const videoPieces = v2VideoPieces(normalized);
+  const frameCounts = videoPieces.map((piece) => {
+    // Both endpoints are rounded from global time zero; per-piece ceil would drift.
+    const startFrame = Math.round(piece.startMs * 30 / 1000);
+    const endFrame = Math.round(piece.endMs * 30 / 1000);
+    if (endFrame <= startFrame) fail('EDL_V2_SEGMENT_TOO_SHORT');
+    return endFrame - startFrame;
+  });
+  const durationMs = Math.round(editPlanV2DurationSec(normalized) * 1000);
+  if (frameCounts.reduce((sum, count) => sum + count, 0) !== Math.round(durationMs * 30 / 1000)) {
+    fail('EDL_V2_FRAME_GRID_INVALID');
+  }
+  const stageArgs: string[][] = [];
+  const videoName = (index: number): string => `v${String(index).padStart(3, '0')}.mp4`;
+  const audioName = (index: number): string => `a${String(index).padStart(3, '0')}.wav`;
+  // Each command has one decoder and one video filter chain, so a long edit does
+  // not keep many full-resolution branches or split queues alive at once.
+  for (const [pieceIndex, piece] of videoPieces.entries()) {
+    const count = frameCounts[pieceIndex]!;
+    let input: string;
+    let filter: string;
+    if (piece.holdOf !== undefined) {
+      input = path.join(stageDir, videoName(piece.holdOf));
+      const heldFrames = frameCounts[piece.holdOf]!;
+      filter = `[0:v]trim=start_frame=${heldFrames - 1}:end_frame=${heldFrames},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=${decimal((count + 1) / 30)},trim=end_frame=${count},setpts=N/(30*TB)[vout]`;
+    } else {
+      const source = sources.get(piece.segment.sourceId);
+      if (!source) fail('EDL_V2_INVALID_VIDEO_SOURCE');
+      input = containedFile(inputsDir, source.path);
+      const sourceIn = piece.segment.sourceInSec + (piece.startMs / 1000 - piece.segment.outputInSec);
+      const sourceOut = sourceIn + (piece.endMs - piece.startMs) / 1000;
+      const prefix = `[0:v]trim=start=${decimal(sourceIn)}:end=${decimal(sourceOut)},setpts=PTS-STARTPTS`;
+      const afterFit = `fps=30,format=yuv420p,setsar=1,tpad=stop_mode=clone:stop_duration=${decimal(count / 30 + 0.034)},trim=end_frame=${count},setpts=N/(30*TB)[vout]`;
+      if (piece.segment.fit === 'crop') {
+        const crop = piece.segment.crop!;
+        filter = `${prefix},crop=${crop.w}:${crop.h}:${crop.x}:${crop.y}:exact=1,scale=1080:1920,${afterFit}`;
+      } else {
+        filter = [
+          `${prefix},split=2[bg][fg]`,
+          '[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=12:2,scale=1080:1920[blur]',
+          '[fg]scale=1080:1920:force_original_aspect_ratio=decrease[front]',
+          `[blur][front]overlay=(W-w)/2:(H-h)/2:shortest=1,${afterFit}`,
+        ].join(';');
+      }
+    }
+    stageArgs.push([
+      '-y', '-hide_banner', '-nostdin', '-filter_complex_threads', '1',
+      '-threads', '2', '-i', input, '-filter_complex', filter, '-map', '[vout]', '-an',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-threads', '2',
+      '-pix_fmt', 'yuv420p', '-r', '30', '-g', '30', '-bf', '0',
+      '-video_track_timescale', '30000', '-frames:v', String(count),
+      path.join(stageDir, videoName(pieceIndex)),
+    ]);
+  }
+  for (const [segmentIndex, segment] of normalized.audioTrack.segments.entries()) {
+    const source = sources.get(segment.sourceId);
+    if (!source) fail('EDL_V2_INVALID_AUDIO_SOURCE');
+    const segmentMs = Math.round((segment.outputOutSec - segment.outputInSec) * 1000);
+    stageArgs.push([
+      '-y', '-hide_banner', '-nostdin', '-threads', '2', '-i', containedFile(inputsDir, source.path),
+      '-vn', '-af', `atrim=start=${decimal(segment.sourceInSec)}:end=${decimal(segment.sourceOutSec)},asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur=${decimal(segmentMs / 1000 + 0.001)},atrim=end_sample=${segmentMs * 48},asetpts=N/(48000*TB)`,
+      '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', '-f', 'wav',
+      path.join(stageDir, audioName(segmentIndex)),
+    ]);
+  }
+  const manifestFiles = [
+    { path: path.join(stageDir, 'video.ffconcat'), contents: `ffconcat version 1.0\n${videoPieces.map((_, index) => `file '${videoName(index)}'\n`).join('')}` },
+    { path: path.join(stageDir, 'audio.ffconcat'), contents: `ffconcat version 1.0\n${normalized.audioTrack.segments.map((_, index) => `file '${audioName(index)}'\n`).join('')}` },
+  ];
+  const videoPath = outputFile(outputsDir, MEDIA_OUTPUT.video);
+  const renderArgs = [
+    '-y', '-hide_banner', '-nostdin', '-threads', '2',
+    '-f', 'concat', '-safe', '1', '-i', manifestFiles[0]!.path,
+    '-f', 'concat', '-safe', '1', '-i', manifestFiles[1]!.path,
+    '-map', '0:v:0', '-map', '1:a:0',
+    '-c:v', 'copy',
+    '-af', `aresample=48000:async=1:first_pts=0,apad=whole_dur=${decimal(durationMs / 1000 + 0.001)},atrim=end_sample=${durationMs * 48},asetpts=N/(48000*TB)`,
+    '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2',
+    '-movflags', '+faststart', '-t', decimal(durationMs / 1000), videoPath,
+  ];
+  if ([...stageArgs, renderArgs].some((command) => command.length + 1 > 256
+    || command.some((arg) => arg.length > 16_000))) fail('EDL_V2_FILTER_TOO_LARGE');
+  const durationSec = durationMs / 1000;
+  const thumb = thumbnailSize(1080, 1920);
+  const contactSheetArgs = [
+    '-y', '-hide_banner', '-nostdin', '-an', '-i', videoPath,
+    '-vf', `fps=${decimal(9 / durationSec)},scale=${thumb.width}:${thumb.height}:force_original_aspect_ratio=decrease,pad=${thumb.width}:${thumb.height}:(ow-iw)/2:(oh-ih)/2:color=black,tile=3x3:padding=4:margin=4:color=black`,
+    '-frames:v', '1', '-q:v', '3', outputFile(outputsDir, MEDIA_OUTPUT.contactSheet),
+  ];
+  return { renderArgs, stageArgs, manifestFiles, contactSheetArgs };
+}
+
 function memoryFlag(limit: string | undefined): string {
   const value = limit ?? '2g';
   if (!/^(?:128|256|512|1024)m$|^[12]g$/.test(value)) fail('MEDIA_SANDBOX_LIMIT_INVALID');
@@ -246,8 +508,9 @@ function sandboxDir(value: string): string {
 function sandboxCommand(args: readonly string[]): string[] {
   if (!Array.isArray(args) || args.length < 2 || args.length > 256) fail('MEDIA_SANDBOX_COMMAND_INVALID');
   const copy: string[] = [];
-  for (const arg of args) {
-    if (typeof arg !== 'string' || arg.length === 0 || arg.length > 16_000 || /[\0\r\n]/.test(arg)) {
+  for (const [index, arg] of args.entries()) {
+    const maxLength = args[index - 1] === '-filter_complex' ? 60_000 : 16_000;
+    if (typeof arg !== 'string' || arg.length === 0 || arg.length > maxLength || /[\0\r\n]/.test(arg)) {
       fail('MEDIA_SANDBOX_COMMAND_INVALID');
     }
     copy.push(arg);
