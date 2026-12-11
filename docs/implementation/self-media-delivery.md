@@ -1,6 +1,6 @@
 # 自媒体成片与公众号草稿投递
 
-本变更把已经校验过的剪辑计划和公众号稿接到两条真实执行路径上：本机或沙箱里的 `ffmpeg` 出 MP4，以及微信草稿箱的先创建、后删除。它不改工作流引擎、数据库、飞书入口或 `crews/mvp-fullstack-crew`。
+本变更把已经校验过的剪辑计划和公众号稿接到两条真实执行路径上：本机或沙箱里的 `ffmpeg` 出 MP4，以及微信草稿箱的先创建、后删除。执行器本身不改工作流引擎、数据库或 `crews/mvp-fullstack-crew`。飞书入口只在下面的运行时钩子一节里、并且只在显式环境变量打开时接入自媒体包。
 
 维护者批准的是离线可重复的执行器。本页不把「argv 已生成」写成「已经发出成片或草稿」。
 
@@ -78,3 +78,22 @@ token 或其他接口返回 `errcode === 40164`，或 `errmsg` 含有 `invalid i
 - `--mode docker|local`，默认 `docker`
 
 不加 `--render` 或不加 `--publish-wechat` 时，只运行 `packageSelfMediaArtifacts`，向 stdout 打一行 JSON 摘要，不执行 ffmpeg，也不访问微信。`--render` 才调用 `executeEditPlanRender`。`--publish-wechat` 才调用 `publishWechatDraft`。脚本需要先 `npm run build`，因为它加载 `dist/` 里的模块。失败时 stderr 只有错误代码。
+
+## 飞书运行时钩子
+
+`apps/server/src/feishu-dev.ts` 用 `createSelfMediaChannelHooks(process.env)` 构造可选钩子。三个变量都未设置时，返回空对象，`connectBusinessChannel` 的行为与接入前一致，已有团队包不会进入自媒体分支。
+
+| 变量 | 作用 |
+| --- | --- |
+| `CREWOS_MEDIA_INBOX_DIR` | 受控宿主目录。需求里的 `inbox:<相对路径>`（项目由 `/new` 或 @机器人 立项，不是单独的 `/run`）在 `runner.resume` 之前解析。非法、越界或缺失的引用会使项目变为 `failed`，群里只看到 `MEDIA_INBOX_*` 代码，工作流不开始。 |
+| `CREWOS_MEDIA_FFMPEG_IMAGE` | 必须是 `name@sha256:` 加 64 位十六进制。它和上面的目录同时有效时，才对已完成项目调用 `executeEditPlanRender`（rootless Docker）。只设其中一个不会启动容器。 |
+| `CREWOS_WECHAT_PUBLISH_ENABLED` | 仅 `1` 或 `true` 才调用 `publishWechatDraft`。未设置时不会访问微信。 |
+| `CREWOS_WECHAT_CONFIG_PATH` | 可选。传给 `publishWechatDraft` 的显式密钥文件；不设则沿用发布器自己的环境变量和默认文件规则。 |
+
+钩子只认 `pack_id === self-media-studio`，并且三份产物 `video/edit-plan.json`、`article/wechat-draft.md`、`article/publish-spec.json` 都在时才打包。预览 HTML 写到 `workspace/<projectId>/deliveries/self-media/wechat-preview.html`（`0600`，临时文件加 `rename`），不改 `artifacts/`。封面和正文图按 `artifacts/article`、`artifacts`、收件箱的顺序查找真实文件，拒绝符号链接和目录穿越。
+
+完整成功使用 `project_events` 的 `self_media_delivered` / `self-media-delivered:<projectId>:success` 幂等键；再次调用返回 `replayed: true`，不再渲染或发布。旧版 `self-media-delivered:<projectId>` 的成功记录仍可重放。排版、渲染或微信失败各留一条独立失败事件，后续调用可重试；旧版占用原幂等键的失败记录也不阻断重试。若此前微信草稿已创建、但渲染失败，重试沿用该草稿回执，不再次创建草稿。错误只把公开代码写进事件和飞书回执（例如 `MEDIA_RENDER_FAILED`、`WECHAT_IP_NOT_WHITELISTED:<ipv4>`），已经是 `done` 的项目保持完成。事件和回执不含宿主绝对路径、AppSecret、AppId 或 access_token。
+
+收件箱预处理把简报写成 `workspace/<projectId>/inputs/media-brief-<n>.md`（`0444`），缓存键是 `<repo>/data/media-cache/<sha256>.json`。同内容的第二个项目命中缓存，不再调用探针。配置 `CREWOS_MEDIA_FFMPEG_IMAGE` 时，ffprobe 与静音探测在该固定摘要镜像中以 rootless daemon、无网、只读挂载执行，不依赖 guest 宿主 FFmpeg；未配置镜像才使用宿主工具。镜像探测在 rootless daemon 内用映射为宿主普通用户的容器 UID 0 读取私有 inbox 文件，渲染仍以容器 UID 65534 执行。本钩子默认不注入 ASR 或视觉客户端，因此不会为了预处理去调用模型。
+
+离线测试 `test/self-media-feishu-wiring.test.ts` 覆盖打包回执、失败后重试、成功后重放、微信未开启、`40164` 出口 IP、收件箱缓存与 `inbox:../` 拒绝，以及飞书线程 mock 里的完成回执。`crewos-resident` 上另以隔离候选实例和飞书测试群做过接线现场检查：真实 `/new` 创建项目、固定收件箱读取合成音视频、固定摘要镜像在 rootless 且无网的容器内探测与渲染、原线程收到仅含文本的回执；再次调用成功投递返回 `replayed: true`，未重新渲染。该完成项目的剪辑计划与公众号稿是操作员提供的受控测试产物，跳过了 Agent 内容生成；单独运行的本地模型项目未通过产物契约，因此此证据只证明本 PR 的接线，不代表自媒体团队端到端内容质量已经现场验收。项目与消息 ID、镜像和成片摘要见 PR 现场记录。

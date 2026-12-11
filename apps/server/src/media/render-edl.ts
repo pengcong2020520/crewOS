@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import {
-  editPlanDurationSec, editPlanV2DurationSec, validateEditPlan, validateEditPlanV2,
+  editPlanDurationSec, editPlanV2DurationSec, edlV2BlurPadForegroundSize, validateEditPlan, validateEditPlanV2,
   type EditClip, type EditPlan, type EditPlanV2, type EditTitleCard, type EdlV2Source, type EdlV2VideoSegment,
 } from './edl-schema.js';
 
@@ -79,6 +79,11 @@ function fail(code: string): never {
 function decimal(value: number): string {
   if (!Number.isFinite(value) || value < 0) fail('MEDIA_FILTER_INVALID');
   return value.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') || '0';
+}
+
+function filterNumber(value: number): string {
+  if (!Number.isFinite(value)) fail('MEDIA_FILTER_INVALID');
+  return value.toFixed(6).replace(/0+$/, '').replace(/\.$/, '') || '0';
 }
 
 function escapeDrawtext(value: string): string {
@@ -330,6 +335,35 @@ interface V2VideoPiece {
   holdOf?: number;
 }
 
+const V2_GRADE_FILTER: Record<NonNullable<EdlV2VideoSegment['grade']>, string> = {
+  neutral: '',
+  warm: 'eq=contrast=1.04:saturation=1.08,colorbalance=rs=0.03:gs=0.01:bs=-0.02',
+  cool: 'eq=contrast=1.03:saturation=1.04,colorbalance=rs=-0.02:gs=0.01:bs=0.03',
+  crisp: 'eq=contrast=1.10:saturation=1.05:brightness=-0.01',
+};
+
+function v2Perspective(segment: EdlV2VideoSegment, source: EdlV2Source, pieceStartFrame: number, width: number, height: number): string {
+  const panZoom = segment.panZoom;
+  if (!panZoom) fail('EDL_V2_INVALID_PAN_ZOOM');
+  const segmentStartFrame = Math.round(segment.outputInSec * 30);
+  const segmentFrames = Math.round(segment.outputOutSec * 30) - segmentStartFrame;
+  const progress = segmentFrames <= 1 ? '0' : `(on+${pieceStartFrame - segmentStartFrame})/${segmentFrames - 1}`;
+  const eased = panZoom.easing === 'ease-in-out' ? `(${progress})*(${progress})*(3-2*(${progress}))` : progress;
+  const sx = width / source.width!;
+  const sy = height / source.height!;
+  const coordinate = (from: number, to: number, scale: number): string =>
+    `${filterNumber(from * scale)}+(${filterNumber((to - from) * scale)})*(${eased})`;
+  const start = panZoom.startRect;
+  const end = panZoom.endRect;
+  const corners = {
+    x0: coordinate(start.x, end.x, sx), y0: coordinate(start.y, end.y, sy),
+    x1: coordinate(start.x + start.w, end.x + end.w, sx), y1: coordinate(start.y, end.y, sy),
+    x2: coordinate(start.x, end.x, sx), y2: coordinate(start.y + start.h, end.y + end.h, sy),
+    x3: coordinate(start.x + start.w, end.x + end.w, sx), y3: coordinate(start.y + start.h, end.y + end.h, sy),
+  };
+  return `perspective=${Object.entries(corners).map(([key, value]) => `${key}=${value}`).join(':')}:sense=source:eval=frame:interpolation=linear`;
+}
+
 /** Higher numbered tracks cover lower tracks. Holds clone the last visible frame. */
 function v2VideoPieces(plan: EditPlanV2): V2VideoPiece[] {
   const durationMs = Math.round(editPlanV2DurationSec(plan) * 1000);
@@ -384,8 +418,6 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
   if (normalized.overlays?.length) fail('EDL_V2_UNSUPPORTED_OVERLAY');
   if (normalized.coverFrameSec !== undefined) fail('EDL_V2_UNSUPPORTED_COVER');
   for (const track of normalized.videoTracks) for (const segment of track.segments) {
-    if (segment.panZoom) fail('EDL_V2_UNSUPPORTED_PAN_ZOOM');
-    if (segment.transition) fail('EDL_V2_UNSUPPORTED_TRANSITION');
     if (segment.lut) fail('EDL_V2_UNSUPPORTED_LUT');
   }
   const inputsDir = absoluteDir(paths.inputsDir);
@@ -405,8 +437,37 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
   if (frameCounts.reduce((sum, count) => sum + count, 0) !== Math.round(durationMs * 30 / 1000)) {
     fail('EDL_V2_FRAME_GRID_INVALID');
   }
+  const headFrames = frameCounts.map(() => 0);
+  const tailFrames = frameCounts.map(() => 0);
+  const transitions = new Map<number, NonNullable<EdlV2VideoSegment['transition']>>();
+  const usedTransitions = new Set<EdlV2VideoSegment>();
+  for (const [index, piece] of videoPieces.entries()) {
+    const transition = piece.segment.transition;
+    if (!transition || transition.type === 'cut') continue;
+    if (piece.startMs !== Math.round(piece.segment.outputInSec * 1000)) continue;
+    const previous = videoPieces[index - 1];
+    if (!previous || previous.holdOf !== undefined || piece.holdOf !== undefined
+      || previous.endMs !== piece.startMs || usedTransitions.has(piece.segment)) fail('EDL_V2_TRANSITION_BOUNDARY_INVALID');
+    if (transition.type === 'slide-left' && (previous.segment.subjectBox || piece.segment.subjectBox)) {
+      fail('EDL_V2_SUBJECT_UNSAFE');
+    }
+    headFrames[index] = Math.ceil(transition.durationFrames / 2);
+    tailFrames[index - 1] = Math.floor(transition.durationFrames / 2);
+    transitions.set(index, transition);
+    usedTransitions.add(piece.segment);
+  }
+  for (const track of normalized.videoTracks) for (const segment of track.segments) {
+    if (segment.transition && segment.transition.type !== 'cut' && !usedTransitions.has(segment)) {
+      fail('EDL_V2_TRANSITION_BOUNDARY_INVALID');
+    }
+  }
+  for (const [index, count] of frameCounts.entries()) {
+    if (count - headFrames[index]! - tailFrames[index]! < 1) fail('EDL_V2_TRANSITION_TOO_LONG');
+  }
   const stageArgs: string[][] = [];
   const videoName = (index: number): string => `v${String(index).padStart(3, '0')}.mp4`;
+  const bodyName = (index: number): string => `b${String(index).padStart(3, '0')}.mp4`;
+  const transitionName = (index: number): string => `t${String(index).padStart(3, '0')}.mp4`;
   const audioName = (index: number): string => `a${String(index).padStart(3, '0')}.wav`;
   // Each command has one decoder and one video filter chain, so a long edit does
   // not keep many full-resolution branches or split queues alive at once.
@@ -424,17 +485,28 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
       input = containedFile(inputsDir, source.path);
       const sourceIn = piece.segment.sourceInSec + (piece.startMs / 1000 - piece.segment.outputInSec);
       const sourceOut = sourceIn + (piece.endMs - piece.startMs) / 1000;
-      const prefix = `[0:v]trim=start=${decimal(sourceIn)}:end=${decimal(sourceOut)},setpts=PTS-STARTPTS`;
-      const afterFit = `fps=30,format=yuv420p,setsar=1,tpad=stop_mode=clone:stop_duration=${decimal(count / 30 + 0.034)},trim=end_frame=${count},setpts=N/(30*TB)[vout]`;
-      if (piece.segment.fit === 'crop') {
+      const prefix = `[0:v]trim=start=${decimal(sourceIn)}:end=${decimal(sourceOut)},setpts=PTS-STARTPTS,fps=30,tpad=stop_mode=clone:stop_duration=${decimal(count / 30 + 0.034)},trim=end_frame=${count},setpts=N/(30*TB)`;
+      const grade = V2_GRADE_FILTER[piece.segment.grade ?? 'neutral'];
+      const finish = `${grade ? `,${grade}` : ''},format=yuv420p,setsar=1[vout]`;
+      if (piece.segment.panZoom && piece.segment.fit === 'crop') {
+        filter = `${prefix},scale=1080:1920,format=yuv444p,${v2Perspective(piece.segment, source, Math.round(piece.startMs * 30 / 1000), 1080, 1920)}${finish}`;
+      } else if (piece.segment.panZoom) {
+        const foreground = edlV2BlurPadForegroundSize(piece.segment.panZoom.startRect);
+        filter = [
+          `${prefix},split=2[bg][fg]`,
+          '[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=12:2,scale=1080:1920[blur]',
+          `[fg]scale=${foreground.width}:${foreground.height},format=yuv444p,${v2Perspective(piece.segment, source, Math.round(piece.startMs * 30 / 1000), foreground.width, foreground.height)}[front]`,
+          `[blur][front]overlay=(W-w)/2:(H-h)/2:shortest=1${finish}`,
+        ].join(';');
+      } else if (piece.segment.fit === 'crop') {
         const crop = piece.segment.crop!;
-        filter = `${prefix},crop=${crop.w}:${crop.h}:${crop.x}:${crop.y}:exact=1,scale=1080:1920,${afterFit}`;
+        filter = `${prefix},crop=${crop.w}:${crop.h}:${crop.x}:${crop.y}:exact=1,scale=1080:1920${finish}`;
       } else {
         filter = [
           `${prefix},split=2[bg][fg]`,
           '[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=12:2,scale=1080:1920[blur]',
           '[fg]scale=1080:1920:force_original_aspect_ratio=decrease[front]',
-          `[blur][front]overlay=(W-w)/2:(H-h)/2:shortest=1,${afterFit}`,
+          `[blur][front]overlay=(W-w)/2:(H-h)/2:shortest=1${finish}`,
         ].join(';');
       }
     }
@@ -447,19 +519,61 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
       path.join(stageDir, videoName(pieceIndex)),
     ]);
   }
+  for (const [index, count] of frameCounts.entries()) {
+    const first = headFrames[index]!;
+    const last = count - tailFrames[index]!;
+    if (first === 0 && last === count) continue;
+    stageArgs.push([
+      '-y', '-hide_banner', '-nostdin', '-threads', '2', '-i', path.join(stageDir, videoName(index)),
+      '-vf', `trim=start_frame=${first}:end_frame=${last},setpts=N/(30*TB)`, '-an',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-threads', '2',
+      '-pix_fmt', 'yuv420p', '-r', '30', '-g', '30', '-bf', '0',
+      '-video_track_timescale', '30000', '-frames:v', String(last - first),
+      path.join(stageDir, bodyName(index)),
+    ]);
+  }
+  for (const [index, transition] of transitions) {
+    const count = transition.durationFrames;
+    const outgoingCount = frameCounts[index - 1]!;
+    const tailCount = tailFrames[index - 1]!;
+    const headCount = headFrames[index]!;
+    if (transition.type === 'cut') fail('EDL_V2_TRANSITION_BOUNDARY_INVALID');
+    const effect = { dissolve: 'fade', 'fade-through-black': 'fadeblack', 'slide-left': 'slideleft' }[transition.type];
+    stageArgs.push([
+      '-y', '-hide_banner', '-nostdin', '-filter_complex_threads', '1', '-threads', '2',
+      '-i', path.join(stageDir, videoName(index - 1)), '-i', path.join(stageDir, videoName(index)),
+      '-filter_complex', [
+        `[0:v]trim=start_frame=${outgoingCount - tailCount}:end_frame=${outgoingCount},settb=1/30,setpts=N,tpad=stop_mode=clone:stop=${headCount}[tail]`,
+        `[1:v]trim=start_frame=0:end_frame=${headCount},settb=1/30,setpts=N,tpad=start_mode=clone:start=${tailCount}[head]`,
+        `[tail][head]xfade=transition=${effect}:duration=${decimal((count - 1) / 30)}:offset=0,trim=end_frame=${count},setpts=N/(30*TB)[vout]`,
+      ].join(';'), '-map', '[vout]', '-an',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-threads', '2',
+      '-pix_fmt', 'yuv420p', '-r', '30', '-g', '30', '-bf', '0',
+      '-video_track_timescale', '30000', '-frames:v', String(count),
+      path.join(stageDir, transitionName(index)),
+    ]);
+  }
   for (const [segmentIndex, segment] of normalized.audioTrack.segments.entries()) {
     const source = sources.get(segment.sourceId);
     if (!source) fail('EDL_V2_INVALID_AUDIO_SOURCE');
     const segmentMs = Math.round((segment.outputOutSec - segment.outputInSec) * 1000);
+    const segmentSamples = segmentMs * 48;
+    const fadeSamples = Math.min(normalized.narrationSeamFadeMs * 48, Math.floor(segmentSamples / 2));
+    const fadeIn = segmentIndex > 0 && fadeSamples > 0 ? `,afade=t=in:ns=${fadeSamples}` : '';
+    const fadeOut = segmentIndex + 1 < normalized.audioTrack.segments.length && fadeSamples > 0
+      ? `,afade=t=out:st=${decimal((segmentSamples - fadeSamples) / 48000)}:ns=${fadeSamples}` : '';
     stageArgs.push([
       '-y', '-hide_banner', '-nostdin', '-threads', '2', '-i', containedFile(inputsDir, source.path),
-      '-vn', '-af', `atrim=start=${decimal(segment.sourceInSec)}:end=${decimal(segment.sourceOutSec)},asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur=${decimal(segmentMs / 1000 + 0.001)},atrim=end_sample=${segmentMs * 48},asetpts=N/(48000*TB)`,
+      '-vn', '-af', `atrim=start=${decimal(segment.sourceInSec)}:end=${decimal(segment.sourceOutSec)},asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur=${decimal(segmentMs / 1000 + 0.001)},atrim=end_sample=${segmentSamples},asetpts=N/(48000*TB)${fadeIn}${fadeOut}`,
       '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', '-f', 'wav',
       path.join(stageDir, audioName(segmentIndex)),
     ]);
   }
   const manifestFiles = [
-    { path: path.join(stageDir, 'video.ffconcat'), contents: `ffconcat version 1.0\n${videoPieces.map((_, index) => `file '${videoName(index)}'\n`).join('')}` },
+    { path: path.join(stageDir, 'video.ffconcat'), contents: `ffconcat version 1.0\n${videoPieces.map((_, index) => {
+      const body = headFrames[index] || tailFrames[index] ? bodyName(index) : videoName(index);
+      return `file '${body}'\n${transitions.has(index + 1) ? `file '${transitionName(index + 1)}'\n` : ''}`;
+    }).join('')}` },
     { path: path.join(stageDir, 'audio.ffconcat'), contents: `ffconcat version 1.0\n${normalized.audioTrack.segments.map((_, index) => `file '${audioName(index)}'\n`).join('')}` },
   ];
   const videoPath = outputFile(outputsDir, MEDIA_OUTPUT.video);

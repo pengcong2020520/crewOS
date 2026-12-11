@@ -25,6 +25,7 @@ import { BusinessActions } from './gateway/business-actions.js';
 import { BusinessExperience } from './gateway/business-experience.js';
 import { ConsoleSessions } from './web/console-sessions.js';
 import { fatalStartup } from './ops/fatal-startup.js';
+import { createSelfMediaChannelHooks } from './media/self-media-feishu-delivery.js';
 
 let startupDb: CrewDb | undefined;
 
@@ -96,6 +97,7 @@ async function main(): Promise<void> {
     adminUnionIds: new Set((process.env.FEISHU_ADMIN_UNION_IDS ?? '').split(',').map(value => value.trim()).filter(Boolean)) });
   const actions = new BusinessActions(db, configuration, runtimes, lanes);
   const businessExperience = new BusinessExperience(db, actions, runtimes, sessions);
+  const mediaHooks = createSelfMediaChannelHooks(process.env);
   const workGate = new ServiceWorkGate();
   const healer = new IncidentHealer(db, repoRoot, { upsert: async (notice) => {
     console.error('CrewOS local incident:', JSON.stringify(notice));
@@ -129,6 +131,7 @@ async function main(): Promise<void> {
     ingress: { allowedGroupChats: new Set(chatIds), pack: initial.pack, packHash: initial.packHash, runner: initial.runner },
     onIngressTrace: process.env.CREWOS_INGRESS_TRACE === '1'
       ? (event) => console.info('CrewOS ingress trace:', JSON.stringify(event)) : undefined,
+    ...mediaHooks,
     onWorkflowFailure: async (project, error) => {
       if (db.getProject(project.id)?.status === 'stopped') return;
       const detail = error instanceof Error ? error.stack ?? error.message : String(error);
