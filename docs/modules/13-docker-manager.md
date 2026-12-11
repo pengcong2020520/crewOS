@@ -1,8 +1,20 @@
 # 13-docker-manager · 受限计算与预览容器
 
+## C6 中文文字与封面库契约
+
+EDL v2 可声明按**全局成片时码**定位的 `subtitles[]`（`text/startSec/endSec/style/box/fontSize`）和 `hooks[]`（同样的时段、文字、盒与字号）。字幕按开始时码排序、彼此不得重叠；钩子可与字幕同时出现，但两者在同时可见时盒不得相交。盒是 1080×1920 成片像素坐标，须完整落入左右各 8%、顶部 12%、底部 25% 之外的安全矩形；字幕盒还须位于 `y >= 1080` 的下部区域，且底边不超过 1440。字可显式换行或按锁定字体的一 em 保守宽度自动断行，最多两行；过长、缺字、盒高不够、字号越界均在编译前拒绝。字幕字号限 36–72 px、钩子限 48–112 px，样式只允许 `subtitle-white`／`subtitle-yellow`／`hook-white`／`hook-yellow` 中对应的两种，不接受任意滤镜、字体路径或模型提供的 ASS 片段。
+
+文字按全局帧区间切到最终会拼接的各个 v2 视频 stage，在转场 stage 的混合之后烧入；跨段的字仍按成片帧号出现，不增加单独的全片文字编码。文字内容写入随 stage 清理的私有 UTF-8 文件，滤镜参数只引用固定文件名，避免标点进入滤镜语法。所有视频中间 stage 使用 CRF 10，转场／裁切 stage 也使用 CRF 10；最终 H.264 输出作一次 CRF 18 交付编码，AAC 仍只编码一次。单 stage 仍只读取所需的一至两个经隐私绑定核验的素材或 stage，在无网、只读根、非 root、2 GiB／2 CPU 的原沙箱依次执行。C6 的合成小字夹具需记录旧/新 PSNR 或 SSIM、60 秒 20+20 口播／画面计划的帧数、音画差及 OOM 事件，结果填在本节而不推断私有素材质量。
+
+v2 的 `coverFrameSec` 声明取帧时码；库渲染须从已烧字、已遮挡成片生成同目录 1080×1920 JPEG `cover.jpg`，可另声明 `coverHook` 以同一文字安全盒规则叠在封面上。返回封面绝对路径、相对文件名、字节数和 SHA-256。任何缺封面、尺寸不符或失败不得报告该次渲染成功；C9 再将每版产物登记到可恢复运行清单。图片 overlay 仍预留；联系表／QC 由 C7 负责，本 PR 不生成联系表。
+
+镜像在现有 Alpine/FFmpeg 上只增加精确锁定的 Noto Sans CJK 字体包及 capability 检查入口。启动文字渲染前，在同一摘要镜像内检查 `ffmpeg -filters` 的 `drawtext`／`subtitles`／`ass`、`fc-list :lang=zh`、SC 字体匹配及字体 SHA；缺一即清晰失败。字体包 `font-noto-cjk=0_git20220127-r1` 为 [SIL Open Font License 1.1](https://github.com/notofonts/noto-cjk/blob/main/Sans/LICENSE)；许可证文本随镜像和仓库的 [Noto-Sans-CJK-OFL.txt](../../deploy/licenses/Noto-Sans-CJK-OFL.txt) 提供。`ffmpeg=6.1.2-r2` 与 `font-dejavu=2.37-r6` 也精确锁定；镜像只保留 Regular SC 所在的 TTC。当前本机 rootless Lima 构建摘要为 `crewos/media-ffmpeg@sha256:03e131706b9db54983486e8e75ad2da408649127bcbd60d30e2b98db5eb9ac64`，镜像未压缩大小从 187,415,419 增至 222,684,363 字节（增加 35,268,944 字节）。探测／渲染配置应使用这个摘要；旧摘要只用于下文的历史 C3/C5 记录。构建检查不替代运行时检查；运行时仍用 `--pull=never` 的摘要镜像。v1 EDL 契约保持原样，v2 字幕生成不依赖 ASR，执行接入和飞书交付留给 C9/C10。
+
+2026-12-11 的 C6 本机合成素材验收：在 `crewos-resident` 的 rootless Docker 内，固定上述新摘要、UID 65534、只读根、无网、2 GiB／2 CPU，镜像内 capability gate 检出三项文字滤镜、中文字体及指定字体 SHA。`test/media-edl-v2-text.test.ts` 的 3 秒真渲染覆盖横屏 blur-pad、动态 pan/zoom、转场上的中文断行字幕与 hook；ffprobe 核对 90 帧和一帧内音画差，字幕像素检查在声明盒外为零，1080×1920 JPEG 封面生成并验证 SHA-256。650×55 px 小屏字区域的合成夹具 PSNR：C5 两次 CRF 20 后复制为 49.45 dB、相同旧 stage 再作 CRF 18 交付编码为 47.35 dB、C6 两次 CRF 10 stage 加一次 CRF 18 交付编码为 51.14 dB。`test/media-edl-v2.test.ts` 的 60 秒计划以 20 段口播、20 段全高清画面、19 个转场和逐段中文字幕完成，成片 1800 帧、H.264/AAC、音画差不超过一帧；130 秒运行期间 Docker `oom` 事件为零。素材和 stage 均为本机临时合成数据，不能据此宣称首件私有素材、遮挡执行、飞书投递或三版生产链已验收。
+
 ## EDL v2 多轨渲染契约（C3）
 
-`apps/server/src/media/edl-schema.ts` 保留 v1 的 `clips[]` 契约；v1 继续走原有逐片音画拼接。v2 用独立的 `sources`、一条 `audioTrack`、一到多条 `videoTracks`，成片固定为 9:16，默认 1080×1920、30 fps；编译器输出 H.264/AAC、`yuv420p`、`faststart` 的 ffmpeg 参数数组，不拼 shell 命令。当前调用方可用 `validateEditPlanV2` 校验 v2，再用 `compileFfmpegArgs` 编译；v2 必须顺序运行返回的逐段 `stageArgs`，先写入返回的 concat 清单，再运行最终 `renderArgs`。视频 stage 是固定帧数的 H.264 MP4，口播 stage 是固定采样数的 PCM WAV；最终命令按清单流式复制视频、一次编码整条 AAC。源画面／口播 stage 各只打开一个源；转场 stage 打开两个已渲染的画面 stage。它们均在固定 2 GiB／2 CPU、无网络的 rootless 容器里依次处理，不能让 20 组全分辨率滤镜同时驻留内存。stage 必须放在本机私有成片目录的临时子目录，失败或完成均清理，且任何 stage 失败即不得运行最终命令。现有 v1 入口保持原样，生产三版接线留给 C9。
+`apps/server/src/media/edl-schema.ts` 保留 v1 的 `clips[]` 契约；v1 继续走原有逐片音画拼接。v2 用独立的 `sources`、一条 `audioTrack`、一到多条 `videoTracks`，成片固定为 9:16，默认 1080×1920、30 fps；编译器输出 H.264/AAC、`yuv420p`、`faststart` 的 ffmpeg 参数数组，不拼 shell 命令。当前调用方可用 `validateEditPlanV2` 校验 v2，再用 `compileFfmpegArgs` 编译；v2 必须顺序运行返回的逐段 `stageArgs`，先写入返回的 concat 清单，再运行最终 `renderArgs`。视频 stage 是固定帧数的近无损 H.264 MP4，口播 stage 是固定采样数的 PCM WAV；当前最终命令按清单读取视频并作一次交付 CRF 18 编码，整条 AAC 仍只编码一次。源画面／口播 stage 各只打开一个源；转场 stage 打开两个已渲染的画面 stage。它们均在固定 2 GiB／2 CPU、无网络的 rootless 容器里依次处理，不能让 20 组全分辨率滤镜同时驻留内存。stage 必须放在本机私有成片目录的临时子目录，失败或完成均清理，且任何 stage 失败即不得运行最终命令。现有 v1 入口保持原样，生产三版接线留给 C9。
 
 | 字段 | 当前规则 |
 | --- | --- |
@@ -15,9 +27,9 @@
 | `subjectBox` | 可选源坐标矩形；编译器逐帧映射到主画面，须完整留在 1080×1920 内且底边不低于 1440 px（底部 25% 预留给字幕）。转场引用的前后帧也分别受此约束；横向滑出会使保护框离开画面，因此 `slide-left` 邻接有保护框的段时拒绝。 |
 | `transition` | 设在进入的可见视频段上，类型只允许 `dissolve`、`fade-through-black`、`slide-left`，显式 `durationFrames` 为 2–30；省略即硬切。N 帧转场覆盖前段末 `floor(N/2)` 帧与后段头 `ceil(N/2)` 帧：独立 stage 读取两边尾／头，边缘帧延展后混合；后段主体从已用于转场的头帧之后继续。后续边界、总帧数和原声时码不移动。过短片段、hold 边界或被高轨遮住的边界拒绝。 |
 | `grade` | 固定滤镜预设 `neutral`（无变化）、`warm`（`eq=contrast=1.04:saturation=1.08`、`colorbalance=rs=0.03:gs=0.01:bs=-0.02`）、`cool`（`eq=contrast=1.03:saturation=1.04`、`colorbalance=rs=-0.02:gs=0.01:bs=0.03`）、`crisp`（`eq=contrast=1.10:saturation=1.05:brightness=-0.01`）。在该段的遮挡后画面及背景合成后执行；不读取外部 LUT。旧 `lut` 引用仍由编译器明确拒绝。 |
-| `overlays[]` | 预留图片叠画的源、成片时段与 `x/y/w/h` 盒；校验几何和引用，但 C3 编译时明确报未实现，交 C6。 |
+| `overlays[]` | 预留图片叠画的源、成片时段与 `x/y/w/h` 盒；校验几何和引用，但当前编译器仍明确报未实现。 |
 
-主音轨和视频轨各至多 64 段。成片时间先从全局零点量化到 30 fps 帧网格，每段按其全局起止帧分配整数帧；声明的毫秒时码不逐段向上取整，最终画面时长与主音轨均须落在成片声明时长的一帧内。hold 从上一可见段的实际末帧复制，不重新猜测源片帧率。源别名、ID、时码、轨数、片段数和时长均有上限；未知字段拒绝。转场 stage 只读取前后两个已经渲染的画面 stage，它们只读取经过 C1 绑定核验的遮挡后派生件；每个 stage 仍由原有非 root、只读根、无网络、2 GiB／2 CPU 摘要镜像沙箱执行。v2 的 `lut`、`coverFrameSec` 和 `overlays[]` 仍明确拒绝，封面／叠画交 C6。镜头和转场滤镜的选项以 [FFmpeg 滤镜文档](https://ffmpeg.org/ffmpeg-filters.html)为依据，最终能力以固定镜像内实测为准。
+主音轨和视频轨各至多 64 段。成片时间先从全局零点量化到 30 fps 帧网格，每段按其全局起止帧分配整数帧；声明的毫秒时码不逐段向上取整，最终画面时长与主音轨均须落在成片声明时长的一帧内。hold 从上一可见段的实际末帧复制，不重新猜测源片帧率。源别名、ID、时码、轨数、片段数和时长均有上限；未知字段拒绝。转场 stage 只读取前后两个已经渲染的画面 stage，它们只读取经过 C1 绑定核验的遮挡后派生件；每个 stage 仍由原有非 root、只读根、无网络、2 GiB／2 CPU 摘要镜像沙箱执行。v2 的 `lut` 和 `overlays[]` 仍明确拒绝；`coverFrameSec` 由 C6 编译为成片后的 JPEG 取帧命令。镜头和转场滤镜的选项以 [FFmpeg 滤镜文档](https://ffmpeg.org/ffmpeg-filters.html)为依据，最终能力以固定镜像内实测为准。
 
 C1→C3 的最小绑定按 C1 已合并的 `mask-manifest-v1.json` 与 `mask-qc-v1.json` 原样字段定义，不 import C1 实现。EDL 的 `privacy.mask` 记录 `sourceSha256`、`derivativeSha256`、`manifestSha256`、`qcSha256` 四个 SHA-256；后两个分别是两份 JSON 文件的**原始字节**哈希。C1 manifest 的 `schemaVersion: 1`、`sourceSha256`、`mask: opaque-black` 与非空 `segments` 必须匹配；C1 QC 的 `schemaVersion: 1`、`status: PASS`、`derivativeSha256` 必须匹配。编译 v2 时，可信调用方另传本机输入目录、两份 C1 文件路径与独立账本中的 `ownerReviewStatus: APPROVED`；编译器读取普通文件、核对四个哈希及实际将挂载的输入文件字节哈希。C1 当前返回 `PENDING_OWNER_REVIEW`，C9 负责在负责人本机批准后提供可信审批记录、在不可变私有目录暂存并于实际执行前复核；模型写在 EDL 里的“已批准”文字不算授权。任一文件、哈希、PASS 状态或审批缺失即拒绝。C3 不生成遮挡像素，也不把原片、预览或证据发出本机；C6、C7 分别负责文字／封面和成片 QC。
 

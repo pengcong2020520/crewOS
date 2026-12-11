@@ -52,7 +52,9 @@ test('EDL v2 accepts separate narration and silent video with fixed output defau
   assert.match(filters, /crop=90:160:110:10/);
   assert.doesNotMatch(filters, /asplit=|concat=n=/);
   assert.equal(compiled.stageArgs?.[0]?.[compiled.stageArgs[0].indexOf('-c:v') + 1], 'libx264');
-  assert.equal(compiled.renderArgs[compiled.renderArgs.indexOf('-c:v') + 1], 'copy');
+  assert.equal(compiled.renderArgs[compiled.renderArgs.indexOf('-c:v') + 1], 'libx264');
+  assert.equal(compiled.stageArgs?.[0]?.[compiled.stageArgs[0].indexOf('-crf') + 1], '10');
+  assert.equal(compiled.renderArgs[compiled.renderArgs.indexOf('-crf') + 1], '18');
   assert.equal(compiled.renderArgs[compiled.renderArgs.indexOf('-c:a') + 1], 'aac');
   assert.equal(compiled.stageArgs?.[0]?.[compiled.stageArgs[0].indexOf('-pix_fmt') + 1], 'yuv420p');
   assert.equal(compiled.renderArgs[compiled.renderArgs.indexOf('-movflags') + 1], '+faststart');
@@ -227,14 +229,15 @@ test('EDL v2 binds a masked source to C1 files, derivative bytes, PASS QC, and t
   }
 });
 
-test('EDL v2 rejects reserved overlays, covers, and arbitrary LUT files', () => {
+test('EDL v2 rejects reserved overlays and arbitrary LUT files, and compiles a cover', () => {
   const image = { id: 'logo', path: 'logo.png', kind: 'image', width: 100, height: 100, privacy: PRIVACY };
   const base = v2();
   rejects(() => compileFfmpegArgs(validateEditPlanV2(v2({
     sources: [...base.sources, image],
     overlays: [{ sourceId: 'logo', outputInSec: 1, outputOutSec: 2, box: { x: 100, y: 100, w: 100, h: 100 } }],
   })), { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_UNSUPPORTED_OVERLAY');
-  rejects(() => compileFfmpegArgs(validateEditPlanV2(v2({ coverFrameSec: 2 })), { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_UNSUPPORTED_COVER');
+  assert.equal(compileFfmpegArgs(validateEditPlanV2(v2({ coverFrameSec: 2 })),
+    { inputsDir: '/inputs', outputsDir: '/outputs' }).coverArgs?.at(-1), '/outputs/cover.jpg');
   const effect = (key: string, value: unknown) => v2({ videoTracks: [{ segments: [
     { sourceId: 'wide', sourceInSec: 0, sourceOutSec: 5, outputInSec: 0, outputOutSec: 5, [key]: value },
     { sourceId: 'detail', sourceInSec: 0, sourceOutSec: 5, outputInSec: 5, outputOutSec: 10 },
@@ -638,6 +641,12 @@ test('rootless 2 GiB sandbox renders 60 seconds with 20 narration and 20 full-HD
         { id: 'detail', path: 'detail.mp4', kind: 'video', durationSec: 5.2, width: 1920, height: 1080, privacy: PRIVACY },
       ],
       audioTrack: { segments: audioSegments }, videoTracks: [{ segments: videoSegments }],
+      subtitles: Array.from({ length: 20 }, (_, index) => ({
+        text: `第${index + 1}段中文画面`, startSec: index * 3, endSec: (index + 1) * 3,
+        style: 'subtitle-white', box: { x: 120, y: 1200, w: 840, h: 180 }, fontSize: 56,
+      })),
+      hooks: [{ text: '一张图变立体', startSec: 0, endSec: 2,
+        style: 'hook-yellow', box: { x: 120, y: 300, w: 840, h: 160 }, fontSize: 72 }],
     }));
     const probe = renderRootless(plan, image, inputs, outputs);
     const video = probe.streams.find((stream) => stream.codec_type === 'video');
