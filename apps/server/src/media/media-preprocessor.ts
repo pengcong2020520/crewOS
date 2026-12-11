@@ -15,6 +15,7 @@ export interface SilenceInterval {
 
 export interface MediaProbeSnapshot {
   kind?: 'video' | 'audio' | 'image';
+  hasAudio?: boolean;
   durationSec?: number;
   width?: number;
   height?: number;
@@ -178,6 +179,7 @@ export function summarizeFfprobe(probeJson: unknown): MediaProbeSnapshot {
   else if (!video) kind = 'audio';
   return {
     kind,
+    hasAudio: Boolean(audio),
     ...(durationSec !== undefined && durationSec >= 0 ? { durationSec: round3(durationSec) } : {}),
     ...(width !== undefined && height !== undefined && width > 0 && height > 0
       ? { width: Math.round(width), height: Math.round(height) } : {}),
@@ -681,28 +683,32 @@ export async function preprocessMediaAssetForEditing(input: EditingMediaInput): 
   if (kind === 'image') fail('MEDIA_EDITING_KIND_UNSUPPORTED');
   const durationSec = probe.durationSec;
   if (durationSec === undefined || !Number.isFinite(durationSec) || durationSec <= 0) fail('MEDIA_EDITING_DURATION_INVALID');
-  if ((kind === 'audio' || kind === 'video') && !input.asr) fail('MEDIA_ASR_LOCAL_REQUIRED');
+  const needsAsr = kind === 'audio' || (kind === 'video' && probe.hasAudio !== false);
+  if (needsAsr && !input.asr) fail('MEDIA_ASR_LOCAL_REQUIRED');
   if (kind === 'video' && (!input.keyframes || !tuple)) fail('MEDIA_VIDEO_ANALYSIS_REQUIRED');
   if (kind === 'audio' && privacy.status === 'masked') fail('MEDIA_PRIVACY_DECISION_INVALID');
-  const transcript = await input.asr!.transcribe({ filePath: input.filePath, ...(input.signal ? { signal: input.signal } : {}) });
-  if (!transcript.words || !transcript.engine || transcript.engine.execution !== 'local'
-    || transcript.engine.engineId !== asrId!.engineId || transcript.engine.engineVersion !== asrId!.engineVersion
-    || transcript.engine.modelId !== asrId!.modelId || transcript.engine.modelVersion !== asrId!.modelVersion) {
-    fail('MEDIA_ASR_WORDS_REQUIRED');
-  }
-  if (transcript.segments.length > 0 && transcript.words.length === 0) fail('MEDIA_ASR_WORDS_REQUIRED');
-  for (const item of [...transcript.segments, ...transcript.words]) {
-    if (!Number.isFinite(item.startSec) || !Number.isFinite(item.endSec) || item.startSec < 0
-      || item.endSec < item.startSec || item.endSec > durationSec + 0.25
-      || (item.confidence !== undefined && (!Number.isFinite(item.confidence) || item.confidence < 0 || item.confidence > 1))) {
-      fail('MEDIA_ASR_TIMING_INVALID');
+  let sourcedTranscript: AsrTranscript | undefined;
+  if (needsAsr && input.asr && asrId) {
+    const transcript = await input.asr.transcribe({ filePath: input.filePath, ...(input.signal ? { signal: input.signal } : {}) });
+    if (!transcript.words || !transcript.engine || transcript.engine.execution !== 'local'
+      || transcript.engine.engineId !== asrId.engineId || transcript.engine.engineVersion !== asrId.engineVersion
+      || transcript.engine.modelId !== asrId.modelId || transcript.engine.modelVersion !== asrId.modelVersion) {
+      fail('MEDIA_ASR_WORDS_REQUIRED');
     }
+    if (transcript.segments.length > 0 && transcript.words.length === 0) fail('MEDIA_ASR_WORDS_REQUIRED');
+    for (const item of [...transcript.segments, ...transcript.words]) {
+      if (!Number.isFinite(item.startSec) || !Number.isFinite(item.endSec) || item.startSec < 0
+        || item.endSec < item.startSec || item.endSec > durationSec + 0.25
+        || (item.confidence !== undefined && (!Number.isFinite(item.confidence) || item.confidence < 0 || item.confidence > 1))) {
+        fail('MEDIA_ASR_TIMING_INVALID');
+      }
+    }
+    sourcedTranscript = {
+      ...transcript,
+      segments: transcript.segments.map((segment) => ({ ...segment, sourceSha256: sha256 })),
+      words: transcript.words.map((word) => ({ ...word, sourceSha256: sha256 })),
+    };
   }
-  const sourcedTranscript: AsrTranscript = {
-    ...transcript,
-    segments: transcript.segments.map((segment) => ({ ...segment, sourceSha256: sha256 })),
-    words: transcript.words.map((word) => ({ ...word, sourceSha256: sha256 })),
-  };
   const shots: SourceShot[] = [];
   const keyframes: MediaKeyframe[] = [];
   if (kind === 'video' && input.keyframes && tuple && input.vision) {
@@ -748,9 +754,11 @@ export async function preprocessMediaAssetForEditing(input: EditingMediaInput): 
   const draft: Omit<MediaBrief, 'markdownSummary'> = {
     sha256, kind, durationSec: round3(durationSec),
     ...(probe.width && probe.height ? { resolution: { width: Math.round(probe.width), height: Math.round(probe.height) } } : {}),
-    silences: probe.silences ?? parseSilenceDetectStderr(probe.silenceStderr ?? ''), transcript: sourcedTranscript,
+    silences: probe.silences ?? parseSilenceDetectStderr(probe.silenceStderr ?? ''),
+    ...(sourcedTranscript ? { transcript: sourcedTranscript } : {}),
     ...(kind === 'video' ? { shots } : {}), keyframes,
-    analysis: { schemaVersion: 2, cacheKey, asr: asrId, ...(keyframeVersion ? { keyframeVersion } : {}),
+    analysis: { schemaVersion: 2, cacheKey, ...(sourcedTranscript && asrId ? { asr: asrId } : {}),
+      ...(keyframeVersion ? { keyframeVersion } : {}),
       ...(tuple && visionVersion ? { visionModel: { id: tuple.model, version: visionVersion } } : {}),
       frameSource: kind === 'audio' ? 'none' : privacy.status,
       ...(maskedDerivativeSha256 ? { maskedDerivativeSha256 } : {}),

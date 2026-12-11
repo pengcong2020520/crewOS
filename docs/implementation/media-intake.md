@@ -47,7 +47,7 @@
 
 ## C2 剪辑简报库
 
-`preprocessMediaAssetForEditing` 是独立的可选入口；当前飞书 `inbox:` 钩子仍只调用上述基础预处理。调用方提供已验证 SHA、`LocalWordAsrTranscriber`、本机 probe，以及视频的 `SandboxedKeyframeAnalyzer`、Vision 三元组和明确的隐私判定。需要遮挡时，读取 C1 的 manifest／QC 文件，核对源 SHA、QC `PASS`、派生文件 SHA 与负责人 `APPROVED` 后才从派生件提帧；默认只向回环或 Lima/Docker 宿主视觉端点发送帧。显式允许远端时也只可发已遮挡帧，且拒绝重定向。音频原声仍在本机转写，不经视觉端点。
+`preprocessMediaAssetForEditing` 是独立的可选入口；当前飞书 `inbox:` 钩子仍只调用上述基础预处理。调用方提供已验证 SHA、本机 probe，以及视频的 `SandboxedKeyframeAnalyzer`、Vision 三元组和明确的隐私判定；有音轨时还提供 `LocalWordAsrTranscriber`，无音轨视频直接做镜头分析。需要遮挡时，读取 C1 的 manifest／QC 文件，核对源 SHA、QC `PASS`、派生文件 SHA 与负责人 `APPROVED` 后才从派生件提帧；默认只向回环或 Lima/Docker 宿主视觉端点发送帧。显式允许远端时也只可发已遮挡帧，且拒绝重定向。音频原声仍在本机转写，不经视觉端点。
 
 新简报保存源 SHA 对应的词、句段、镜头起止与关键帧时码；每帧记录 [FFmpeg `blurdetect`、`signalstats`、`scdet`](https://ffmpeg.org/ffmpeg-filters.html) 指标和结构化主体／人脸／屏幕字摘要。`blurdetect` 对无边缘的平色帧可返回 `nan`，结果保留为“不可测”，不误判清晰。C2 缓存文件名由源 SHA 和版本化分析键组成，分析键覆盖 ASR 模型、视觉模型、固定镜像／滤镜参数以及遮挡 manifest／QC／派生件 SHA；复跑命中后不再调用 probe、ASR、提帧或视觉。
 

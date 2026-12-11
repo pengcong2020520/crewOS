@@ -34,7 +34,7 @@
 ### 本地逐词 ASR 与镜头简报（C2 库契约）
 
 - C2 提供独立库入口，不接入当前飞书 `inbox:` 钩子；C9 再装配运行时。输入必须有源文件 SHA-256、可替换的本地 `AsrTranscriber`、固定摘要的本机 FFmpeg 沙箱和明确的隐私判定。沿用现有转写接口，使 C7 的成片复识别可注入同一实现。
-- ASR 保存原始句段文字与逐词／逐字 `startSec`、`endSec`、可用时的置信度，不把句段边界冒充词边界，也不虚构缺失的置信度。词尾可能约早 `0.2s`、语气词风险可达 `0.5s` 仅作版本化风险元数据；C4 按音频能量和复识别定剪点，本模块不移动时间戳。本地可用实现为 [FunASR 1.4.29（MIT）](https://github.com/modelscope/FunASR/blob/main/LICENSE)与本机 [Paraformer SeACo 中文模型](https://modelscope.cn/models/iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch)（`iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch`，模型卡 Apache-2.0）；路径、模型标识和版本均由调用者配置，库不指定默认供应商或模型。模型权重留在本机。
+- ASR 保存原始句段文字与逐词／逐字 `startSec`、`endSec`、可用时的置信度，不把句段边界冒充词边界，也不虚构缺失的置信度；无音轨视频保留镜头／画质分析而不强制产生转写。词尾可能约早 `0.2s`、语气词风险可达 `0.5s` 仅作版本化风险元数据；C4 按音频能量和复识别定剪点，本模块不移动时间戳。本地可用实现为 [FunASR 1.4.29（MIT）](https://github.com/modelscope/FunASR/blob/main/LICENSE)与本机 [Paraformer SeACo 中文模型](https://modelscope.cn/models/iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch)（`iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch`，模型卡 Apache-2.0）；路径、模型标识和版本均由调用者配置，库不指定默认供应商或模型。模型权重留在本机。
 - 在与 C1 相同的固定摘要、rootless、`--network=none` FFmpeg 沙箱里检测镜头切点；按镜头起点及固定间隔抽帧，并用内置滤镜提取清晰度／模糊和曝光读数。每个镜头与关键帧都带源时间码和源 SHA。取样上限或无效时码阻断，不能截断后声称完整。
 - 需遮挡的视频只允许使用 C1 已完成全帧 QC 的派生件提帧，且核对 manifest 的源 SHA、QC `PASS`、派生件 SHA 和负责人 `APPROVED`；原始素材仅用于本地音频 ASR 与探测。隐私判定未知、遮挡件缺失或 SHA 不符时，在提帧和视觉请求前阻断。画面理解输出主体、人脸有无、屏幕字摘要；视觉端点默认只接受本机回环或 Lima 主机，重定向禁止。显式允许远端时仍仅能发送已遮挡帧。人脸有无不确定时阻断，不编造“无人脸”。
 - 扩展简报保存源 SHA、逐词／句段、镜头边界、每帧画质和视觉摘要；Markdown 显示可审查源时码。C2 缓存键包含源 SHA、结果契约、ASR 引擎／模型版本、FFmpeg 镜像和视觉模型版本，版本变化重算；私有缓存权限为 `0600`，不提交媒体、转写、帧或主机绝对路径。

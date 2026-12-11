@@ -178,6 +178,16 @@ test('editing brief caches versions and sends only the C1 derivative to vision',
         modelVersion: 'remote-weights-redirect', allowRemote: true,
         fetchImpl: async () => new Response('', { status: 302, headers: { location: 'https://elsewhere.example/' } }) },
     }), /MEDIA_VISION_REDIRECT/);
+    const asrsBeforeSilentVideo = asrs;
+    const { asr: _notNeeded, ...withoutAsr } = base;
+    const silentVideo = await preprocessMediaAssetForEditing({ ...withoutAsr,
+      cacheDir: path.join(root, 'silent-cache'),
+      probeFn: async () => ({ kind: 'video', hasAudio: false, durationSec: 2, width: 320, height: 180 }),
+      vision: { ...base.vision, modelVersion: 'silent-video-1' },
+    });
+    assert.equal(silentVideo.transcript, undefined);
+    assert.equal(silentVideo.keyframes.length, 1);
+    assert.equal(asrs, asrsBeforeSilentVideo);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
