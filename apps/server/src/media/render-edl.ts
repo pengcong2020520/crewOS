@@ -3,8 +3,9 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import path from 'node:path';
 import {
   editPlanDurationSec, editPlanV2DurationSec, edlV2BlurPadForegroundSize, validateEditPlan, validateEditPlanV2,
-  type EditClip, type EditPlan, type EditPlanV2, type EditTitleCard, type EdlV2Source, type EdlV2VideoSegment,
+  type EditClip, type EditPlan, type EditPlanV2, type EditTitleCard, type EdlV2Source, type EdlV2TextCue, type EdlV2VideoSegment,
 } from './edl-schema.js';
+import type { EdlTextBox } from './text-layout.js';
 
 /** Image contract: the media-ffmpeg rootfs contains this font. The compiler never shells out. */
 export const MEDIA_FFMPEG_FONT = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
@@ -19,7 +20,7 @@ export interface CompiledFfmpegArgs {
   renderArgs: string[];
   /** v2 only: run these in order before renderArgs, in the same sandbox mounts. */
   stageArgs?: string[][];
-  /** v2 only: write these UTF-8 files before the final concat command. */
+  /** v2 only: write these UTF-8 concat and text files before stage commands. */
   manifestFiles?: Array<{ path: string; contents: string }>;
   contactSheetArgs: string[];
   coverArgs?: string[];
@@ -342,6 +343,42 @@ const V2_GRADE_FILTER: Record<NonNullable<EdlV2VideoSegment['grade']>, string> =
   crisp: 'eq=contrast=1.10:saturation=1.05:brightness=-0.01',
 };
 
+/** Fontconfig resolves the SC face (index 2) of the pinned Noto Sans CJK TTC. */
+export const MEDIA_CJK_FONT = 'Noto Sans CJK SC';
+
+function v2DrawtextFilters(textBox: EdlTextBox, textFiles: Map<EdlTextBox, string[]>, enable?: string): string[] {
+  const lines = textBox.text.split('\n');
+  const files = textFiles.get(textBox);
+  if (!files || files.length !== lines.length) fail('EDL_V2_TEXT_FILE_INVALID');
+  const lineHeight = Math.ceil(textBox.fontSize * 1.25);
+  const firstY = textBox.box.y + Math.floor((textBox.box.h - lines.length * lineHeight) / 2) + 4;
+  const color = textBox.style.endsWith('yellow') ? '0xFFE066' : 'white';
+  return lines.map((_, index) => [
+    `drawtext=font='${MEDIA_CJK_FONT}'`,
+    `textfile='${escapeFilterPath(files[index]!)}'`,
+    `fontsize=${textBox.fontSize}`,
+    `fontcolor=${color}`,
+    'expansion=none',
+    'borderw=2',
+    'bordercolor=black',
+    `x=${textBox.box.x}+(${textBox.box.w}-text_w)/2`,
+    `y=${firstY + index * lineHeight}`,
+    ...(enable ? [`enable='${enable}'`] : []),
+  ].join(':'));
+}
+
+function v2StageTextFilter(plan: EditPlanV2, startFrame: number, count: number, textFiles: Map<EdlTextBox, string[]>): string {
+  const filters: string[] = [];
+  const cues: EdlV2TextCue[] = [...(plan.subtitles ?? []), ...(plan.hooks ?? [])];
+  for (const cue of cues) {
+    const from = Math.max(0, Math.round(cue.startSec * 30) - startFrame);
+    const to = Math.min(count, Math.round(cue.endSec * 30) - startFrame);
+    if (to <= from) continue;
+    filters.push(...v2DrawtextFilters(cue, textFiles, `between(n,${from},${to - 1})`));
+  }
+  return filters.length ? `[vbase]${filters.join(',')}[vout]` : '[vbase]null[vout]';
+}
+
 function v2Perspective(segment: EdlV2VideoSegment, source: EdlV2Source, pieceStartFrame: number, width: number, height: number): string {
   const panZoom = segment.panZoom;
   if (!panZoom) fail('EDL_V2_INVALID_PAN_ZOOM');
@@ -416,7 +453,6 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
     if (source.privacy.requiresMask) verifyV2MaskedSource(source, paths.v2MaskEvidence);
   }
   if (normalized.overlays?.length) fail('EDL_V2_UNSUPPORTED_OVERLAY');
-  if (normalized.coverFrameSec !== undefined) fail('EDL_V2_UNSUPPORTED_COVER');
   for (const track of normalized.videoTracks) for (const segment of track.segments) {
     if (segment.lut) fail('EDL_V2_UNSUPPORTED_LUT');
   }
@@ -424,6 +460,17 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
   const outputsDir = absoluteDir(paths.outputsDir);
   const stageDir = absoluteDir(paths.stageDir ?? path.join(outputsDir, '.edl-v2-stage'));
   if (path.dirname(stageDir) !== outputsDir) fail('EDL_V2_STAGE_DIR_INVALID');
+  const textFiles = new Map<EdlTextBox, string[]>();
+  const textManifestFiles: Array<{ path: string; contents: string }> = [];
+  for (const textBox of [...(normalized.subtitles ?? []), ...(normalized.hooks ?? []),
+    ...(normalized.coverHook ? [normalized.coverHook] : [])]) {
+    const files = textBox.text.split('\n').map((line) => {
+      const file = path.join(stageDir, `text${String(textManifestFiles.length).padStart(4, '0')}.txt`);
+      textManifestFiles.push({ path: file, contents: line });
+      return file;
+    });
+    textFiles.set(textBox, files);
+  }
   const sources = new Map(normalized.sources.map((source) => [source.id, source]));
   const videoPieces = v2VideoPieces(normalized);
   const frameCounts = videoPieces.map((piece) => {
@@ -478,7 +525,7 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
     if (piece.holdOf !== undefined) {
       input = path.join(stageDir, videoName(piece.holdOf));
       const heldFrames = frameCounts[piece.holdOf]!;
-      filter = `[0:v]trim=start_frame=${heldFrames - 1}:end_frame=${heldFrames},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=${decimal((count + 1) / 30)},trim=end_frame=${count},setpts=N/(30*TB)[vout]`;
+      filter = `[0:v]trim=start_frame=${heldFrames - 1}:end_frame=${heldFrames},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=${decimal((count + 1) / 30)},trim=end_frame=${count},setpts=N/(30*TB)[vbase]`;
     } else {
       const source = sources.get(piece.segment.sourceId);
       if (!source) fail('EDL_V2_INVALID_VIDEO_SOURCE');
@@ -487,7 +534,7 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
       const sourceOut = sourceIn + (piece.endMs - piece.startMs) / 1000;
       const prefix = `[0:v]trim=start=${decimal(sourceIn)}:end=${decimal(sourceOut)},setpts=PTS-STARTPTS,fps=30,tpad=stop_mode=clone:stop_duration=${decimal(count / 30 + 0.034)},trim=end_frame=${count},setpts=N/(30*TB)`;
       const grade = V2_GRADE_FILTER[piece.segment.grade ?? 'neutral'];
-      const finish = `${grade ? `,${grade}` : ''},format=yuv420p,setsar=1[vout]`;
+      const finish = `${grade ? `,${grade}` : ''},format=yuv420p,setsar=1[vbase]`;
       if (piece.segment.panZoom && piece.segment.fit === 'crop') {
         filter = `${prefix},scale=1080:1920,format=yuv444p,${v2Perspective(piece.segment, source, Math.round(piece.startMs * 30 / 1000), 1080, 1920)}${finish}`;
       } else if (piece.segment.panZoom) {
@@ -510,10 +557,13 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
         ].join(';');
       }
     }
+    if (!headFrames[pieceIndex] && !tailFrames[pieceIndex]) {
+      filter += `;${v2StageTextFilter(normalized, Math.round(piece.startMs * 30 / 1000), count, textFiles)}`;
+    } else filter += ';[vbase]null[vout]';
     stageArgs.push([
       '-y', '-hide_banner', '-nostdin', '-filter_complex_threads', '1',
       '-threads', '2', '-i', input, '-filter_complex', filter, '-map', '[vout]', '-an',
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-threads', '2',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '10', '-threads', '2',
       '-pix_fmt', 'yuv420p', '-r', '30', '-g', '30', '-bf', '0',
       '-video_track_timescale', '30000', '-frames:v', String(count),
       path.join(stageDir, videoName(pieceIndex)),
@@ -525,8 +575,9 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
     if (first === 0 && last === count) continue;
     stageArgs.push([
       '-y', '-hide_banner', '-nostdin', '-threads', '2', '-i', path.join(stageDir, videoName(index)),
-      '-vf', `trim=start_frame=${first}:end_frame=${last},setpts=N/(30*TB)`, '-an',
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-threads', '2',
+      '-filter_complex', `[0:v]trim=start_frame=${first}:end_frame=${last},setpts=N/(30*TB)[vbase];${v2StageTextFilter(normalized, Math.round(videoPieces[index]!.startMs * 30 / 1000) + first, last - first, textFiles)}`,
+      '-map', '[vout]', '-an',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '10', '-threads', '2',
       '-pix_fmt', 'yuv420p', '-r', '30', '-g', '30', '-bf', '0',
       '-video_track_timescale', '30000', '-frames:v', String(last - first),
       path.join(stageDir, bodyName(index)),
@@ -545,9 +596,10 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
       '-filter_complex', [
         `[0:v]trim=start_frame=${outgoingCount - tailCount}:end_frame=${outgoingCount},settb=1/30,setpts=N,tpad=stop_mode=clone:stop=${headCount}[tail]`,
         `[1:v]trim=start_frame=0:end_frame=${headCount},settb=1/30,setpts=N,tpad=start_mode=clone:start=${tailCount}[head]`,
-        `[tail][head]xfade=transition=${effect}:duration=${decimal((count - 1) / 30)}:offset=0,trim=end_frame=${count},setpts=N/(30*TB)[vout]`,
+        `[tail][head]xfade=transition=${effect}:duration=${decimal((count - 1) / 30)}:offset=0,trim=end_frame=${count},setpts=N/(30*TB)[vbase]`,
+        v2StageTextFilter(normalized, Math.round(videoPieces[index]!.startMs * 30 / 1000) - tailCount, count, textFiles),
       ].join(';'), '-map', '[vout]', '-an',
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-threads', '2',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '10', '-threads', '2',
       '-pix_fmt', 'yuv420p', '-r', '30', '-g', '30', '-bf', '0',
       '-video_track_timescale', '30000', '-frames:v', String(count),
       path.join(stageDir, transitionName(index)),
@@ -575,6 +627,7 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
       return `file '${body}'\n${transitions.has(index + 1) ? `file '${transitionName(index + 1)}'\n` : ''}`;
     }).join('')}` },
     { path: path.join(stageDir, 'audio.ffconcat'), contents: `ffconcat version 1.0\n${normalized.audioTrack.segments.map((_, index) => `file '${audioName(index)}'\n`).join('')}` },
+    ...textManifestFiles,
   ];
   const videoPath = outputFile(outputsDir, MEDIA_OUTPUT.video);
   const renderArgs = [
@@ -582,10 +635,11 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
     '-f', 'concat', '-safe', '1', '-i', manifestFiles[0]!.path,
     '-f', 'concat', '-safe', '1', '-i', manifestFiles[1]!.path,
     '-map', '0:v:0', '-map', '1:a:0',
-    '-c:v', 'copy',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-threads', '2',
+    '-pix_fmt', 'yuv420p', '-r', '30', '-g', '30',
     '-af', `aresample=48000:async=1:first_pts=0,apad=whole_dur=${decimal(durationMs / 1000 + 0.001)},atrim=end_sample=${durationMs * 48},asetpts=N/(48000*TB)`,
     '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2',
-    '-movflags', '+faststart', '-t', decimal(durationMs / 1000), videoPath,
+    '-movflags', '+faststart', '-t', decimal(durationMs / 1000), '-frames:v', String(Math.round(durationMs * 30 / 1000)), videoPath,
   ];
   if ([...stageArgs, renderArgs].some((command) => command.length + 1 > 256
     || command.some((arg) => arg.length > 16_000))) fail('EDL_V2_FILTER_TOO_LARGE');
@@ -596,7 +650,15 @@ function compileFfmpegArgsV2(plan: EditPlanV2, paths: MediaCompilePaths): Compil
     '-vf', `fps=${decimal(9 / durationSec)},scale=${thumb.width}:${thumb.height}:force_original_aspect_ratio=decrease,pad=${thumb.width}:${thumb.height}:(ow-iw)/2:(oh-ih)/2:color=black,tile=3x3:padding=4:margin=4:color=black`,
     '-frames:v', '1', '-q:v', '3', outputFile(outputsDir, MEDIA_OUTPUT.contactSheet),
   ];
-  return { renderArgs, stageArgs, manifestFiles, contactSheetArgs };
+  const compiled: CompiledFfmpegArgs = { renderArgs, stageArgs, manifestFiles, contactSheetArgs };
+  if (normalized.coverFrameSec !== undefined) {
+    compiled.coverArgs = [
+      '-y', '-hide_banner', '-nostdin', '-an', '-ss', decimal(normalized.coverFrameSec), '-i', videoPath,
+      ...(normalized.coverHook ? ['-vf', v2DrawtextFilters(normalized.coverHook, textFiles).join(',')] : []),
+      '-frames:v', '1', '-q:v', '2', outputFile(outputsDir, MEDIA_OUTPUT.cover),
+    ];
+  }
+  return compiled;
 }
 
 function memoryFlag(limit: string | undefined): string {
@@ -630,7 +692,8 @@ function sandboxCommand(args: readonly string[]): string[] {
     copy.push(arg);
   }
   const bin = copy[0];
-  if (bin !== 'ffmpeg' && bin !== 'ffprobe') fail('MEDIA_SANDBOX_COMMAND_INVALID');
+  if (bin !== 'ffmpeg' && bin !== 'ffprobe'
+    && !(bin === 'capabilities' && copy.length === 2 && copy[1] === '--check')) fail('MEDIA_SANDBOX_COMMAND_INVALID');
   return copy;
 }
 
