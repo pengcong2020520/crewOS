@@ -5,7 +5,10 @@ import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/pr
 import path from 'node:path';
 import { isLocalLoopbackOrHostUrl } from '../../../../packages/protocol/src/model-manifest.js';
 import type { AsrTranscript, AsrTranscriber, LocalWordAsrTranscriber, WhisperExecFile } from './asr-client.js';
-import type { FrameQuality, KeyframeAnalyzer, SourceShot } from './local-keyframes.js';
+import { redactHostPathShapes } from './host-path-redaction.js';
+import { SandboxedKeyframeAnalyzer, type FrameQuality, type SandboxedKeyframeOptions, type SourceShot } from './local-keyframes.js';
+import { verifyC1MaskEvidence, type MaskApprovalVerifier } from './mask-evidence.js';
+import type { PrivacyMaskManifest } from './privacy-mask.js';
 import { resolveVisionTuple, VisionClient, type VisionClientOptions } from './vision-client.js';
 
 export interface SilenceInterval {
@@ -46,7 +49,7 @@ export interface MediaBrief {
     cacheKey: string;
     asr?: NonNullable<AsrTranscript['engine']>;
     keyframeVersion?: string;
-    visionModel?: { id: string; version: string };
+    visionModel?: { id: string; version?: string };
     frameSource: 'none' | 'masked' | 'reviewed-safe';
     maskedDerivativeSha256?: string;
     maskManifestSha256?: string;
@@ -79,7 +82,7 @@ export interface PreprocessMediaInput {
 
 export type EditingPrivacyDecision =
   | { status: 'reviewed-safe'; verifiedNoMaskRequired: true }
-  | { status: 'masked'; derivativePath: string; manifestPath: string; qcPath: string; ownerReviewStatus: 'APPROVED' };
+  | { status: 'masked'; derivativePath: string; manifestPath: string; qcPath: string };
 
 export interface EditingMediaInput {
   filePath: string;
@@ -87,8 +90,11 @@ export interface EditingMediaInput {
   cacheDir: string;
   probeFn: (filePath: string) => Promise<MediaProbeSnapshot>;
   asr?: LocalWordAsrTranscriber;
-  keyframes?: KeyframeAnalyzer;
+  /** Configuration only. The library constructs its own pinned sandbox extractor. */
+  keyframes?: Omit<SandboxedKeyframeOptions, 'execFileImpl'>;
   privacy: EditingPrivacyDecision;
+  /** Trusted dependency supplied by C9 from the durable owner-review ledger. */
+  approvalVerifier?: MaskApprovalVerifier;
   vision?: VisionClientOptions & { modelVersion?: string; allowRemote?: boolean };
   signal?: AbortSignal;
 }
@@ -258,8 +264,7 @@ function absoluteSecrets(paths: readonly string[]): string[] {
 export function redactHostPaths(text: string, extraPaths: readonly string[] = []): string {
   let out = text;
   for (const secret of absoluteSecrets(extraPaths)) out = out.split(secret).join('[path]');
-  out = out.replace(/(?:^|(?<=\s|["'`(]))(?:\/(?:Users|home|private|tmp|var|opt|usr|srv|Volumes)\/[^\s"'`)<>]+|[A-Za-z]:\\[^\s"'`)<>]+)/g, '[path]');
-  return out;
+  return redactHostPathShapes(out);
 }
 
 function redactText(text: string, secrets: readonly string[], cap = false): string {
@@ -412,7 +417,8 @@ function assertAnalysis(value: unknown): NonNullable<MediaBrief['analysis']> {
     || value.maskManifestSha256 === undefined || value.maskQcSha256 === undefined)) fail('MEDIA_CACHE_CORRUPT');
   if (value.asr !== undefined && (!isRecord(value.asr) || value.asr.execution !== 'local'
     || ['engineId', 'engineVersion', 'modelId', 'modelVersion'].some((key) => typeof (value.asr as Record<string, unknown>)[key] !== 'string'))) fail('MEDIA_CACHE_CORRUPT');
-  if (value.visionModel !== undefined && (!isRecord(value.visionModel) || typeof value.visionModel.id !== 'string' || typeof value.visionModel.version !== 'string')) fail('MEDIA_CACHE_CORRUPT');
+  if (value.visionModel !== undefined && (!isRecord(value.visionModel) || typeof value.visionModel.id !== 'string'
+    || (value.visionModel.version !== undefined && typeof value.visionModel.version !== 'string'))) fail('MEDIA_CACHE_CORRUPT');
   return value as unknown as NonNullable<MediaBrief['analysis']>;
 }
 
@@ -476,7 +482,7 @@ function redactBrief(brief: MediaBrief, secrets: readonly string[]): MediaBrief 
       ...(brief.analysis.keyframeVersion ? { keyframeVersion: redactText(brief.analysis.keyframeVersion, secrets) } : {}),
       ...(brief.analysis.visionModel ? { visionModel: {
         id: redactText(brief.analysis.visionModel.id, secrets),
-        version: redactText(brief.analysis.visionModel.version, secrets),
+        ...(brief.analysis.visionModel.version ? { version: redactText(brief.analysis.visionModel.version, secrets) } : {}),
       } } : {}),
     } } : {}),
     keyframes,
@@ -589,16 +595,6 @@ async function sha256File(filePath: string): Promise<string> {
   return hash.digest('hex');
 }
 
-async function localEvidence(filePath: string): Promise<Record<string, unknown>> {
-  const stat = await lstat(filePath);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1_000_000) fail('MEDIA_MASK_EVIDENCE_INVALID');
-  let value: unknown;
-  try { value = JSON.parse(await readFile(filePath, 'utf8')) as unknown; }
-  catch { fail('MEDIA_MASK_EVIDENCE_INVALID'); }
-  if (!isRecord(value)) fail('MEDIA_MASK_EVIDENCE_INVALID');
-  return value;
-}
-
 function parseFrameUnderstanding(text: string): { summary: string; subject: string; facesPresent: boolean; onScreenTextSummary: string } {
   let value: unknown;
   const trimmed = text.trim();
@@ -631,34 +627,41 @@ export async function preprocessMediaAssetForEditing(input: EditingMediaInput): 
   let maskedDerivativeSha256: string | undefined;
   let maskManifestSha256: string | undefined;
   let maskQcSha256: string | undefined;
+  let maskManifest: PrivacyMaskManifest | undefined;
   if (privacy.status === 'reviewed-safe') {
     if (privacy.verifiedNoMaskRequired !== true) fail('MEDIA_PRIVACY_UNDECIDED');
   } else {
-    if (privacy.ownerReviewStatus !== 'APPROVED' || !privacy.derivativePath || !privacy.manifestPath || !privacy.qcPath
+    if (!privacy.derivativePath || !privacy.manifestPath || !privacy.qcPath || !input.approvalVerifier
       || path.resolve(privacy.derivativePath) === path.resolve(input.filePath)) {
       fail('MEDIA_MASK_REQUIRED');
     }
-    const manifest = await localEvidence(privacy.manifestPath);
-    const qc = await localEvidence(privacy.qcPath);
-    maskedDerivativeSha256 = await sha256File(privacy.derivativePath);
-    maskManifestSha256 = await sha256File(privacy.manifestPath);
-    maskQcSha256 = await sha256File(privacy.qcPath);
-    if (manifest.schemaVersion !== 1 || manifest.sourceSha256 !== sha256 || manifest.mask !== 'opaque-black'
-      || !Array.isArray(manifest.segments) || manifest.segments.length === 0
-      || qc.schemaVersion !== 1 || qc.status !== 'PASS' || qc.derivativeSha256 !== maskedDerivativeSha256) {
-      fail('MEDIA_MASK_REQUIRED');
-    }
+    let verified;
+    try {
+      verified = verifyC1MaskEvidence({ sourceSha256: sha256, derivativePath: privacy.derivativePath,
+        manifestPath: privacy.manifestPath, qcPath: privacy.qcPath, approvalVerifier: input.approvalVerifier });
+    } catch { fail('MEDIA_MASK_REQUIRED'); }
+    maskedDerivativeSha256 = verified.binding.derivativeSha256;
+    maskManifestSha256 = verified.binding.manifestSha256;
+    maskQcSha256 = verified.binding.qcSha256;
+    maskManifest = verified.manifest;
     framePath = privacy.derivativePath;
   }
   const asrId = input.asr?.identity;
   if (input.asr && (!asrId || asrId.execution !== 'local')) fail('MEDIA_ASR_LOCAL_REQUIRED');
   const tuple = input.vision ? resolveVisionTuple(input.vision.env ?? process.env, input.vision) : undefined;
-  const visionVersion = input.vision?.modelVersion?.trim() || tuple?.model;
+  const visionVersion = input.vision?.modelVersion?.trim();
   if (visionVersion?.includes('\0')) fail('MEDIA_VISION_VERSION_REQUIRED');
   const localVision = tuple ? isLocalLoopbackOrHostUrl(tuple.baseUrl) : false;
   if (tuple && !localVision && (input.vision?.allowRemote !== true || privacy.status !== 'masked')) fail('MEDIA_VISION_REMOTE');
-  const keyframeVersion = input.keyframes?.version;
-  if (input.keyframes && (!keyframeVersion || keyframeVersion.includes('\0'))) fail('MEDIA_KEYFRAME_VERSION_REQUIRED');
+  // Do not pass an injected extractor or executor through. Only these declarative
+  // settings reach the library-owned sandbox implementation.
+  const keyframeAnalyzer = input.keyframes ? new SandboxedKeyframeAnalyzer({
+    image: input.keyframes.image, dockerBin: input.keyframes.dockerBin,
+    sceneThreshold: input.keyframes.sceneThreshold, intervalSec: input.keyframes.intervalSec,
+    maxFrames: input.keyframes.maxFrames, timeoutMs: input.keyframes.timeoutMs, tempRoot: input.keyframes.tempRoot,
+  }) : undefined;
+  const keyframeVersion = keyframeAnalyzer?.version;
+  const cacheable = !tuple || Boolean(visionVersion);
   const cacheKey = createHash('sha256').update(JSON.stringify({
     schemaVersion: 2, sha256, asr: asrId ?? null,
     keyframeVersion: keyframeVersion ?? null,
@@ -675,8 +678,10 @@ export async function preprocessMediaAssetForEditing(input: EditingMediaInput): 
   const secrets = absoluteSecrets([input.filePath, path.resolve(input.filePath), path.dirname(path.resolve(input.filePath)),
     input.cacheDir, path.resolve(input.cacheDir), framePath, path.resolve(framePath), path.dirname(path.resolve(framePath)),
     ...(privacy.status === 'masked' ? [privacy.manifestPath, privacy.qcPath] : [])]);
-  const cached = await readCache(path.join(input.cacheDir, `${sha256}-${cacheKey}.json`), sha256, secrets, cacheKey);
-  if (cached) return cached;
+  if (cacheable) {
+    const cached = await readCache(path.join(input.cacheDir, `${sha256}-${cacheKey}.json`), sha256, secrets, cacheKey);
+    if (cached) return cached;
+  }
 
   const probe = await input.probeFn(input.filePath);
   const kind = inferKind(input.filePath, probe);
@@ -685,7 +690,7 @@ export async function preprocessMediaAssetForEditing(input: EditingMediaInput): 
   if (durationSec === undefined || !Number.isFinite(durationSec) || durationSec <= 0) fail('MEDIA_EDITING_DURATION_INVALID');
   const needsAsr = kind === 'audio' || (kind === 'video' && probe.hasAudio !== false);
   if (needsAsr && !input.asr) fail('MEDIA_ASR_LOCAL_REQUIRED');
-  if (kind === 'video' && (!input.keyframes || !tuple)) fail('MEDIA_VIDEO_ANALYSIS_REQUIRED');
+  if (kind === 'video' && (!keyframeAnalyzer || !tuple)) fail('MEDIA_VIDEO_ANALYSIS_REQUIRED');
   if (kind === 'audio' && privacy.status === 'masked') fail('MEDIA_PRIVACY_DECISION_INVALID');
   let sourcedTranscript: AsrTranscript | undefined;
   if (needsAsr && input.asr && asrId) {
@@ -711,7 +716,7 @@ export async function preprocessMediaAssetForEditing(input: EditingMediaInput): 
   }
   const shots: SourceShot[] = [];
   const keyframes: MediaKeyframe[] = [];
-  if (kind === 'video' && input.keyframes && tuple && input.vision) {
+  if (kind === 'video' && keyframeAnalyzer && tuple && input.vision) {
     const underlyingFetch = input.vision.fetchImpl ?? fetch;
     const permittedOrigin = new URL(tuple.baseUrl).origin;
     const guardedFetch: typeof fetch = async (url, init) => {
@@ -724,8 +729,8 @@ export async function preprocessMediaAssetForEditing(input: EditingMediaInput): 
       return response;
     };
     const client = new VisionClient({ ...input.vision, ...tuple, env: {}, fetchImpl: guardedFetch });
-    const analyzed = await input.keyframes.analyze({ filePath: framePath, sourceSha256: sha256, durationSec,
-      ...(input.signal ? { signal: input.signal } : {}) });
+    const analyzed = await keyframeAnalyzer.analyze({ filePath: framePath, sourceSha256: sha256, durationSec,
+      ...(maskManifest ? { maskManifest } : {}), ...(input.signal ? { signal: input.signal } : {}) });
     if (!Array.isArray(analyzed.shots) || !Array.isArray(analyzed.frames) || analyzed.frames.length > 256) fail('MEDIA_KEYFRAME_INVALID');
     for (const shot of analyzed.shots) {
       if (shot.sourceSha256 !== sha256 || !Number.isFinite(shot.startSec) || !Number.isFinite(shot.endSec)
@@ -759,7 +764,7 @@ export async function preprocessMediaAssetForEditing(input: EditingMediaInput): 
     ...(kind === 'video' ? { shots } : {}), keyframes,
     analysis: { schemaVersion: 2, cacheKey, ...(sourcedTranscript && asrId ? { asr: asrId } : {}),
       ...(keyframeVersion ? { keyframeVersion } : {}),
-      ...(tuple && visionVersion ? { visionModel: { id: tuple.model, version: visionVersion } } : {}),
+      ...(tuple ? { visionModel: { id: tuple.model, ...(visionVersion ? { version: visionVersion } : {}) } } : {}),
       frameSource: kind === 'audio' ? 'none' : privacy.status,
       ...(maskedDerivativeSha256 ? { maskedDerivativeSha256 } : {}),
       ...(maskManifestSha256 ? { maskManifestSha256 } : {}),
@@ -767,6 +772,6 @@ export async function preprocessMediaAssetForEditing(input: EditingMediaInput): 
   };
   const brief = redactBrief({ ...draft, markdownSummary: renderMediaMarkdown(draft) }, secrets);
   brief.markdownSummary = renderMediaMarkdown(brief);
-  await writeCache(input.cacheDir, sha256, brief, cacheKey);
+  if (cacheable) await writeCache(input.cacheDir, sha256, brief, cacheKey);
   return brief;
 }

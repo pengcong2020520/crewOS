@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { execFile as execFileCallback } from 'node:child_process';
 import { createReadStream } from 'node:fs';
-import { chmod, copyFile, lstat, mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdtemp, mkdir, readFile, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { buildMediaSandboxDockerArgs } from './render-edl.js';
+import type { PrivacyMaskManifest, SourceRect } from './privacy-mask.js';
 
 export interface SourceShot {
   sourceSha256: string;
@@ -37,7 +38,7 @@ export interface LocalKeyframeResult {
 
 export interface KeyframeAnalyzer {
   readonly version: string;
-  analyze(input: { filePath: string; sourceSha256: string; durationSec: number; signal?: AbortSignal }): Promise<LocalKeyframeResult>;
+  analyze(input: { filePath: string; sourceSha256: string; durationSec: number; maskManifest?: PrivacyMaskManifest; signal?: AbortSignal }): Promise<LocalKeyframeResult>;
 }
 
 export type KeyframeExecFile = (file: string, args: readonly string[], options: { timeout: number; signal?: AbortSignal }) => Promise<{ stdout: string; stderr: string }>;
@@ -131,6 +132,52 @@ export function parseFrameQuality(stderr: string): FrameQuality {
   };
 }
 
+function parsedDimensions(stdout: string): { width: number; height: number } {
+  let value: unknown;
+  try { value = JSON.parse(stdout); } catch { fail('KEYFRAME_PROBE_INVALID'); }
+  if (!value || typeof value !== 'object' || !('streams' in value) || !Array.isArray(value.streams)) fail('KEYFRAME_PROBE_INVALID');
+  const stream: unknown = value.streams[0];
+  if (!stream || typeof stream !== 'object' || !('width' in stream) || !('height' in stream)
+    || !Number.isSafeInteger(stream.width) || !Number.isSafeInteger(stream.height)
+    || (stream.width as number) <= 0 || (stream.height as number) <= 0
+    || (stream.width as number) * (stream.height as number) > 16_000_000) fail('KEYFRAME_PROBE_INVALID');
+  return { width: stream.width as number, height: stream.height as number };
+}
+
+function decodedFrameIndex(stderr: string, manifest: PrivacyMaskManifest): number {
+  const times = [...stderr.matchAll(/showinfo[^\n]*pts_time:\s*([0-9]+(?:\.[0-9]+)?)/g)];
+  const seconds = Number(times.at(-1)?.[1]);
+  if (times.length === 0 || !Number.isFinite(seconds)) fail('KEYFRAME_FRAME_TIME_INVALID');
+  const fps = manifest.probe.frameRateNum / manifest.probe.frameRateDen;
+  const index = Math.round(seconds * fps);
+  if (index < 0 || index >= manifest.probe.frameCount
+    || Math.abs(seconds - index / fps) > 0.5 / fps + 0.002) fail('KEYFRAME_FRAME_TIME_INVALID');
+  return index;
+}
+
+function displayedRect(rect: SourceRect, manifest: PrivacyMaskManifest): SourceRect {
+  const { width, height, displayRotationDeg } = manifest.probe;
+  return displayRotationDeg === 180
+    ? { x: width - rect.x - rect.width, y: height - rect.y - rect.height, width: rect.width, height: rect.height }
+    : rect;
+}
+
+/** Check the same decoded RGB buffer from which the Vision PNG is made. */
+export function assertOpaqueMaskRegions(rgb24: Buffer, width: number, height: number, frameIndex: number, manifest: PrivacyMaskManifest): void {
+  if (width !== manifest.probe.width || height !== manifest.probe.height || rgb24.length !== width * height * 3
+    || !Number.isSafeInteger(frameIndex) || frameIndex < 0 || frameIndex >= manifest.probe.frameCount) fail('KEYFRAME_MASK_FRAME_INVALID');
+  for (const segment of manifest.segments) {
+    if (frameIndex < segment.startFrame || frameIndex > segment.endFrame) continue;
+    const rect = displayedRect(segment.sourceRect, manifest);
+    for (let y = rect.y; y < rect.y + rect.height; y += 1) {
+      for (let x = rect.x; x < rect.x + rect.width; x += 1) {
+        const offset = (y * width + x) * 3;
+        if (rgb24[offset]! > 2 || rgb24[offset + 1]! > 2 || rgb24[offset + 2]! > 2) fail('KEYFRAME_MASK_NOT_OPAQUE');
+      }
+    }
+  }
+}
+
 /** Scene detection and frame extraction in the same pinned, rootless, network-none image as C1. */
 export class SandboxedKeyframeAnalyzer implements KeyframeAnalyzer {
   readonly version: string;
@@ -154,10 +201,10 @@ export class SandboxedKeyframeAnalyzer implements KeyframeAnalyzer {
       outputsDir: path.join(resolved.tempRoot, 'keyframes-output-validation'), commandArgs: ['ffmpeg', '-version'] });
     this.options = resolved;
     this.execFileImpl = options.execFileImpl ?? defaultExec;
-    this.version = `scdet-blurdetect-signalstats/v1:${resolved.image}:${resolved.sceneThreshold}:${resolved.intervalSec}:${resolved.maxFrames}`;
+    this.version = `scdet-blurdetect-signalstats-maskpixel/v2:${resolved.image}:${resolved.sceneThreshold}:${resolved.intervalSec}:${resolved.maxFrames}`;
   }
 
-  async analyze(input: { filePath: string; sourceSha256: string; durationSec: number; signal?: AbortSignal }): Promise<LocalKeyframeResult> {
+  async analyze(input: { filePath: string; sourceSha256: string; durationSec: number; maskManifest?: PrivacyMaskManifest; signal?: AbortSignal }): Promise<LocalKeyframeResult> {
     if (!SHA.test(input.sourceSha256) || !Number.isFinite(input.durationSec) || input.durationSec <= 0) fail('KEYFRAME_INPUT_INVALID');
     const stat = await lstat(input.filePath);
     if (!stat.isFile() || stat.isSymbolicLink()) fail('KEYFRAME_INPUT_INVALID');
@@ -182,6 +229,12 @@ export class SandboxedKeyframeAnalyzer implements KeyframeAnalyzer {
           });
         } catch { fail('KEYFRAME_SANDBOX_FAILED'); }
       };
+      const dimensions = parsedDimensions((await execute([
+        'ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height',
+        '-of', 'json', '/inputs/source.media',
+      ])).stdout);
+      if (input.maskManifest && (dimensions.width !== input.maskManifest.probe.width
+        || dimensions.height !== input.maskManifest.probe.height)) fail('KEYFRAME_MASK_DIMENSIONS');
       const scene = await execute([
         'ffmpeg', '-hide_banner', '-loglevel', 'info', '-nostdin', '-noautorotate', '-i', '/inputs/source.media',
         '-an', '-sn', '-dn', '-vf', `scale=320:-2,scdet=threshold=${this.options.sceneThreshold},metadata=mode=print:key=lavfi.scd.time`,
@@ -193,11 +246,25 @@ export class SandboxedKeyframeAnalyzer implements KeyframeAnalyzer {
       const frames: LocalAnalyzedFrame[] = [];
       for (const [index, timeSec] of times.entries()) {
         const name = `frame-${String(index).padStart(3, '0')}.png`;
+        const rawName = `frame-${String(index).padStart(3, '0')}.rgb`;
         const result = await execute([
           'ffmpeg', '-hide_banner', '-loglevel', 'info', '-nostdin', '-y', '-noautorotate', '-i', '/inputs/source.media',
           '-ss', String(timeSec), '-an', '-sn', '-dn', '-frames:v', '1',
-          '-vf', 'blurdetect,signalstats,metadata=mode=print,scale=960:-2', `/outputs/${name}`,
+          '-vf', 'showinfo,blurdetect,signalstats,metadata=mode=print,format=rgb24',
+          '-f', 'rawvideo', `/outputs/${rawName}`,
         ]);
+        const rgb24 = await readFile(path.join(outputsDir, rawName));
+        if (rgb24.length !== dimensions.width * dimensions.height * 3) fail('KEYFRAME_IMAGE_INVALID');
+        if (input.maskManifest) {
+          const frameIndex = decodedFrameIndex(result.stderr, input.maskManifest);
+          assertOpaqueMaskRegions(rgb24, dimensions.width, dimensions.height, frameIndex, input.maskManifest);
+        }
+        await execute([
+          'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+          '-f', 'rawvideo', '-pixel_format', 'rgb24', '-video_size', `${dimensions.width}x${dimensions.height}`,
+          '-framerate', '1', '-i', `/outputs/${rawName}`, '-frames:v', '1', '-vf', 'scale=960:-2', `/outputs/${name}`,
+        ]);
+        await unlink(path.join(outputsDir, rawName));
         const bytes = await readFile(path.join(outputsDir, name));
         if (bytes.length === 0 || bytes.length > 10 * 1024 * 1024 || !bytes.subarray(0, 8).equals(PNG)) fail('KEYFRAME_IMAGE_INVALID');
         frames.push({ sourceSha256: input.sourceSha256, frameSourceSha256: sourceHash,

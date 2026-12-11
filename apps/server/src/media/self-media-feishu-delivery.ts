@@ -6,6 +6,7 @@ import type { CrewDb, ProjectRow } from '../store/db.js';
 import { executeEditPlanRender, type EditPlanRenderResult, type ExecuteEditPlanRenderOptions } from './media-render-executor.js';
 import { MEDIA_OUTPUT } from './render-edl.js';
 import { redactHostPaths } from './media-preprocessor.js';
+import { hasHostPathShape } from './host-path-redaction.js';
 import { createPinnedDockerProbeRunner } from './self-media-docker-probe.js';
 import {
   packageSelfMediaArtifacts,
@@ -188,8 +189,7 @@ function scrub(text: string, secrets: readonly string[]): string {
 // Feishu text must not contain host paths, including paths embedded in Chinese
 // prose or quotes. Mount-prefix redaction alone cannot cover arbitrary titles.
 function safeReceiptText(value: string): string {
-  return /\/[^\s"'<>，。；：、）】]+|[A-Za-z]:[\\/][^\s"'<>]+|\\\\[^\s"'<>]+/u.test(value)
-    ? '[路径已隐藏]' : value;
+  return hasHostPathShape(value) ? '[路径已隐藏]' : value;
 }
 
 function safePreviewPath(value: string, projectId: string): string {
@@ -549,6 +549,7 @@ function acceptPublished(published: PublishedWechatDraft, secrets: readonly stri
 }
 
 function publicTitle(value: string, secrets: readonly string[]): string {
+  if (hasHostPathShape(value)) return '[路径已隐藏]';
   const text = scrub(value, secrets).replace(/[\u0000-\u001f]/g, ' ').trim();
   return safeReceiptText([...text].slice(0, 64).join(''));
 }

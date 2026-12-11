@@ -176,8 +176,14 @@ test('EDL v2 binds a masked source to C1 files, derivative bytes, PASS QC, and t
     const maskedPath = path.join(inputs, 'wide.mp4');
     const manifestPath = path.join(root, 'mask-manifest-v1.json');
     const qcPath = path.join(root, 'mask-qc-v1.json');
-    const manifest = `${JSON.stringify({ schemaVersion: 1, sourceSha256, mask: 'opaque-black', segments: [{ startFrame: 0 }] })}\n`;
-    const qc = `${JSON.stringify({ schemaVersion: 1, status: 'PASS', derivativeSha256, framesChecked: 1 })}\n`;
+    const manifest = `${JSON.stringify({ schemaVersion: 1, sourceSha256, mask: 'opaque-black',
+      probe: { width: 2, height: 2, durationSec: 1, frameCount: 1, frameRateNum: 1, frameRateDen: 1,
+        constantFrameRate: true, displayRotationDeg: 0 }, paddingPx: 0, confidenceThreshold: 0.9,
+      segments: [{ startFrame: 0, endFrame: 0, startSec: 0, endSec: 1,
+        sourceRect: { x: 0, y: 0, width: 2, height: 2 }, confidence: 1,
+        reason: 'account-name', source: 'fixed-geometry' }] })}\n`;
+    const qc = `${JSON.stringify({ schemaVersion: 1, status: 'PASS', derivativeSha256,
+      framesChecked: 1, ocrRegionsChecked: 1, ocrProviderId: 'local-ocr-fixture' })}\n`;
     writeFileSync(maskedPath, derivative);
     writeFileSync(manifestPath, manifest);
     writeFileSync(qcPath, qc);
@@ -189,7 +195,8 @@ test('EDL v2 binds a masked source to C1 files, derivative bytes, PASS QC, and t
     const plan = validateEditPlanV2(masked);
     const paths = {
       inputsDir: '/inputs', outputsDir: '/outputs',
-      v2MaskEvidence: { hostInputsDir: inputs, records: { wide: { manifestPath, qcPath, ownerReviewStatus: 'APPROVED' as const } } },
+      v2MaskEvidence: { hostInputsDir: inputs, records: { wide: { manifestPath, qcPath } },
+        approvalVerifier: { verifyApproved: () => true } },
     };
     rejects(() => compileFfmpegArgs(plan, { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_MASK_VERIFICATION_REQUIRED');
     compileFfmpegArgs(plan, paths);
@@ -204,14 +211,13 @@ test('EDL v2 binds a masked source to C1 files, derivative bytes, PASS QC, and t
     assert.ok(transitionStage);
     assert.ok(transitionStage.every((arg) => !arg.startsWith('/inputs/')));
     assert.ok(staged.stageArgs?.some((args) => args.includes('/inputs/wide.mp4')));
-    const pending = { ...paths, v2MaskEvidence: { ...paths.v2MaskEvidence, records: {
-      wide: { manifestPath, qcPath, ownerReviewStatus: 'PENDING_OWNER_REVIEW' as const },
-    } } };
+    const pending = { ...paths, v2MaskEvidence: { ...paths.v2MaskEvidence,
+      approvalVerifier: { verifyApproved: () => false } } };
     rejects(() => compileFfmpegArgs(plan, pending), 'EDL_V2_MASK_NOT_APPROVED');
     (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true, mask: { ...mask, sourceSha256: SHA } };
     rejects(() => compileFfmpegArgs(validateEditPlanV2(masked), paths), 'EDL_V2_MASK_MISMATCH');
     (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true, mask: { ...mask, derivativeSha256: SHA } };
-    rejects(() => compileFfmpegArgs(validateEditPlanV2(masked), paths), 'EDL_V2_MASK_MISMATCH');
+    rejects(() => compileFfmpegArgs(validateEditPlanV2(masked), paths), 'EDL_V2_MASK_INPUT_MISMATCH');
     (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true, mask: { ...mask, manifestSha256: SHA } };
     rejects(() => compileFfmpegArgs(validateEditPlanV2(masked), paths), 'EDL_V2_MASK_MISMATCH');
     (masked.sources[1] as { privacy: unknown }).privacy = { requiresMask: true, mask };

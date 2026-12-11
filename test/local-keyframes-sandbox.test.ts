@@ -55,6 +55,32 @@ test('pinned rootless network-none FFmpeg finds synthetic cuts and measures fram
     assert.ok(result.frames.length >= 6);
     assert.ok(result.frames.every((frame) => frame.sourceSha256 === sha256 && frame.frameSourceSha256 === sha256 && frame.bytes.length > 8
       && frame.quality.exposureYAvg >= 0 && frame.quality.exposureYAvg <= 255));
+
+    const maskedSource = path.join(outputsDir, 'opaque-synthetic.mkv');
+    await run(dockerBin, buildMediaSandboxDockerArgs({ image: image!, inputsDir, outputsDir,
+      commandArgs: [
+        'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+        '-f', 'lavfi', '-i', 'color=c=black:s=64x64:r=10:d=2',
+        '-c:v', 'ffv1', '-pix_fmt', 'yuv420p', '/outputs/opaque-synthetic.mkv',
+      ],
+    }));
+    const maskedHash = createHash('sha256');
+    for await (const chunk of createReadStream(maskedSource)) maskedHash.update(chunk);
+    const maskedSha256 = maskedHash.digest('hex');
+    const maskManifest = { schemaVersion: 1 as const, sourceSha256: sha256, mask: 'opaque-black' as const,
+      probe: { width: 64, height: 64, durationSec: 2, frameCount: 20, frameRateNum: 10, frameRateDen: 1,
+        constantFrameRate: true as const, displayRotationDeg: 0 as const }, paddingPx: 0, confidenceThreshold: 0.9,
+      segments: [{ startFrame: 0, endFrame: 19, startSec: 0, endSec: 2,
+        sourceRect: { x: 0, y: 0, width: 64, height: 64 }, confidence: 1,
+        reason: 'account-name' as const, source: 'fixed-geometry' as const }] };
+    const maskedAnalyzer = new SandboxedKeyframeAnalyzer({ image: image!, dockerBin, intervalSec: 1 });
+    const masked = await maskedAnalyzer.analyze({ filePath: maskedSource, sourceSha256: maskedSha256,
+      durationSec: 2, maskManifest });
+    assert.ok(masked.frames.length >= 2);
+    await assert.rejects(() => maskedAnalyzer.analyze({ filePath: source, sourceSha256: sha256,
+      durationSec: 3, maskManifest: { ...maskManifest, probe: { ...maskManifest.probe, width: 320, height: 180,
+        frameCount: 30, durationSec: 3 }, segments: [{ ...maskManifest.segments[0]!, endFrame: 29, endSec: 3,
+        sourceRect: { x: 0, y: 0, width: 320, height: 180 } }] } }), /KEYFRAME_MASK_NOT_OPAQUE/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

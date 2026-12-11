@@ -47,9 +47,9 @@
 
 ## C2 剪辑简报库
 
-`preprocessMediaAssetForEditing` 是独立的可选入口；当前飞书 `inbox:` 钩子仍只调用上述基础预处理。调用方提供已验证 SHA、本机 probe，以及视频的 `SandboxedKeyframeAnalyzer`、Vision 三元组和明确的隐私判定；有音轨时还提供 `LocalWordAsrTranscriber`，无音轨视频直接做镜头分析。需要遮挡时，读取 C1 的 manifest／QC 文件，核对源 SHA、QC `PASS`、派生文件 SHA 与负责人 `APPROVED` 后才从派生件提帧；默认只向回环或 Lima/Docker 宿主视觉端点发送帧。显式允许远端时也只可发已遮挡帧，且拒绝重定向。音频原声仍在本机转写，不经视觉端点。
+`preprocessMediaAssetForEditing` 是独立的可选入口；当前飞书 `inbox:` 钩子仍只调用上述基础预处理。调用方提供已验证 SHA、本机 probe、固定摘要镜像等声明式关键帧设置、Vision 三元组和明确的隐私判定；有音轨时还提供 `LocalWordAsrTranscriber`，无音轨视频直接做镜头分析。需要遮挡时，C2 与 C3 共用证据核验函数，读取 C1 manifest／QC 原始字节并核对完整字段、文件 SHA 和派生件字节，还须由 C9 后续接入的可信负责人批准核验接口确认这组哈希。调用者的批准状态文字和自报帧来源都不构成授权；库自身在固定 rootless、无网沙箱解码已核验的派生件，并在同一解码帧中逐像素确认当前有效遮挡矩形实心不透明，然后才制成视觉请求 PNG。默认只向回环或 Lima/Docker 宿主视觉端点发送帧；显式允许远端时也只可发已遮挡帧，且拒绝重定向。音频原声仍在本机转写，不经视觉端点。
 
-新简报保存源 SHA 对应的词、句段、镜头起止与关键帧时码；每帧记录 [FFmpeg `blurdetect`、`signalstats`、`scdet`](https://ffmpeg.org/ffmpeg-filters.html) 指标和结构化主体／人脸／屏幕字摘要。`blurdetect` 对无边缘的平色帧可返回 `nan`，结果保留为“不可测”，不误判清晰。C2 缓存文件名由源 SHA 和版本化分析键组成，分析键覆盖 ASR 模型、视觉模型、固定镜像／滤镜参数以及遮挡 manifest／QC／派生件 SHA；复跑命中后不再调用 probe、ASR、提帧或视觉。
+新简报保存源 SHA 对应的词、句段、镜头起止与关键帧时码；每帧记录 [FFmpeg `blurdetect`、`signalstats`、`scdet`](https://ffmpeg.org/ffmpeg-filters.html) 指标和结构化主体／人脸／屏幕字摘要。`blurdetect` 对无边缘的平色帧可返回 `nan`，结果保留为“不可测”，不误判清晰。C2 缓存文件名由源 SHA 和版本化分析键组成，分析键覆盖 ASR 模型、显式视觉模型修订版、固定镜像／滤镜参数以及遮挡 manifest／QC／派生件 SHA；未给视觉修订版时不读写该分析缓存。动态文字中的主机绝对路径按路径形状脱敏，覆盖任意挂载前缀及紧贴中文正文的路径。
 
 ## 验证
 
@@ -61,7 +61,7 @@ npm test
 npm audit --omit=dev
 ```
 
-单测不调用 Ollama，CI 也不依赖本机模型。`test/local-keyframes-sandbox.test.ts` 在设置 `CREWOS_MEDIA_FFMPEG_IMAGE` 后，于同一固定 rootless、无网镜像生成三段平色合成视频并验证 1 秒、2 秒切点；未设置时跳过。C2 真机验证只涉及本机库，不代表飞书现场接线。
+单测不调用 Ollama，CI 也不依赖本机模型。`test/local-keyframes-sandbox.test.ts` 在设置 `CREWOS_MEDIA_FFMPEG_IMAGE` 后，于同一固定 rootless、无网镜像生成三段平色合成视频并验证 1 秒、2 秒切点，同时验证真实解码的实心黑矩形通过、非黑矩形阻断；未设置时跳过。默认 `5s` 间隔最多 `256` 帧，36 分钟素材会因 `KEYFRAME_LIMIT` 阻断；调用库时可调大 `intervalSec`（不超过 `60s`），并将镜头起点帧计入总数。C2 真机验证只涉及本机库，不代表飞书现场接线。
 
 ## 本机 Ollama 抽查
 
