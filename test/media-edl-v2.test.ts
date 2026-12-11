@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -193,6 +193,17 @@ test('EDL v2 binds a masked source to C1 files, derivative bytes, PASS QC, and t
     };
     rejects(() => compileFfmpegArgs(plan, { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_MASK_VERIFICATION_REQUIRED');
     compileFfmpegArgs(plan, paths);
+    const maskedEffects = validateEditPlanV2({ ...plan, videoTracks: [{ segments: [
+      { ...plan.videoTracks[0]!.segments[0], panZoom: {
+        startRect: { x: 0, y: 0, w: 320, h: 180 }, endRect: { x: 32, y: 18, w: 256, h: 144 },
+      } },
+      { ...plan.videoTracks[0]!.segments[1], transition: { type: 'dissolve', durationFrames: 8 } },
+    ] }] });
+    const staged = compileFfmpegArgs(maskedEffects, paths);
+    const transitionStage = staged.stageArgs?.find((args) => args.some((arg) => arg.includes('xfade=transition=')));
+    assert.ok(transitionStage);
+    assert.ok(transitionStage.every((arg) => !arg.startsWith('/inputs/')));
+    assert.ok(staged.stageArgs?.some((args) => args.includes('/inputs/wide.mp4')));
     const pending = { ...paths, v2MaskEvidence: { ...paths.v2MaskEvidence, records: {
       wide: { manifestPath, qcPath, ownerReviewStatus: 'PENDING_OWNER_REVIEW' as const },
     } } };
@@ -216,7 +227,7 @@ test('EDL v2 binds a masked source to C1 files, derivative bytes, PASS QC, and t
   }
 });
 
-test('EDL v2 rejects reserved effects at compile time', () => {
+test('EDL v2 rejects reserved overlays, covers, and arbitrary LUT files', () => {
   const image = { id: 'logo', path: 'logo.png', kind: 'image', width: 100, height: 100, privacy: PRIVACY };
   const base = v2();
   rejects(() => compileFfmpegArgs(validateEditPlanV2(v2({
@@ -228,12 +239,95 @@ test('EDL v2 rejects reserved effects at compile time', () => {
     { sourceId: 'wide', sourceInSec: 0, sourceOutSec: 5, outputInSec: 0, outputOutSec: 5, [key]: value },
     { sourceId: 'detail', sourceInSec: 0, sourceOutSec: 5, outputInSec: 5, outputOutSec: 10 },
   ] }] });
-  rejects(() => compileFfmpegArgs(validateEditPlanV2(effect('transition', 'crossfade')), { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_UNSUPPORTED_TRANSITION');
-  rejects(() => compileFfmpegArgs(validateEditPlanV2(effect('panZoom', {
-    startRect: { x: 0, y: 0, w: 320, h: 180 }, endRect: { x: 0, y: 0, w: 320, h: 180 },
-  })), { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_UNSUPPORTED_PAN_ZOOM');
   rejects(() => validateEditPlanV2(effect('lut', { source: '../evil.cube', sha256: SHA })), 'EDL_INVALID_PATH');
   rejects(() => compileFfmpegArgs(validateEditPlanV2(effect('lut', { source: 'looks/warm.cube', sha256: SHA })), { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_UNSUPPORTED_LUT');
+});
+
+test('EDL v2 accepts grid-sampled camera moves, subject protection, grades, transitions, and narration seam fades', () => {
+  const raw = v2({
+    narrationSeamFadeMs: 7,
+    audioTrack: { segments: [
+      { sourceId: 'voice', sourceInSec: 0, sourceOutSec: 5, outputInSec: 0, outputOutSec: 5 },
+      { sourceId: 'voice', sourceInSec: 5, sourceOutSec: 10, outputInSec: 5, outputOutSec: 10 },
+    ] },
+    videoTracks: [{ segments: [
+      { sourceId: 'wide', sourceInSec: 0, sourceOutSec: 5, outputInSec: 0, outputOutSec: 5,
+        panZoom: { startRect: { x: 0, y: 0, w: 320, h: 180 }, endRect: { x: 32, y: 18, w: 256, h: 144 }, easing: 'ease-in-out' },
+        subjectBox: { x: 145, y: 50, w: 20, h: 20 }, grade: 'warm' },
+      { sourceId: 'detail', sourceInSec: 0, sourceOutSec: 5, outputInSec: 5, outputOutSec: 10,
+        fit: 'crop', crop: { x: 110, y: 10, w: 90, h: 160 },
+        panZoom: { startRect: { x: 110, y: 10, w: 90, h: 160 }, endRect: { x: 130, y: 20, w: 72, h: 128 } },
+        subjectBox: { x: 145, y: 45, w: 12, h: 20 },
+        transition: { type: 'dissolve', durationFrames: 9 }, grade: 'crisp' },
+    ] }],
+  });
+  const plan = validateEditPlanV2(raw);
+  assert.equal(plan.narrationSeamFadeMs, 7);
+  assert.equal(plan.videoTracks[0]?.segments[1]?.panZoom?.easing, 'linear');
+  const compiled = compileFfmpegArgs(plan, { inputsDir: '/inputs', outputsDir: '/outputs' });
+  assert.equal(compiled.stageArgs?.length, 7);
+  const filters = compiled.stageArgs?.flat().join(' ') ?? '';
+  assert.match(filters, /perspective=.*eval=frame:interpolation=linear/);
+  assert.match(filters, /xfade=transition=fade:duration=0.267:offset=0/);
+  assert.match(filters, /eq=contrast=1.04:saturation=1.08/);
+  assert.match(filters, /afade=t=out:st=.*:ns=336/);
+  assert.match(filters, /afade=t=in:ns=336/);
+  assert.equal(compiled.manifestFiles?.[0]?.contents.match(/file '/g)?.length, 3);
+  assert.equal(plan.sources[1]?.path, 'wide.mp4');
+});
+
+test('EDL v2 rejects unsafe camera geometry, transition parameters, grades, and seam settings', () => {
+  const first = (fields: Record<string, unknown>) => v2({ videoTracks: [{ segments: [
+    { sourceId: 'wide', sourceInSec: 0, sourceOutSec: 5, outputInSec: 0, outputOutSec: 5, ...fields },
+    { sourceId: 'detail', sourceInSec: 0, sourceOutSec: 5, outputInSec: 5, outputOutSec: 10 },
+  ] }] });
+  const second = (fields: Record<string, unknown>) => v2({ videoTracks: [{ segments: [
+    { sourceId: 'wide', sourceInSec: 0, sourceOutSec: 5, outputInSec: 0, outputOutSec: 5 },
+    { sourceId: 'detail', sourceInSec: 0, sourceOutSec: 5, outputInSec: 5, outputOutSec: 10, ...fields },
+  ] }] });
+  const wideStart = { x: 0, y: 0, w: 320, h: 180 };
+  rejects(() => validateEditPlanV2(first({ panZoom: { startRect: wideStart, endRect: { x: 200, y: 0, w: 256, h: 144 } } })), 'EDL_V2_INVALID_PAN_ZOOM');
+  rejects(() => validateEditPlanV2(first({ panZoom: { startRect: wideStart, endRect: { x: 32, y: 18, w: 240, h: 144 } } })), 'EDL_V2_INVALID_PAN_ZOOM');
+  rejects(() => validateEditPlanV2(first({ panZoom: { startRect: wideStart, endRect: wideStart, easing: 'bounce' } })), 'EDL_V2_INVALID_PAN_ZOOM');
+  rejects(() => validateEditPlanV2(second({ fit: 'crop', crop: { x: 110, y: 10, w: 90, h: 160 },
+    panZoom: { startRect: { x: 111, y: 10, w: 90, h: 160 }, endRect: { x: 130, y: 20, w: 72, h: 128 } } })), 'EDL_V2_INVALID_PAN_ZOOM');
+  rejects(() => validateEditPlanV2(second({ fit: 'crop', crop: { x: 110, y: 10, w: 90, h: 160 },
+    subjectBox: { x: 0, y: 10, w: 20, h: 20 } })), 'EDL_V2_SUBJECT_UNSAFE');
+  rejects(() => validateEditPlanV2(second({ fit: 'crop', crop: { x: 110, y: 10, w: 90, h: 160 },
+    subjectBox: { x: 140, y: 130, w: 10, h: 20 } })), 'EDL_V2_SUBJECT_UNSAFE');
+  rejects(() => validateEditPlanV2(first({ subjectBox: { x: 310, y: 0, w: 20, h: 20 } })), 'EDL_V2_INVALID_SUBJECT_BOX');
+  rejects(() => validateEditPlanV2(second({ transition: 'crossfade' })), 'EDL_V2_INVALID_TRANSITION');
+  rejects(() => validateEditPlanV2(second({ transition: { type: 'glitch', durationFrames: 8 } })), 'EDL_V2_INVALID_TRANSITION');
+  rejects(() => validateEditPlanV2(second({ transition: { type: 'dissolve', durationFrames: 31 } })), 'EDL_V2_INVALID_TRANSITION');
+  rejects(() => validateEditPlanV2(second({ transition: { type: 'cut', durationFrames: 1 } })), 'EDL_V2_INVALID_TRANSITION');
+  rejects(() => validateEditPlanV2(first({ grade: 'downloaded-lut' })), 'EDL_V2_INVALID_GRADE');
+  rejects(() => validateEditPlanV2(v2({ narrationSeamFadeMs: 11 })), 'EDL_V2_INVALID_SEAM_FADE');
+  rejects(() => validateEditPlanV2(v2({ narrationSeamFadeMs: 0.5 })), 'EDL_V2_INVALID_SEAM_FADE');
+  rejects(() => compileFfmpegArgs(validateEditPlanV2(first({ transition: { type: 'dissolve', durationFrames: 8 } })),
+    { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_TRANSITION_BOUNDARY_INVALID');
+  rejects(() => compileFfmpegArgs(validateEditPlanV2(second({ subjectBox: { x: 145, y: 45, w: 12, h: 20 },
+    transition: { type: 'slide-left', durationFrames: 8 } })),
+  { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_SUBJECT_UNSAFE');
+  rejects(() => compileFfmpegArgs(validateEditPlanV2(v2({
+    audioTrack: { segments: [{ sourceId: 'voice', sourceInSec: 0, sourceOutSec: 2, outputInSec: 0, outputOutSec: 2 }] },
+    videoTracks: [{ segments: [
+      { sourceId: 'wide', sourceInSec: 0, sourceOutSec: 0.1, outputInSec: 0, outputOutSec: 0.1 },
+      { sourceId: 'detail', sourceInSec: 0, sourceOutSec: 1.9, outputInSec: 0.1, outputOutSec: 2,
+        transition: { type: 'dissolve', durationFrames: 10 } },
+    ] }],
+  })), { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_TRANSITION_TOO_LONG');
+  rejects(() => compileFfmpegArgs(validateEditPlanV2(v2({
+    videoTracks: [{ segments: [
+      { sourceId: 'wide', sourceInSec: 0, sourceOutSec: 4, outputInSec: 0, outputOutSec: 4 },
+      { sourceId: 'detail', sourceInSec: 0, sourceOutSec: 5, outputInSec: 5, outputOutSec: 10,
+        transition: { type: 'dissolve', durationFrames: 8 } },
+    ] }], videoHolds: [{ outputInSec: 4, outputOutSec: 5 }],
+  })), { inputsDir: '/inputs', outputsDir: '/outputs' }), 'EDL_V2_TRANSITION_BOUNDARY_INVALID');
+  const fadeBlack = compileFfmpegArgs(validateEditPlanV2(second({ transition: { type: 'fade-through-black', durationFrames: 9 } })),
+    { inputsDir: '/inputs', outputsDir: '/outputs' });
+  assert.match(fadeBlack.stageArgs?.flat().join(' ') ?? '', /xfade=transition=fadeblack/);
+  const noFade = compileFfmpegArgs(validateEditPlanV2(v2({ narrationSeamFadeMs: 0 })), { inputsDir: '/inputs', outputsDir: '/outputs' });
+  assert.doesNotMatch(noFade.stageArgs?.flat().join(' ') ?? '', /afade=/);
 });
 
 const realImage = process.env.CREWOS_EDL_V2_CONTAINER_IMAGE;
@@ -271,6 +365,153 @@ function renderRootless(plan: EditPlanV2, image: string, inputs: string, outputs
     rmSync(stageHost, { recursive: true, force: true });
   }
 }
+
+function videoFrameMd5(image: string, inputs: string, outputs: string): string {
+  return execFileSync('docker', buildMediaSandboxDockerArgs({
+    image, inputsDir: inputs, outputsDir: outputs, outputsReadOnly: true,
+    commandArgs: ['ffmpeg', '-v', 'error', '-i', '/outputs/final-video.mp4', '-map', '0:v:0', '-f', 'framemd5', '-'],
+  }), { timeout: 120_000, encoding: 'utf8' });
+}
+
+test('rootless C5 renders three native source sizes with camera moves, two transitions and a grade deterministically', { skip: !realImage }, () => {
+  const image = realImage!;
+  const root = mkdtempSync(path.join(os.tmpdir(), 'crewos-edl-v2-effects-'));
+  const inputs = path.join(root, 'inputs');
+  const outputs = path.join(root, 'outputs');
+  try {
+    mkdirSync(inputs);
+    mkdirSync(outputs);
+    chmodSync(root, 0o755);
+    chmodSync(inputs, 0o777);
+    chmodSync(outputs, 0o777);
+    assert.match(execFileSync('docker', ['info', '--format', '{{json .SecurityOptions}}'], { encoding: 'utf8' }), /rootless/);
+    const generate = (args: string[]) => execFileSync('docker', [
+      'run', '--rm', '--pull=never', '--network=none', '--read-only', '--cap-drop=ALL',
+      '--security-opt=no-new-privileges:true', '--user=65534:65534',
+      '--memory=2g', '--cpus=2', '--mount', `type=bind,source=${inputs},target=/inputs`, image, 'ffmpeg',
+      '-y', '-hide_banner', '-loglevel', 'error', '-threads', '2', ...args,
+    ], { timeout: 240_000, encoding: 'utf8' });
+    generate(['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=3.1', '-c:a', 'libmp3lame', '/inputs/voice.mp3']);
+    for (const [name, size, hue] of [
+      ['screen', '2940x1672', '0'], ['landscape', '1920x1080', '80'], ['vertical', '1080x1920', '160'],
+    ]) {
+      generate(['-f', 'lavfi', '-i', `testsrc2=size=${size}:rate=30:duration=1.1`, '-vf', `hue=h=${hue}`,
+        '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '/inputs/' + name + '.mp4']);
+    }
+    const plan = validateEditPlanV2({
+      schemaVersion: 2,
+      sources: [
+        { id: 'voice', path: 'voice.mp3', kind: 'audio', durationSec: 3.1, privacy: PRIVACY },
+        { id: 'screen', path: 'screen.mp4', kind: 'video', durationSec: 1.1, width: 2940, height: 1672, privacy: PRIVACY },
+        { id: 'landscape', path: 'landscape.mp4', kind: 'video', durationSec: 1.1, width: 1920, height: 1080, privacy: PRIVACY },
+        { id: 'vertical', path: 'vertical.mp4', kind: 'video', durationSec: 1.1, width: 1080, height: 1920, privacy: PRIVACY },
+      ],
+      audioTrack: { segments: [{ sourceId: 'voice', sourceInSec: 0, sourceOutSec: 3, outputInSec: 0, outputOutSec: 3 }] },
+      videoTracks: [{ segments: [
+        { sourceId: 'screen', sourceInSec: 0, sourceOutSec: 1, outputInSec: 0, outputOutSec: 1,
+          panZoom: { startRect: { x: 0, y: 0, w: 2940, h: 1672 }, endRect: { x: 294, y: 167, w: 2352, h: 1338 }, easing: 'ease-in-out' },
+          subjectBox: { x: 1200, y: 500, w: 200, h: 200 }, grade: 'warm' },
+        { sourceId: 'landscape', sourceInSec: 0, sourceOutSec: 1, outputInSec: 1, outputOutSec: 2,
+          fit: 'crop', panZoom: { startRect: { x: 656, y: 0, w: 608, h: 1080 }, endRect: { x: 717, y: 80, w: 486, h: 864 } },
+          transition: { type: 'dissolve', durationFrames: 6 }, grade: 'cool' },
+        { sourceId: 'vertical', sourceInSec: 0, sourceOutSec: 1, outputInSec: 2, outputOutSec: 3,
+          fit: 'crop', panZoom: { startRect: { x: 0, y: 0, w: 1080, h: 1920 }, endRect: { x: 108, y: 192, w: 864, h: 1536 } },
+          transition: { type: 'slide-left', durationFrames: 6 }, grade: 'crisp' },
+      ] }],
+    });
+    const probe = renderRootless(plan, image, inputs, outputs);
+    const video = probe.streams.find((stream) => stream.codec_type === 'video');
+    const sound = probe.streams.find((stream) => stream.codec_type === 'audio');
+    assert.equal(video?.nb_frames, '90');
+    assert.equal(video?.width, 1080);
+    assert.equal(video?.height, 1920);
+    assert.equal(video?.r_frame_rate, '30/1');
+    assert.ok(Math.abs(Number(video?.duration) - 3) <= 1 / 30 + 0.002);
+    assert.ok(Math.abs(Number(sound?.duration) - Number(video?.duration)) <= 1 / 30 + 0.002);
+    const black = spawnSync('docker', buildMediaSandboxDockerArgs({
+      image, inputsDir: inputs, outputsDir: outputs, outputsReadOnly: true,
+      commandArgs: ['ffmpeg', '-hide_banner', '-nostdin', '-i', '/outputs/final-video.mp4', '-vf', 'blackdetect=d=0.067:pix_th=0.1', '-an', '-f', 'null', '-'],
+    }), { timeout: 120_000, encoding: 'utf8' });
+    assert.equal(black.status, 0, black.stderr);
+    assert.doesNotMatch(black.stderr, /black_start:/);
+    const first = videoFrameMd5(image, inputs, outputs);
+    renderRootless(plan, image, inputs, outputs);
+    assert.equal(videoFrameMd5(image, inputs, outputs), first);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('rootless narration seam micro-fade removes a synthetic sample step without changing stage sample counts', { skip: !realImage }, () => {
+  const image = realImage!;
+  const root = mkdtempSync(path.join(os.tmpdir(), 'crewos-edl-v2-seam-'));
+  const inputs = path.join(root, 'inputs');
+  const outputs = path.join(root, 'outputs');
+  try {
+    mkdirSync(inputs);
+    mkdirSync(outputs);
+    chmodSync(root, 0o755);
+    chmodSync(inputs, 0o777);
+    chmodSync(outputs, 0o777);
+    const pcm = Buffer.alloc(96_000 * 2);
+    for (let index = 0; index < 96_000; index += 1) pcm.writeInt16LE(index < 48_000 ? 12_000 : -12_000, index * 2);
+    const wav = Buffer.alloc(44 + pcm.length);
+    wav.write('RIFF', 0);
+    wav.writeUInt32LE(wav.length - 8, 4);
+    wav.write('WAVEfmt ', 8);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(48_000, 24);
+    wav.writeUInt32LE(96_000, 28);
+    wav.writeUInt16LE(2, 32);
+    wav.writeUInt16LE(16, 34);
+    wav.write('data', 36);
+    wav.writeUInt32LE(pcm.length, 40);
+    pcm.copy(wav, 44);
+    writeFileSync(path.join(inputs, 'step.wav'), wav);
+    const base = {
+      schemaVersion: 2,
+      sources: [
+        { id: 'step', path: 'step.wav', kind: 'audio', durationSec: 2, privacy: PRIVACY },
+        { id: 'visual', path: 'visual.mp4', kind: 'video', durationSec: 2, width: 320, height: 180, privacy: PRIVACY },
+      ],
+      audioTrack: { segments: [
+        { sourceId: 'step', sourceInSec: 0, sourceOutSec: 1, outputInSec: 0, outputOutSec: 1 },
+        { sourceId: 'step', sourceInSec: 1, sourceOutSec: 2, outputInSec: 1, outputOutSec: 2 },
+      ] },
+      videoTracks: [{ segments: [{ sourceId: 'visual', sourceInSec: 0, sourceOutSec: 2, outputInSec: 0, outputOutSec: 2 }] }],
+    };
+    const seam = (fadeMs: number): number => {
+      const stage = path.join(outputs, `stage-${fadeMs}`);
+      mkdirSync(stage);
+      chmodSync(stage, 0o777);
+      const compiled = compileFfmpegArgs(validateEditPlanV2({ ...base, narrationSeamFadeMs: fadeMs }), {
+        inputsDir: '/inputs', outputsDir: '/outputs', stageDir: `/outputs/stage-${fadeMs}`,
+      });
+      for (const args of compiled.stageArgs ?? []) {
+        if (!args.at(-1)?.endsWith('.wav')) continue;
+        execFileSync('docker', buildMediaSandboxDockerArgs({ image, inputsDir: inputs, outputsDir: outputs, commandArgs: ['ffmpeg', ...args] }),
+          { timeout: 120_000, encoding: 'utf8' });
+      }
+      const samples = [0, 1].map((index) => {
+        const bytes = readFileSync(path.join(stage, `a00${index}.wav`));
+        const data = bytes.indexOf(Buffer.from('data'));
+        assert.ok(data >= 0);
+        const length = bytes.readUInt32LE(data + 4);
+        assert.equal(length, 48_000 * 4);
+        return { first: bytes.readInt16LE(data + 8), last: bytes.readInt16LE(data + 8 + length - 4) };
+      });
+      return Math.abs(samples[1]!.first - samples[0]!.last);
+    };
+    const rawStep = seam(0);
+    const fadedStep = seam(5);
+    assert.ok(rawStep > 15_000, `raw step ${rawStep}`);
+    assert.ok(fadedStep < 500, `faded step ${fadedStep}`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('rootless container keeps narration, irregular video cuts, and low-fps holds frame-aligned', { skip: !realImage }, () => {
   const image = realImage!;
@@ -384,7 +625,11 @@ test('rootless 2 GiB sandbox renders 60 seconds with 20 narration and 20 full-HD
     const videoSegments = Array.from({ length: 20 }, (_, index) => ({
       sourceId: index % 2 ? 'detail' : 'wide', sourceInSec: 0, sourceOutSec: 3,
       outputInSec: index * 3, outputOutSec: (index + 1) * 3,
-      ...(index % 2 ? { fit: 'crop', crop: { x: 656, y: 0, w: 608, h: 1080 } } : {}),
+      ...(index % 2 ? { fit: 'crop', crop: { x: 656, y: 0, w: 608, h: 1080 } } : {
+        panZoom: { startRect: { x: 0, y: 0, w: 1920, h: 1080 }, endRect: { x: 192, y: 108, w: 1536, h: 864 } },
+      }),
+      ...(index > 0 ? { transition: { type: index % 2 ? 'dissolve' : 'slide-left', durationFrames: 6 } } : {}),
+      ...(index % 2 ? { grade: 'warm' } : {}),
     }));
     const plan = validateEditPlanV2(v2({
       sources: [
