@@ -230,6 +230,35 @@ test('Pi Wiki search returns pinned citations and audits scoped retrieval withou
   } finally { await state.close(); }
 });
 
+test('Pi reads pinned skill references only after loading the declared skill', async () => {
+  const state = await fixture(async (session, prompt) => {
+    assert.doesNotMatch(prompt, /REFERENCE_ONLY_MARKER/);
+    await assert.rejects(session.call('read_skill_reference', 'early',
+      { skill: 'scope-clarify-and-dispatch', reference: 'scope-guide.md' }), /PI_SKILL_REFERENCE_DENIED/);
+    const skill = await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    assert.match(JSON.stringify(skill), /scope-guide\.md/);
+    const reference = await session.call('read_skill_reference', 'reference',
+      { skill: 'scope-clarify-and-dispatch', reference: 'scope-guide.md' });
+    assert.match(JSON.stringify(reference), /REFERENCE_ONLY_MARKER/);
+    await assert.rejects(session.call('read_skill_reference', 'escape',
+      { skill: 'scope-clarify-and-dispatch', reference: '../scope-guide.md' }), /PI_SKILL_REFERENCE_DENIED/);
+    await assert.rejects(session.call('read_skill_reference', 'other',
+      { skill: 'not-declared', reference: 'scope-guide.md' }), /PI_SKILL_REFERENCE_DENIED/);
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '合法范围' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  }, { mutatePack: async (packDir) => {
+    const refs = path.join(packDir, 'roles/coordinator/skills/scope-clarify-and-dispatch/references');
+    await mkdir(refs, { recursive: true });
+    await writeFile(path.join(refs, 'scope-guide.md'), 'REFERENCE_ONLY_MARKER\n');
+  } });
+  try {
+    assert.equal(state.factoryInputs.length, 0);
+    await state.execute();
+    assert.ok(state.factoryInputs[0]!.tools.some((tool) => tool.name === 'read_skill_reference'));
+  } finally { await state.close(); }
+});
+
 test('Pi validates Wiki human markers before starting a session', async () => {
   const state = await fixture(async () => { assert.fail('model must not start'); }, { mutatePack: async (packDir) => {
     await writeFile(path.join(packDir, 'roles/coordinator/wiki/WIKI.md'),

@@ -505,6 +505,11 @@ export class CodexAppServerExecutor implements RoleExecutor {
         const dest = await assertSafePath(skillsDir, path.join(skillId, 'SKILL.md'));
         await mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
         await writeFile(dest, skill.content, 'utf8');
+        for (const reference of skill.references) {
+          const target = await assertSafePath(skillsDir, path.join(skillId, 'references', reference.name));
+          await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+          await writeFile(target, reference.content, 'utf8');
+        }
       }
       for (const page of profile.wiki) {
         const wikiRel = page.path.replace(/^wiki\//, '');

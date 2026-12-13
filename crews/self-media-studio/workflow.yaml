@@ -28,7 +28,9 @@ nodes:
     skills: [edl-video-assembly]
     dependsOnArtifacts: [media_outline, clarify_questions]
     outputs: [video_edl, video_script]
-    validators: [non_empty_outputs]
+    validators: [non_empty_outputs, valid_edit_plan]
+    validatorConfig:
+      valid_edit_plan: {artifactId: video_edl}
     instructions: >-
       依据已确认大纲编写 video/edit-plan.json 与分镜说明。剪辑计划必须是 EditPlan schemaVersion 1 的 JSON，只使用相对媒体路径和声明字段。不拼接 shell，不调用 ffmpeg。若已有审校阻断且指出剪辑问题，只修订被指出的时间轴和路径。
     next: draft_wechat_article
@@ -39,7 +41,9 @@ nodes:
     skills: [wechat-article-publisher]
     dependsOnArtifacts: [media_outline, clarify_questions, video_edl, video_script]
     outputs: [wechat_draft_md, wechat_publish_spec]
-    validators: [non_empty_outputs]
+    validators: [non_empty_outputs, valid_self_media_package]
+    validatorConfig:
+      valid_self_media_package: {sourceArtifacts: [video_edl, wechat_draft_md, wechat_publish_spec]}
     instructions: >-
       只在大纲确认后写作。正文是研究增强稿：不放 H1，不重复标题，开头是 120 到 180 字的本文摘要，并分层写出证据与反证。publish-spec.json 选择六套纯色胶囊之一，author 必须是空字符串，封面目标 900x383，正文图目标 1200x800，replaceExistingByTitle 为 true 时表示新草稿成功后才删除同标题旧草稿。标题、摘要和正文不得出现内部主题名称。本节点不调用微信接口。若本节点因审校退回，按已发布的阻断项修订同一篇。
     next: audit_media_package

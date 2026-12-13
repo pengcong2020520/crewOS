@@ -56,6 +56,7 @@ const validatorNames = new Set([
   'non_empty_outputs', 'max_three_clarify_questions', 'contains_zod_or_json_schema',
   'contains_mermaid_block', 'no_todo_or_mock_hardcode', 'sandbox_unit_tests_exit_zero',
   'auditor_verified_real_files', 'audit_verdict_pass', 'valid_source_ledger_refs',
+  'valid_edit_plan', 'valid_self_media_package',
 ]);
 function required(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`INVALID_CREW_PACK: ${message}`);
@@ -145,8 +146,15 @@ export function validateCrewDefinition(manifest: CrewManifest, workflow: Workflo
       if (['non_empty_outputs', 'contains_zod_or_json_schema', 'contains_mermaid_block', 'no_todo_or_mock_hardcode'].includes(name)) {
         required(outputs.size > 0, `${name} requires outputs on ${node.id}`);
       }
-      if (['max_three_clarify_questions', 'audit_verdict_pass', 'valid_source_ledger_refs'].includes(name)) {
+      if (['max_three_clarify_questions', 'audit_verdict_pass', 'valid_source_ledger_refs', 'valid_edit_plan'].includes(name)) {
         required(config?.artifactId && outputs.has(config.artifactId), `${name} requires a declared output artifactId on ${node.id}`);
+      }
+      if (name === 'valid_self_media_package') {
+        const source = config?.sourceArtifacts?.map((id) => definitions.get(id)?.path);
+        required(source?.length === 3 && new Set(source).size === 3
+          && ['video/edit-plan.json', 'article/wechat-draft.md', 'article/publish-spec.json'].every((item) => source.includes(item))
+          && config!.sourceArtifacts!.every((id) => outputs.has(id) || node.dependsOnArtifacts?.includes(id)),
+        `${name} requires the declared edit plan, article, and publish spec on ${node.id}`);
       }
       if (name === 'sandbox_unit_tests_exit_zero') {
         required(config?.sourceArtifacts?.length && config.sourceArtifacts.every((id) => outputs.has(id)), `${name} requires declared sourceArtifacts on ${node.id}`);

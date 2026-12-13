@@ -291,6 +291,7 @@ export class PiAgentExecutor implements RoleExecutor {
     const needsTest = node.validators?.includes('sandbox_unit_tests_exit_zero') ?? false;
     if (needsTest && (!testConfig?.testCommand || !this.options.sandbox)) throw new Error('PI_TEST_SANDBOX_NOT_CONFIGURED');
     const loadedSkills = new Set<string>();
+    const hasSkillReferences = profile.skills.some((skill) => node.skills?.includes(skill.id) && skill.references.length > 0);
     const seenToolIds = new Set<string>();
     const executionNonce = randomUUID();
     let session: PiSession | undefined;
@@ -396,8 +397,23 @@ export class PiAgentExecutor implements RoleExecutor {
           const found = profile.skills.find((item) => item.id === skill);
           if (!found || Buffer.byteLength(found.content, 'utf8') > 60_000) throw new Error('PI_SKILL_INVALID');
           loadedSkills.add(skill);
-          return found.content;
+          return found.references.length
+            ? `${found.content}\n\n按需读取参考：${found.references.map((reference) => reference.name).join('、')}；调用 read_skill_reference，传本技能 id 与文件名。`
+            : found.content;
         }) },
+      ...(hasSkillReferences ? [{ name: 'read_skill_reference', label: 'read_skill_reference',
+        description: 'Read one reference of a declared and already loaded skill by its exact Markdown file name.',
+        executionMode: 'sequential' as const,
+        parameters: Type.Object({ skill: Type.String(), reference: Type.String() }, { additionalProperties: false }),
+        execute: guarded('read_skill_reference', async ({ skill, reference }) => {
+          if (typeof skill !== 'string' || !node.skills?.includes(skill) || !loadedSkills.has(skill)) {
+            throw new Error('PI_SKILL_REFERENCE_DENIED');
+          }
+          const found = profile.skills.find((item) => item.id === skill)?.references.find((item) => item.name === reference);
+          if (!found) throw new Error('PI_SKILL_REFERENCE_DENIED');
+          return { text: found.content, audit: { skill, reference: found.name,
+            sha256: digest(found.content), packHash: project.pack_hash } };
+        }) }] : []),
       { name: 'wiki_search', label: 'wiki_search', executionMode: 'sequential',
         description: 'Search only the current role pinned Wiki. Results are unverified references with bounded excerpts and source citations; no network access.',
         parameters: Type.Object({ query: Type.String({ minLength: 1, maxLength: 256 }) }, { additionalProperties: false }),
@@ -661,7 +677,7 @@ export class PiAgentExecutor implements RoleExecutor {
         approvedAnswers && `负责人已批准的关口选项：${JSON.stringify(approvedAnswers)}。后续产物必须遵守。`,
         auditSummary,
         `read_file 的 input 仅接受当前节点声明的 artifact_id：${node.dependsOnArtifacts?.join(', ') || '无'}；output 仅接受：${node.outputs.join(', ')}。scratch 初始为空；Wiki 仅可用 wiki_search 和 read_file(scope=wiki) 访问本角色已编译的页面。越权或未声明读取会被拒绝；请按工具错误纠正 ID，不要重复猜测。`,
-        `必须先 load_skill 加载这些技能：${(node.skills ?? []).join(', ') || '无'}。`,
+        `必须先 load_skill 加载这些技能：${(node.skills ?? []).join(', ') || '无'}。${hasSkillReferences ? '参考文件可在加载后按需用 read_skill_reference 读取。' : ''}`,
         `只写声明输出：${node.outputs.join(', ')}。${questionId ? `${questionId} 必须用 submit_questions 提交，不能用 write_file。` : ''}已存在的 output 草稿可先 read_file 取得 SHA，再用 adopt_output 显式采纳，单纯读取不算提交。如需代码测试，调用 test；测试成功且全部声明输出齐备时结束节点。没有具体失败证据，不继续修改已通过的源码；修改后必须重新测试。不要请求 shell 或网络。`,
       ].filter(Boolean).join('\n\n');
       if (Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) throw new Error('PI_PROMPT_TOO_LARGE');

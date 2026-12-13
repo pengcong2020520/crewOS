@@ -39,6 +39,8 @@ PR #98 的双网模板检查是历史结果，不代表本轮单网拓扑。本�
 
 ### 自媒体单片渲染接线（PR #118）
 
+工作流现在先用 EditPlan v1 与离线公众号组装器校验声明产物，再发布到下一节点。渲染入口仍复校同一计划，并由固定镜像探测实际成片；前置校验不等于媒体文件存在、原片时长足够或真实成片质量通过。
+
 完成的 `self-media-studio` 项目须成对配置 `CREWOS_MEDIA_INBOX_DIR` 与 `CREWOS_MEDIA_FFMPEG_IMAGE=<name>@sha256:<digest>`，才从已发布的 v1 `video/edit-plan.json` 渲染**一条** `deliveries/self-media/outputs/final-video.mp4`；只设其中一项不启用飞书媒体钩子。素材 brief 的 ffprobe／静音探测也使用这张固定镜像，避免 guest 缺宿主工具时在工作流前失败。探测只挂载一份已验证源的临时副本，不暴露同目录其他素材；探测与渲染均使用 rootless daemon、非 root UID 65534、无网络、只读根、去权限和资源限额，渲染后由同镜像 `ffprobe` 校验。结果只在飞书文字回执中报告相对路径、尺寸、时长和字节数；微信发布由独立开关控制。
 
 v1 EDL 每段需要音视频流。此接线不支持独立音频主轨配无声 B-roll、不生成三版、不上传 MP4，也不提供中文字体与字幕的成片质量验收。这些能力由后续媒体 PR 分别实现与验证。

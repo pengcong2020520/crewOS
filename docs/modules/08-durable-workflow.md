@@ -1,5 +1,11 @@
 # 08-durable-workflow · 持久化工作流
 
+## 自媒体产物的节点校验
+
+`self-media-studio` 在发布剪辑节点前用 `valid_edit_plan` 校验 `video/edit-plan.json`，在发布公众号节点前用 `valid_self_media_package` 对已发布剪辑计划与本轮草稿、发布规格调用同一离线组装器。无效 JSON、越界时间轴、非法素材路径、非空作者、主题泄漏或不合规摘要会停在节点失败态，不再等到最终投递时才暴露。校验不读取原始媒体或调用 ffmpeg、飞书、微信；镜头意图、证据真实性与文风仍由角色和审校判断。
+
+五角色包的 `spec-architect` 仍须同时产出系统契约和可执行验收清单；角色文字保留决策与交接判断，声明产物范围及固定沙箱测试由 `crew.yaml`、`workflow.yaml` 和执行器约束。角色正文改动随包版本与哈希锁定，不改旧项目。
+
 ## Step 7 · Codex App Server 持久 attempt 与重型车道接线（施工契约）
 
 `WorkflowRunner` 对 `role.runtime === 'codex'` 的节点使用 `heavy` 并发车道（`pi` 保持 `standard`），并要求 `codex` 与 `pi` 一样经 `DurableRuntimeExecutor` 持有效 `attemptId` 完成结算与入账。`DurableRuntimeExecutor` 接受 `'pi'` 与 `'codex'` 两种外部持久运行时，`runtimeChargeDelta` 对二者执行同一 `RUNTIME_ATTEMPT_REQUIRED` 与至多一次扣费约束。

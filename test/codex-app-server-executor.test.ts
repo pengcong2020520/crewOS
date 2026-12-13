@@ -205,6 +205,7 @@ rl.on('line', async (line) => {
       inputReadOnly,
       hasWikiFile: existsSync(path.join(cwd, 'wiki', 'WIKI.md')),
       hasSkillFile: existsSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'SKILL.md')),
+      hasSkillReference: existsSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'references', 'guide.md')),
       promptContainsWikiRef: promptText.includes('source SHA-256'),
     });
 
@@ -307,6 +308,8 @@ async function createCodexWorkflowFixture(options: {
   await writeFile(path.join(packDir, 'roles/builder/wiki/index.md'), '- WIKI.md\n');
   await writeFile(path.join(packDir, 'roles/builder/skills/tdd-slice-implementation/SKILL.md'),
     `# TDD\n## 触发条件\n研发阶段\n## 执行步骤\n编写实现与测试\n## 正反例对照\n正例通过\n## 交付验收清单\n通过测试\n${'内容说明'.repeat(140)}`);
+  await mkdir(path.join(packDir, 'roles/builder/skills/tdd-slice-implementation/references'));
+  await writeFile(path.join(packDir, 'roles/builder/skills/tdd-slice-implementation/references/guide.md'), 'Scoped skill reference.\n');
 
   const validators = options.includeTestsValidator === false
     ? ['non_empty_outputs']
@@ -520,6 +523,7 @@ test('CodexAppServerExecutor runs on heavy lane, scrubs secrets, stages wiki/inp
     assert.equal(turnRecord.inputReadOnly, true, 'staged inputs/ must be read-only');
     assert.equal(turnRecord.hasWikiFile, true, 'staged wiki/ must exist');
     assert.equal(turnRecord.hasSkillFile, true, 'staged skills/ must exist');
+    assert.equal(turnRecord.hasSkillReference, true, 'staged skill references must exist');
     assert.equal(turnRecord.promptContainsWikiRef, true, 'external role wiki citation must be injected');
 
     const wikiEvents = f.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='external_wiki_retrieval'")

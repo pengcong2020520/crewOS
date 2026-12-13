@@ -14,6 +14,7 @@ import { assertOntologyOnlyMutation } from '../packages/core-guard/src/ontology-
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { durablePiMockExecutor } from './helpers/offline-pi.js';
+import { loadRoleProfile } from '../apps/server/src/agents/role-profile.js';
 
 const packDir = path.resolve('crews/self-media-studio');
 const referenceNames = [
@@ -97,7 +98,7 @@ function packageInput(patch: Partial<PackageSelfMediaInput> & { hostInputsDir: s
 test('self-media-studio pack loads, hashes stably, and passes the pi doctor', async () => {
   const pack = await loadCrewPack(packDir);
   assert.equal(pack.manifest.id, 'self-media-studio');
-  assert.equal(pack.manifest.version, '0.1.0');
+  assert.equal(pack.manifest.version, '0.1.1');
   assert.equal(pack.manifest.executionMode, 'active');
   assert.equal(pack.manifest.roles.every((role) => role.runtime === 'pi'), true);
   const [first, second] = await Promise.all([hashPack(pack.dir), hashPack(pack.dir)]);
@@ -107,6 +108,8 @@ test('self-media-studio pack loads, hashes stably, and passes the pi doctor', as
   assert.deepEqual(await validatePackAssets(pack), { ok: true, issues: [] });
 
   const skillDir = path.join(pack.dir, 'roles/wechat-writer/skills/wechat-article-publisher');
+  const writerProfile = await loadRoleProfile(pack, 'wechat-writer');
+  assert.deepEqual(writerProfile.skills[0]?.references.map((item) => item.name).sort(), [...referenceNames].sort());
   const skill = await readFile(path.join(skillDir, 'SKILL.md'), 'utf8');
   assert.deepEqual(skillContentIssues(skill, 'roles/wechat-writer/skills/wechat-article-publisher/SKILL.md'), []);
   assert.match(skill, /四层同时成立/);
@@ -225,6 +228,46 @@ test('offline workflow reaches done after one outline rejection and one audit bl
   } finally {
     db.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('workflow rejects malformed media artifacts before publishing them', async () => {
+  const pack = await loadCrewPack(packDir);
+  for (const invalid of ['video', 'article'] as const) {
+    const root = await mkdtemp(path.join(tmpdir(), `crewos-self-media-${invalid}-`));
+    const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+    try {
+      const project = db.createProject({
+        title: '合成产物校验', demand: '使用合成片段', chatId: 'media-check', rootId: `media-${invalid}`,
+        ownerId: 'owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
+        packHash: await hashPack(pack.dir), entryNodeId: pack.workflow.entry,
+        budgetLimitUsd: 2.5, stepLimitUsd: .45,
+      });
+      const executor: RoleExecutor = durablePiMockExecutor(db, async ({ node }) => {
+        const artifacts: Record<string, string> = {};
+        if (node.id === 'decompose_and_outline') Object.assign(artifacts,
+          { media_outline: '# 合成大纲\n\n先说判断，再看证据。\n', clarify_questions: '[]' });
+        else if (node.id === 'author_video_edl') Object.assign(artifacts,
+          { video_edl: JSON.stringify(invalid === 'video'
+            ? { ...editPlan, clips: [{ source: '../outside.mp4', startSec: 0, endSec: 2 }] }
+            : editPlan), video_script: '# 分镜\n\n第一镜建立问题。\n' });
+        else if (node.id === 'draft_wechat_article') Object.assign(artifacts,
+          { wechat_draft_md: draftMarkdown('合成'),
+            wechat_publish_spec: JSON.stringify({ ...publishSpec, author: '不应发布' }) });
+        else throw new Error(`UNEXPECTED_NODE: ${node.id}`);
+        return { artifacts, costUsd: .001 };
+      });
+      const runner = new WorkflowRunner(db, root, pack, executor);
+      assert.equal((await runner.resume(project.id)).current_node_id, 'gate_outline_confirm');
+      runner.submitGate(project.id, 'owner', 'approve');
+      await assert.rejects(runner.resume(project.id), invalid === 'video' ? /EDL_INVALID_PATH/ : /WECHAT_SPEC_AUTHOR/);
+      assert.equal(db.getProject(project.id)?.status, 'failed');
+      const relative = invalid === 'video' ? 'video/edit-plan.json' : 'article/publish-spec.json';
+      await assert.rejects(readFile(path.join(root, 'workspace', project.id, 'artifacts', relative)), /ENOENT/);
+    } finally {
+      db.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 

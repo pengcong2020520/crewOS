@@ -9,7 +9,7 @@ export interface RoleProfile {
   identity: string;
   soul: string;
   instructions: string;
-  skills: Array<{ id: string; content: string }>;
+  skills: Array<{ id: string; content: string; references: Array<{ name: string; content: string }> }>;
   wiki: Array<{ path: string; content: string }>;
 }
 
@@ -26,14 +26,14 @@ async function wikiFiles(dir: string): Promise<string[]> {
   return files;
 }
 
-async function readWikiPage(file: string): Promise<string> {
+async function readRolePage(file: string, prefix: string): Promise<string> {
   if (typeof constants.O_NOFOLLOW !== 'number' || typeof constants.O_NONBLOCK !== 'number') {
-    throw new Error('ROLE_WIKI_NOFOLLOW_UNAVAILABLE');
+    throw new Error(`${prefix}_NOFOLLOW_UNAVAILABLE`);
   }
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const first = await handle.stat();
-    if (!first.isFile() || first.size > 60_000) throw new Error('ROLE_WIKI_FILE_INVALID');
+    if (!first.isFile() || first.size > 60_000) throw new Error(`${prefix}_FILE_INVALID`);
     const raw = Buffer.alloc(first.size + 1);
     let size = 0;
     while (size < raw.length) {
@@ -45,10 +45,31 @@ async function readWikiPage(file: string): Promise<string> {
     const pathStat = await lstat(file);
     if (!pathStat.isFile() || size !== first.size || last.size !== first.size || pathStat.size !== first.size
       || first.dev !== last.dev || first.ino !== last.ino || first.dev !== pathStat.dev || first.ino !== pathStat.ino
-      || first.mtimeMs !== last.mtimeMs || first.mtimeMs !== pathStat.mtimeMs) throw new Error('ROLE_WIKI_CHANGED_DURING_READ');
+      || first.mtimeMs !== last.mtimeMs || first.mtimeMs !== pathStat.mtimeMs) throw new Error(`${prefix}_CHANGED_DURING_READ`);
     try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw.subarray(0, size)); }
-    catch { throw new Error('ROLE_WIKI_INVALID_UTF8'); }
+    catch { throw new Error(`${prefix}_INVALID_UTF8`); }
   } finally { await handle.close(); }
+}
+
+async function skillReferences(dir: string): Promise<Array<{ name: string; content: string }>> {
+  let directory;
+  try { directory = await lstat(dir); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  if (!directory.isDirectory()) throw new Error('ROLE_SKILL_REFERENCE_INVALID');
+  let entries;
+  entries = await readdir(dir, { withFileTypes: true });
+  if (entries.length > 16) throw new Error('ROLE_SKILL_REFERENCE_LIMIT');
+  const references = await Promise.all(entries.map(async (entry) => {
+    if (!entry.isFile() || !/^[a-z0-9][a-z0-9-]*\.md$/.test(entry.name)) throw new Error('ROLE_SKILL_REFERENCE_INVALID');
+    return { name: entry.name, content: await readRolePage(path.join(dir, entry.name), 'ROLE_SKILL_REFERENCE') };
+  }));
+  if (references.reduce((size, item) => size + Buffer.byteLength(item.content, 'utf8'), 0) > 512_000) {
+    throw new Error('ROLE_SKILL_REFERENCE_LIMIT');
+  }
+  return references.sort((left, right) => left.name.localeCompare(right.name));
 }
 
 export async function loadRoleProfile(pack: CrewPack, roleId: string): Promise<RoleProfile> {
@@ -62,10 +83,14 @@ export async function loadRoleProfile(pack: CrewPack, roleId: string): Promise<R
   ]);
   const skills = await Promise.all((role.skills ?? []).map(async (id) => {
     if (!/^[a-z][a-z0-9-]*$/.test(id)) throw new Error('INVALID_ROLE_SKILL');
-    return { id, content: await readFile(path.join(dir, 'skills', id, 'SKILL.md'), 'utf8') };
+    const skillDir = path.join(dir, 'skills', id);
+    const [content, references] = await Promise.all([
+      readFile(path.join(skillDir, 'SKILL.md'), 'utf8'), skillReferences(path.join(skillDir, 'references')),
+    ]);
+    return { id, content, references };
   }));
   const wiki = await Promise.all((await wikiFiles(path.join(dir, 'wiki'))).map(async (file) => ({
-    path: path.relative(dir, file).replaceAll(path.sep, '/'), content: await readWikiPage(file),
+    path: path.relative(dir, file).replaceAll(path.sep, '/'), content: await readRolePage(file, 'ROLE_WIKI'),
   })));
   if (wiki.reduce((size, page) => size + Buffer.byteLength(page.content, 'utf8'), 0) > 512_000) {
     throw new Error('ROLE_WIKI_TOTAL_LIMIT');
