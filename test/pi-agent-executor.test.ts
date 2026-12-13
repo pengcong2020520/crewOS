@@ -18,6 +18,8 @@ import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { hashSourceArtifacts } from '../packages/protocol/src/source-hash.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { collectPackFiles } from '../packages/cli/src/pack.js';
+import { validatePackAssets } from '../packages/cli/src/doctor.js';
 
 type Step = (session: FakeSession, prompt: string) => Promise<void>;
 
@@ -227,6 +229,73 @@ test('Pi Wiki search returns pinned citations and audits scoped retrieval withou
     assert.match(audit.wikiHits[0]!.chunkSha256, /^[a-f0-9]{64}$/);
     assert.equal(state.db.raw.prepare('SELECT count(*) AS n FROM source_ledger WHERE project_id=?')
       .get(state.project.id)!.n, 0);
+  } finally { await state.close(); }
+});
+
+test('Pi reads pinned skill references only after loading the declared skill', async () => {
+  const state = await fixture(async (session, prompt) => {
+    assert.doesNotMatch(prompt, /REFERENCE_ONLY_MARKER/);
+    await assert.rejects(session.call('read_skill_reference', 'early',
+      { skill: 'scope-clarify-and-dispatch', reference: 'scope-guide.md' }), /PI_SKILL_REFERENCE_DENIED/);
+    const skill = await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    assert.match(JSON.stringify(skill), /scope-guide\.md/);
+    const reference = await session.call('read_skill_reference', 'reference',
+      { skill: 'scope-clarify-and-dispatch', reference: 'scope-guide.md' });
+    assert.match(JSON.stringify(reference), /REFERENCE_ONLY_MARKER/);
+    await assert.rejects(session.call('read_skill_reference', 'escape',
+      { skill: 'scope-clarify-and-dispatch', reference: '../scope-guide.md' }), /PI_SKILL_REFERENCE_DENIED/);
+    await assert.rejects(session.call('read_skill_reference', 'other',
+      { skill: 'not-declared', reference: 'scope-guide.md' }), /PI_SKILL_REFERENCE_DENIED/);
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '合法范围' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  }, { mutatePack: async (packDir) => {
+    const refs = path.join(packDir, 'roles/coordinator/skills/scope-clarify-and-dispatch/references');
+    await mkdir(refs, { recursive: true });
+    await writeFile(path.join(refs, 'scope-guide.md'), 'REFERENCE_ONLY_MARKER\n');
+  } });
+  try {
+    assert.equal(state.factoryInputs.length, 0);
+    await state.execute();
+    assert.ok(state.factoryInputs[0]!.tools.some((tool) => tool.name === 'read_skill_reference'));
+  } finally { await state.close(); }
+});
+
+test('pinned Pi project loads a pack with many large references without reading unused content', async () => {
+  const marker = 'UNUSED_REFERENCE_CONTENT_MUST_NOT_BE_LOADED';
+  const state = await fixture(async (session, prompt) => {
+    assert.doesNotMatch(prompt, /UNUSED_REFERENCE_CONTENT_MUST_NOT_BE_LOADED/);
+    const skill = await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    assert.match(JSON.stringify(skill), /large-guide\.md/);
+    assert.doesNotMatch(JSON.stringify(skill), /UNUSED_REFERENCE_CONTENT_MUST_NOT_BE_LOADED/);
+    assert.doesNotMatch(JSON.stringify(skill), /unused-skill-guide\.md/);
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '旧项目仍可交付' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  }, { mutatePack: async (packDir) => {
+    const manifestFile = path.join(packDir, 'crew.yaml');
+    const manifest = await readFile(manifestFile, 'utf8');
+    await writeFile(manifestFile, manifest.replace('skills: [scope-clarify-and-dispatch]',
+      'skills: [scope-clarify-and-dispatch, legacy-skill]'));
+    const refs = path.join(packDir, 'roles/coordinator/skills/scope-clarify-and-dispatch/references');
+    await mkdir(refs, { recursive: true });
+    await Promise.all(Array.from({ length: 16 }, (_, index) =>
+      writeFile(path.join(refs, `ref-${index}.md`), `Reference ${index}\n`)));
+    await writeFile(path.join(refs, 'large-guide.md'), `${marker}\n${'x'.repeat(65_000)}`);
+    await writeFile(path.join(refs, 'unread-legacy.md'), Buffer.from([0xff]));
+    const legacy = path.join(packDir, 'roles/coordinator/skills/legacy-skill');
+    await mkdir(path.join(legacy, 'references'), { recursive: true });
+    await writeFile(path.join(legacy, 'SKILL.md'),
+      `# Legacy skill\n## 触发条件\n其他节点。\n## 执行步骤\n只处理声明任务。\n## 正反例对照\n正例遵守范围；反例拒绝越界。\n## 交付验收清单\n核对产物。\n${'说明'.repeat(260)}`);
+    await writeFile(path.join(legacy, 'references/unused-skill-guide.md'), Buffer.from([0xff]));
+  } });
+  try {
+    const references = (await collectPackFiles(state.pack.dir)).filter((file) => file.path.includes('/references/'));
+    assert.equal(references.length, 19, 'the existing packer permits selected and unselected reference files');
+    assert.deepEqual(await validatePackAssets(state.pack), { ok: true, issues: [] });
+    assert.equal(state.project.pack_hash, await hashPack(state.pack.dir));
+    const result = await state.execute();
+    assert.equal(result.artifacts.scope_brief, '旧项目仍可交付');
   } finally { await state.close(); }
 });
 
@@ -471,6 +540,35 @@ test('Pi binds an approved workflow gate before exposing upstream input', async 
     const result = await state.execute();
     assert.match(result.artifacts.system_spec!, /z.object/);
     assert.match(state.factoryInputs[0]!.systemPrompt, /project_events.gate_decision/);
+  } finally { await state.close(); }
+});
+
+test('fullstack architect receives PNG guidance and delivers both declared contracts', async () => {
+  const acceptance = JSON.stringify({ schemaVersion: 1, id: 'synthetic-acceptance', title: '合成验收',
+    phases: [{ name: 'initial', requests: [
+      { id: 'normal', description: '正常读取', method: 'GET', path: '/items', expect: { status: 200 } },
+      { id: 'forbidden', description: '跨部门拒绝', method: 'GET', path: '/other/items', expect: { status: 403 } },
+    ] }, { name: 'after_restart', restart: true, requests: [
+      { id: 'durable', description: '重启后保持数据', method: 'GET', path: '/items', expect: { status: 200 } },
+    ] }],
+  });
+  const contract = '# 系统契约\nconst Item = z.object({ id: z.string() });\n```mermaid\nflowchart TD\nA-->B\n```\n'
+    + Array.from({ length: 5 }, (_, index) => `Given 用户登录 When 请求场景 ${index + 1} Then 返回契约状态`).join('\n');
+  const state = await fixture(async (session, prompt) => {
+    assert.match(prompt, /飞书交付以 PNG 图片呈现/);
+    assert.match(prompt, /不称为原生画板/);
+    assert.match(prompt, /同时提交当前节点声明的 `system_spec` 与 `acceptance_spec`/);
+    assert.match(prompt, /本节点输出 system_spec → specs\/system-contract\.md；acceptance_spec → specs\/acceptance\.json/);
+    assert.match(prompt, /只写声明输出。/);
+    await session.call('load_skill', 'skill', { skill: 'executable-prd-and-contract' });
+    await session.call('write_file', 'contract', { scope: 'output', artifact_id: 'system_spec', content: contract });
+    await session.call('write_file', 'acceptance', { scope: 'output', artifact_id: 'acceptance_spec', content: acceptance });
+    session.charge();
+  }, { pack: 'mvp-fullstack-crew', nodeId: 'design_contract' });
+  try {
+    const result = await state.execute();
+    assert.equal(result.artifacts.system_spec, contract);
+    assert.equal(result.artifacts.acceptance_spec, acceptance);
   } finally { await state.close(); }
 });
 

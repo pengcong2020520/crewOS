@@ -1,5 +1,13 @@
 # 08-durable-workflow · 持久化工作流
 
+## 自媒体产物的节点校验
+
+`self-media-studio` 在发布剪辑节点前用 `valid_edit_plan` 校验 `video/edit-plan.json`，在发布公众号节点前用 `valid_self_media_package` 对已发布剪辑计划与本轮草稿、发布规格调用离线组装器共用的纯数据校验入口。此入口不生成 ffmpeg 或 Docker 执行参数，也不要求虚构的镜像配置。无效 JSON、越界时间轴、非法素材路径、非空作者、主题泄漏或不合规摘要会停在节点失败态，不再等到最终投递时才暴露。执行参数的长度限制、镜像与挂载路径仍在实际组装或渲染入口校验；前置校验不证明它们可执行。校验不读取原始媒体或调用 ffmpeg、飞书、微信；镜头意图、证据真实性与文风仍由角色和审校判断。
+
+五角色包的 `spec-architect` 仍须同时产出系统契约和可执行验收清单；保留飞书 PNG 与非原生画板的交付措辞。`fullstack-builder` 仍须在无网计算沙箱执行类型检查与测试并记录真实回执；当前固定 `node --test` 校验器不等价于类型检查。角色正文改动随包版本与哈希锁定，不改旧项目。
+
+Pi 节点提示已在产物路径映射与 `read_file` 作用域中列出本节点的输出 ID；结尾只提醒提交声明输出，避免同一次请求第三次复述同一 ID 清单。工具与发布校验仍按工作流声明限制实际读写。
+
 ## Step 7 · Codex App Server 持久 attempt 与重型车道接线（施工契约）
 
 `WorkflowRunner` 对 `role.runtime === 'codex'` 的节点使用 `heavy` 并发车道（`pi` 保持 `standard`），并要求 `codex` 与 `pi` 一样经 `DurableRuntimeExecutor` 持有效 `attemptId` 完成结算与入账。`DurableRuntimeExecutor` 接受 `'pi'` 与 `'codex'` 两种外部持久运行时，`runtimeChargeDelta` 对二者执行同一 `RUNTIME_ATTEMPT_REQUIRED` 与至多一次扣费约束。

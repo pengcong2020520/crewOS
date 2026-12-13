@@ -1,7 +1,7 @@
 schemaVersion: 1
 id: self-media-studio
 name: 自媒体内容生产
-version: 0.1.0
+version: 0.1.1
 description: 从原始选题和素材产出可校验的短视频剪辑计划和公众号研究增强稿。公众号写作、六套纯色胶囊和草稿替换规则直接沿用维护者开源技能 wechat-article-publisher，不在本包内重写。
 executionMode: active
 

@@ -54,26 +54,32 @@ export interface WechatDraftPayload {
   replacePolicy: 'create_then_delete_old_same_title' | 'create_only';
 }
 
-export interface PackageSelfMediaInput {
+export interface ValidateSelfMediaInput {
   editPlan: unknown;
   wechatMarkdown: string;
   publishSpec: unknown;
+  assetsDir?: string;
+}
+
+export interface PackageSelfMediaInput extends ValidateSelfMediaInput {
   /** Host directory bind-mounted read-only at `/inputs`. */
   hostInputsDir: string;
   /** Host directory bind-mounted read-write at `/outputs`. */
   hostOutputsDir: string;
   /** Pinned `name@sha256:<64 hex>` image. This module never pulls it. */
   image: string;
-  assetsDir?: string;
 }
 
-export interface PackagedSelfMedia {
+export interface ValidatedSelfMedia {
   editPlan: EditPlan;
-  ffmpegArgv: string[];
-  dockerArgv: string[];
   wechatHtml: string;
   wechatValidation: WechatValidation;
   draftPayload: WechatDraftPayload;
+}
+
+export interface PackagedSelfMedia extends ValidatedSelfMedia {
+  ffmpegArgv: string[];
+  dockerArgv: string[];
 }
 
 function fail(code: string): never {
@@ -220,21 +226,10 @@ function assertRenderedArticle(html: string, title: string): void {
   if (titles.length !== 1 || titles[0] !== title) fail('WECHAT_DUPLICATE_H1');
 }
 
-/**
- * Assemble a validated edit plan and a WeChat draft payload. No network, ffmpeg, or draft API calls.
- * ffmpeg sees `/inputs` and `/outputs`; docker mounts the host directories onto those paths.
- */
-export function packageSelfMediaArtifacts(input: PackageSelfMediaInput): PackagedSelfMedia {
+/** Validate declared data and compose article HTML in memory without constructing execution parameters. */
+export function validateSelfMediaArtifacts(input: ValidateSelfMediaInput): ValidatedSelfMedia {
   if (!isRecord(input) || typeof input.wechatMarkdown !== 'string') fail('WECHAT_SPEC_INVALID');
   const editPlan = validateEditPlan(input.editPlan);
-  const compiled = compileFfmpegArgs(editPlan, { inputsDir: '/inputs', outputsDir: '/outputs' });
-  const ffmpegArgv = ['ffmpeg', ...compiled.renderArgs];
-  const dockerArgv = buildMediaSandboxDockerArgs({
-    image: input.image,
-    inputsDir: input.hostInputsDir,
-    outputsDir: input.hostOutputsDir,
-    commandArgs: ffmpegArgv,
-  });
   const spec = parseWechatPublishSpec(input.publishSpec);
   assertDraftMarkdown(input.wechatMarkdown, spec.title);
   const assetsDir = input.assetsDir ?? '.';
@@ -260,8 +255,6 @@ export function packageSelfMediaArtifacts(input: PackageSelfMediaInput): Package
   if (!wechatValidation.ok) fail(`WECHAT_ARTICLE_INVALID:${wechatValidation.issues.join(',')}`);
   return {
     editPlan,
-    ffmpegArgv,
-    dockerArgv,
     wechatHtml,
     wechatValidation,
     draftPayload: {
@@ -272,4 +265,21 @@ export function packageSelfMediaArtifacts(input: PackageSelfMediaInput): Package
       replacePolicy: spec.replaceExistingByTitle ? 'create_then_delete_old_same_title' : 'create_only',
     },
   };
+}
+
+/**
+ * Assemble validated artifacts and execution parameters. No network, ffmpeg, or draft API calls.
+ * ffmpeg sees `/inputs` and `/outputs`; docker mounts the host directories onto those paths.
+ */
+export function packageSelfMediaArtifacts(input: PackageSelfMediaInput): PackagedSelfMedia {
+  const validated = validateSelfMediaArtifacts(input);
+  const compiled = compileFfmpegArgs(validated.editPlan, { inputsDir: '/inputs', outputsDir: '/outputs' });
+  const ffmpegArgv = ['ffmpeg', ...compiled.renderArgs];
+  const dockerArgv = buildMediaSandboxDockerArgs({
+    image: input.image,
+    inputsDir: input.hostInputsDir,
+    outputsDir: input.hostOutputsDir,
+    commandArgs: ffmpegArgv,
+  });
+  return { ...validated, ffmpegArgv, dockerArgv };
 }
