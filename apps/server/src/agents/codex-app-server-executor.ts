@@ -20,7 +20,7 @@ import { assertExternalReturnChanges, buildExternalRoleContext, readGatewayBasel
 import { createExternalRoleWiki } from './external-role-wiki.js';
 import { safePiTimeoutDiagnostic } from './pi-agent-executor.js';
 import type { PiGatewayConfig } from './pi-gateway-client.js';
-import { loadRoleProfile } from './role-profile.js';
+import { listSkillReferences, loadRoleProfile, readSkillReferenceBytes } from './role-profile.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { RuntimeExecutionError, type RuntimeUsageProof } from './runtime-error.js';
 import { validateAcceptanceSpec, type AcceptanceSpec } from '../eval/delivery-acceptance.js';
@@ -505,12 +505,13 @@ export class CodexAppServerExecutor implements RoleExecutor {
         const dest = await assertSafePath(skillsDir, path.join(skillId, 'SKILL.md'));
         await mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
         await writeFile(dest, skill.content, 'utf8');
-        for (const reference of skill.references) {
-          const target = await assertSafePath(skillsDir, path.join(skillId, 'references', reference.name));
+        for (const name of await listSkillReferences(pack, role.id, skillId)) {
+          const target = await assertSafePath(skillsDir, path.join(skillId, 'references', name));
           await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-          await writeFile(target, reference.content, 'utf8');
+          await writeFile(target, await readSkillReferenceBytes(pack, role.id, skillId, name));
         }
       }
+      if (hashPackSync(pack.dir) !== project.pack_hash) throw new Error('CODEX_PACK_PIN_MISMATCH');
       for (const page of profile.wiki) {
         const wikiRel = page.path.replace(/^wiki\//, '');
         const dest = await assertSafePath(wikiDir, wikiRel);

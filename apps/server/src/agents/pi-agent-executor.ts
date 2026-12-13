@@ -15,7 +15,7 @@ import { hashPackSync } from '../../../../packages/protocol/src/hash.js';
 import { hashSourceArtifacts, isCurrentSourceHash } from '../../../../packages/protocol/src/source-hash.js';
 import { contentValidationFailure, docDeliveryClaimFailure,
   type DraftContentValidator } from '../../../../packages/protocol/src/content-validator.js';
-import { loadRoleProfile, TEST_SANDBOX_PATH_CONTRACT } from './role-profile.js';
+import { listSkillReferences, loadRoleProfile, readSkillReference, TEST_SANDBOX_PATH_CONTRACT } from './role-profile.js';
 import { priceOpenCodeGoUsage } from './model-pricing.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { RuntimeExecutionError, type RuntimeUsageProof } from './runtime-error.js';
@@ -291,7 +291,10 @@ export class PiAgentExecutor implements RoleExecutor {
     const needsTest = node.validators?.includes('sandbox_unit_tests_exit_zero') ?? false;
     if (needsTest && (!testConfig?.testCommand || !this.options.sandbox)) throw new Error('PI_TEST_SANDBOX_NOT_CONFIGURED');
     const loadedSkills = new Set<string>();
-    const hasSkillReferences = profile.skills.some((skill) => node.skills?.includes(skill.id) && skill.references.length > 0);
+    const skillReferenceNames = new Map(await Promise.all((node.skills ?? []).map(async (skill) =>
+      [skill, await listSkillReferences(pack, role.id, skill)] as const)));
+    if (hashPackSync(pack.dir) !== project.pack_hash) throw new Error('PI_PACK_PIN_MISMATCH');
+    const hasSkillReferences = [...skillReferenceNames.values()].some((names) => names.length > 0);
     const seenToolIds = new Set<string>();
     const executionNonce = randomUUID();
     let session: PiSession | undefined;
@@ -397,8 +400,9 @@ export class PiAgentExecutor implements RoleExecutor {
           const found = profile.skills.find((item) => item.id === skill);
           if (!found || Buffer.byteLength(found.content, 'utf8') > 60_000) throw new Error('PI_SKILL_INVALID');
           loadedSkills.add(skill);
-          return found.references.length
-            ? `${found.content}\n\n按需读取参考：${found.references.map((reference) => reference.name).join('、')}；调用 read_skill_reference，传本技能 id 与文件名。`
+          const names = skillReferenceNames.get(skill) ?? [];
+          return names.length
+            ? `${found.content}\n\n按需读取参考：${names.join('、')}；调用 read_skill_reference，传本技能 id 与文件名。`
             : found.content;
         }) },
       ...(hasSkillReferences ? [{ name: 'read_skill_reference', label: 'read_skill_reference',
@@ -409,10 +413,13 @@ export class PiAgentExecutor implements RoleExecutor {
           if (typeof skill !== 'string' || !node.skills?.includes(skill) || !loadedSkills.has(skill)) {
             throw new Error('PI_SKILL_REFERENCE_DENIED');
           }
-          const found = profile.skills.find((item) => item.id === skill)?.references.find((item) => item.name === reference);
-          if (!found) throw new Error('PI_SKILL_REFERENCE_DENIED');
-          return { text: found.content, audit: { skill, reference: found.name,
-            sha256: digest(found.content), packHash: project.pack_hash } };
+          if (typeof reference !== 'string' || !skillReferenceNames.get(skill)?.includes(reference)) {
+            throw new Error('PI_SKILL_REFERENCE_DENIED');
+          }
+          const content = await readSkillReference(pack, role.id, skill, reference);
+          if (hashPackSync(pack.dir) !== project.pack_hash) throw new Error('PI_PACK_PIN_MISMATCH');
+          return { text: content, audit: { skill, reference,
+            sha256: digest(content), packHash: project.pack_hash } };
         }) }] : []),
       { name: 'wiki_search', label: 'wiki_search', executionMode: 'sequential',
         description: 'Search only the current role pinned Wiki. Results are unverified references with bounded excerpts and source citations; no network access.',

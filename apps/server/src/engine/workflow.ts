@@ -23,9 +23,7 @@ import { syncSharedFactBoard, syncSharedFactBoardSync } from '../agents/shared-f
 import { fallbackBlockSummary, isAuditVerdictPassed, parseAuditVerdict } from './audit-verdict.js';
 import { validateAcceptanceSpec, type AcceptanceRunResult, type AcceptanceSpec } from '../eval/delivery-acceptance.js';
 import { validateEditPlan } from '../media/edl-schema.js';
-import { packageSelfMediaArtifacts } from '../media/self-media-packager.js';
-
-const SELF_MEDIA_VALIDATION_IMAGE = `crewos/media-validation@sha256:${'0'.repeat(64)}`;
+import { validateSelfMediaArtifacts } from '../media/self-media-packager.js';
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
   inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; attemptId?: string; replayed?: boolean;
@@ -634,9 +632,7 @@ export class WorkflowRunner {
         let plan: unknown; let spec: unknown;
         try { plan = JSON.parse(planRaw) as unknown; spec = JSON.parse(specRaw) as unknown; }
         catch { throw new Error('MEDIA_PACKAGE_INVALID_JSON'); }
-        packageSelfMediaArtifacts({ editPlan: plan, wechatMarkdown: markdown, publishSpec: spec,
-          hostInputsDir: path.join(this.repoRoot, 'workspace', project.id, 'inputs'),
-          hostOutputsDir: stageDir, image: SELF_MEDIA_VALIDATION_IMAGE });
+        validateSelfMediaArtifacts({ editPlan: plan, wechatMarkdown: markdown, publishSpec: spec });
       } else if (name === 'valid_source_ledger_refs') {
         const docId = node.validatorConfig?.[name]?.artifactId;
         if (!docId) throw new Error(`VALIDATOR_ARTIFACT_UNDECLARED: ${node.id}:${name}`);

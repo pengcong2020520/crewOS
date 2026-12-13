@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { WorkflowRunner, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
-import { packageSelfMediaArtifacts, parseWechatPublishSpec, type PackageSelfMediaInput } from '../apps/server/src/media/self-media-packager.js';
+import { packageSelfMediaArtifacts, parseWechatPublishSpec, validateSelfMediaArtifacts,
+  type PackageSelfMediaInput } from '../apps/server/src/media/self-media-packager.js';
 import { validateWechatArticle } from '../apps/server/src/media/wechat-renderer.js';
 import { skillContentIssues, doctorCheckExecution, validatePackAssets } from '../packages/cli/src/doctor.js';
 import { allowedPackFile, collectPackFiles } from '../packages/cli/src/pack.js';
@@ -14,7 +15,7 @@ import { assertOntologyOnlyMutation } from '../packages/core-guard/src/ontology-
 import { loadCrewPack, validateCrewDefinition } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { durablePiMockExecutor } from './helpers/offline-pi.js';
-import { loadRoleProfile } from '../apps/server/src/agents/role-profile.js';
+import { listSkillReferences, loadRoleProfile } from '../apps/server/src/agents/role-profile.js';
 
 const packDir = path.resolve('crews/self-media-studio');
 const referenceNames = [
@@ -109,7 +110,8 @@ test('self-media-studio pack loads, hashes stably, and passes the pi doctor', as
 
   const skillDir = path.join(pack.dir, 'roles/wechat-writer/skills/wechat-article-publisher');
   const writerProfile = await loadRoleProfile(pack, 'wechat-writer');
-  assert.deepEqual(writerProfile.skills[0]?.references.map((item) => item.name).sort(), [...referenceNames].sort());
+  assert.deepEqual(await listSkillReferences(pack, 'wechat-writer', 'wechat-article-publisher'), [...referenceNames].sort());
+  assert.equal(writerProfile.skills[0]?.content.includes('四层同时成立'), true);
   const skill = await readFile(path.join(skillDir, 'SKILL.md'), 'utf8');
   assert.deepEqual(skillContentIssues(skill, 'roles/wechat-writer/skills/wechat-article-publisher/SKILL.md'), []);
   assert.match(skill, /四层同时成立/);
@@ -294,6 +296,13 @@ test('packager rejects invalid author, theme, leaked names, duplicate H1 and inv
     const hostOutputsDir = await mkdtemp(path.join(root, 'outputs-'));
     const base = packageInput({ hostInputsDir, hostOutputsDir });
     const packaged = packageSelfMediaArtifacts(base);
+    const validated = validateSelfMediaArtifacts({ editPlan, wechatMarkdown: base.wechatMarkdown, publishSpec });
+    assert.deepEqual(validated, {
+      editPlan: packaged.editPlan, wechatHtml: packaged.wechatHtml,
+      wechatValidation: packaged.wechatValidation, draftPayload: packaged.draftPayload,
+    });
+    assert.equal('ffmpegArgv' in validated || 'dockerArgv' in validated, false);
+    assert.throws(() => packageSelfMediaArtifacts({ ...base, image: 'unlocked-image' }), /MEDIA_IMAGE_NOT_PINNED/);
     assert.equal(packaged.draftPayload.author, '');
     const omitted = { ...publishSpec } as Record<string, unknown>;
     delete omitted.replaceExistingByTitle;
