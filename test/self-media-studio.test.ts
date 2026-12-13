@@ -11,7 +11,7 @@ import { validateWechatArticle } from '../apps/server/src/media/wechat-renderer.
 import { skillContentIssues, doctorCheckExecution, validatePackAssets } from '../packages/cli/src/doctor.js';
 import { allowedPackFile, collectPackFiles } from '../packages/cli/src/pack.js';
 import { assertOntologyOnlyMutation } from '../packages/core-guard/src/ontology-fence.js';
-import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { loadCrewPack, validateCrewDefinition } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { durablePiMockExecutor } from './helpers/offline-pi.js';
 import { loadRoleProfile } from '../apps/server/src/agents/role-profile.js';
@@ -136,6 +136,22 @@ test('self-media-studio pack loads, hashes stably, and passes the pi doctor', as
   assert.equal(allowed.endsWith('references/themes.md'), true);
   await assert.rejects(assertOntologyOnlyMutation(process.cwd(), 'self-media-studio',
     'roles/wechat-writer/skills/wechat-article-publisher/scripts/upload_body_images.py'), /ONTOLOGY_FENCE_DENIED/);
+});
+
+test('article validator binds published plan input and staged article outputs', async () => {
+  const pack = await loadCrewPack(packDir);
+  const missingPlan = structuredClone(pack.workflow);
+  const articleWithoutPlan = missingPlan.nodes.find((node) => node.id === 'draft_wechat_article')!;
+  articleWithoutPlan.dependsOnArtifacts = articleWithoutPlan.dependsOnArtifacts?.filter((id) => id !== 'video_edl');
+  assert.throws(() => validateCrewDefinition(pack.manifest, missingPlan), /requires a published edit plan dependency/);
+
+  const missingStagedSpec = structuredClone(pack.workflow);
+  const articleWithoutSpec = missingStagedSpec.nodes.find((node) => node.id === 'draft_wechat_article')!;
+  articleWithoutSpec.outputs = articleWithoutSpec.outputs?.filter((id) => id !== 'wechat_publish_spec');
+  articleWithoutSpec.dependsOnArtifacts?.push('wechat_publish_spec');
+  const permissiveManifest = structuredClone(pack.manifest);
+  permissiveManifest.roles.find((role) => role.id === 'wechat-writer')!.readDirs.push('article');
+  assert.throws(() => validateCrewDefinition(permissiveManifest, missingStagedSpec), /requires a published edit plan dependency/);
 });
 
 test('offline workflow reaches done after one outline rejection and one audit block', async () => {

@@ -151,10 +151,13 @@ export function validateCrewDefinition(manifest: CrewManifest, workflow: Workflo
       }
       if (name === 'valid_self_media_package') {
         const source = config?.sourceArtifacts?.map((id) => definitions.get(id)?.path);
+        const byPath = new Map(config?.sourceArtifacts?.map((id) => [definitions.get(id)?.path, id]));
         required(source?.length === 3 && new Set(source).size === 3
           && ['video/edit-plan.json', 'article/wechat-draft.md', 'article/publish-spec.json'].every((item) => source.includes(item))
-          && config!.sourceArtifacts!.every((id) => outputs.has(id) || node.dependsOnArtifacts?.includes(id)),
-        `${name} requires the declared edit plan, article, and publish spec on ${node.id}`);
+          && node.dependsOnArtifacts?.includes(byPath.get('video/edit-plan.json') ?? '')
+          && outputs.has(byPath.get('article/wechat-draft.md') ?? '')
+          && outputs.has(byPath.get('article/publish-spec.json') ?? ''),
+        `${name} requires a published edit plan dependency and staged article outputs on ${node.id}`);
       }
       if (name === 'sandbox_unit_tests_exit_zero') {
         required(config?.sourceArtifacts?.length && config.sourceArtifacts.every((id) => outputs.has(id)), `${name} requires declared sourceArtifacts on ${node.id}`);
