@@ -685,7 +685,7 @@ export class PiAgentExecutor implements RoleExecutor {
         auditSummary,
         `read_file 的 input 仅接受当前节点声明的 artifact_id：${node.dependsOnArtifacts?.join(', ') || '无'}；output 仅接受：${node.outputs.join(', ')}。scratch 初始为空；Wiki 仅可用 wiki_search 和 read_file(scope=wiki) 访问本角色已编译的页面。越权或未声明读取会被拒绝；请按工具错误纠正 ID，不要重复猜测。`,
         `必须先 load_skill 加载这些技能：${(node.skills ?? []).join(', ') || '无'}。${hasSkillReferences ? '参考文件可在加载后按需用 read_skill_reference 读取。' : ''}`,
-        `只写声明输出：${node.outputs.join(', ')}。${questionId ? `${questionId} 必须用 submit_questions 提交，不能用 write_file。` : ''}已存在的 output 草稿可先 read_file 取得 SHA，再用 adopt_output 显式采纳，单纯读取不算提交。如需代码测试，调用 test；测试成功且全部声明输出齐备时结束节点。没有具体失败证据，不继续修改已通过的源码；修改后必须重新测试。不要请求 shell 或网络。`,
+        `只写声明输出。${questionId ? `${questionId} 必须用 submit_questions 提交，不能用 write_file。` : ''}已存在的 output 草稿可先 read_file 取得 SHA，再用 adopt_output 显式采纳，单纯读取不算提交。如需代码测试，调用 test；测试成功且全部声明输出齐备时结束节点。没有具体失败证据，不继续修改已通过的源码；修改后必须重新测试。不要请求 shell 或网络。`,
       ].filter(Boolean).join('\n\n');
       if (Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) throw new Error('PI_PROMPT_TOO_LARGE');
       if (needsTest) {

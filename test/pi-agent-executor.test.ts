@@ -558,7 +558,8 @@ test('fullstack architect receives PNG guidance and delivers both declared contr
     assert.match(prompt, /飞书交付以 PNG 图片呈现/);
     assert.match(prompt, /不称为原生画板/);
     assert.match(prompt, /同时提交当前节点声明的 `system_spec` 与 `acceptance_spec`/);
-    assert.match(prompt, /只写声明输出：system_spec, acceptance_spec/);
+    assert.match(prompt, /本节点输出 system_spec → specs\/system-contract\.md；acceptance_spec → specs\/acceptance\.json/);
+    assert.match(prompt, /只写声明输出。/);
     await session.call('load_skill', 'skill', { skill: 'executable-prd-and-contract' });
     await session.call('write_file', 'contract', { scope: 'output', artifact_id: 'system_spec', content: contract });
     await session.call('write_file', 'acceptance', { scope: 'output', artifact_id: 'acceptance_spec', content: acceptance });

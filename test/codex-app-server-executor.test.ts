@@ -207,6 +207,8 @@ rl.on('line', async (line) => {
       hasSkillFile: existsSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'SKILL.md')),
       hasSkillReference: existsSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'references', 'guide.md')),
       hasLegacyReference: existsSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'references', 'unread-legacy.md')),
+      stagedGuideHex: readFileSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'references', 'guide.md')).toString('hex'),
+      stagedLegacyHex: readFileSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'references', 'unread-legacy.md')).toString('hex'),
       promptContainsWikiRef: promptText.includes('source SHA-256'),
     });
 
@@ -527,6 +529,8 @@ test('CodexAppServerExecutor runs on heavy lane, scrubs secrets, stages wiki/inp
     assert.equal(turnRecord.hasSkillFile, true, 'staged skills/ must exist');
     assert.equal(turnRecord.hasSkillReference, true, 'staged skill references must exist');
     assert.equal(turnRecord.hasLegacyReference, true, 'staging must not decode an unused locked reference');
+    assert.equal(turnRecord.stagedGuideHex, Buffer.from('Scoped skill reference.\n').toString('hex'));
+    assert.equal(turnRecord.stagedLegacyHex, 'ff', 'staging must preserve non-UTF-8 reference bytes');
     assert.equal(turnRecord.promptContainsWikiRef, true, 'external role wiki citation must be injected');
 
     const wikiEvents = f.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='external_wiki_retrieval'")
