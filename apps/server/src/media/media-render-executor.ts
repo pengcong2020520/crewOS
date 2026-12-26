@@ -1,3 +1,4 @@
+import { privateRenderStage } from './private-render-stage.js';
 import { execFile as execFileCallback } from 'node:child_process';
 import { chmod, lstat, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -127,9 +128,20 @@ export async function executeEditPlanRender(options: ExecuteEditPlanRenderOption
   if (mode !== 'docker' && mode !== 'local') fail('MEDIA_RENDER_MODE');
   const inputsInfo = await assertRealDirectory(options.hostInputsDir, 'MEDIA_RENDER_INPUT_DIR');
   const outputsInfo = await assertRealDirectory(options.hostOutputsDir, 'MEDIA_RENDER_OUTPUT_DIR');
-  const inputsDir = inputsInfo.path;
-  const outputsDir = outputsInfo.path;
-  if (inputsDir === outputsDir) fail('MEDIA_RENDER_PATH_ESCAPE');
+  if (inputsInfo.path === outputsInfo.path) fail('MEDIA_RENDER_PATH_ESCAPE');
+  if (mode === 'local') return render(options, plan, mode, inputsInfo.path, outputsInfo.path, started);
+  const sources = plan.clips.map(clip => clip.source);
+  if (plan.bgm) sources.push(plan.bgm.source);
+  const stage = await privateRenderStage(inputsInfo.path, outputsInfo.path, sources);
+  try {
+    const result = await render(options, plan, mode, stage.inputs, stage.outputs, started);
+    await stage.publish(plan.subtitles?.length ? [MEDIA_OUTPUT.captions, MEDIA_OUTPUT.video] : [MEDIA_OUTPUT.video]);
+    return { ...result, outputPath: containedOutput(outputsInfo.path, MEDIA_OUTPUT.video) };
+  } finally { await stage.close(); }
+}
+
+async function render(options: ExecuteEditPlanRenderOptions, plan: EditPlan, mode: 'docker' | 'local',
+  inputsDir: string, outputsDir: string, started: number): Promise<EditPlanRenderResult> {
   const timeout = options.timeoutMs ?? 120_000;
   if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 30 * 60_000) fail('MEDIA_RENDER_TIMEOUT');
   const ffprobeBin = options.ffprobeBin ?? 'ffprobe';
@@ -172,100 +184,67 @@ export async function executeEditPlanRender(options: ExecuteEditPlanRenderOption
   assertBinary(file);
   assertBinary(probeFile);
 
-  const restoreModes: Array<{ dir: string; mode: number }> = [];
-  const grantOtherBits = async (dir: string, currentMode: number, requiredBits: number, bestEffort: boolean): Promise<boolean> => {
-    if (process.platform === 'win32') return false;
-    if ((currentMode & requiredBits) === requiredBits) return false;
-    try {
-      await chmod(dir, currentMode | requiredBits);
-      restoreModes.push({ dir, mode: currentMode });
-      return true;
-    } catch {
-      if (!bestEffort) fail('MEDIA_RENDER_OUTPUT_DIR');
-      return false;
-    }
-  };
-
-  try {
-    let widenedOutputs = false;
-    if (mode === 'docker') {
-      // Rootless Docker maps container UID 65534 (nobody) to a subordinate host UID that
-      // checks "other" permission bits on bind-mounted host directories. Temporarily grant
-      // the minimal bits needed and always restore the original mode in finally.
-      await grantOtherBits(inputsDir, inputsInfo.mode, 0o005, true);
-      widenedOutputs = await grantOtherBits(outputsDir, outputsInfo.mode, 0o007, false);
-    }
-
-    if (plan.subtitles && plan.subtitles.length > 0) {
-      const captionsPath = containedOutput(outputsDir, MEDIA_OUTPUT.captions);
-      await writeFile(captionsPath, generateSrt(plan.subtitles), { encoding: 'utf8', mode: 0o644 });
-      if (mode === 'docker' && process.platform !== 'win32') {
-        await chmod(captionsPath, 0o644);
-      }
-    }
-
-    try {
-      await exec(file, argv, execOptions);
-    } catch (error) {
-      propagate(error, 'MEDIA_RENDER_FAILED');
-    }
-
-    if (widenedOutputs && process.platform !== 'win32') {
-      await chmod(outputsDir, outputsInfo.mode | 0o005).catch(() => {});
-    }
-
-    let outputStat;
-    try {
-      outputStat = await lstat(outputPath);
-    } catch {
-      fail('MEDIA_RENDER_OUTPUT_MISSING');
-    }
-    if (outputStat.isSymbolicLink()) fail('MEDIA_RENDER_SYMLINK');
-    if (!outputStat.isFile()) fail('MEDIA_RENDER_OUTPUT_MISSING');
-    if (outputStat.size <= 0) fail('MEDIA_RENDER_OUTPUT_EMPTY');
-    let outputReal: string;
-    let outputsReal: string;
-    try {
-      [outputReal, outputsReal] = await Promise.all([realpath(outputPath), realpath(outputsDir)]);
-    } catch {
-      fail('MEDIA_RENDER_OUTPUT_MISSING');
-    }
-    const escaped = path.relative(outputsReal, outputReal);
-    if (escaped.startsWith('..') || path.isAbsolute(escaped)) fail('MEDIA_RENDER_PATH_ESCAPE');
-
-    let probed: { stdout: string; stderr: string };
-    try {
-      probed = await exec(probeFile, probeArgs, execOptions);
-    } catch (error) {
-      propagate(error, 'MEDIA_RENDER_PROBE');
-    }
-    let snapshot;
-    try {
-      snapshot = summarizeFfprobe(probed.stdout);
-    } catch {
-      fail('MEDIA_RENDER_PROBE');
-    }
-    if (snapshot.kind !== 'video') fail('MEDIA_RENDER_KIND');
-    if (!(snapshot.durationSec !== undefined && snapshot.durationSec > 0)) fail('MEDIA_RENDER_DURATION');
-    const report = validateMediaProbe(probed.stdout);
-    if (!report.ok || !report.summary) fail('MEDIA_RENDER_PROBE');
-    if (!(report.summary.durationSec > 0)) fail('MEDIA_RENDER_DURATION');
-    const expected = CANONICAL_RESOLUTION[plan.aspectRatio];
-    if (report.summary.width !== expected.width || report.summary.height !== expected.height) fail('MEDIA_RENDER_RESOLUTION');
-
-    return {
-      outputPath,
-      sizeBytes: outputStat.size,
-      durationSec: report.summary.durationSec,
-      width: report.summary.width,
-      height: report.summary.height,
-      mode,
-      argv: [...argv],
-      elapsedMs: Math.max(0, Date.now() - started),
-    };
-  } finally {
-    for (const entry of restoreModes.reverse()) {
-      await chmod(entry.dir, entry.mode).catch(() => {});
+  if (plan.subtitles && plan.subtitles.length > 0) {
+    const captionsPath = containedOutput(outputsDir, MEDIA_OUTPUT.captions);
+    await writeFile(captionsPath, generateSrt(plan.subtitles), { encoding: 'utf8', mode: 0o644 });
+    if (mode === 'docker' && process.platform !== 'win32') {
+      await chmod(captionsPath, 0o644);
     }
   }
+
+  try {
+    await exec(file, argv, execOptions);
+  } catch (error) {
+    propagate(error, 'MEDIA_RENDER_FAILED');
+  }
+
+  let outputStat;
+  try {
+    outputStat = await lstat(outputPath);
+  } catch {
+    fail('MEDIA_RENDER_OUTPUT_MISSING');
+  }
+  if (outputStat.isSymbolicLink()) fail('MEDIA_RENDER_SYMLINK');
+  if (!outputStat.isFile()) fail('MEDIA_RENDER_OUTPUT_MISSING');
+  if (outputStat.size <= 0) fail('MEDIA_RENDER_OUTPUT_EMPTY');
+  let outputReal: string;
+  let outputsReal: string;
+  try {
+    [outputReal, outputsReal] = await Promise.all([realpath(outputPath), realpath(outputsDir)]);
+  } catch {
+    fail('MEDIA_RENDER_OUTPUT_MISSING');
+  }
+  const escaped = path.relative(outputsReal, outputReal);
+  if (escaped.startsWith('..') || path.isAbsolute(escaped)) fail('MEDIA_RENDER_PATH_ESCAPE');
+
+  let probed: { stdout: string; stderr: string };
+  try {
+    probed = await exec(probeFile, probeArgs, execOptions);
+  } catch (error) {
+    propagate(error, 'MEDIA_RENDER_PROBE');
+  }
+  let snapshot;
+  try {
+    snapshot = summarizeFfprobe(probed.stdout);
+  } catch {
+    fail('MEDIA_RENDER_PROBE');
+  }
+  if (snapshot.kind !== 'video') fail('MEDIA_RENDER_KIND');
+  if (!(snapshot.durationSec !== undefined && snapshot.durationSec > 0)) fail('MEDIA_RENDER_DURATION');
+  const report = validateMediaProbe(probed.stdout);
+  if (!report.ok || !report.summary) fail('MEDIA_RENDER_PROBE');
+  if (!(report.summary.durationSec > 0)) fail('MEDIA_RENDER_DURATION');
+  const expected = CANONICAL_RESOLUTION[plan.aspectRatio];
+  if (report.summary.width !== expected.width || report.summary.height !== expected.height) fail('MEDIA_RENDER_RESOLUTION');
+
+  return {
+    outputPath,
+    sizeBytes: outputStat.size,
+    durationSec: report.summary.durationSec,
+    width: report.summary.width,
+    height: report.summary.height,
+    mode,
+    argv: [...argv],
+    elapsedMs: Math.max(0, Date.now() - started),
+  };
 }
