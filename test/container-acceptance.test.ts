@@ -6,7 +6,8 @@ import { promisify } from 'node:util';
 import { DEFAULT_NODE_IMAGE } from '../apps/server/src/sandbox/docker-node.js';
 import { containerProbeScript, defaultProbeDockerBinary, resolveProbeDockerBinary, runContainerAcceptance,
   runContainerHttpProbe, type ContainerProbeDockerCommand } from '../apps/server/src/eval/container-acceptance.js';
-import type { AcceptanceRequest, AcceptanceSpec } from '../apps/server/src/eval/delivery-acceptance.js';
+import { evaluateAcceptanceResponse, runDeliveryAcceptance, trustedLocalFixtureMode, validateAcceptanceSpec,
+  type AcceptanceRequest, type AcceptanceSpec } from '../apps/server/src/eval/delivery-acceptance.js';
 
 const execute = promisify(execFile);
 
@@ -213,4 +214,36 @@ test('probe docker binary defaults to the absolute guest path and rejects PATH l
   assert.equal(resolveProbeDockerBinary({ CREWOS_DOCKER_BIN: '/opt/homebrew/bin/docker' }),
     '/opt/homebrew/bin/docker');
   assert.throws(() => resolveProbeDockerBinary({ CREWOS_DOCKER_BIN: 'docker' }), /ACCEPTANCE_DOCKER_BINARY_INVALID/);
+});
+
+test('both acceptance runners reject an all-optional spec before any probe or app is started', async () => {
+  const spec: AcceptanceSpec = { ...twoPhaseSpec, phases: [
+    { name: 'first', requests: [{ ...request, required: false }] },
+  ] };
+  const docker = new ProbeFake(ok);
+  await assert.rejects(runContainerAcceptance({ docker, spec, image: DEFAULT_NODE_IMAGE,
+    network: 'crewos-preview-net-01234567-0123-4123-8123-0123456789ab',
+    target: 'http://crewos-preview-01234567-0123-4123-8123-0123456789ab:3000' }), /ACCEPTANCE_SPEC_INVALID/);
+  assert.equal(docker.calls.length, 0);
+  await assert.rejects(runDeliveryAcceptance({ trust: trustedLocalFixtureMode,
+    artifactsDir: '/not-used-by-this-test', spec }), /ACCEPTANCE_SPEC_INVALID/);
+});
+
+test('acceptance requires meaningful predicates, checks types and permits optional observations', () => {
+  const check = (item: AcceptanceRequest) => validateAcceptanceSpec({
+    ...twoPhaseSpec, phases: [{ name: 'first', requests: [item, { ...request, id: 'extra', required: false }] }],
+  });
+  assert.doesNotThrow(() => check(request));
+  assert.doesNotThrow(() => check({ ...request, expect: { json: { path: '', equals: null } } }));
+  assert.doesNotThrow(() => check({ ...request, expect: { json: { path: 'result' } } }));
+  for (const expect of [{}, { statusIn: [] }, { statusIn: [0] }, { headerEquals: {} }, { textIncludes: '' },
+    { json: {} }, { json: { path: '' } }, { json: { path: '', type: 'unknown' } }, { status: 700 }]) {
+    assert.throws(() => check({ ...request, expect } as AcceptanceRequest), /ACCEPTANCE_SPEC_INVALID/);
+  }
+  assert.throws(() => check({ ...request, required: 'false' } as unknown as AcceptanceRequest), /ACCEPTANCE_SPEC_INVALID/);
+  const response = new Response('null');
+  assert.equal(evaluateAcceptanceResponse({ ...request, expect: { json: { path: '', type: 'object' } } },
+    response, 'null'), 'JSON_TYPE_MISMATCH');
+  assert.equal(evaluateAcceptanceResponse({ ...request, expect: { headerEquals: { 'x-required': '' } } },
+    response, 'null'), 'HEADER_MISMATCH');
 });

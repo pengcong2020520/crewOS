@@ -23,20 +23,6 @@ jobs:
       - run: npm test
       - name: Build and verify release candidate
         run: |
-          tar --exclude='scripts/mermaid-runtime/node_modules' -czf crewos-candidate.tar.gz dist apps packages scripts test crews docs deploy config .dockerignore AGENTS.md tsconfig.json package.json package-lock.json README.md .env.local.example
+          node scripts/package-service.mjs crewos-candidate.tar.gz
           sha256sum crewos-candidate.tar.gz > crewos-candidate.sha256
           sha256sum -c crewos-candidate.sha256
-          tar -tzf crewos-candidate.tar.gz | grep -Fx 'crews/mvp-fullstack-crew/workflow.yaml'
-          tar -tzf crewos-candidate.tar.gz | grep -Fx 'apps/server/src/engine/workflow.ts'
-          tar -tzf crewos-candidate.tar.gz | grep -Fx 'deploy/preview.compose.yaml'
-          tar -tzf crewos-candidate.tar.gz | grep -Fx 'config/models.json'
-          tar -tzf crewos-candidate.tar.gz | grep -Fx 'config/bifrost-pricing.json'
-          tar -tzf crewos-candidate.tar.gz | grep -Fx 'deploy/model-gateway.compose.yaml'
-          tar -tzf crewos-candidate.tar.gz | grep -Fx 'deploy/egress-ledger.Dockerfile'
-          tar -tzf crewos-candidate.tar.gz | grep -Fx 'dist/apps/server/src/gateway/egress-ledger-proxy.js'
-          tar -tzf crewos-candidate.tar.gz | grep -Fx 'dist/apps/server/src/gateway/egress-lease-store.js'
-          tar -tzf crewos-candidate.tar.gz | grep -Fx 'scripts/gateway-config.mjs'
-          tar -tzf crewos-candidate.tar.gz | grep -Fx 'deploy/resident-model-gateway.service'
-          tar -tzf crewos-candidate.tar.gz | grep -Fx 'scripts/mermaid-runtime/package-lock.json'
-          if tar -tzf crewos-candidate.tar.gz | grep -E '(^|/)node_modules/'; then exit 1; fi
-          if tar -tzf crewos-candidate.tar.gz | grep -E '(^|/)(\.env\.local|workspace|data|.*\.sqlite)(/|$)'; then exit 1; fi

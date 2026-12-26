@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   REQUIRED_SCOPES, assertAllowedChat, assertExpectedIdentity, assertParentInChat, assertRequiredScopes,
   buildAuthorizeUrl, createMessageRequest, createOAuthProof, inspectMessageResponse,
-  parseLoopbackRedirect,
+  parseLoopbackRedirect, tokenReadiness,
 } from './feishu-user-test-core.mjs';
 
 const chatId = `oc_${'a'.repeat(32)}`;
@@ -67,4 +67,31 @@ test('message API receipt checks exact chat and exposes no body or credential', 
     message_id: `om_${'e'.repeat(32)}`, chat_id: chatId, sender: { sender_type: 'app' },
   } }, chatId).senderVerified, false);
   assert.throws(() => inspectMessageResponse({ code: 230001 }, chatId), /TEST_MESSAGE_REJECTED:230001/);
+});
+
+test('status distinguishes a stored token, usable access, refresh and reauthorization without returning credentials', () => {
+  const now = 1_800_000_000_000;
+  const options = { now, appId: 'cli_test', ownerUnionId: owner, hasSecret: true };
+  const sample = { appId: options.appId, unionId: owner, accessToken: 'synthetic-access', expiresAt: now + 130_000,
+    refreshToken: 'synthetic-refresh', refreshExpiresAt: now + 150_000, scope: REQUIRED_SCOPES.join(' ') };
+  for (const [record, config, expected] of [
+    [null, options, 'login_required'],
+    [sample, options, 'ready'],
+    [{ ...sample, expiresAt: now + 120_000 }, options, 'refresh_required'],
+    [{ ...sample, expiresAt: now, refreshExpiresAt: null }, options, 'refresh_required'],
+    [{ ...sample, expiresAt: now, refreshExpiresAt: now }, options, 'login_required'],
+    [{ ...sample, expiresAt: now, refreshToken: '' }, options, 'login_required'],
+    [{ ...sample, expiresAt: now }, { ...options, hasSecret: false }, 'configuration_missing'],
+    [sample, { ...options, appId: undefined }, 'configuration_missing'],
+    [sample, { ...options, ownerUnionId: 'on_other' }, 'owner_mismatch'],
+    [sample, { ...options, appId: 'cli_other' }, 'app_mismatch'],
+    [{ ...sample, scope: 'offline_access' }, options, 'scopes_missing'],
+  ]) {
+    const status = tokenReadiness(record, config);
+    assert.equal(status.state, expected);
+    assert.equal(status.authenticated, expected === 'ready');
+    assert.ok(!JSON.stringify(status).includes('synthetic-'));
+    assert.ok(!JSON.stringify(status).includes(owner));
+    assert.ok(!JSON.stringify(status).includes(options.appId));
+  }
 });

@@ -26,29 +26,69 @@ async function wikiFiles(dir: string): Promise<string[]> {
   return files;
 }
 
-async function readWikiPage(file: string): Promise<string> {
+async function readRoleBytes(file: string, prefix: string, maxBytes = 60_000): Promise<Buffer> {
   if (typeof constants.O_NOFOLLOW !== 'number' || typeof constants.O_NONBLOCK !== 'number') {
-    throw new Error('ROLE_WIKI_NOFOLLOW_UNAVAILABLE');
+    throw new Error(`${prefix}_NOFOLLOW_UNAVAILABLE`);
   }
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const first = await handle.stat();
-    if (!first.isFile() || first.size > 60_000) throw new Error('ROLE_WIKI_FILE_INVALID');
-    const raw = Buffer.alloc(first.size + 1);
-    let size = 0;
-    while (size < raw.length) {
-      const result = await handle.read(raw, size, raw.length - size, size);
-      if (!result.bytesRead) break;
-      size += result.bytesRead;
-    }
+    if (!first.isFile() || first.size > maxBytes) throw new Error(`${prefix}_FILE_INVALID`);
+    const raw = await handle.readFile();
+    const size = raw.length;
     const last = await handle.stat();
     const pathStat = await lstat(file);
     if (!pathStat.isFile() || size !== first.size || last.size !== first.size || pathStat.size !== first.size
       || first.dev !== last.dev || first.ino !== last.ino || first.dev !== pathStat.dev || first.ino !== pathStat.ino
-      || first.mtimeMs !== last.mtimeMs || first.mtimeMs !== pathStat.mtimeMs) throw new Error('ROLE_WIKI_CHANGED_DURING_READ');
-    try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw.subarray(0, size)); }
-    catch { throw new Error('ROLE_WIKI_INVALID_UTF8'); }
+      || first.mtimeMs !== last.mtimeMs || first.mtimeMs !== pathStat.mtimeMs) throw new Error(`${prefix}_CHANGED_DURING_READ`);
+    return raw;
   } finally { await handle.close(); }
+}
+
+async function readRolePage(file: string, prefix: string, maxBytes = 60_000): Promise<string> {
+  const raw = await readRoleBytes(file, prefix, maxBytes);
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw); }
+  catch { throw new Error(`${prefix}_INVALID_UTF8`); }
+}
+
+const skillReferenceName = /^[a-z0-9][a-z0-9-]*\.md$/;
+
+function skillReferenceDir(pack: CrewPack, roleId: string, skillId: string): string {
+  const role = pack.manifest.roles.find((item) => item.id === roleId);
+  if (!role?.skills?.includes(skillId) || !/^[a-z][a-z0-9-]*$/.test(skillId)) {
+    throw new Error('ROLE_SKILL_REFERENCE_DENIED');
+  }
+  return path.join(pack.dir, 'roles', roleId, 'skills', skillId, 'references');
+}
+
+/** Names only. Content is opened after an explicit reference read or selected Codex staging. */
+export async function listSkillReferences(pack: CrewPack, roleId: string, skillId: string): Promise<string[]> {
+  const dir = skillReferenceDir(pack, roleId, skillId);
+  let directory;
+  try { directory = await lstat(dir); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  if (!directory.isDirectory()) throw new Error('ROLE_SKILL_REFERENCE_INVALID');
+  const entries = await readdir(dir, { withFileTypes: true });
+  if (entries.some((entry) => entry.isSymbolicLink())) throw new Error('ROLE_SKILL_REFERENCE_INVALID');
+  return entries.filter((entry) => entry.isFile() && skillReferenceName.test(entry.name))
+    .map((entry) => entry.name).sort((left, right) => left.localeCompare(right));
+}
+
+export async function readSkillReferenceBytes(pack: CrewPack, roleId: string, skillId: string, name: string): Promise<Buffer> {
+  if (!skillReferenceName.test(name) || !(await listSkillReferences(pack, roleId, skillId)).includes(name)) {
+    throw new Error('ROLE_SKILL_REFERENCE_DENIED');
+  }
+  return readRoleBytes(path.join(skillReferenceDir(pack, roleId, skillId), name),
+    'ROLE_SKILL_REFERENCE', Number.POSITIVE_INFINITY);
+}
+
+export async function readSkillReference(pack: CrewPack, roleId: string, skillId: string, name: string): Promise<string> {
+  const raw = await readSkillReferenceBytes(pack, roleId, skillId, name);
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw); }
+  catch { throw new Error('ROLE_SKILL_REFERENCE_INVALID_UTF8'); }
 }
 
 export async function loadRoleProfile(pack: CrewPack, roleId: string): Promise<RoleProfile> {
@@ -65,7 +105,7 @@ export async function loadRoleProfile(pack: CrewPack, roleId: string): Promise<R
     return { id, content: await readFile(path.join(dir, 'skills', id, 'SKILL.md'), 'utf8') };
   }));
   const wiki = await Promise.all((await wikiFiles(path.join(dir, 'wiki'))).map(async (file) => ({
-    path: path.relative(dir, file).replaceAll(path.sep, '/'), content: await readWikiPage(file),
+    path: path.relative(dir, file).replaceAll(path.sep, '/'), content: await readRolePage(file, 'ROLE_WIKI'),
   })));
   if (wiki.reduce((size, page) => size + Buffer.byteLength(page.content, 'utf8'), 0) > 512_000) {
     throw new Error('ROLE_WIKI_TOTAL_LIMIT');

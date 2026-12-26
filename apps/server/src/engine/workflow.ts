@@ -22,6 +22,8 @@ import type { RuntimeUsageProof } from '../agents/runtime-error.js';
 import { syncSharedFactBoard, syncSharedFactBoardSync } from '../agents/shared-fact-board.js';
 import { fallbackBlockSummary, isAuditVerdictPassed, parseAuditVerdict } from './audit-verdict.js';
 import { validateAcceptanceSpec, type AcceptanceRunResult, type AcceptanceSpec } from '../eval/delivery-acceptance.js';
+import { validateEditPlan } from '../media/edl-schema.js';
+import { validateSelfMediaArtifacts } from '../media/self-media-packager.js';
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
   inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; attemptId?: string; replayed?: boolean;
@@ -603,6 +605,34 @@ export class WorkflowRunner {
         if (!reportId) throw new Error(`VALIDATOR_ARTIFACT_UNDECLARED: ${node.id}:${name}`);
         const audit = await readFile(await assertSafePath(stageDir, this.artifact(reportId).path), 'utf8');
         if (!/^VERDICT: (?:PASS|BLOCK)\b/.test(audit)) throw new Error('AUDIT_VERDICT_INVALID');
+      } else if (name === 'valid_edit_plan') {
+        const planId = node.validatorConfig?.[name]?.artifactId;
+        if (!planId) throw new Error(`VALIDATOR_ARTIFACT_UNDECLARED: ${node.id}:${name}`);
+        const raw = await readFile(await assertSafePath(stageDir, this.artifact(planId).path), 'utf8');
+        let plan: unknown;
+        try { plan = JSON.parse(raw) as unknown; }
+        catch { throw new Error('EDL_INVALID_PLAN_JSON'); }
+        validateEditPlan(plan);
+      } else if (name === 'valid_self_media_package') {
+        const ids = node.validatorConfig?.[name]?.sourceArtifacts ?? [];
+        const find = (relativePath: string): string => {
+          const id = ids.find((item) => this.artifact(item).path === relativePath);
+          if (!id) throw new Error(`VALIDATOR_ARTIFACT_UNDECLARED: ${node.id}:${name}`);
+          return id;
+        };
+        const planId = find('video/edit-plan.json');
+        const draftId = find('article/wechat-draft.md');
+        const specId = find('article/publish-spec.json');
+        const published = path.join(this.repoRoot, 'workspace', project.id, 'artifacts');
+        const [planRaw, markdown, specRaw] = await Promise.all([
+          readFile(await assertSafePath(published, this.artifact(planId).path), 'utf8'),
+          readFile(await assertSafePath(stageDir, this.artifact(draftId).path), 'utf8'),
+          readFile(await assertSafePath(stageDir, this.artifact(specId).path), 'utf8'),
+        ]);
+        let plan: unknown; let spec: unknown;
+        try { plan = JSON.parse(planRaw) as unknown; spec = JSON.parse(specRaw) as unknown; }
+        catch { throw new Error('MEDIA_PACKAGE_INVALID_JSON'); }
+        validateSelfMediaArtifacts({ editPlan: plan, wechatMarkdown: markdown, publishSpec: spec });
       } else if (name === 'valid_source_ledger_refs') {
         const docId = node.validatorConfig?.[name]?.artifactId;
         if (!docId) throw new Error(`VALIDATOR_ARTIFACT_UNDECLARED: ${node.id}:${name}`);

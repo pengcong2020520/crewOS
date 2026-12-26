@@ -25,7 +25,18 @@
 
 ## 验证后发送
 
-先运行 `whoami` 核对测试用户的 `union_id`，再在个人测试群发送零模型费用的 `/status`。CLI 应返回 `messageId`、目标群、`senderType=user` 和 `senderVerified=true`；随后以官方消息接口读回同一消息及 Bot 回帖，并核对 CrewOS 常驻入站日志。若接口已返回消息 ID 但发送者未验证，CLI 会保留该 ID 并以退出码 2 结束；先按 ID 核对，不能盲目重发。**只有身份、群、入站与回帖全部匹配，才运行付费项目 Case。**
+先用相同环境文件运行 `status`。它只读本地文件，不触发续期。只有应用、用户、权限匹配且访问令牌剩余有效期超过两分钟时，才会显示 `authenticated: true`。平台仍可能撤销授权，发送前应以在线 `whoami` 为准。
+
+| state | 下一步 |
+| --- | --- |
+| `ready` | 用 `whoami` 确认身份 |
+| `refresh_required` | 用 `whoami` 触发刷新并验证身份 |
+| `login_required` | 重新登录 |
+| `configuration_missing` | 检查应用、预期用户和刷新所需的环境变量 |
+| `app_mismatch`、`owner_mismatch` | 检查测试用户与应用，避免混用不同租户的凭据 |
+| `scopes_missing` | 补齐权限后重新授权 |
+
+用 `whoami` 核对测试用户的 `union_id`，再在个人测试群发送零模型费用的 `/status`。CLI 应返回 `messageId`、目标群、`senderType=user` 和 `senderVerified=true`；随后以官方消息接口读回同一消息及 Bot 回帖，并核对 CrewOS 常驻入站日志。若接口已返回消息 ID 但发送者未验证，CLI 会保留该 ID 并以退出码 2 结束；先按 ID 核对，不能盲目重发。**只有身份、群、入站与回帖全部匹配，才运行付费项目 Case。**
 
 ```bash
 node --env-file=/绝对路径/feishu-test.env scripts/feishu-user-test.mjs send --text /status
