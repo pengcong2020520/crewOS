@@ -17,6 +17,7 @@ const token = () => randomBytes(32).toString('base64url');
 export class ConsoleSessions {
   private readonly chats: ReadonlySet<string>;
   private readonly pairings = new Map<string, Pairing>();
+  private readonly issued: number[] = [];
   private readonly sessions = new Map<string, Session>();
   constructor(allowedChatIds: ReadonlySet<string>, private readonly options: {
     now?: () => number; pairingTtlMs?: number; sessionTtlMs?: number; capacity?: number;
@@ -29,6 +30,10 @@ export class ConsoleSessions {
   }
   beginPairing(): { code: string; pollToken: string; expiresAt: number } {
     this.clean();
+    // Loopback clients share an address. Do not let forwarded headers split the limit.
+    const now = this.now();
+    while (this.issued.length && this.issued[0]! <= now - 30_000) this.issued.shift();
+    if (this.issued.length >= 8) throw new Error('CONSOLE_PAIRING_RATE_LIMIT');
     if (this.pairings.size >= (this.options.capacity ?? 128)) {
       // Map order is creation order. Never discard an approved code awaiting exchange.
       const pending = [...this.pairings].find(([, row]) => !row.actor);
@@ -39,6 +44,7 @@ export class ConsoleSessions {
     do { code = randomBytes(6).toString('hex').toUpperCase(); } while (this.pairings.has(code));
     const pollToken = token();
     const expiresAt = this.now() + Math.min(this.options.pairingTtlMs ?? 300_000, 300_000);
+    this.issued.push(now);
     this.pairings.set(code, { pollHash: hash(pollToken), expiresAt });
     return { code, pollToken, expiresAt };
   }

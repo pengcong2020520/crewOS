@@ -226,7 +226,10 @@ async function post(options: ConsoleOptions, req: IncomingMessage, res: ServerRe
   if (url.pathname === '/api/pairing') {
     if (Object.keys(body).length) { respond(res, 400, { error: 'INVALID_REQUEST' }); return; }
     try { respond(res, 201, options.sessions.beginPairing()); }
-    catch { respond(res, 429, { error: 'PAIRING_LIMIT' }); }
+    catch (error) {
+      if (error instanceof Error && error.message === 'CONSOLE_PAIRING_RATE_LIMIT') res.setHeader('Retry-After', '30');
+      respond(res, 429, { error: 'PAIRING_LIMIT' });
+    }
     return;
   }
   if (url.pathname === '/api/pairing/exchange') {

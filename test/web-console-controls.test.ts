@@ -294,3 +294,16 @@ test('the oldest unanswered pairing is replaceable, approved pairings and live s
   assert.equal(sessions.exchange(next.pollToken).status, 'authorized');
   assert.equal(sessions.resolve(paired.sessionToken)?.chatId, actor.chatId);
 });
+
+test('loopback pairing throttles new requests without trusting forwarded IP headers', async () => {
+  const state = await setup();
+  try {
+    for (let i = 0; i < 8; i++) {
+      assert.equal((await state.post('/api/pairing', {}, { 'X-Forwarded-For': '192.0.2.' + (i + 1) })).status, 201);
+    }
+    const denied = await state.post('/api/pairing', {});
+    assert.equal(denied.status, 429);
+    assert.equal(denied.headers.get('retry-after'), '30');
+    assert.deepEqual(await denied.json(), { error: 'PAIRING_LIMIT' });
+  } finally { await state.close(); }
+});
