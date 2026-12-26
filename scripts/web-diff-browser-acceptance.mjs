@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CrewDb } from '../dist/apps/server/src/store/db.js';
+import { ConsoleSessions } from '../dist/apps/server/src/web/console-sessions.js';
 import { startConsoleServer } from '../dist/apps/server/src/web/console-server.js';
 import { loadCrewPack } from '../dist/packages/protocol/src/crew.js';
 import { hashPack } from '../dist/packages/protocol/src/hash.js';
@@ -76,7 +77,8 @@ async function main() {
       await seedRevision(db, temporary, comparison.id, 2, second),
       await seedRevision(db, temporary, comparison.id, 3, third),
     ];
-    consoleHandle = await startConsoleServer({
+    const sessions = new ConsoleSessions(new Set(['synthetic-diff']));
+    consoleHandle = await startConsoleServer({ sessions,
       db, repoRoot: temporary, allowedChatIds: new Set(['synthetic-diff']), port: 0,
     });
 
@@ -157,6 +159,12 @@ async function main() {
     await send('Page.enable');
     await send('Runtime.enable');
     await send('Page.navigate', { url: consoleHandle.address });
+    await waitFor(() => evaluate("document.getElementById('access-status')?.textContent.includes('连接飞书后')"), 'pairing prompt');
+    assert.equal(await evaluate("document.querySelectorAll('.project-card').length"), 0);
+    assert.equal(await evaluate("fetch('/api/snapshot').then(r => r.status)"), 401);
+    await click("document.getElementById('pair-button')");
+    const code = await waitFor(() => evaluate("document.getElementById('pairing-code').textContent.split(' ')[1]"), 'pairing code');
+    assert.ok(sessions.authorize(code, { actorUnionId: 'synthetic-owner', chatId: 'synthetic-diff' }));
     await waitFor(() => evaluate("document.querySelectorAll('.project-card').length===2"), 'project board');
     await click(projectCard('版本对照项目'));
     await waitFor(() => evaluate("document.querySelectorAll('#artifacts .revision-select').length===2"), 'revision selectors');
@@ -220,6 +228,9 @@ async function main() {
       'tampered snapshot rejection');
     assert.equal(await evaluate("document.querySelectorAll('#artifact-diff .diff-line').length"), 0);
 
+    await evaluate("document.getElementById('logout-button').click()");
+    await waitFor(() => evaluate("document.querySelectorAll('.project-card').length===0 && document.getElementById('artifacts').textContent===''"), 'logout clears project');
+    await waitFor(() => evaluate("fetch('/api/snapshot').then(r => r.status===401)"), 'revocation');
     console.log(JSON.stringify({ status: 'passed', scope: 'synthetic-browser-fixture',
       browser: browserBin, projectId: comparison.id, packHash, wide, narrow: {
         width: narrow.width, bodyWidth: narrow.bodyWidth, diffWidth: narrow.diffWidth,

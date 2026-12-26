@@ -29,7 +29,12 @@ export class ConsoleSessions {
   }
   beginPairing(): { code: string; pollToken: string; expiresAt: number } {
     this.clean();
-    if (this.pairings.size >= (this.options.capacity ?? 128)) throw new Error('CONSOLE_PAIRING_LIMIT');
+    if (this.pairings.size >= (this.options.capacity ?? 128)) {
+      // Map order is creation order. Never discard an approved code awaiting exchange.
+      const pending = [...this.pairings].find(([, row]) => !row.actor);
+      if (!pending) throw new Error('CONSOLE_PAIRING_LIMIT');
+      this.pairings.delete(pending[0]);
+    }
     let code: string;
     do { code = randomBytes(6).toString('hex').toUpperCase(); } while (this.pairings.has(code));
     const pollToken = token();

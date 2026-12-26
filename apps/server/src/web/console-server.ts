@@ -283,14 +283,22 @@ function cursorFrom(req: IncomingMessage, url: URL): number | undefined {
   return Number(raw);
 }
 
-function stream(options: ConsoleOptions, req: IncomingMessage, res: ServerResponse, url: URL): void {
+function stream(options: ConsoleOptions, req: IncomingMessage, res: ServerResponse, url: URL,
+  authorized: () => boolean): void {
   const parsed = cursorFrom(req, url);
   if (Number.isNaN(parsed)) { respond(res, 400, { error: 'INVALID_CURSOR' }); return; }
   const current = maxSeq(options.db);
   let cursor = parsed ?? current;
   res.writeHead(200, { ...headers, 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'keep-alive' });
   res.write('retry: 1500\n\n');
+  const canSend = () => {
+    if (res.writableEnded || res.destroyed) return false;
+    if (authorized()) return true;
+    res.end();
+    return false;
+  };
   const emit = (event: string, id: number, payload: unknown) => {
+    if (!canSend()) return;
     res.write(`id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
   };
   if (cursor > current || (cursor < minSeq(options.db) - 1)) {
@@ -301,7 +309,7 @@ function stream(options: ConsoleOptions, req: IncomingMessage, res: ServerRespon
   let pumping = false;
   let again = false;
   const pump = () => {
-    if (closed) return;
+    if (closed || !canSend()) return;
     if (pumping) { again = true; return; }
     pumping = true;
     try {
@@ -325,7 +333,7 @@ function stream(options: ConsoleOptions, req: IncomingMessage, res: ServerRespon
   const unsubscribeLanes = options.lanes?.subscribe(() => emit('lane_snapshot', cursor, options.lanes!.snapshot()));
   pump();
   if (options.lanes) emit('lane_snapshot', cursor, options.lanes.snapshot());
-  const heartbeat = setInterval(() => { if (!closed) res.write(': heartbeat\n\n'); }, 15_000);
+  const heartbeat = setInterval(() => { if (!closed && canSend()) res.write(': heartbeat\n\n'); }, 15_000);
   heartbeat.unref();
   const cleanup = () => { if (closed) return; closed = true; unsubscribe(); unsubscribeLanes?.(); clearInterval(heartbeat); };
   res.on('close', cleanup);
@@ -337,25 +345,37 @@ async function route(options: ConsoleOptions, port: number, req: IncomingMessage
   if (req.method === 'POST') { await post(options, req, res, url); return; }
   if (req.method !== 'GET') { respond(res, 405, { error: 'READ_ONLY' }); return; }
   const session = options.sessions?.resolve(sessionToken(req));
+  const allowed = options.allowedChatIds;
+  const authorized = () => {
+    if (!options.sessions) return true;
+    const current = options.sessions.resolve(sessionToken(req));
+    return Boolean(current && current.identityDigest === session?.identityDigest && allowed.has(current.chatId));
+  };
+  const requireAccess = () => {
+    if (authorized()) return true;
+    respond(res, 401, { error: 'PAIRING_REQUIRED' });
+    return false;
+  };
   if (url.pathname === '/api/session') {
-    respond(res, 200, { enabled: Boolean(options.sessions), controlsAvailable: Boolean(options.executeControl), paired: Boolean(session),
-      ...(session ? { csrf: session.csrf, chatId: session.chatId, expiresAt: session.expiresAt, identityDigest: session.identityDigest } : {}) }); return;
+    const active = session && allowed.has(session.chatId) ? session : undefined;
+    respond(res, 200, { enabled: Boolean(options.sessions), controlsAvailable: Boolean(options.executeControl), paired: Boolean(active),
+      ...(active ? { csrf: active.csrf, chatId: active.chatId, expiresAt: active.expiresAt, identityDigest: active.identityDigest } : {}) }); return;
   }
+  if (url.pathname.startsWith('/api/') && !requireAccess()) return;
+  // Scope every existing allowlist-based reader, including the SSE replay cursor, to this pairing.
+  if (session) options = { ...options, allowedChatIds: new Set([session.chatId]) };
   if (url.pathname === '/api/studio') {
-    if (!session || !options.allowedChatIds.has(session.chatId)) { respond(res, 401, { error: 'PAIRING_REQUIRED' }); return; }
+    if (!session) { respond(res, 401, { error: 'PAIRING_REQUIRED' }); return; }
     const snapshot = await studioSnapshot(options.db, options.repoRoot, session.chatId);
-    const current = options.sessions?.resolve(sessionToken(req));
-    if (!current || current.identityDigest !== session.identityDigest || !options.allowedChatIds.has(current.chatId)) {
-      respond(res, 401, { error: 'PAIRING_REQUIRED' }); return;
-    }
-    respond(res, 200, snapshot); return;
+    if (requireAccess()) respond(res, 200, snapshot);
+    return;
   }
   if (url.pathname === '/api/snapshot') {
     respond(res, 200, { seq: maxSeq(options.db), channels: listChannels(options, session), projects: listProjects(options),
       lanes: options.lanes?.snapshot() ?? null });
     return;
   }
-  if (url.pathname === '/api/stream') { stream(options, req, res, url); return; }
+  if (url.pathname === '/api/stream') { stream(options, req, res, url, authorized); return; }
   const revision = /^\/api\/projects\/([a-f0-9-]{36})\/artifacts\/([a-zA-Z0-9][a-zA-Z0-9_-]*)\/revisions\/([1-9]\d{0,8})$/.exec(url.pathname);
   if (revision) {
     const project = options.db.getProject(revision[1]!);
@@ -364,9 +384,11 @@ async function route(options: ConsoleOptions, port: number, req: IncomingMessage
     }
     try {
       const pack = await pinnedPack(options, project);
+      if (!requireAccess()) return;
       const declaration = pack?.manifest.artifacts.find((item) => item.id === revision[2]);
       if (!declaration) { respond(res, 404, { error: 'ARTIFACT_NOT_DECLARED' }); return; }
       const content = await readArtifactRevision(options.db, options.repoRoot, project.id, revision[2]!, Number(revision[3]));
+      if (!requireAccess()) return;
       if (content && content.relPath !== declaration.path) { respond(res, 409, { error: 'REVISION_DECLARATION_MISMATCH' }); return; }
       respond(res, content ? 200 : 404, content ?? { error: 'REVISION_NOT_FOUND' });
     } catch { respond(res, 409, { error: 'REVISION_SNAPSHOT_INVALID' }); }
@@ -375,6 +397,7 @@ async function route(options: ConsoleOptions, port: number, req: IncomingMessage
   const match = /^\/api\/projects\/([a-f0-9-]{36})$/.exec(url.pathname);
   if (match) {
     const detail = await projectDetail(options, match[1]!, session);
+    if (!requireAccess()) return;
     respond(res, detail ? 200 : 404, detail ?? { error: 'PROJECT_NOT_FOUND' });
     return;
   }

@@ -145,13 +145,12 @@ test('channel context is disclosed only to its paired chat and mutations use the
   try {
     state.db.raw.prepare('UPDATE channels SET channel_context=? WHERE chat_id=?').run('Alpha private context', 'chat-a');
     state.db.raw.prepare('UPDATE channels SET channel_context=? WHERE chat_id=?').run('Beta private context', 'chat-b');
-    const anonymous = await (await fetch(`${state.server.address}/api/snapshot`)).json() as { channels: Array<{ context: string }> };
-    assert.ok(anonymous.channels.every((item) => item.context === ''));
+    assert.equal((await fetch(state.server.address + '/api/snapshot')).status, 401);
     const auth = await state.pair();
     const paired = await (await fetch(`${state.server.address}/api/snapshot`, { headers: { Cookie: auth.Cookie } })).json() as {
       channels: Array<{ chatId: string; context: string; configHash: string }> };
     assert.equal(paired.channels.find((item) => item.chatId === 'chat-a')!.context, 'Alpha private context');
-    assert.equal(paired.channels.find((item) => item.chatId === 'chat-b')!.context, '');
+    assert.deepEqual(paired.channels.map(item => item.chatId), ['chat-a']);
     const command = { action: 'channel_config', requestId: 'config-request-0001', defaultPackId: 'mvp-brief-spec-crew',
       defaultBudgetCents: 200, stepBudgetCents: 40, context: 'safe new context',
       expectedConfigHash: paired.channels.find((item) => item.chatId === 'chat-a')!.configHash };
@@ -232,4 +231,66 @@ test('studio returns only registered bound snapshots and safe role/eval data, ne
     assert.equal(revoked.status, 401, 'A session revoked during snapshot I/O cannot receive its private response');
     assert.deepEqual(await revoked.json(), { error: 'PAIRING_REQUIRED' });
   } finally { await state.close(); }
+});
+
+test('all project reads and SSE replay require a live session for the selected chat', async () => {
+  const state = await setup();
+  const abort = new AbortController();
+  const fetchPath = (part: string, headers?: Record<string, string>) =>
+    fetch(state.server.address + part, { headers, signal: abort.signal });
+  try {
+    const own = '/api/projects/' + state.own.id;
+    const foreign = '/api/projects/' + state.foreign.id;
+    for (const url of ['/api/snapshot', '/api/stream', own, own + '/artifacts/brief/revisions/1']) {
+      const res = await fetchPath(url);
+      assert.equal(res.status, 401);
+      assert.deepEqual(await res.json(), { error: 'PAIRING_REQUIRED' });
+    }
+    const auth = await state.pair();
+    const snapshot = await (await fetchPath('/api/snapshot', auth)).json() as { projects: { id: string }[] };
+    assert.deepEqual(new Set(snapshot.projects.map(row => row.id)), new Set([state.own.id, state.other.id]));
+    assert.equal((await fetchPath(own, auth)).status, 200);
+    for (const url of [foreign, foreign + '/artifacts/brief/revisions/1']) {
+      assert.equal((await fetchPath(url, auth)).status, 404);
+    }
+    state.db.emitEvent(state.foreign.id, 'foreign-replay', {});
+    state.db.emitEvent(state.own.id, 'own-replay', {});
+    const stream = await fetchPath('/api/stream?sinceSeq=0', auth);
+    const reader = stream.body!.getReader();
+    const timer = setTimeout(() => abort.abort(), 5000);
+    let data = '';
+    try {
+      while (!data.includes('own-replay')) {
+        const row = await reader.read(); assert.equal(row.done, false);
+        data += new TextDecoder().decode(row.value);
+      }
+      assert.equal((await state.post('/api/logout', {}, auth)).status, 200);
+      state.db.emitEvent(state.own.id, 'after-logout', {});
+      for (;;) {
+        const row = await reader.read();
+        if (row.done) break;
+        data += new TextDecoder().decode(row.value);
+      }
+    } finally { clearTimeout(timer); }
+    assert.doesNotMatch(data, /foreign-replay|after-logout/);
+    assert.ok(!data.includes(state.foreign.id));
+    assert.equal((await fetchPath(own, auth)).status, 401);
+  } finally { abort.abort(); await state.close(); }
+});
+
+test('the oldest unanswered pairing is replaceable, approved pairings and live sessions are retained', () => {
+  const sessions = new ConsoleSessions(new Set(['chat-a']), { capacity: 2 });
+  const actor = { actorUnionId: 'owner', chatId: 'chat-a' };
+  const approved = sessions.beginPairing();
+  assert.ok(sessions.authorize(approved.code, actor));
+  const pending = sessions.beginPairing();
+  const next = sessions.beginPairing();
+  assert.equal(sessions.exchange(pending.pollToken).status, 'invalid');
+  assert.ok(sessions.authorize(next.code, actor));
+  assert.throws(() => sessions.beginPairing(), /CONSOLE_PAIRING_LIMIT/);
+  const paired = sessions.exchange(approved.pollToken);
+  assert.equal(paired.status, 'authorized');
+  sessions.beginPairing(); sessions.beginPairing();
+  assert.equal(sessions.exchange(next.pollToken).status, 'authorized');
+  assert.equal(sessions.resolve(paired.sessionToken)?.chatId, actor.chatId);
 });

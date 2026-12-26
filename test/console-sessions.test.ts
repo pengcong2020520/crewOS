@@ -48,7 +48,11 @@ test('pairing and sessions expire absolutely and do not survive restart', () => 
 test('pending pairings are bounded and expired rows release capacity', () => {
   let now = 0;
   const sessions = new ConsoleSessions(new Set(['chat']), { capacity: 1, now: () => now, pairingTtlMs: 10 });
-  sessions.beginPairing();
+  const first = sessions.beginPairing();
+  const second = sessions.beginPairing();
+  assert.equal(sessions.exchange(first.pollToken).status, 'invalid');
+  assert.equal(sessions.exchange(second.pollToken).status, 'pending');
+  assert.ok(sessions.authorize(second.code, { actorUnionId: 'actor', chatId: 'chat' }));
   assert.throws(() => sessions.beginPairing(), /PAIRING_LIMIT/);
   now = 10; assert.ok(sessions.beginPairing());
 });
