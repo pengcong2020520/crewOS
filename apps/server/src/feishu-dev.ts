@@ -2,6 +2,7 @@ import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { CrewDb } from './store/db.js';
 import { Lanes } from './engine/lanes.js';
+import { DockerAuditProbe } from './eval/audit-probe.js';
 import { WorkflowRunner } from './engine/workflow.js';
 import { selectModel } from '../../../packages/protocol/src/model-manifest.js';
 import { createExternalRuntimeAdapters } from './agents/external-runtime-factory.js';
@@ -72,7 +73,8 @@ async function main(): Promise<void> {
   const channelDiscussion = new ChannelDiscussion(db, { gateway: chatGateway, model: chatModel, lanes });
   const intake = new IntakeParser(db, { snapshotRoot: path.join(repoRoot, 'data', 'intake') });
   const docSink = new FeishuDocSink(db, appId, appSecret, domain);
-  const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, router, lanes, sandbox, docSink),
+  const probe = new DockerAuditProbe(sandbox.image);
+  const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, router, lanes, sandbox, docSink, probe),
     host, availableRuntimes);
   const unconfigured = chatIds.filter((chatId) => !db.raw.prepare('SELECT 1 FROM channels WHERE chat_id=?').get(chatId));
   if (unconfigured.length) {
