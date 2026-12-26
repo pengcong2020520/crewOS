@@ -5,6 +5,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import YAML from 'yaml';
 import { ChannelDiscussion } from '../apps/server/src/agents/channel-discussion.js';
 import { PiGatewayClient, type PiGatewayConfig } from '../apps/server/src/agents/pi-gateway-client.js';
@@ -13,7 +14,7 @@ import { EgressLeaseStore, type LeaseApplication } from '../apps/server/src/gate
 import { startEgressLedgerProxy } from '../apps/server/src/gateway/egress-ledger-proxy.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { CrewForge, type ForgeGoalProposal } from '../apps/server/src/ops/crew-forge.js';
-import { ForgeEvalJobs } from '../apps/server/src/ops/forge-eval-jobs.js';
+import { ForgeEvalJobs, type EvalJobView } from '../apps/server/src/ops/forge-eval-jobs.js';
 import { createForgeReleaseAdapters } from '../apps/server/src/ops/forge-release-adapters.js';
 import { evalCrewPack, packEvalPrompt, verifyEvalReport, type EvalReport } from '../packages/cli/src/eval.js';
 import { runPackHarness } from '../packages/cli/src/pack-harness.js';
@@ -184,6 +185,58 @@ test('formal pack eval signs exact Bifrost and ledger receipts without a raw sup
   }
 });
 
+// Starting Promptfoo can take longer than evaluating all of the local cases.
+// Observe the same job throughout. More requests must not extend the second window.
+async function waitForForgeEval<T extends Pick<EvalJobView, 'status'>>(
+  read: () => T, supplierCalls: () => number, pause: (ms: number) => Promise<void> = delay,
+): Promise<T> {
+  let view = read();
+  let startupPolls = 0;
+  let settlementPolls = 0;
+  while (view.status === 'queued' || view.status === 'running') {
+    const calls = supplierCalls();
+    if (calls === 0) {
+      if (startupPolls++ === 300) assert.fail(`Forge eval startup timed out (${view.status}, no supplier calls)`);
+      await pause(100);
+    } else {
+      if (settlementPolls++ === 300) assert.fail(`Forge eval settlement timed out (${view.status}, ${calls} supplier calls)`);
+      await pause(20);
+    }
+    view = read();
+  }
+  return view;
+}
+
+test('Forge eval lets a slow local CLI start without spending the settlement window', async () => {
+  let elapsed = 0;
+  const view = await waitForForgeEval(
+    () => ({ status: elapsed >= 8_040 ? 'succeeded' : 'running' } as const),
+    () => elapsed >= 8_000 ? 1 : 0,
+    async ms => { elapsed += ms; });
+  assert.equal(view.status, 'succeeded');
+  assert.equal(elapsed, 8_040);
+});
+
+test('Forge eval bounds both waits and stops immediately on unsuccessful states', async () => {
+  let polls = 0;
+  const running = () => ({ status: 'running' } as const);
+  await assert.rejects(waitForForgeEval(running, () => 0, async ms => {
+    assert.equal(ms, 100);
+    assert.ok(++polls <= 300);
+  }), /startup timed out/);
+  assert.equal(polls, 300);
+  polls = 0;
+  await assert.rejects(waitForForgeEval(running, () => 1 + Math.floor(polls / 80), async ms => {
+    assert.equal(ms, 20);
+    assert.ok(++polls <= 300);
+  }), /settlement timed out/);
+  assert.equal(polls, 300);
+  for (const status of ['failed', 'canceled', 'interrupted', 'canceling'] as const) {
+    const view = await waitForForgeEval(() => ({ status }), () => 0, async () => assert.fail('unexpected wait'));
+    assert.equal(view.status, status);
+  }
+});
+
 test('Forge eval job issues an eval lease and exposes the signed supplier cost', async () => {
   const gateway = await gatewayFixture();
   const prior = process.env.CREWOS_EVAL_STATE_DIR;
@@ -233,11 +286,7 @@ test('Forge eval job issues an eval lease and exposes the signed supplier cost',
     assert.equal(plan.available, true, plan.reason);
     const job = await jobs.start(session.id, actor, 'gateway-eval-job', trial.pack_hash!,
       Math.max(.2, plan.estimatedMaxCostUsd!));
-    let view = jobs.view(job.id, session.id, actor);
-    for (let attempt = 0; attempt < 300 && !['succeeded', 'failed'].includes(view.status); attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 20));
-      view = jobs.view(job.id, session.id, actor);
-    }
+    const view = await waitForForgeEval(() => jobs.view(job.id, session.id, actor), gateway.supplierCalls);
     assert.equal(view.status, 'succeeded', view.error);
     assert.equal(view.costUsd, view.caseCount * .00037);
     assert.equal(view.knownCostUsd, view.costUsd);
