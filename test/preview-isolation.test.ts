@@ -114,6 +114,9 @@ test('preview gateway requires a live lease, strips cookies and blocks traversal
   const received: Array<{ cookie: string | undefined; auth: string | undefined; host: string | undefined }> = [];
   const upstream = createServer((req, res) => {
     received.push({ cookie: req.headers.cookie, auth: req.headers.authorization, host: req.headers.host });
+    if (req.url === '/expired-during-read') {
+      db.raw.prepare("UPDATE preview_leases SET expires_at='2000-01-01T00:00:00.000Z' WHERE lease_id=?").run(lease.lease_id);
+    }
     if (req.url === '/redirect') { res.writeHead(302, { location: 'https://example.com/' }); res.end(); return; }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'set-cookie': 'token=secret; HttpOnly' });
     res.end('<script>document.body.textContent="preview"</script>');
@@ -134,6 +137,16 @@ test('preview gateway requires a live lease, strips cookies and blocks traversal
     assert.equal(response.headers.get('set-cookie'), null);
     assert.match(response.headers.get('content-security-policy') ?? '', /sandbox allow-scripts allow-forms allow-same-origin/);
     assert.match(response.headers.get('content-security-policy') ?? '', /frame-ancestors http:\/\/127\.0\.0\.1:4870/);
+    assert.match(response.headers.get('content-security-policy') ?? '', /worker-src 'none'/);
+    for (const headers of [new Headers({ 'service-worker': 'script' }), new Headers({ 'sec-fetch-dest': 'worker' })]) {
+      const denied = await fetch(base + '/worker.js', { headers });
+      assert.equal(denied.status, 403);
+      assert.equal(await denied.text(), 'PREVIEW_WORKER_DENIED');
+      assert.doesNotMatch(denied.headers.get('content-security-policy') ?? '', /allow-scripts|allow-same-origin/);
+    }
+    const health = await fetch(base + '/healthz');
+    assert.equal(await health.text(), 'ok');
+    assert.match(health.headers.get('content-security-policy') ?? '', /sandbox$/);
     assert.deepEqual(received, [{ cookie: undefined, auth: undefined, host }]);
     assert.equal((await rawGet(gatewayPort, '/%2e%2e/secret', host)).status, 404);
     assert.equal((await rawGet(gatewayPort, '/%252e%252e/secret', host)).status, 404);
@@ -146,7 +159,10 @@ test('preview gateway requires a live lease, strips cookies and blocks traversal
       headers: { origin: base, 'content-type': 'application/json' }, body: '{}' });
     assert.equal(sameOrigin.status, 200);
     assert.equal(received.at(-1)?.host, host);
-    db.raw.prepare("UPDATE preview_leases SET expires_at='2000-01-01T00:00:00.000Z' WHERE lease_id=?").run(lease.lease_id);
+    const expired = await fetch(base + '/expired-during-read');
+    assert.equal(expired.status, 404);
+    assert.equal(await expired.text(), 'PREVIEW_NOT_FOUND');
+    assert.match(expired.headers.get('content-security-policy') ?? '', /sandbox$/);
     assert.equal((await rawGet(gatewayPort, '/', host)).status, 404);
   } finally { await close(gateway); await close(upstream); db.close(); await rm(dir, { recursive: true, force: true }); }
 });
@@ -208,7 +224,8 @@ test('preview gateway proxies only byte-empty untyped POST and pins CSP to the c
     const csp = response.headers.get('content-security-policy') ?? '';
     assert.match(csp, /frame-ancestors http:\/\/127\.0\.0\.1:4872 http:\/\/localhost:4872/);
     assert.doesNotMatch(csp, /frame-ancestors[^;]*:4870|frame-ancestors[^;]*:9999/);
-    assert.match(csp, /sandbox allow-scripts allow-forms allow-same-origin/);
+    assert.match(csp, /sandbox$/);
+    assert.doesNotMatch(csp, /allow-scripts|allow-same-origin/);
     await response.body?.cancel();
   } finally { await close(gateway); await close(upstream); db.close(); await rm(dir, { recursive: true, force: true }); }
 });
