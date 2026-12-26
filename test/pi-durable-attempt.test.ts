@@ -109,7 +109,7 @@ async function fixture(options: { run?: (session: FakePiSession) => Promise<void
   let sessions = 0;
   const inner = new PiAgentExecutor(db, { providerId: 'opencode-go', modelId: 'gpt-6-luna',
     ...(options.gateway ? { gateway: options.gateway }
-      : { apiKey: 'synthetic-parent-only', brokerFetchImpl: options.supplier ?? (async () => supplierResponse()) }),
+      : { apiKey: 'synthetic-parent-only', brokerFetchImpl: options.supplier ?? (async () => supplierResponse()) }), // privacy-check: allow credential synthetic fixture
     ...(options.realSession ? {} : { createSession: async (factory: Factory) => {
       sessions++;
       return new FakePiSession(factory, options.run ?? (async session => {
@@ -158,7 +158,7 @@ async function runPiToolRound(modelId: string, topLevel: boolean) {
   const requestBytes: number[] = [];
   try {
     meter = await PiAttemptMeter.start({ scratchDir: scratch, attemptId: '00000000-0000-0000-0000-000000000001',
-      requestKey: 'a'.repeat(64), tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2,
+      requestKey: 'a'.repeat(64), tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2, // privacy-check: allow credential synthetic fixture
       modelId, wireApi: 'openai-responses',
       markDispatched: () => { dispatches++; }, fetchImpl: async (_url, init) => {
         requestBytes.push(Buffer.byteLength(String(init?.body), 'utf8'));
@@ -222,7 +222,7 @@ test('Pi requires a durable runtime attempt before using its real session path',
   const f = await fixture();
   try {
     const standalone = new PiAgentExecutor(f.db, { providerId: 'unsupported-offline-provider',
-      modelId: 'fixture', apiKey: 'synthetic-parent-only' });
+      modelId: 'fixture', apiKey: 'synthetic-parent-only' }); // privacy-check: allow credential synthetic fixture
     const error = await failed(() => standalone.execute(f.input));
     assert.equal(error.message, 'PI_RUNTIME_ATTEMPT_REQUIRED');
     assert.equal((f.db.raw.prepare('SELECT count(*) AS n FROM runtime_attempts').get() as { n: number }).n, 0);
@@ -523,7 +523,7 @@ test('Pi broker rejects a forged tool schema before supplier dispatch', async ()
   let supplierCalls = 0;
   const meter = await PiAttemptMeter.start({ scratchDir: scratch,
     attemptId: '00000000-0000-0000-0000-000000000002', requestKey: 'b'.repeat(64),
-    tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2,
+    tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2, // privacy-check: allow credential synthetic fixture
     markDispatched: () => { assert.fail('forged tool must not dispatch'); },
     fetchImpl: async () => { supplierCalls++; return supplierResponse(); } });
   try {
@@ -549,7 +549,7 @@ test('Pi durable attempt settles once, replays without supplier dispatch, and re
   const f = await fixture(); let supplierCalls = 0;
   // Rebuild only the supplier fixture to assert the durable mark is committed before fetch.
   const inner = new PiAgentExecutor(f.db, { providerId: 'opencode-go', modelId: 'gpt-6-luna',
-    apiKey: 'synthetic-parent-only', brokerFetchImpl: async () => {
+    apiKey: 'synthetic-parent-only', brokerFetchImpl: async () => { // privacy-check: allow credential synthetic fixture
       supplierCalls++;
       assert.equal((f.db.raw.prepare('SELECT state FROM runtime_attempts').get() as { state: string }).state, 'running');
       return supplierResponse();
@@ -699,7 +699,7 @@ test('SIGKILL after Pi dispatch leaves a durable unknown that restart never redi
       let supplierCalls = 0;
       const meter = await PiAttemptMeter.start({ scratchDir: workspace.scratchDir,
         attemptId: input.runtimeAttempt.attemptId, requestKey: input.idempotencyKey,
-        tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2,
+        tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2, // privacy-check: allow credential synthetic fixture
         markDispatched: input.runtimeAttempt.markDispatched,
         fetchImpl: async () => {
           if (++supplierCalls === 1) return new Response(JSON.stringify({ status: 'completed', usage: {

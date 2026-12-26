@@ -191,8 +191,8 @@ test('studio returns only registered bound snapshots and safe role/eval data, ne
     const jsonSecrets = Object.fromEntries(keys.map((key, index) => [key, `SYNTHETIC_JSON_SECRET_${index}_123456789`]));
     const yamlSecrets = keys.map((key, index) => `${key}: SYNTHETIC_YAML_SECRET_${index}_123456789`);
     await writeFile(path.join(source, 'roles/coordinator/wiki/test-note.md'), ['public method',
-      'api_key: syntheticsecret123456789', JSON.stringify(jsonSecrets), ...yamlSecrets,
-      '-----BEGIN PRIVATE KEY-----\nSYNTHETIC_PEM_SECRET_123456789\n-----END PRIVATE KEY-----'].join('\n'));
+      'api_key: syntheticsecret123456789', JSON.stringify(jsonSecrets), ...yamlSecrets, // privacy-check: allow credential synthetic fixture
+      '-----BEGIN PRIVATE KEY-----\nSYNTHETIC_PEM_SECRET_123456789\n-----END PRIVATE KEY-----'].join('\n')); // privacy-check: allow private-key synthetic fixture
     await writeFile(path.join(source, 'roles/coordinator/wiki/huge-note.md'), 'large wiki ' + 'x'.repeat(20_000) + 'OUTSIDE_PREVIEW_LIMIT');
     const pack = await loadCrewPack(source), hash = await hashPack(source);
     const target = path.join(state.root, 'data/pack-snapshots', hash);

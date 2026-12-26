@@ -746,7 +746,7 @@ test('Pi redacts sandbox diagnostics from tool errors and treats Docker CLI exit
     const secret = 'fixture-api-key';
     const sandbox: NodeSandbox = { runTests: async () => ({ exitCode: mode === 'docker-cli' ? 125 : 1,
       timedOut: false, durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64),
-      output: `raw-value ${secret}\nAuthorization: Bearer ${secret}\nsecret=private\nat /Users/alice/work/server.mjs\nℹ tests 8\nℹ pass 0\nℹ fail 8\n` }) };
+      output: `raw-value ${secret}\nAuthorization: Bearer ${secret}\nsecret=private\nat /Users/alice/work/server.mjs\nℹ tests 8\nℹ pass 0\nℹ fail 8\n` }) }; // privacy-check: allow home-path synthetic fixture
     const state = await fixture(async (session) => {
       await prepareAppOutputs(session);
       try { await session.call('test', 'test-failure', {}); assert.fail('test should fail'); }
@@ -914,9 +914,9 @@ test('Pi carries project chat, parsed attachment and same-source sandbox diagnos
       VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run('fixture-source', state.project.id, 'attachment',
         'fixture:source', 'a'.repeat(64), 'fixture/snapshot', now, 'brief.pdf', 'application/pdf', 'fixture-cache', 'ready');
     state.db.emitEvent(state.project.id, 'sandbox_test', { nodeId: 'implement_app', exitCode: 1,
-      timedOut: false, sourceHash: 'same-source', output: 'secret=private\nERR_ASSERTION\nat /Users/alice/work/server.mjs' });
+      timedOut: false, sourceHash: 'same-source', output: 'secret=private\nERR_ASSERTION\nat /Users/alice/work/server.mjs' }); // privacy-check: allow home-path synthetic fixture
     state.db.emitEvent(state.project.id, 'sandbox_diagnostic', { sourceHash: 'same-source',
-      output: 'ERR_ASSERTION\nat /Users/alice/work/server.mjs' });
+      output: 'ERR_ASSERTION\nat /Users/alice/work/server.mjs' }); // privacy-check: allow home-path synthetic fixture
     assert.equal((await failed(state.execute)).message, 'PI_REQUIRED_WORK_MISSING');
   } finally { await state.close(); }
 });

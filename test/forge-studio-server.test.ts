@@ -33,7 +33,7 @@ test('admin studio pairs the admin union in its ops chat, owns sessions and serv
   const db = new CrewDb(path.join(root, 'data', 'crewos.sqlite'));
   const forge = new CrewForge(db, root, {}, new Set(['admin-union']));
   db.raw.prepare(`INSERT INTO channels(chat_id,name,default_pack_id,channel_context,created_at)
-    VALUES('allowed-business','AI 团队测试','mvp-brief-spec-crew','PRIVATE_ALLOWED_CONTEXT','now'),
+    VALUES('allowed-business','示例协作群','mvp-brief-spec-crew','PRIVATE_ALLOWED_CONTEXT','now'),
     ('outside-business','PRIVATE_OUTSIDE_NAME','mvp-brief-spec-crew','PRIVATE_OUTSIDE_CONTEXT','now')`).run();
   const sessions = new ConsoleSessions(new Set(['ops-chat']));
   const jobs = new ForgeEvalJobs(db, forge, root);
@@ -63,7 +63,7 @@ test('admin studio pairs the admin union in its ops chat, owns sessions and serv
     const projected = await fetch(`${origin}/api/forge/channels?chatId=outside-business`, { headers: { cookie } });
     assert.equal(projected.status, 200);
     const channelText = await projected.text(); const channelList = JSON.parse(channelText) as { channels: Array<{ chatId: string; name: string }> };
-    assert.deepEqual(channelList.channels.map(channel => ({ chatId: channel.chatId, name: channel.name })), [{ chatId: 'allowed-business', name: 'AI 团队测试' }]);
+    assert.deepEqual(channelList.channels.map(channel => ({ chatId: channel.chatId, name: channel.name })), [{ chatId: 'allowed-business', name: '示例协作群' }]);
     assert.doesNotMatch(channelText, /outside-business|PRIVATE_/);
     const created = await post('/api/forge/sessions', { requestId: 'request-one', packId: 'web-test', goal: '团队目标' }, cookie, auth.csrf);
     assert.equal(created.status, 200);

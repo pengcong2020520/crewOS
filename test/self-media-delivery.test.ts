@@ -16,7 +16,7 @@ import { publishWechatDraft, resolveWechatCredentials } from '../apps/server/src
 const execFileAsync = promisify(execFileCallback);
 const image = `crewos/media-ffmpeg@sha256:${'ab'.repeat(32)}`;
 const APP_ID = 'wx-app-id-do-not-leak';
-const APP_SECRET = 'app-secret-do-not-leak';
+const APP_SECRET = 'app-secret-do-not-leak'; // privacy-check: allow credential synthetic fixture
 const JPEG = Buffer.from(
   '/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAxAP/bAEMACAQEBAQEBQUFBQUFBgYGBgYGBgYGBgYGBgcHBwgICAcHBwYGBwcICAgICQkJCAgICAkJCgoKDAwLCw4ODhERFP/EAEwAAQEAAAAAAAAAAAAAAAAAAAAGAQEBAAAAAAAAAAAAAAAAAAAGBxABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIABAAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AIsATX9//9k=',
   'base64',
