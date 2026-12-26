@@ -25,6 +25,12 @@ export function findPrivateData(file, text) {
   return findings;
 }
 
+// The two tracked templates are allowed only at the repository root.
+export function isPrivateFile(file) {
+  if (file === '.env.example' || file === '.env.local.example') return false;
+  return /(?:^|\/)(?:\.env(?:rc|[._-][^/]*)?|\.npmrc|[^/]*\.(?:pem|key|p12|pfx|crew\.zip|(?:sqlite3?|db)(?:-wal|-shm|-journal)?))$/i.test(file);
+}
+
 // A release archive has no Git metadata. Never descend into runtime storage or a linked directory.
 function* archiveFiles(dir = '') {
   for (const entry of readdirSync(path.join(root, dir), { withFileTypes: true })) {
@@ -44,7 +50,7 @@ function check() {
   for (const file of files) {
     const absolute = path.join(root, file);
     if (!existsSync(absolute) || !lstatSync(absolute).isFile()) continue;
-    if (/(?:^|\/)(?:\.env(?:\.(?!.*example$).+)?|[^/]+\.(?:pem|key|sqlite(?:-wal|-shm)?))$/i.test(file)) {
+    if (isPrivateFile(file)) {
       console.error('privacy: forbidden local file');
       issues++;
       continue;

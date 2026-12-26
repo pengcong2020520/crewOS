@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { findPrivateData } from './privacy-check.mjs';
+import { findPrivateData, isPrivateFile } from './privacy-check.mjs';
 
 test('privacy gate catches archived identifiers, local paths, secrets and keys without logging the match', () => {
   const file = 'docs/archive/entry.md';
@@ -23,4 +23,14 @@ test('a test-only waiver never exempts other categories, lines, or archived docu
   assert.equal(findPrivateData('docs/archive/note.md', item).length, 1);
   assert.deepEqual(findPrivateData('test/a.test.ts', '/home/' + 'sample/f ' + item + '\n' + sample)
     .map(hit => hit.label), ['home-path', 'feishu-id']);
+});
+
+test('private paths share a narrow exception for the two tracked root templates', () => {
+  for (const file of ['.env.example', '.env.local.example', 'docs/guide.md', 'config/models.json']) {
+    assert.equal(isPrivateFile(file), false, file);
+  }
+  for (const file of ['.env', 'docs/.env.example', 'test/.env.secret-example', 'deploy/.npmrc',
+    'apps/dev.sqlite3-shm', 'crews/pack.crew.zip', 'scripts/runtime.db', 'deploy/client.P12']) {
+    assert.equal(isPrivateFile(file), true, file);
+  }
 });
