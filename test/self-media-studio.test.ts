@@ -6,14 +6,16 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { WorkflowRunner, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
-import { packageSelfMediaArtifacts, parseWechatPublishSpec, type PackageSelfMediaInput } from '../apps/server/src/media/self-media-packager.js';
+import { packageSelfMediaArtifacts, parseWechatPublishSpec, validateSelfMediaArtifacts,
+  type PackageSelfMediaInput } from '../apps/server/src/media/self-media-packager.js';
 import { validateWechatArticle } from '../apps/server/src/media/wechat-renderer.js';
 import { skillContentIssues, doctorCheckExecution, validatePackAssets } from '../packages/cli/src/doctor.js';
 import { allowedPackFile, collectPackFiles } from '../packages/cli/src/pack.js';
 import { assertOntologyOnlyMutation } from '../packages/core-guard/src/ontology-fence.js';
-import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { loadCrewPack, validateCrewDefinition } from '../packages/protocol/src/crew.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { durablePiMockExecutor } from './helpers/offline-pi.js';
+import { listSkillReferences, loadRoleProfile } from '../apps/server/src/agents/role-profile.js';
 
 const packDir = path.resolve('crews/self-media-studio');
 const referenceNames = [
@@ -97,7 +99,7 @@ function packageInput(patch: Partial<PackageSelfMediaInput> & { hostInputsDir: s
 test('self-media-studio pack loads, hashes stably, and passes the pi doctor', async () => {
   const pack = await loadCrewPack(packDir);
   assert.equal(pack.manifest.id, 'self-media-studio');
-  assert.equal(pack.manifest.version, '0.1.0');
+  assert.equal(pack.manifest.version, '0.1.1');
   assert.equal(pack.manifest.executionMode, 'active');
   assert.equal(pack.manifest.roles.every((role) => role.runtime === 'pi'), true);
   const [first, second] = await Promise.all([hashPack(pack.dir), hashPack(pack.dir)]);
@@ -107,6 +109,9 @@ test('self-media-studio pack loads, hashes stably, and passes the pi doctor', as
   assert.deepEqual(await validatePackAssets(pack), { ok: true, issues: [] });
 
   const skillDir = path.join(pack.dir, 'roles/wechat-writer/skills/wechat-article-publisher');
+  const writerProfile = await loadRoleProfile(pack, 'wechat-writer');
+  assert.deepEqual(await listSkillReferences(pack, 'wechat-writer', 'wechat-article-publisher'), [...referenceNames].sort());
+  assert.equal(writerProfile.skills[0]?.content.includes('四层同时成立'), true);
   const skill = await readFile(path.join(skillDir, 'SKILL.md'), 'utf8');
   assert.deepEqual(skillContentIssues(skill, 'roles/wechat-writer/skills/wechat-article-publisher/SKILL.md'), []);
   assert.match(skill, /四层同时成立/);
@@ -133,6 +138,22 @@ test('self-media-studio pack loads, hashes stably, and passes the pi doctor', as
   assert.equal(allowed.endsWith('references/themes.md'), true);
   await assert.rejects(assertOntologyOnlyMutation(process.cwd(), 'self-media-studio',
     'roles/wechat-writer/skills/wechat-article-publisher/scripts/upload_body_images.py'), /ONTOLOGY_FENCE_DENIED/);
+});
+
+test('article validator binds published plan input and staged article outputs', async () => {
+  const pack = await loadCrewPack(packDir);
+  const missingPlan = structuredClone(pack.workflow);
+  const articleWithoutPlan = missingPlan.nodes.find((node) => node.id === 'draft_wechat_article')!;
+  articleWithoutPlan.dependsOnArtifacts = articleWithoutPlan.dependsOnArtifacts?.filter((id) => id !== 'video_edl');
+  assert.throws(() => validateCrewDefinition(pack.manifest, missingPlan), /requires a published edit plan dependency/);
+
+  const missingStagedSpec = structuredClone(pack.workflow);
+  const articleWithoutSpec = missingStagedSpec.nodes.find((node) => node.id === 'draft_wechat_article')!;
+  articleWithoutSpec.outputs = articleWithoutSpec.outputs?.filter((id) => id !== 'wechat_publish_spec');
+  articleWithoutSpec.dependsOnArtifacts?.push('wechat_publish_spec');
+  const permissiveManifest = structuredClone(pack.manifest);
+  permissiveManifest.roles.find((role) => role.id === 'wechat-writer')!.readDirs.push('article');
+  assert.throws(() => validateCrewDefinition(permissiveManifest, missingStagedSpec), /requires a published edit plan dependency/);
 });
 
 test('offline workflow reaches done after one outline rejection and one audit block', async () => {
@@ -228,6 +249,46 @@ test('offline workflow reaches done after one outline rejection and one audit bl
   }
 });
 
+test('workflow rejects malformed media artifacts before publishing them', async () => {
+  const pack = await loadCrewPack(packDir);
+  for (const invalid of ['video', 'article'] as const) {
+    const root = await mkdtemp(path.join(tmpdir(), `crewos-self-media-${invalid}-`));
+    const db = new CrewDb(path.join(root, 'data/crewos.sqlite'));
+    try {
+      const project = db.createProject({
+        title: '合成产物校验', demand: '使用合成片段', chatId: 'media-check', rootId: `media-${invalid}`,
+        ownerId: 'owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
+        packHash: await hashPack(pack.dir), entryNodeId: pack.workflow.entry,
+        budgetLimitUsd: 2.5, stepLimitUsd: .45,
+      });
+      const executor: RoleExecutor = durablePiMockExecutor(db, async ({ node }) => {
+        const artifacts: Record<string, string> = {};
+        if (node.id === 'decompose_and_outline') Object.assign(artifacts,
+          { media_outline: '# 合成大纲\n\n先说判断，再看证据。\n', clarify_questions: '[]' });
+        else if (node.id === 'author_video_edl') Object.assign(artifacts,
+          { video_edl: JSON.stringify(invalid === 'video'
+            ? { ...editPlan, clips: [{ source: '../outside.mp4', startSec: 0, endSec: 2 }] }
+            : editPlan), video_script: '# 分镜\n\n第一镜建立问题。\n' });
+        else if (node.id === 'draft_wechat_article') Object.assign(artifacts,
+          { wechat_draft_md: draftMarkdown('合成'),
+            wechat_publish_spec: JSON.stringify({ ...publishSpec, author: '不应发布' }) });
+        else throw new Error(`UNEXPECTED_NODE: ${node.id}`);
+        return { artifacts, costUsd: .001 };
+      });
+      const runner = new WorkflowRunner(db, root, pack, executor);
+      assert.equal((await runner.resume(project.id)).current_node_id, 'gate_outline_confirm');
+      runner.submitGate(project.id, 'owner', 'approve');
+      await assert.rejects(runner.resume(project.id), invalid === 'video' ? /EDL_INVALID_PATH/ : /WECHAT_SPEC_AUTHOR/);
+      assert.equal(db.getProject(project.id)?.status, 'failed');
+      const relative = invalid === 'video' ? 'video/edit-plan.json' : 'article/publish-spec.json';
+      await assert.rejects(readFile(path.join(root, 'workspace', project.id, 'artifacts', relative)), /ENOENT/);
+    } finally {
+      db.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test('packager rejects invalid author, theme, leaked names, duplicate H1 and invalid EDL', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-self-media-reject-'));
   try {
@@ -235,6 +296,13 @@ test('packager rejects invalid author, theme, leaked names, duplicate H1 and inv
     const hostOutputsDir = await mkdtemp(path.join(root, 'outputs-'));
     const base = packageInput({ hostInputsDir, hostOutputsDir });
     const packaged = packageSelfMediaArtifacts(base);
+    const validated = validateSelfMediaArtifacts({ editPlan, wechatMarkdown: base.wechatMarkdown, publishSpec });
+    assert.deepEqual(validated, {
+      editPlan: packaged.editPlan, wechatHtml: packaged.wechatHtml,
+      wechatValidation: packaged.wechatValidation, draftPayload: packaged.draftPayload,
+    });
+    assert.equal('ffmpegArgv' in validated || 'dockerArgv' in validated, false);
+    assert.throws(() => packageSelfMediaArtifacts({ ...base, image: 'unlocked-image' }), /MEDIA_IMAGE_NOT_PINNED/);
     assert.equal(packaged.draftPayload.author, '');
     const omitted = { ...publishSpec } as Record<string, unknown>;
     delete omitted.replaceExistingByTitle;

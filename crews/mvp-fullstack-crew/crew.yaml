@@ -1,7 +1,7 @@
 schemaVersion: 1
 id: mvp-fullstack-crew
 name: 五角色真实交付 MVP
-version: 0.3.0
+version: 0.3.1
 description: 五角色真实交付 MVP；协调/架构/审计/文档经 Pi 运行，全栈研发经 Codex App Server 重型车道运行
 
 environmentContract:
