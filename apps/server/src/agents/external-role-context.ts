@@ -249,7 +249,7 @@ export async function buildExternalRoleContext(db: CrewDb, input: Input,
   const factBoardCtx = await loadOrBuildSharedFactBoard(db, input);
   const acceptanceOutput = outputs.find(artifact => artifact.path === 'specs/acceptance.json');
   const acceptanceContract = acceptanceOutput
-    ? `声明产物 ${acceptanceOutput.id}（${acceptanceOutput.path}）须为有效 UTF-8 JSON，符合 CrewOS AcceptanceSpec v1：{"schemaVersion":1,"id":"<lowercase-slug>","title":"<非空标题>","phases":[{"name":"initial","requests":[{"id":"<unique-slug>","description":"<验收项>","method":"GET|POST|PUT|PATCH|DELETE","path":"/...","headers":{},"body":"...","expect":{"status":200,"json":{"path":"...","type":"array|object|string|number|boolean"}}}]},{"name":"after_restart","restart":true,"requests":[...]}]}。首阶段 restart 不得为 true；至少覆盖正常路径、越权/非法输入拒绝与持久化验证。`
+    ? `声明产物 ${acceptanceOutput.id}（${acceptanceOutput.path}）须为有效 UTF-8 JSON，符合 CrewOS AcceptanceSpec v1：{"schemaVersion":1,"id":"<lowercase-slug>","title":"<非空标题>","phases":[{"name":"initial","requests":[{"id":"<unique-slug>","description":"<验收项>","method":"GET|POST|PUT|PATCH|DELETE","path":"/...","headers":{},"body":"...","expect":{"status":200,"json":{"path":"...","type":"array|object|string|number|boolean"}}}]},{"name":"after_restart","restart":true,"requests":[...]}]}。首阶段 restart 不得为 true。每份规格至少有一项必验请求，省略 required 即为必验。每项都写清非空期望。覆盖正常路径、越权或非法输入拒绝与持久化验证。`
     : undefined;
   const sandbox = latestEvent(db, project.id, 'sandbox_test', node.id);
   const failedSandbox = node.validators?.includes('sandbox_unit_tests_exit_zero') && sandbox && sandbox.exitCode !== 0 ? sandbox : undefined;
