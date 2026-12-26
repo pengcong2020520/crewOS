@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -173,6 +173,51 @@ test('a blocked plan creates no derivative and makes no OCR or container call', 
   }
 });
 
+test('a private umask still lets the non-root probe traverse only the staged mask input', {
+  skip: process.platform === 'win32',
+}, async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'crewos-mask-mode-')));
+  const previous = process.umask(0o077);
+  try {
+    const sourceFile = path.join(root, 'clip.mp4');
+    const privateOutputRoot = path.join(root, 'results');
+    const inspectMount = path.join(root, 'inspect.cjs');
+    await mkdir(privateOutputRoot);
+    const source = Buffer.from('synthetic clip');
+    await writeFile(sourceFile, source);
+    // Observe the real staging boundary, then return an invalid probe to exercise cleanup.
+    await writeFile(inspectMount, `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const mount = args.find(a => a.endsWith(',target=/inputs,readonly'));
+const dir = mount.split(',')[1].slice('source='.length);
+const mode = file => fs.statSync(file).mode & 0o777;
+fs.writeFileSync(path.join(__dirname, 'seen.json'), JSON.stringify({
+  user: args.includes('--user=65534:65534'), parent: mode(path.dirname(dir)),
+  input: mode(dir), copy: mode(path.join(dir, 'clip.mp4')), files: fs.readdirSync(dir),
+}));
+console.log('{}');
+`, { mode: 0o700 });
+    const result = await executePrivacyMask({
+      sourceFile, sourceSha256: createHash('sha256').update(source).digest('hex'), probe,
+      observations: observations(), fixedRegions, privateOutputRoot, dockerBin: inspectMount,
+      image: 'crewos/media-ffmpeg@sha256:' + 'a'.repeat(64),
+      localOcr: { id: 'local-ocr', async rescan() { throw new Error('must not run'); } },
+    });
+    assert.deepEqual(result, { status: 'BLOCK', reasons: ['PRIVACY_PROBE_MISMATCH'] });
+    assert.deepEqual(JSON.parse(await readFile(path.join(root, 'seen.json'), 'utf8')), {
+      user: true, parent: 0o700, input: 0o711, copy: 0o644, files: ['clip.mp4'],
+    });
+    assert.equal((await stat(sourceFile)).mode & 0o777, 0o600);
+    assert.equal((await stat(privateOutputRoot)).mode & 0o777, 0o700);
+    assert.deepEqual(await readdir(privateOutputRoot), []);
+  } finally {
+    process.umask(previous);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 const image = process.env.CREWOS_PRIVACY_CONTAINER_IMAGE;
 const dockerBin = process.env.CREWOS_DOCKER_BIN ?? 'docker';
 
@@ -225,7 +270,10 @@ test('real rootless, network-off container masks a synthetic browser clip and QC
     const privateOutputRoot = path.join(root, 'private-results');
     await Promise.all([mkdir(inputs), mkdir(outputs), mkdir(privateOutputRoot)]);
     await chmod(outputs, 0o777);
-    await writeFile(path.join(inputs, 'synthetic.rgb'), syntheticFrames());
+    await chmod(inputs, 0o711);
+    const rawFixture = path.join(inputs, 'synthetic.rgb');
+    await writeFile(rawFixture, syntheticFrames());
+    await chmod(rawFixture, 0o644);
     execFileSync(dockerBin, buildMediaSandboxDockerArgs({
       image: image!, inputsDir: inputs, outputsDir: outputs,
       commandArgs: ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
