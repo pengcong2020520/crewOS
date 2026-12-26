@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { AgentSession, AgentSessionEvent, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { validateToolArguments } from '@earendil-works/pi-ai';
+import { type JsonValue, validateToolArguments } from '@earendil-works/pi-ai';
 import { createPrivateSession, PiAgentExecutor, safePiTimeoutDiagnostic } from '../apps/server/src/agents/pi-agent-executor.js';
 import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
 import type { NodeSandbox, SandboxResult } from '../apps/server/src/sandbox/docker-node.js';
@@ -296,6 +296,10 @@ test('the real Pi SDK sends a bounded first request with a large valid Wiki', as
     assert.equal(requests.length, 1);
     assert.ok(Buffer.byteLength(requests[0]!, 'utf8') < 256 * 1024);
     assert.doesNotMatch(requests[0]!, /WIKI_FULL_TEXT_MUST_STAY_OUT_OF_REAL_REQUEST/);
+    const body = JSON.parse(requests[0]!) as { input: Array<{ tools?: Array<{ name: string; parameters: unknown }> }> };
+    const schema = body.input.flatMap(item => item.tools ?? []).find(item => item.name === 'submit_questions')?.parameters;
+    assert.match(JSON.stringify(schema), /"default_option"/);
+    assert.match(JSON.stringify(schema), /"maxItems":3/);
   } finally {
     await state?.close();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -652,6 +656,35 @@ test('Pi gives chunked output guidance after a length stop without publishing a 
     assert.equal(result.artifacts.scope_brief, '完整范围');
     assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_output_truncated'")
       .get(state.project.id)!.n, 1);
+  } finally { await state.close(); }
+});
+
+test('Pi declares the clarification contract to the SDK and checks cross-field rules before publishing', async () => {
+  const question = { id: 'access_1', question: '谁能查看记录？', reason: '决定读取权限',
+    options: [{ key: 'A', label: '公开' }, { key: 'B', label: '仅本部门' }], default_option: 'B' };
+  const state = await fixture(async (session) => {
+    const tool = session.tools.find(item => item.name === 'submit_questions')!;
+    const validate = (questions: JsonValue[]) => validateToolArguments(tool,
+      { type: 'toolCall', name: tool.name, id: 'shape', arguments: { questions } });
+    assert.doesNotThrow(() => validate([]));
+    assert.doesNotThrow(() => validate([question]));
+    for (const invalid of [
+      [{}], [{ ...question, id: 'not a valid id' }], [{ ...question, reason: '' }],
+      [{ ...question, options: ['A', 'B'] }], [{ ...question, options: question.options.slice(1) }],
+      [{ ...question, options: [{ key: 'Z', label: 'unknown' }, question.options[0]!] }],
+      [{ ...question, default_option: '0' }], [question, question, question, question],
+    ]) assert.throws(() => validate(invalid), /Validation failed for tool "submit_questions"/);
+    await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '访问范围待确认' });
+    await assert.rejects(session.call(tool.name, 'missing', { questions: [{ ...question, default_option: 'C' }] }),
+      /CLARIFY_QUESTION_DEFAULT_MISSING/);
+    await assert.rejects(session.call(tool.name, 'repeat', { questions: [question, question] }), /CLARIFY_QUESTION_ID_INVALID/);
+    await session.call(tool.name, 'ok', { questions: [question] });
+    session.charge();
+  });
+  try {
+    const result = await state.execute();
+    assert.deepEqual(JSON.parse(result.artifacts.clarify_questions!), [question]);
   } finally { await state.close(); }
 });
 

@@ -474,8 +474,20 @@ export class PiAgentExecutor implements RoleExecutor {
         }) },
       ...(questionId ? [{ name: 'submit_questions', label: 'submit_questions',
         executionMode: 'sequential',
-        description: 'Submit up to three structured clarification questions; use an empty array when none are needed.',
-        parameters: Type.Object({ questions: Type.Array(Type.Any()) }, { additionalProperties: false }),
+        description: 'Submit zero to three clarification questions. Use distinct ids and option keys. '
+          + 'Each default_option must be the key of an option on the same question. Use [] if no clarification is needed.',
+        parameters: Type.Object({
+          questions: Type.Array(Type.Object({
+            id: Type.String({ pattern: '^[A-Za-z0-9_-]{1,40}$' }),
+            question: Type.String({ pattern: '\\S', description: 'Decision to ask the owner about' }),
+            reason: Type.String({ pattern: '\\S', description: 'How this choice affects delivery' }),
+            options: Type.Array(Type.Object({
+              key: Type.String({ pattern: '^[A-D]$' }),
+              label: Type.String({ pattern: '\\S' }),
+            }, { additionalProperties: false }), { minItems: 2, maxItems: 4 }),
+            default_option: Type.String({ pattern: '^[A-D]$' }),
+          }, { additionalProperties: false }), { maxItems: 3 }),
+        }, { additionalProperties: false }),
         execute: guarded('submit_questions', async ({ questions }) => {
           const content = JSON.stringify(validateClarifyQuestions(questions), null, 2);
           const proof = await toolWorkspace.writeOutput(questionId, content);
