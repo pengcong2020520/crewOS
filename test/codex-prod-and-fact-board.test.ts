@@ -236,10 +236,11 @@ test('pre-audit black-box acceptance probe persists objective evidence and feeds
         observed: { method: 'DELETE', path: '/items/1', status: 200, durationMs: 3 } }],
     } satisfies AcceptanceRunResult),
   };
-  const runner = new WorkflowRunner(db, root, pack, durablePiMockExecutor(db, async () => ({
-    artifacts: { audit_report: 'VERDICT: PASS\n已核对黑盒探针证据。' }, costUsd: .001,
-  })), undefined, undefined, undefined, probe);
-  assert.equal((await runner.resume(project.id)).status, 'done');
+  let calls = 0;
+  const runner = new WorkflowRunner(db, root, pack, { execute: async () => { calls++; throw new Error('unexpected'); } },
+    undefined, undefined, undefined, probe);
+  assert.equal((await runner.resume(project.id)).status, 'failed');
+  assert.equal(calls, 0);
   const event = JSON.parse((db.raw.prepare(`SELECT payload_json FROM project_events
     WHERE project_id=? AND kind='blackbox_acceptance_probe'`).get(project.id) as { payload_json: string }).payload_json) as
     { verdict: string; failedRequired: string[] };

@@ -20,7 +20,8 @@ import { redactSandboxFailureExcerpt, type NodeSandbox } from '../sandbox/docker
 import { runtimeChargeDelta } from '../agents/durable-runtime-executor.js';
 import type { RuntimeUsageProof } from '../agents/runtime-error.js';
 import { syncSharedFactBoard, syncSharedFactBoardSync } from '../agents/shared-fact-board.js';
-import { fallbackBlockSummary, isAuditVerdictPassed, parseAuditVerdict } from './audit-verdict.js';
+import { validateAuditSpec } from '../eval/audit-probe.js';
+import { type AuditDefect, fallbackBlockSummary, isAuditVerdictPassed, parseAuditVerdict } from './audit-verdict.js';
 import { validateAcceptanceSpec, type AcceptanceRunResult, type AcceptanceSpec } from '../eval/delivery-acceptance.js';
 
 export interface ExecutionResult { costUsd: number; artifacts: Record<string, string>; modelUsed?: string;
@@ -142,6 +143,112 @@ export class WorkflowRunner {
     return this.db.getProject(projectId)!;
   }
 
+  private hasAcceptanceReceipt(projectId: string, nodeId: string, sourceHash: string, specHash: string): boolean {
+    const latest = this.db.raw.prepare(`SELECT payload_json FROM project_events
+      WHERE project_id=? AND kind='blackbox_acceptance_probe' AND json_extract(payload_json,'$.nodeId')=?
+      ORDER BY seq DESC LIMIT 1`).get(projectId, nodeId) as { payload_json: string } | undefined;
+    if (!latest) return false;
+    const proof = JSON.parse(latest.payload_json);
+    return proof.verdict === 'passed' && proof.sourceHash === sourceHash && proof.specHash === specHash
+      && proof.gateVersion === 1 && proof.failedRequired?.length === 0;
+  }
+
+  // Both independent HTTP failures and the auditor's findings consume the same retry allowance.
+  private blockAudit(project: ProjectRow, node: WorkflowNode, defects: AuditDefect[], report: string,
+    p2Count: number, evidence?: { sourceHash?: string; specHash: string }): string | undefined {
+    this.db.recordEvalCandidate({
+      projectId: project.id, nodeId: node.id, roleId: node.role!, packId: project.pack_id,
+      packVersion: project.pack_version, triggerKind: 'audit_block', demandSnapshot: project.demand_raw,
+      failureExcerpt: report, reason: defects.map(d => `[${d.severity}] ${d.summary}`).join('; '),
+    });
+    const prior = this.db.raw.prepare(`SELECT count(*) AS n FROM project_events WHERE project_id=?
+      AND kind='audit_blocked' AND seq>coalesce((SELECT max(seq) FROM project_events
+        WHERE project_id=? AND kind='audit_manual_repair'),0)`).get(project.id, project.id) as { n: number };
+    const detail = { nodeId: node.id, defects, p0Count: defects.filter(d => d.severity === 'P0').length,
+      p1Count: defects.filter(d => d.severity === 'P1').length, p2Count, ...evidence };
+    if (!node.onFailRetry || prior.n >= (node.maxAutoRetries ?? 0)) {
+      this.db.setProjectState(project.id, node.id, 'failed', 'AUDIT_RETRY_EXHAUSTED');
+      this.db.emitEvent(project.id, 'audit_retry_exhausted', detail);
+      return undefined;
+    }
+    this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id IN (?,?)')
+      .run(project.id, node.id, node.onFailRetry);
+    this.db.emitEvent(project.id, 'audit_blocked', { ...detail, retryNode: node.onFailRetry, attempt: prior.n + 1 });
+    return node.onFailRetry;
+  }
+
+  private async probeBeforeReview(project: ProjectRow, node: WorkflowNode, artifactsDir: string,
+    sourceHash: string | undefined, signal: AbortSignal): Promise<boolean> {
+    const declaration = this.pack.manifest.artifacts.find(a => a.path === 'specs/acceptance.json');
+    if (!this.blackBoxProbe || !declaration) return true;
+    let result: AcceptanceRunResult | undefined;
+    let specHash = '';
+    let specId = 'invalid';
+    let errorCode = 'ACCEPTANCE_SPEC_INVALID';
+    try {
+      const raw = await readFile(await assertSafePath(artifactsDir, declaration.path));
+      specHash = createHash('sha256').update(raw).digest('hex');
+      const spec = JSON.parse(raw.toString('utf8')) as AcceptanceSpec;
+      validateAcceptanceSpec(spec);
+      specId = spec.id;
+      const producer = this.pack.workflow.nodes.find(n => n.outputs?.includes(declaration.id));
+      if (producer) {
+        const revision = this.db.raw.prepare(`SELECT content_sha256 FROM artifact_revisions WHERE project_id=?
+          AND artifact_id=? ORDER BY version DESC LIMIT 1`).get(project.id, declaration.id);
+        if (revision?.content_sha256 !== specHash) throw new Error('ACCEPTANCE_SPEC_CHANGED');
+      }
+      errorCode = 'ACCEPTANCE_PROBE_FAILED';
+      const outcome = await this.lanes.runInLane('heavy', () => this.blackBoxProbe!.run({
+        project, node, pack: this.pack, artifactsDir, spec, sourceHash, signal,
+      }), signal);
+      this.assertRunning(project.id, signal);
+      if (sourceHash && sourceHash !== await this.codeSourceHash(artifactsDir,
+        this.sourceArtifacts(node, 'auditor_verified_real_files'))) throw new Error('ACCEPTANCE_SOURCE_CHANGED');
+      if (outcome.specId !== spec.id || outcome.verdict === 'passed' && (
+        outcome.infrastructureError || outcome.failedRequired.length || outcome.checks.some(c => c.required && c.status !== 'passed')
+        || spec.phases.some(p => p.requests.some(r => r.required !== false
+          && !outcome.checks.some(c => c.required && c.id === r.id && c.phase === p.name && c.status === 'passed')))
+        || outcome.app.restarts !== spec.phases.filter(p => p.restart).length)) {
+        throw new Error('ACCEPTANCE_RECEIPT_INVALID');
+      }
+      result = outcome;
+    } catch (error) {
+      this.assertRunning(project.id, signal);
+      if (error instanceof Error && /^ACCEPTANCE_[A-Z_]{1,64}$/.test(error.message)) errorCode = error.message;
+    }
+    this.assertRunning(project.id, signal);
+    const verdict = result?.verdict ?? 'unevaluable';
+    const failedRequired = result?.failedRequired ?? [];
+    const checks = (result?.checks ?? []).map(check => ({
+      id: check.id, phase: check.phase, required: check.required, status: check.status, reasonCode: check.reasonCode,
+      observed: { method: check.observed.method, path: check.observed.path.split('?')[0],
+        status: check.observed.status, durationMs: check.observed.durationMs },
+    }));
+    const infrastructureError = result ? result.infrastructureError : errorCode;
+    this.db.emitEvent(project.id, 'blackbox_acceptance_probe', {
+      gateVersion: 1, nodeId: node.id, specId, specHash, sourceHash, verdict, failedRequired, checks,
+      restarts: result?.app.restarts ?? 0, infrastructureError,
+    });
+    await syncSharedFactBoard(this.db, this.repoRoot, project.id, this.pack);
+    this.assertRunning(project.id, signal);
+    if (verdict === 'passed') return true;
+    if (verdict !== 'failed' || infrastructureError || !failedRequired.length) {
+      throw new Error(infrastructureError ?? 'ACCEPTANCE_UNEVALUABLE');
+    }
+    const defects = failedRequired.map(id => {
+      const failed = checks.find(c => c.id === id && c.status === 'failed');
+      return { id, severity: 'P1' as const, summary: `独立验收 ${id} 失败，${failed?.reasonCode ?? 'CHECK_FAILED'}`,
+        reproduction: failed ? `${failed.observed.method} ${failed.observed.path} HTTP ${failed.observed.status ?? '无响应'}` : '' };
+    });
+    this.db.transaction(() => {
+      this.assertRunning(project.id, signal);
+      const next = this.blockAudit(project, node, defects, defects.map(d => d.summary).join('\n'), 0, { sourceHash, specHash });
+      if (next) this.db.setProjectState(project.id, next, 'queued');
+    });
+    await syncSharedFactBoard(this.db, this.repoRoot, project.id, this.pack);
+    return false;
+  }
+
   private async runTask(project: ProjectRow, node: WorkflowNode, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     const role = this.pack.manifest.roles.find((item) => item.id === node.role);
@@ -177,6 +284,11 @@ export class WorkflowRunner {
         .get(project.id) as { code: number; hash: string } | undefined;
       reusableCheckpoint = isAuditVerdictPassed(prior) && auditTest?.code === 0
         && auditTest.hash === await this.codeSourceHash(workspace.artifactsDir, this.sourceArtifacts(node, 'auditor_verified_real_files'));
+      const spec = this.pack.manifest.artifacts.find(a => a.path === 'specs/acceptance.json');
+      if (this.blackBoxProbe && spec && reusableCheckpoint) {
+        reusableCheckpoint = Boolean(auditTest?.hash && upstreamHashes[spec.id]
+          && this.hasAcceptanceReceipt(project.id, node.id, auditTest.hash, upstreamHashes[spec.id]!));
+      }
       if (!reusableCheckpoint) this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, node.id);
     }
     if (reusableCheckpoint) {
@@ -205,73 +317,8 @@ export class WorkflowRunner {
         });
         if (tested.exitCode !== 0 || tested.timedOut) throw new Error(`AUDIT_SANDBOX_TEST_FAILED: ${sandboxFailureSummary(tested.output, tested.timedOut)}`);
       }
-      if (node.type === 'review' && this.blackBoxProbe) {
-        const acceptanceDecl = this.pack.manifest.artifacts.find((item) => item.path === 'specs/acceptance.json');
-        if (acceptanceDecl) {
-          let rawSpec: string | undefined;
-          try {
-            rawSpec = await readFile(await assertSafePath(workspace.artifactsDir, acceptanceDecl.path), 'utf8');
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-          }
-          if (rawSpec !== undefined) {
-            let parsedSpec: AcceptanceSpec | undefined;
-            try {
-              parsedSpec = JSON.parse(rawSpec) as AcceptanceSpec;
-              validateAcceptanceSpec(parsedSpec);
-            } catch {
-              parsedSpec = undefined;
-            }
-            if (!parsedSpec) {
-              this.db.emitEvent(project.id, 'blackbox_acceptance_probe', {
-                nodeId: node.id,
-                specId: 'invalid',
-                verdict: 'unevaluable',
-                failedRequired: [],
-                checks: [],
-                infrastructureError: 'ACCEPTANCE_SPEC_INVALID',
-                ...(auditSourceHash ? { sourceHash: auditSourceHash } : {}),
-              });
-            } else {
-              const probeResult = await this.blackBoxProbe.run({
-                project,
-                node,
-                pack: this.pack,
-                artifactsDir: workspace.artifactsDir,
-                spec: parsedSpec,
-                sourceHash: auditSourceHash,
-                signal,
-              });
-              signal.throwIfAborted();
-              this.db.emitEvent(project.id, 'blackbox_acceptance_probe', {
-                nodeId: node.id,
-                specId: probeResult.specId,
-                title: probeResult.title,
-                verdict: probeResult.verdict,
-                failedRequired: probeResult.failedRequired,
-                restarts: probeResult.app?.restarts ?? 0,
-                checks: probeResult.checks.slice(0, 20).map((check) => ({
-                  id: check.id,
-                  phase: check.phase,
-                  required: check.required,
-                  status: check.status,
-                  reasonCode: check.reasonCode,
-                  observed: {
-                    method: check.observed.method,
-                    path: check.observed.path,
-                    ...(check.observed.status !== undefined ? { status: check.observed.status } : {}),
-                    durationMs: check.observed.durationMs,
-                    ...(check.observed.sample ? { sample: redactSandboxFailureExcerpt(check.observed.sample, [], 240) } : {}),
-                  },
-                })),
-                ...(probeResult.infrastructureError ? { infrastructureError: probeResult.infrastructureError } : {}),
-                ...(auditSourceHash ? { sourceHash: auditSourceHash } : {}),
-              });
-            }
-            await syncSharedFactBoard(this.db, this.repoRoot, project.id, this.pack);
-          }
-        }
-      }
+      if (node.type === 'review' && !await this.probeBeforeReview(project, node,
+        workspace.artifactsDir, auditSourceHash, signal)) return;
       const lane = role.runtime === 'codex' ? 'heavy' : 'standard';
       result = await this.lanes.runInLane(lane, () => this.executor.execute({
         project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`, signal,
@@ -378,44 +425,11 @@ export class WorkflowRunner {
             const defects = blockingDefects.length
               ? blockingDefects
               : [{ id: 'P1-1', severity: 'P1' as const, summary: fallbackBlockSummary(report) }];
-            const reasonSummary = defects.map((d) => `[${d.severity}] ${d.summary}`).join('; ');
-            this.db.recordEvalCandidate({
-              projectId: project.id,
-              nodeId: node.id,
-              roleId: role.id,
-              packId: project.pack_id,
-              packVersion: project.pack_version,
-              triggerKind: 'audit_block',
-              demandSnapshot: project.demand_raw,
-              failureExcerpt: report,
-              reason: reasonSummary,
-            });
-            const prior = this.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='audit_blocked' AND seq>coalesce((SELECT max(seq) FROM project_events WHERE project_id=? AND kind='audit_manual_repair'),0)")
-              .get(project.id, project.id) as { n: number };
-            if (prior.n >= (node.maxAutoRetries ?? 0)) {
-              this.db.setProjectState(project.id, node.id, 'failed', 'AUDIT_RETRY_EXHAUSTED');
-              this.db.emitEvent(project.id, 'audit_retry_exhausted', {
-                nodeId: node.id,
-                defects,
-                p0Count: parsedVerdict.p0Defects.length,
-                p1Count: parsedVerdict.p1Defects.length,
-                p2Count: parsedVerdict.p2Suggestions.length,
-              });
+            next = this.blockAudit(project, node, defects, report, parsedVerdict.p2Suggestions.length);
+            if (!next) {
               this.markPublicationCommitted(project, node, publication!, result.artifacts, revisions);
               return true;
             }
-            next = node.onFailRetry;
-            if (next) this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, next);
-            this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(project.id, node.id);
-            this.db.emitEvent(project.id, 'audit_blocked', {
-              nodeId: node.id,
-              retryNode: next,
-              attempt: prior.n + 1,
-              defects,
-              p0Count: parsedVerdict.p0Defects.length,
-              p1Count: parsedVerdict.p1Defects.length,
-              p2Count: parsedVerdict.p2Suggestions.length,
-            });
           } else {
             this.db.emitEvent(project.id, parsedVerdict.downgradedFromBlock ? 'audit_p2_converged' : 'audit_passed', {
               nodeId: node.id,
@@ -626,7 +640,8 @@ export class WorkflowRunner {
       let parsed: AcceptanceSpec;
       try { parsed = JSON.parse(raw) as AcceptanceSpec; }
       catch { throw new Error(`ACCEPTANCE_SPEC_INVALID: ${id}`); }
-      validateAcceptanceSpec(parsed);
+      if (this.blackBoxProbe) validateAuditSpec(parsed, this.pack.workflow.nodes.some(n => n.releaseEvidence));
+      else validateAcceptanceSpec(parsed);
     }
   }
 
@@ -718,6 +733,16 @@ export class WorkflowRunner {
             bytes: readFileSync(safePublished(this.artifact(id).path)),
           })));
           if (auditTest?.code !== 0 || auditTest.hash !== sourceHash) throw new Error('RELEASE_AUDIT_SANDBOX_MISSING');
+          const spec = this.pack.manifest.artifacts.find(a => a.path === 'specs/acceptance.json');
+          if (this.blackBoxProbe && spec) {
+            const bytes = readFileSync(safePublished(spec.path));
+            const producer = this.pack.workflow.nodes.find(n => n.outputs?.includes(spec.id));
+            if (producer) verifyCommittedArtifact(producer, spec.id, bytes, 'RELEASE_ACCEPTANCE_SPEC_CHANGED');
+            const digest = createHash('sha256').update(bytes).digest('hex');
+            if (!this.hasAcceptanceReceipt(projectId, release.auditNodeId, sourceHash, digest)) {
+              throw new Error('RELEASE_ACCEPTANCE_MISSING');
+            }
+          }
           const binding = this.db.raw.prepare('SELECT feishu_doc_id,last_synced_ver FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
             .get(projectId, release.documentArtifactId) as { feishu_doc_id: string; last_synced_ver: number } | undefined;
           if (!binding?.feishu_doc_id || binding.last_synced_ver < 1) throw new Error('RELEASE_DOC_NOT_SYNCED');

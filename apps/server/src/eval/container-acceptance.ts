@@ -90,9 +90,17 @@ for (const request of spec.requests) {
       method: request.method,
       headers: request.headers,
       body: request.body,
+      redirect: 'manual',
       signal: AbortSignal.timeout(timeout),
     });
-    const text = (await response.text()).slice(0, 524288);
+    let size = 0;
+    const chunks = [];
+    for await (const chunk of response.body ?? []) {
+      size += chunk.byteLength;
+      if (size > 524288) throw new Error('RESPONSE_TOO_LARGE');
+      chunks.push(chunk);
+    }
+    const text = Buffer.concat(chunks).toString('utf8');
     const headers = {};
     response.headers.forEach((value, key) => { headers[key] = value; });
     results.push({ id: request.id, status: response.status, headers, text, durationMs: Date.now() - started });
@@ -165,11 +173,16 @@ function parseProbeOutput(output: string, requests: AcceptanceRequest[]): ProbeR
 
 export async function runContainerHttpProbe(input: ContainerProbeInput): Promise<ProbeResponse[]> {
   validateProbeInput(input);
+  return executeProbe(input);
+}
+
+async function executeProbe(input: ContainerProbeInput): Promise<ProbeResponse[]> {
   const requestTimeoutMs = input.requestTimeoutMs ?? 5_000;
   if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 100 || requestTimeoutMs > 30_000) {
     throw new Error('ACCEPTANCE_TIMEOUT_INVALID');
   }
   const name = `crewos-f3-probe-${randomUUID()}`;
+  const requests = input.requests.map(({ id, path, method, headers, body }) => ({ id, path, method, headers, body }));
   const args = ['run', '--rm', '--pull=never', '--name', name,
     '--label', 'crewos.managed=true', '--label', 'crewos.kind=f3_probe',
     '--network', input.network,
@@ -177,7 +190,7 @@ export async function runContainerHttpProbe(input: ContainerProbeInput): Promise
     '--security-opt', 'no-new-privileges', '--pids-limit', '32',
     '--memory', '128m', '--cpus', '0.5',
     '--tmpfs', '/tmp:rw,nosuid,nodev,size=16m,uid=65534,gid=65534,mode=0700',
-    '--env', `CREWOS_PROBE_SPEC=${JSON.stringify({ requests: input.requests })}`,
+    '--env', `CREWOS_PROBE_SPEC=${JSON.stringify({ requests })}`,
     '--env', `CREWOS_PROBE_BASE=${input.target}`,
     '--env', `CREWOS_PROBE_TIMEOUT_MS=${requestTimeoutMs}`,
     input.image, 'node', '--input-type=module', '-e', containerProbeScript];
@@ -239,6 +252,21 @@ function unevaluableCheck(phase: AcceptancePhase, request: AcceptanceRequest, re
 export async function runContainerAcceptance(input: ContainerAcceptanceInput): Promise<ContainerAcceptanceResult> {
   validateAcceptanceSpec(input.spec);
   validateProbeSettings(input.image, input.network, input.target);
+  return evaluatePhases(input);
+}
+
+// This entry point only reaches the network namespace of an isolated audit app.
+// In particular it does not extend the public preview CLI's network allowlist.
+export async function runAuditHttpChecks(input: Omit<ContainerAcceptanceInput, 'network' | 'target'> & {
+  appName: string;
+}): Promise<ContainerAcceptanceResult> {
+  if (!/^crewos-audit-[a-f0-9-]{36}$/.test(input.appName)) throw new Error('ACCEPTANCE_TARGET_INVALID');
+  if (!pinnedImage.test(input.image)) throw new Error('ACCEPTANCE_IMAGE_NOT_PINNED');
+  validateAcceptanceSpec(input.spec);
+  return evaluatePhases({ ...input, network: 'container:' + input.appName, target: 'http://127.0.0.1:8080' });
+}
+
+async function evaluatePhases(input: ContainerAcceptanceInput): Promise<ContainerAcceptanceResult> {
   const requestTimeoutMs = input.requestTimeoutMs ?? 5_000;
   const checks: AcceptanceCheckResult[] = [];
   let restarts = 0;
@@ -260,7 +288,7 @@ export async function runContainerAcceptance(input: ContainerAcceptanceInput): P
         }
       }
       if (requests.length) {
-        const responses = await runContainerHttpProbe({ docker: input.docker, image: input.image,
+        const responses = await executeProbe({ docker: input.docker, image: input.image,
           network: input.network, target: input.target, requests, requestTimeoutMs, signal: input.signal });
         runs++;
         const evaluated = new Map(evaluateProbePhase({ ...phase, requests }, responses)
