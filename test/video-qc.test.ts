@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { tmpdir } from 'node:os';
 import test from 'node:test';
 import type { EdlV2MaskRef } from '../apps/server/src/media/edl-schema.js';
 import type { AsrTranscriber } from '../apps/server/src/media/asr-client.js';
@@ -119,6 +120,42 @@ test('waveform step and opaque pixel tests detect their local faults', () => {
   assert.equal(inspectOpaqueRgb(frame, 8, 8, { x: 2, y: 2, width: 2, height: 2 }).maxChannel, 90);
 });
 
+test('QC keeps source directories private and publishes only the report when mastering fails', async () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'crewos-qc-private-')));
+  const inputs = path.join(root, 'inputs');
+  const outputs = path.join(root, 'outputs');
+  try {
+    mkdirSync(inputs); mkdirSync(outputs);
+    chmodSync(inputs, 0o700); chmodSync(outputs, 0o750);
+    writeFileSync(path.join(inputs, 'cut.mp4'), 'synthetic cut');
+    writeFileSync(path.join(inputs, 'private-draft.txt'), 'do not mount');
+    const seen: Array<{ root: string; files: string[]; modes: number[]; input: string }> = [];
+    const report = await runVideoQc({
+      editPlan: plan(3), hostInputsDir: inputs, hostOutputsDir: outputs, inputName: 'cut.mp4',
+      image: 'crewos/media-ffmpeg@sha256:' + 'a'.repeat(64), requiredGates: VIDEO_QC_GATE_IDS,
+      subtitlePolicy: 'none', async execFileImpl(_file, args) {
+        const mount = (target: string) => args.find(a => a.includes('target=/' + target))!.split('source=')[1]!.split(',')[0]!;
+        const src = mount('inputs'), out = mount('outputs');
+        seen.push({ root: path.dirname(out), input: src, files: readdirSync(src),
+          modes: [inputs, outputs, path.dirname(out)].map(p => statSync(p).mode & 0o777) });
+        throw new Error('QC_FAKE_FFMPEG_FAILED');
+      },
+    });
+    assert.equal(report.verdict, 'BLOCK');
+    assert.equal(report.mastering.verdict, 'FAIL');
+    assert.ok(seen.length >= 4);
+    for (const call of seen) {
+      assert.deepEqual(call.files, ['cut.mp4']);
+      assert.equal(call.root, path.dirname(call.input));
+      assert.equal(existsSync(call.root), false);
+      if (process.platform !== 'win32') assert.deepEqual(call.modes, [0o700, 0o750, 0o700]);
+    }
+    assert.deepEqual(readdirSync(outputs), ['video-qc-v1.json']);
+    assert.deepEqual(JSON.parse(readFileSync(path.join(outputs, 'video-qc-v1.json'), 'utf8')), report);
+    assert.equal(readFileSync(path.join(inputs, 'private-draft.txt'), 'utf8'), 'do not mount');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 function fakeTranscriber(text: string): AsrTranscriber {
   return { async transcribe(input) {
     assert.match(input.filePath, /qc-asr\.wav$/);
@@ -175,7 +212,7 @@ function renderFixture(image: string, fixturePlan: ReturnType<typeof plan>, inpu
 
 test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { skip: !IMAGE || !SHARED_ROOT }, async () => {
   const root = mkdtempSync(path.join(SHARED_ROOT!, 'video-qc-'));
-  chmodSync(root, 0o755);
+  chmodSync(root, 0o700);
   const generationDir = path.join(root, 'generation');
   mkdirSync(generationDir, { mode: 0o755 });
   try {
@@ -354,15 +391,24 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
       assert.equal(existsSync(path.join(outputsDir, 'qc-asr.wav')), false);
       assert.ok(report.artifacts.some((item) => item.name === 'contact-sheet.jpg'));
       assert.doesNotMatch(readFileSync(path.join(outputsDir, 'video-qc-v1.json'), 'utf8'), /"\/(?:Users|home|tmp)\//);
+      assert.equal(statSync(path.join(outputsDir, 'final-mastered.mp4')).mode & 0o777, 0o600);
+      const check = path.join(fixtureRoot, 'independent-probe');
+      if (fixture.name === 'clean' || fixture.name === 'seam-click') {
+        mkdirSync(check); chmodSync(check, 0o755);
+        const name = fixture.name === 'clean' ? 'final-mastered.mp4' : 'seam-0000.jpg';
+        const copy = path.join(check, name);
+        copyFileSync(path.join(outputsDir, name), copy);
+        chmodSync(copy, 0o644);
+      }
       if (fixture.name === 'clean') {
         const hashStream = (file: string) => execFileSync(DOCKER, buildMediaSandboxDockerArgs({ image: IMAGE!, inputsDir,
-          outputsDir, outputsReadOnly: true, commandArgs: ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-i', file,
+          outputsDir: check, outputsReadOnly: true, commandArgs: ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-i', file,
             '-map', '0:v:0', '-c', 'copy', '-f', 'hash', '-'] }), { encoding: 'utf8', timeout: 30_000 });
         assert.equal(hashStream('/inputs/cut.mp4'), hashStream('/outputs/final-mastered.mp4'));
       }
       if (fixture.name === 'seam-click') {
         const probe = JSON.parse(execFileSync(DOCKER, buildMediaSandboxDockerArgs({ image: IMAGE!, inputsDir,
-          outputsDir, outputsReadOnly: true, commandArgs: ['ffprobe', '-v', 'error', '-print_format', 'json',
+          outputsDir: check, outputsReadOnly: true, commandArgs: ['ffprobe', '-v', 'error', '-print_format', 'json',
             '-show_streams', '/outputs/seam-0000.jpg'] }), { encoding: 'utf8', timeout: 30_000 })) as { streams: Array<{ width: number; height: number }> };
         assert.deepEqual([probe.streams[0]?.width, probe.streams[0]?.height], [1080, 1920]);
       }
@@ -373,7 +419,7 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
 test('rootless Lima 60-second moving-mask cut inspects 1800 frames with bounded host RSS',
   { skip: !IMAGE || !SHARED_ROOT || process.env.CREWOS_VIDEO_QC_LONG !== '1' }, async () => {
     const root = mkdtempSync(path.join(SHARED_ROOT!, 'video-qc-long-'));
-    chmodSync(root, 0o755);
+    chmodSync(root, 0o700);
     const generationDir = path.join(root, 'generation');
     const inputsDir = path.join(root, 'inputs');
     const outputsDir = path.join(root, 'outputs');

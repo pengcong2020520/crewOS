@@ -1,3 +1,4 @@
+import { privateRenderStage } from './private-render-stage.js';
 import { execFile as execFileCallback, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -125,13 +126,13 @@ async function ordinaryFile(filePath: string): Promise<void> {
   const stat = await lstat(filePath);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0) throw new Error('VIDEO_QC_FILE_INVALID');
 }
-async function ordinaryDir(dir: string): Promise<{ path: string; mode: number }> {
+async function ordinaryDir(dir: string): Promise<{ path: string }> {
   if (!path.isAbsolute(dir) || dir.split(path.sep).includes('..') || /[\0\r\n,]/.test(dir)) throw new Error('VIDEO_QC_DIR');
   const resolved = path.resolve(dir);
   const stat = await lstat(resolved);
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('VIDEO_QC_DIR');
   if (await realpath(resolved) !== resolved) throw new Error('VIDEO_QC_DIR');
-  return { path: resolved, mode: stat.mode & 0o7777 };
+  return { path: resolved };
 }
 async function sha256(filePath: string): Promise<string> {
   await ordinaryFile(filePath);
@@ -725,13 +726,10 @@ export async function runVideoQc(options: VideoQcOptions): Promise<VideoQcReport
   const inputPath = path.join(inputsInfo.path, inputName);
   await ordinaryFile(inputPath);
   if (path.dirname(await realpath(inputPath)) !== inputsInfo.path) throw new Error('VIDEO_QC_INPUT_ESCAPE');
-  const inputSha256 = await sha256(inputPath);
   const timeout = options.timeoutMs ?? 360_000;
   if (!Number.isSafeInteger(timeout) || timeout < 1_000 || timeout > 30 * 60_000) throw new Error('VIDEO_QC_TIMEOUT');
   const dockerBin = options.dockerBin ?? process.env.CREWOS_DOCKER_BIN ?? 'docker';
   if (!/^[A-Za-z0-9_./-]{1,512}$/.test(dockerBin) || dockerBin.split('/').includes('..')) throw new Error('VIDEO_QC_DOCKER_BIN');
-  const sandbox = new Sandbox(options.image, inputsInfo.path, outputsInfo.path, dockerBin,
-    options.execFileImpl ?? defaultExec, timeout);
   buildMediaSandboxDockerArgs({ image: options.image, inputsDir: inputsInfo.path,
     outputsDir: outputsInfo.path, commandArgs: ['ffmpeg', '-version'] });
   const artifactNames: string[] = [];
@@ -741,15 +739,14 @@ export async function runVideoQc(options: VideoQcOptions): Promise<VideoQcReport
   let outputSha256: string | undefined;
   let inputDurations: { videoDurationSec: number; audioDurationSec: number } | undefined;
   let reviewArtifacts: VideoQcReport['reviewArtifacts'] = 'FAIL';
-  const restored: Array<{ dir: string; mode: number }> = [];
-  async function widen(dir: string, mode: number, bits: number): Promise<void> {
-    if (process.platform === 'win32' || (mode & bits) === bits) return;
-    await chmod(dir, mode | bits);
-    restored.push({ dir, mode });
-  }
+  const sources = [inputName];
+  // A masked cut also needs the original declared inputs for the frame-by-frame replay.
+  if (plan.sources.some(s => s.privacy.requiresMask)) sources.push(...plan.sources.map(s => s.path));
+  const files = await privateRenderStage(inputsInfo.path, outputsInfo.path, sources);
   try {
-    await widen(inputsInfo.path, inputsInfo.mode, 0o005);
-    await widen(outputsInfo.path, outputsInfo.mode, 0o007);
+    const inputSha256 = await sha256(path.join(files.inputs, inputName));
+    const sandbox = new Sandbox(options.image, files.inputs, files.outputs, dockerBin,
+      options.execFileImpl ?? defaultExec, timeout);
     try { toolVersions.ffmpeg = firstVersion(asText((await sandbox.run(['ffmpeg', '-version'])).stdout)); }
     catch { /* Report UNKNOWN; media gates still run. */ }
     try { toolVersions.ffprobe = firstVersion(asText((await sandbox.run(['ffprobe', '-version'])).stdout)); }
@@ -768,8 +765,8 @@ export async function runVideoQc(options: VideoQcOptions): Promise<VideoQcReport
         `loudnorm=I=-14:TP=-2:LRA=11:measured_I=${m.inputI}:measured_LRA=${m.inputLra}:measured_TP=${m.inputTp}:measured_thresh=${m.inputThresh}:offset=${m.targetOffset}:linear=true:print_format=json,aresample=48000:async=1:first_pts=0,apad=whole_dur=${targetDurationSec},atrim=end_sample=${Math.round(targetDurationSec * 48000)},asetpts=N/(48000*TB)`,
         '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-movflags', '+faststart',
         `/outputs/${MASTERED_NAME}`], false);
-      await ordinaryFile(path.join(outputsInfo.path, MASTERED_NAME));
-      outputSha256 = await sha256(path.join(outputsInfo.path, MASTERED_NAME));
+      await ordinaryFile(path.join(files.outputs, MASTERED_NAME));
+      outputSha256 = await sha256(path.join(files.outputs, MASTERED_NAME));
       artifactNames.push(MASTERED_NAME);
       mastering.verdict = 'PASS';
     } catch (error) {
@@ -783,7 +780,7 @@ export async function runVideoQc(options: VideoQcOptions): Promise<VideoQcReport
           `/outputs/${MASTERED_NAME}`]);
         if (!inputDurations) throw new Error('VIDEO_QC_INPUT_PROBE');
         const [spec, sync, actualDuration] = specGates(asText(probe.stdout), targetDurationSec,
-          await faststart(path.join(outputsInfo.path, MASTERED_NAME)), inputDurations);
+          await faststart(path.join(files.outputs, MASTERED_NAME)), inputDurations);
         gates.set('spec', spec); gates.set('av_sync', sync); durationSec = actualDuration;
       } catch (error) { gates.set('spec', notRun('spec', safeReason(error))); gates.set('av_sync', notRun('av_sync', safeReason(error))); }
 
@@ -822,14 +819,14 @@ export async function runVideoQc(options: VideoQcOptions): Promise<VideoQcReport
           clicks.map((item) => timecode(item.stepTimeSec))));
       } catch (error) { gates.set('seam', notRun('seam', safeReason(error))); }
 
-      try { gates.set('privacy', await privacyGate(plan, options, sandbox, inputsInfo.path, outputsInfo.path, targetDurationSec)); }
+      try { gates.set('privacy', await privacyGate(plan, options, sandbox, files.inputs, files.outputs, targetDurationSec)); }
       catch (error) { gates.set('privacy', notRun('privacy', safeReason(error))); }
       try { gates.set('overlay', overlayGate(plan, options.subtitleBoxes, options.subtitlePolicy)); }
       catch (error) { gates.set('overlay', notRun('overlay', safeReason(error))); }
       if (!options.transcriber || !options.expectedNarration?.text.trim()) {
         gates.set('transcript', notRun('transcript', !options.transcriber ? 'VIDEO_QC_TRANSCRIBER_MISSING' : 'VIDEO_QC_EXPECTED_TEXT'));
       } else {
-        const asrPath = path.join(outputsInfo.path, ASR_NAME);
+        const asrPath = path.join(files.outputs, ASR_NAME);
         try {
           await sandbox.run([...ffmpegInput(MASTERED_NAME), '-map', '0:a:0', '-vn', '-c:a', 'pcm_s16le',
             '-ar', '16000', '-ac', '1', `/outputs/${ASR_NAME}`], false);
@@ -855,27 +852,29 @@ export async function runVideoQc(options: VideoQcOptions): Promise<VideoQcReport
         await sandbox.run([...ffmpegInput(MASTERED_NAME), '-an', '-vf',
           `fps=1/2,scale=180:320,tile=5x${rows}:nb_frames=${count}:padding=4:margin=4:color=black`,
         '-frames:v', '1', '-q:v', '3', `/outputs/${SHEET_NAME}`], false);
-        await ordinaryFile(path.join(outputsInfo.path, SHEET_NAME));
+        await ordinaryFile(path.join(files.outputs, SHEET_NAME));
         artifactNames.push(SHEET_NAME);
         for (const [index, sec] of allSeamTimes(plan).entries()) {
           const name = `seam-${String(index).padStart(4, '0')}.jpg`;
           await sandbox.run([...ffmpegInput(MASTERED_NAME), '-ss', sec.toFixed(6), '-an',
             '-frames:v', '1', '-q:v', '2', `/outputs/${name}`], false);
-          await ordinaryFile(path.join(outputsInfo.path, name));
+          await ordinaryFile(path.join(files.outputs, name));
           artifactNames.push(name);
         }
         reviewArtifacts = 'PASS';
       } catch { reviewArtifacts = 'FAIL'; }
     }
+
+    const artifacts: VideoQcReport['artifacts'] = [];
+    for (const name of artifactNames) artifacts.push({ name, sha256: await sha256(path.join(files.outputs, name)) });
+    const report = finalizeVideoQcReport({ schemaVersion: VIDEO_QC_SCHEMA_VERSION, requiredGates,
+      gates: VIDEO_QC_GATE_IDS.map((id) => gates.get(id) ?? notRun(id, 'VIDEO_QC_NOT_EXECUTED')),
+      mastering, reviewArtifacts, toolVersions, imageDigest: options.image.split('@')[1]!, inputSha256,
+      ...(outputSha256 ? { outputSha256 } : {}), artifacts });
+    await writeFile(path.join(files.outputs, REPORT_NAME), `${JSON.stringify(report, null, 2)}\n`, { mode: 0o644 });
+    await files.publish([...artifactNames, REPORT_NAME]);
+    return report;
   } finally {
-    for (const entry of restored.reverse()) await chmod(entry.dir, entry.mode).catch(() => {});
+    await files.close();
   }
-  const artifacts: VideoQcReport['artifacts'] = [];
-  for (const name of artifactNames) artifacts.push({ name, sha256: await sha256(path.join(outputsInfo.path, name)) });
-  const report = finalizeVideoQcReport({ schemaVersion: VIDEO_QC_SCHEMA_VERSION, requiredGates,
-    gates: VIDEO_QC_GATE_IDS.map((id) => gates.get(id) ?? notRun(id, 'VIDEO_QC_NOT_EXECUTED')),
-    mastering, reviewArtifacts, toolVersions, imageDigest: options.image.split('@')[1]!, inputSha256,
-    ...(outputSha256 ? { outputSha256 } : {}), artifacts });
-  await writeFile(path.join(outputsInfo.path, REPORT_NAME), `${JSON.stringify(report, null, 2)}\n`, { mode: 0o644 });
-  return report;
 }

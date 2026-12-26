@@ -27,6 +27,8 @@ C1→C3 的最小绑定按 C1 已合并的 `mask-manifest-v1.json` 与 `mask-qc-
 
 ## 成片母带与自动质量门（C7）
 
+宿主先核验遮挡批准与输出目录，再把待检成片复制到私有父目录下的只读输入。仅在需要遮挡重放时带入剪辑计划声明的源文件。容器无权看到同级无关素材和宿主审批记录，调用方目录权限始终保持不变。结束只导出报告及列在报告中的产物，保留失败诊断，清理临时音轨和重放结果。
+
 `apps/server/src/media/video-qc.ts` 是独立的后渲染库入口；调用方交入 EDL v2、原始成片、预期口播、C1 manifest 的受信路径、固定 `media-ffmpeg@sha256` 镜像和必需门列表。它先在与渲染器相同的 rootless、非 root、无网络、只读根、受限 CPU／内存容器中执行两遍 `loudnorm`：第一遍保存 `input_i/input_lra/input_tp/input_thresh/target_offset`，第二遍按第一遍读数修正到 **-14 LUFS integrated、真峰值不高于 -2 dBTP**。输出使用 `-c:v copy`、AAC 48 kHz 和 `+faststart`，不重编码画面。报告保存原片、母带和审阅图的 SHA-256；报告本身不另存摘要。若母带或任何必需检查失败，产物不能交付。C9 负责实际调用与可恢复账本；此库不改渲染器或 EDL schema。
 
 | 门 ID | 阈值与原始证据 | 例外 |
