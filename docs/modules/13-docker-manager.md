@@ -127,6 +127,12 @@ MVP 的 Node 测试应在 20 秒内退出；超时要清理容器并留下完整
 
 `restart` 阶段需要宿主提供受控重启；缺少时只把依赖重启的持久化项记 `unevaluable`，同阶段不依赖重启的 required 项继续执行，总体保持 `unevaluable`。预览的 tmpfs 数据目录不满足跨重启持久化。真实 guest rootless daemon 已用合成 fixture 烟测镜像/网络/非 root/只读/资源限制与清理；真实生成应用和真实预览网关网络仍未验收。
 
+### 预览响应的浏览器权限
+
+每个健康租约使用单独的 localhost 子域，与指挥台隔离。网关在转发请求前和发回内容前核对租约，已停止、已过期或核验失败时不再返回应用内容。仅该租约的 HTML 文档可运行脚本、提交表单并访问同源接口。浏览器按 HTTP 响应头执行 CSP，嵌入文档无法更改该响应头。新窗口、子框架、后台 Worker 和跨源连接不在授权范围内。
+
+健康页、网关错误、图片、JSON 及其他非 HTML 响应采用无脚本和无同源授权的沙箱策略。网关拒绝 Service Worker 脚本申请，不允许租约结束后由后台脚本接管原地址。此约束与应用容器的网络隔离分别验收。
+
 ## Harness 验收
 
 PR #118 的假执行器测试见 [`self-media-feishu-wiring.test.ts`](../../test/self-media-feishu-wiring.test.ts)；固定摘要镜像在 Lima 中 rootless、无网络真渲染及同镜像 ffprobe 的结果需要单独现场记录，不能由 argv 断言代替。
