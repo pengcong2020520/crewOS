@@ -8,6 +8,12 @@
 
 Pi 节点提示已在产物路径映射与 `read_file` 作用域中列出本节点的输出 ID；结尾只提醒提交声明输出，避免同一次请求第三次复述同一 ID 清单。工具与发布校验仍按工作流声明限制实际读写。
 
+## Codex 输出截断时的续写
+
+Codex App Server 可能把输出触顶报告为失败。只有本轮最后一笔出口回执明确记录 `max_output_tokens`，且请求都已结算、用量完整、没有拒绝、未中断时，才允许在原线程保存草稿并请求分块补齐。不能根据 token 数相等或一条旧回执推断本轮截断。发生截断时不发布本轮草稿。
+
+每次续写占用已有的修复轮次、总请求数、时间和预算，节点不会获得额外额度。出现费用未知、取消、拒绝或达到限制时停止，留下可核对的事件。验收见 `test/codex-app-server-executor.test.ts` 中的模拟 App Server、真实本地计费代理和工作流测试。真实供应商的完成率需另测。
+
 ## Step 7 · Codex App Server 持久 attempt 与重型车道接线（施工契约）
 
 `WorkflowRunner` 对 `role.runtime === 'codex'` 的节点使用 `heavy` 并发车道（`pi` 保持 `standard`），并要求 `codex` 与 `pi` 一样经 `DurableRuntimeExecutor` 持有效 `attemptId` 完成结算与入账。`DurableRuntimeExecutor` 接受 `'pi'` 与 `'codex'` 两种外部持久运行时，`runtimeChargeDelta` 对二者执行同一 `RUNTIME_ATTEMPT_REQUIRED` 与至多一次扣费约束。
@@ -270,6 +276,14 @@ PR04 另验：两个群选择不同默认包；改默认后旧项目续跑仍命
 
 ### 4. 验收边界与方案差异
 原生编码桥的既有现场链证据见[历史验收](../archive/acceptance/2026-12-04-native-agent-wiki-acp-live.md)。新运行时接线与线上切换须另做现场验收。
+
+## 独立行为验收的最低证据
+
+本地验收和隔离容器共用同一份 AcceptanceSpec v1 校验。每份规格至少包含一项必验请求。省略 `required` 时默认必验，明确设为 `false` 的项只提供补充信息。若全是可选项或期望为空，规格必须在启动应用或调用探针前被拒绝。JSON 中的 `null` 不能满足对象类型，响应中缺失的标头也不能当作空值匹配。
+
+`test/container-acceptance.test.ts` 验证上述边界。该校验只保证存在有效断言，功能覆盖程度仍要结合用户提出的行为逐项评审。
+
+Pi 和 Codex 使用相同的架构验收示例。涉及数据内容或持久化时，架构角色应按已批准的契约写入一个可识别值，再对读回的字段或页面文本做必验断言。只有状态码无法证明内容正确。无响应体的接口仍可只校验状态码。`test/pi-agent-executor.test.ts` 核对两条运行时输入中的示例均符合协议，且能区分空响应与正确读回。
 
 ## 五角色生产加固 · PR-2（2026-12-07，离线）
 

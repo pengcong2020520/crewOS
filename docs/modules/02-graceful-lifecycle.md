@@ -2,6 +2,12 @@
 
 状态：部分。停收、在途任务排空、25 秒超时、租约释放与刷盘顺序已测；历史 macOS LaunchAgent 验收后，当前本机 Linux 常驻两个 Bot 的初始化失败退出、systemd 故障重启及受控 VM 冷启自启已实测。整机重启和活动预览租约中的故障恢复未验。
 
+## 候选包和标签包的启动前检查
+
+两条发布流水线都用 `node scripts/package-service.mjs <归档路径>` 生成和检查服务包。执行前需要完成构建。打包时明确列入 `config/models.json` 和 `config/bifrost-pricing.json`，两者都是生成网关配置的输入。禁止打入依赖目录、本地密钥、运行数据和工作区。标签发布仍须核对主分支、版本号与校验和。
+
+可把归档解到独立空目录，安装锁定依赖后运行 `node --input-type=module -e "import { expectedGatewayFiles } from './scripts/gateway-config.mjs'; console.log(Object.keys(await expectedGatewayFiles(process.cwd(), {})))"`。应生成三份配置的文件名，过程无需密钥或网络模型请求。
+
 ## Spec
 
 - **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L5，里程碑 M1，目标源码 `ops/graceful-lifecycle.ts`。

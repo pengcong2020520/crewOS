@@ -264,6 +264,14 @@ rl.on('line', async (line) => {
       return;
     }
 
+    const truncated = JSON.parse(modelRes.text).status === 'incomplete';
+    if (truncated || mode === 'turn-fails') {
+      if (mode === 'truncated-then-clean') await callModel();
+      send({ method: 'turn/completed', params: { threadId: msg.params.threadId,
+        turn: { id: turnId, status: mode === 'interrupted' ? 'interrupted' : 'failed', items: [], error: null } } });
+      return;
+    }
+
     const outDir = cwd;
     mkdirSync(path.join(outDir, 'app'), { recursive: true });
     mkdirSync(path.join(outDir, 'tests'), { recursive: true });
@@ -296,6 +304,7 @@ async function createCodexWorkflowFixture(options: {
   mockMode: string;
   sandbox?: NodeSandbox;
   maxRounds?: number;
+  maxRepairTurns?: number;
   maxDurationMs?: number;
   includeTestsValidator?: boolean;
 }) {
@@ -427,6 +436,7 @@ nodes:
     sandbox: defaultSandbox,
     command: process.execPath,
     args: [mockScript, options.mockMode, recordPath],
+    maxRepairTurns: options.maxRepairTurns,
   });
   const durable = new DurableRuntimeExecutor(db, 'codex', codexInner);
   const router = new RuntimeExecutorRouter({ codex: durable }, true);
@@ -593,6 +603,60 @@ test('CodexAppServerExecutor repairs failed sandbox tests on a follow-up turn an
     assert.match(published, /value = 42/);
   } finally {
     await f.close();
+  }
+});
+
+function billedTurn(truncated: boolean): Response {
+  return Response.json({ id: 'resp_bounded', model: 'gpt-6-luna', output: [], ...supplierUsage(.015),
+    ...(truncated ? { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } : {}) });
+}
+
+test('Codex only continues a settled output truncation within the original turn and cost caps', async () => {
+  let calls = 0;
+  const f = await createCodexWorkflowFixture({
+    mockMode: 'ok', maxRepairTurns: 1, maxRounds: 2, supplier: async () => billedTurn(++calls === 1),
+  });
+  try {
+    const done = await f.runner.resume(f.project.id);
+    assert.equal(done.status, 'waiting_gate');
+    assert.equal(f.gw.counts().bifrostInferences, 2);
+    assert.ok(Math.abs(done.spent_usd - .03) < 1e-9);
+    const attempts = f.db.raw.prepare('SELECT state, cost_known, charged_usd FROM runtime_attempts WHERE project_id=?')
+      .all(f.project.id);
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0]!.state, 'settled');
+    assert.equal(attempts[0]!.cost_known, 1);
+    assert.equal(attempts[0]!.charged_usd, done.spent_usd);
+    const events = f.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_output_truncated'")
+      .all(f.project.id);
+    assert.equal(events.length, 1);
+    assert.equal(JSON.parse(String(events[0]!.payload_json)).runtime, 'codex');
+    assert.match(await readFile(path.join(f.root, 'workspace', f.project.id, 'artifacts/app/server.mjs'), 'utf8'), /codex-built/);
+  } finally { await f.close(); }
+});
+
+test('Codex truncation stops on exhaustion, interruption, normal failure or a later clean receipt', async () => {
+  for (const [mode, repairs, maxRounds, calls, expected] of [
+    ['ok', 1, 4, 2, /CODEX_OUTPUT_TRUNCATED_LIMIT/],
+    ['ok', 0, 4, 1, /CODEX_OUTPUT_TRUNCATED_LIMIT/],
+    ['ok', 2, 1, 1, /CODEX_ROUND_LIMIT/],
+    ['interrupted', 2, 4, 1, /CODEX_ABORTED/],
+    ['turn-fails', 2, 4, 1, /CODEX_TURN_FAILED/],
+    ['truncated-then-clean', 2, 4, 2, /CODEX_TURN_FAILED/],
+  ] as const) {
+    let ordinal = 0;
+    const f = await createCodexWorkflowFixture({
+      mockMode: mode, maxRepairTurns: repairs, maxRounds,
+      supplier: async () => billedTurn(mode !== 'turn-fails' && (mode !== 'truncated-then-clean' || ++ordinal === 1)),
+    });
+    try {
+      await assert.rejects(f.runner.resume(f.project.id), expected);
+      assert.equal(f.gw.counts().bifrostInferences, calls);
+      assert.ok(Math.abs(f.db.getProject(f.project.id)!.spent_usd - calls * .015) < 1e-9);
+      const published = f.db.raw.prepare("SELECT * FROM artifact_revisions WHERE project_id=? AND rel_path='app/server.mjs'")
+        .all(f.project.id);
+      assert.equal(published.length, 0);
+    } finally { await f.close(); }
   }
 });
 

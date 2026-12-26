@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
+import { isOpenCodeGoEndpoint } from './opencode-session.js';
 import { EgressLeaseStore, type EgressCostSource, type EgressReceipt, type FinalReceipt, type LeaseApplication } from './egress-lease-store.js';
 
 export interface EgressConfiguredRates {
@@ -68,7 +69,7 @@ function configuredRatesFromEnv(env: NodeJS.ProcessEnv = process.env): EgressCon
 }
 
 const productionUpstream = 'https://opencode.ai/inference/go/openai';
-const maxResponseBytes = 8 * 1024 * 1024;
+export const maxVendorResponseBytes = 8 * 1024 * 1024;
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const amount = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -437,16 +438,21 @@ export async function startEgressLedgerProxy(options: EgressProxyOptions): Promi
       store.markDispatched(intent.requestId);
       dispatched = true;
       const upstream = route === '/v1/responses' ? upstreamResponses : upstreamChatCompletions;
+      const go = isOpenCodeGoEndpoint(upstream);
+      const requestedSession = req.headers['x-opencode-session'] ?? req.headers['x-bf-eh-x-opencode-session'];
+      const session = typeof requestedSession === 'string' && /^[a-zA-Z0-9._:-]{1,128}$/.test(requestedSession)
+        ? requestedSession : 'crewos-' + lease.id;
       // No retry loop and no redirects. This is the single physical supplier dispatch.
       const vendor = await (options.fetchImpl ?? fetch)(upstream, { method: 'POST', redirect: 'error',
         signal: controller.signal, headers: { authorization: `Bearer ${effectiveApiKey}`,
-          'content-type': 'application/json', 'user-agent': 'CrewOS-Egress/0.2.0' }, body: new Uint8Array(requestBody) });
+          'content-type': 'application/json', 'user-agent': 'CrewOS-Egress/0.2.0',
+          ...(go ? { 'x-opencode-session': session } : {}) }, body: new Uint8Array(requestBody) });
       if (!vendor.ok || !vendor.body) throw new Error('EGRESS_VENDOR_FAILED');
       const chunks: Uint8Array[] = [];
       let size = 0;
       for await (const chunk of vendor.body) {
         size += chunk.length;
-        if (size > maxResponseBytes) throw new Error('EGRESS_RESPONSE_TOO_LARGE');
+        if (size > maxVendorResponseBytes) throw new Error('EGRESS_RESPONSE_TOO_LARGE');
         chunks.push(chunk);
       }
       const bytes = Buffer.concat(chunks);
