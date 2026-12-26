@@ -1,3 +1,4 @@
+import { isOpenCodeGoEndpoint } from '../gateway/opencode-session.js';
 import { randomUUID } from 'node:crypto';
 import { isLocalLoopbackOrHostUrl, resolveOpenAiEndpoint, type ConfiguredModelRates,
   type ModelWireApi } from '../../../../packages/protocol/src/model-manifest.js';
@@ -101,12 +102,14 @@ export async function runRoleChat(profile: RoleProfile, turns: ChatTurn[], optio
   const apiKey = effectiveApiKey;
   if (options.wireApi === 'chat_completions') {
     const endpoint = resolveOpenAiEndpoint(baseUrl, '/v1/chat/completions');
+    const go = isOpenCodeGoEndpoint(endpoint);
     const response = await (options.fetchImpl ?? fetch)(endpoint, {
-      method: 'POST',
+      method: 'POST', redirect: 'error',
       signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${apiKey}`,
+        ...(go ? { 'user-agent': 'crewos/0.1', 'x-opencode-session': `crewos-${randomUUID()}` } : {}),
       },
       body: JSON.stringify({
         model: options.model,
@@ -163,9 +166,11 @@ export async function runRoleChat(profile: RoleProfile, turns: ChatTurn[], optio
     return { text, ...usage };
   }
 
-  const go = /^https:\/\/opencode\.ai\/(?:inference|zen)\/go(?:\/|$)/.test(baseUrl);
-  const response = await (options.fetchImpl ?? fetch)(`${baseUrl.replace(/\/+$/, '')}/v1/messages`, {
-    method: 'POST', signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
+  const endpoint = `${baseUrl.replace(/\/+$/, '')}/v1/messages`;
+  const go = isOpenCodeGoEndpoint(endpoint);
+  const response = await (options.fetchImpl ?? fetch)(endpoint, {
+    method: 'POST', redirect: 'error',
+    signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
     headers: {
       'content-type': 'application/json', 'anthropic-version': '2023-06-01',
       authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey,

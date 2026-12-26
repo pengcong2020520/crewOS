@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { isOpenCodeGoEndpoint } from '../../../apps/server/src/gateway/opencode-session.js';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -561,13 +562,17 @@ async function runLiveTurn(
       };
 
   const startedAt = Date.now();
+  const go = isOpenCodeGoEndpoint(endpoint);
+  const session = go ? createHash('sha256').update(request.threadId || request.taskId || randomUUID())
+    .digest('hex').slice(0, 32) : undefined;
   let response: Response;
   try {
     response = await fetchImpl(endpoint, {
-      method: 'POST',
+      method: 'POST', redirect: 'error',
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${apiKey}`,
+        ...(session ? { 'x-opencode-session': `crewos-eval-${session}` } : {}),
       },
       body: JSON.stringify(payload),
       signal: effectiveSignal,

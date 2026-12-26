@@ -9,8 +9,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { AgentSession, AgentSessionEvent, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { validateToolArguments } from '@earendil-works/pi-ai';
+import { type JsonValue, validateToolArguments } from '@earendil-works/pi-ai';
 import { createPrivateSession, PiAgentExecutor, safePiTimeoutDiagnostic } from '../apps/server/src/agents/pi-agent-executor.js';
+import { buildExternalRoleContext } from '../apps/server/src/agents/external-role-context.js';
+import { evaluateAcceptanceResponse, validateAcceptanceSpec, type AcceptanceSpec } from '../apps/server/src/eval/delivery-acceptance.js';
 import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
 import type { NodeSandbox, SandboxResult } from '../apps/server/src/sandbox/docker-node.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
@@ -139,6 +141,32 @@ async function prepareAppOutputs(session: FakeSession, server = 'export function
   await session.call('write_file', 'tests', { scope: 'output', artifact_id: 'app_tests',
     content: "import { test } from 'node:test'; test('status', () => {});" });
 }
+
+test('Pi and Codex show architects the same valid acceptance example that detects empty reads after restart', async t => {
+  const state = await fixture(async () => { throw new Error('CAPTURE_PROMPT_ONLY'); },
+    { pack: 'mvp-fullstack-crew', nodeId: 'design_contract' });
+  t.after(() => state.close());
+  const { project, node, workspace, pack, db } = state;
+  const external = await buildExternalRoleContext(db, { project, node, workspace, pack,
+    idempotencyKey: 'inspect-acceptance', signal: state.controller.signal });
+  await failed(state.execute);
+  function example(prompt: string): AcceptanceSpec {
+    const line = prompt.split('\n').find(value => value.startsWith('{"schemaVersion":1,"id":"'));
+    assert.ok(line, 'missing executable acceptance example');
+    const spec = JSON.parse(line) as AcceptanceSpec;
+    validateAcceptanceSpec(spec);
+    return spec;
+  }
+  const spec = example(state.sessions[0]!.prompts[0]!);
+  assert.deepEqual(example(external.prompt), spec);
+  const read = spec.phases.find(phase => phase.restart)?.requests.find(request =>
+    request.method === 'GET' && request.required !== false && request.expect.json?.equals !== undefined);
+  assert.ok(read);
+  const ok = new Response(null, { status: 200 });
+  assert.ok(evaluateAcceptanceResponse(read, ok, ''));
+  assert.ok(evaluateAcceptanceResponse(read, ok, '{"value":"stale"}'));
+  assert.equal(evaluateAcceptanceResponse(read, ok, '{"value":"example"}'), undefined);
+});
 
 test('pinned Pi SDK creates an in-memory private session with only declared tools', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-sdk-'));
@@ -296,6 +324,10 @@ test('the real Pi SDK sends a bounded first request with a large valid Wiki', as
     assert.equal(requests.length, 1);
     assert.ok(Buffer.byteLength(requests[0]!, 'utf8') < 256 * 1024);
     assert.doesNotMatch(requests[0]!, /WIKI_FULL_TEXT_MUST_STAY_OUT_OF_REAL_REQUEST/);
+    const body = JSON.parse(requests[0]!) as { input: Array<{ tools?: Array<{ name: string; parameters: unknown }> }> };
+    const schema = body.input.flatMap(item => item.tools ?? []).find(item => item.name === 'submit_questions')?.parameters;
+    assert.match(JSON.stringify(schema), /"default_option"/);
+    assert.match(JSON.stringify(schema), /"maxItems":3/);
   } finally {
     await state?.close();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -652,6 +684,35 @@ test('Pi gives chunked output guidance after a length stop without publishing a 
     assert.equal(result.artifacts.scope_brief, '完整范围');
     assert.equal(state.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_output_truncated'")
       .get(state.project.id)!.n, 1);
+  } finally { await state.close(); }
+});
+
+test('Pi declares the clarification contract to the SDK and checks cross-field rules before publishing', async () => {
+  const question = { id: 'access_1', question: '谁能查看记录？', reason: '决定读取权限',
+    options: [{ key: 'A', label: '公开' }, { key: 'B', label: '仅本部门' }], default_option: 'B' };
+  const state = await fixture(async (session) => {
+    const tool = session.tools.find(item => item.name === 'submit_questions')!;
+    const validate = (questions: JsonValue[]) => validateToolArguments(tool,
+      { type: 'toolCall', name: tool.name, id: 'shape', arguments: { questions } });
+    assert.doesNotThrow(() => validate([]));
+    assert.doesNotThrow(() => validate([question]));
+    for (const invalid of [
+      [{}], [{ ...question, id: 'not a valid id' }], [{ ...question, reason: '' }],
+      [{ ...question, options: ['A', 'B'] }], [{ ...question, options: question.options.slice(1) }],
+      [{ ...question, options: [{ key: 'Z', label: 'unknown' }, question.options[0]!] }],
+      [{ ...question, default_option: '0' }], [question, question, question, question],
+    ]) assert.throws(() => validate(invalid), /Validation failed for tool "submit_questions"/);
+    await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '访问范围待确认' });
+    await assert.rejects(session.call(tool.name, 'missing', { questions: [{ ...question, default_option: 'C' }] }),
+      /CLARIFY_QUESTION_DEFAULT_MISSING/);
+    await assert.rejects(session.call(tool.name, 'repeat', { questions: [question, question] }), /CLARIFY_QUESTION_ID_INVALID/);
+    await session.call(tool.name, 'ok', { questions: [question] });
+    session.charge();
+  });
+  try {
+    const result = await state.execute();
+    assert.deepEqual(JSON.parse(result.artifacts.clarify_questions!), [question]);
   } finally { await state.close(); }
 });
 

@@ -84,12 +84,34 @@ export interface AcceptanceRunInput {
 
 const identifier = /^[a-z][a-z0-9_-]{0,80}$/;
 
+function validExpectation(expect: AcceptanceExpectation): boolean {
+  if (!expect || typeof expect !== 'object' || Array.isArray(expect)) return false;
+  const statusCode = (value: number) => Number.isSafeInteger(value) && value >= 100 && value <= 599;
+  const { status, statusIn, textIncludes, headerEquals, json } = expect;
+  if (status !== undefined && !statusCode(status)) return false;
+  if (statusIn !== undefined && (!Array.isArray(statusIn) || !statusIn.length || !statusIn.every(statusCode))) return false;
+  if (textIncludes !== undefined && (typeof textIncludes !== 'string' || !textIncludes.length)) return false;
+  if (headerEquals !== undefined && (!headerEquals || typeof headerEquals !== 'object' || Array.isArray(headerEquals)
+    || !Object.keys(headerEquals).length || Object.entries(headerEquals).some(([name, value]) =>
+      !name.trim() || typeof value !== 'string'))) return false;
+  if (json !== undefined) {
+    if (!json || typeof json !== 'object' || typeof json.path !== 'string') return false;
+    if (json.type !== undefined && !['array', 'object', 'string', 'number', 'boolean'].includes(json.type)) return false;
+    if (json.length !== undefined && (!Number.isSafeInteger(json.length) || json.length < 0)) return false;
+    if (json.includes !== undefined && (typeof json.includes !== 'string' || !json.includes.length)) return false;
+    if (!json.path && json.equals === undefined && json.notEquals === undefined && json.type === undefined
+      && json.includes === undefined && json.length === undefined) return false;
+  }
+  return [status, statusIn, textIncludes, headerEquals, json].some(value => value !== undefined);
+}
+
 export function validateAcceptanceSpec(spec: AcceptanceSpec): void {
   if (spec?.schemaVersion !== acceptanceSchemaVersion || !identifier.test(spec.id) || !spec.title.trim()) {
     throw new Error('ACCEPTANCE_SPEC_INVALID');
   }
   if (!Array.isArray(spec.phases) || !spec.phases.length) throw new Error('ACCEPTANCE_SPEC_INVALID');
   const seen = new Set<string>();
+  let hasRequired = false;
   let first = true;
   for (const phase of spec.phases) {
     if (!identifier.test(phase.name) || !Array.isArray(phase.requests) || !phase.requests.length) {
@@ -111,14 +133,13 @@ export function validateAcceptanceSpec(spec: AcceptanceSpec): void {
       if (request.body !== undefined && (typeof request.body !== 'string' || request.body.length > 100_000)) {
         throw new Error('ACCEPTANCE_SPEC_INVALID');
       }
-      const expectation = request.expect;
-      if (!expectation || (!('status' in expectation) && !expectation.statusIn && !expectation.json
-        && !expectation.textIncludes && !expectation.headerEquals)) throw new Error('ACCEPTANCE_SPEC_INVALID');
-      if (expectation.status !== undefined && !Number.isSafeInteger(expectation.status)) {
+      if ((request.required !== undefined && typeof request.required !== 'boolean') || !validExpectation(request.expect)) {
         throw new Error('ACCEPTANCE_SPEC_INVALID');
       }
+      if (request.required !== false) hasRequired = true;
     }
   }
+  if (!hasRequired) throw new Error('ACCEPTANCE_SPEC_INVALID');
 }
 
 function readJsonPath(value: unknown, pointer: string): { found: boolean; value?: unknown } {
@@ -152,7 +173,7 @@ function matchesJson(expectation: NonNullable<AcceptanceExpectation['json']>, bo
     return 'JSON_VALUE_MISMATCH';
   }
   if (expectation.type !== undefined) {
-    const actual = Array.isArray(target.value) ? 'array' : typeof target.value;
+    const actual = target.value === null ? 'null' : Array.isArray(target.value) ? 'array' : typeof target.value;
     if (actual !== expectation.type) return 'JSON_TYPE_MISMATCH';
   }
   if (expectation.length !== undefined) {
@@ -179,7 +200,8 @@ export function evaluateAcceptanceResponse(request: AcceptanceRequest, response:
   }
   if (expectation.textIncludes !== undefined && !text.includes(expectation.textIncludes)) return 'TEXT_MISSING';
   for (const [name, expected] of Object.entries(expectation.headerEquals ?? {})) {
-    const actual = response.headers.get(name) ?? '';
+    const actual = response.headers.get(name);
+    if (actual === null) return 'HEADER_MISMATCH';
     // Compare content types by media type so `application/json; charset=utf-8`
     // satisfies a declared `application/json` without demanding exact bytes.
     const matches = name.toLowerCase() === 'content-type' && !expected.includes(';')
