@@ -731,6 +731,21 @@ async function loadStudio() {
     state.studio = studio; renderStudio();
   } catch { if (privateState.isCurrent(ticket)) $('studio-status').textContent = '已登记团队版本暂不可读取，请稍后刷新。'; }
 }
+function admissionLabel(release) {
+  if (release.admission === 'candidate') return '业务候选';
+  if (release.admission === 'archived') return '归档';
+  if (release.admission === 'verified') return '正式评测已核验';
+  if (release.admission === 'unverified') return '活动登记，评测证据不完整';
+  return '快照不可核验';
+}
+function evaluationLabel(release) {
+  if (release.admission === 'archived') return '仅供历史查询';
+  if (release.admission === 'candidate') return '候选快照未正式发布';
+  if (release.admission === 'verified' && release.evalPassed) return '通过，报告签名及绑定已核验';
+  if (!release.registryEvalPassed) return '未登记通过记录';
+  if (!release.antiHollowPassed) return '反空壳检查未通过';
+  return '缺少可核验的签名报告';
+}
 function renderStudio() {
   if (!state.auth?.paired || !privateState.isCurrent(privateState.capture())) state.studio = null;
   const studio = state.studio;
@@ -738,7 +753,7 @@ function renderStudio() {
   for (const id of ['studio-roles', 'studio-workflow', 'studio-evals', 'studio-release']) $(id).replaceChildren();
   if (!studio) { $('studio-status').textContent = '连接飞书身份后，只读查看本群已登记版本；不会读取工作区草稿。'; return; }
   for (const pack of studio.packs) {
-    const option = element('option', '', `${pack.id} · ${pack.version} · ${pack.objects.join(' / ')}`);
+    const option = element('option', '', `${pack.id} · ${pack.version} · ${admissionLabel(pack.release)} · ${pack.objects.join(' / ')}`);
     option.value = pack.hash; select.append(option);
   }
   state.studioKey = studio.packs.some((pack) => pack.hash === state.studioKey) ? state.studioKey : studio.packs[0]?.hash;
@@ -765,8 +780,9 @@ function renderStudio() {
   const report = pack.release.report;
   $('studio-evals').append(element('p', 'muted', Number.isFinite(report?.total)
     ? `报告：${report.passed}/${report.total} · ${report.evaluatedAt || '时间未登记'} · ${report.evaluationScope || report.scope || '范围未登记'}${report.signed === true ? ' · 签名已核验' : ''}` : '暂无可核验的已登记评测摘要；未自动调用模型。'));
-  $('studio-release').append(element('p', '', `登记状态：${pack.release.status === 'active' ? '已发布' : pack.release.status === 'canary' ? '候选' : '归档'}`),
-    element('p', '', `反空壳检查：${pack.release.antiHollowPassed ? '通过' : '未通过'}；评测门禁：${pack.release.evalPassed ? '通过' : '未通过'}`),
+  $('studio-release').append(element('p', '', `运行登记 · ${admissionLabel(pack.release)}`),
+    element('p', '', `反空壳检查 · ${pack.release.antiHollowPassed ? '通过' : '未通过'}`),
+    element('p', '', `工坊正式评测 · ${evaluationLabel(pack.release)}`),
     element('p', 'muted', studio.editing.reason));
 }
 function renderChannelConfig() {

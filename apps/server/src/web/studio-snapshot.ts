@@ -72,7 +72,8 @@ export async function studioSnapshot(db: CrewDb, repoRoot: string, chatId: strin
     const locked = projects.some((project) => project.pack_id === row.pack_id && project.pack_version === row.version && project.pack_hash === row.pack_hash);
     const base = { id: row.pack_id, version: row.version, hash: row.pack_hash,
       objects: [row.pack_id === channel.default_pack_id ? '群默认团队的登记版本' : '', locked ? '项目锁定版本' : ''].filter(Boolean),
-      release: { status: row.status, antiHollowPassed: row.anti_hollow_passed === 1, evalPassed: row.eval_passed === 1,
+      release: { status: row.status, antiHollowPassed: row.anti_hollow_passed === 1, registryEvalPassed: row.eval_passed === 1,
+        evalPassed: false, admission: 'unavailable',
         report: { status: 'unavailable' } as SafeReportSummary, editable: false } };
     try {
       const relative = path.relative(repoRoot, path.resolve(row.storage_dir));
@@ -98,6 +99,15 @@ export async function studioSnapshot(db: CrewDb, repoRoot: string, chatId: strin
         cases = (config.tests ?? []).slice(0, 30).map((item) => ({ description: text(item.description, 300),
           category: text(item.metadata?.crewosCase, 80), question: text(item.vars?.question, 2000) }));
       } catch { /* Explicit empty case list, never expose provider configuration. */ }
+      // A registered runtime candidate is runnable without a formal trial. Never upgrade it from
+      // the existence of a config, a copied report, or a database flag in isolation.
+      if (await hashPack(dir) !== row.pack_hash) throw new Error('PACK_CHANGED_DURING_SNAPSHOT');
+      const release = base.release;
+      const signed = 'signed' in release.report && release.report.signed === true;
+      release.evalPassed = row.status === 'active' && release.antiHollowPassed && release.registryEvalPassed && signed;
+      release.admission = row.status === 'archived' ? 'archived'
+        : row.status === 'canary' ? 'candidate'
+        : release.evalPassed ? 'verified' : 'unverified';
       packs.push({ ...base, roles, workflow: pack.workflow.nodes.map((node) => ({ id: node.id, label: node.label, type: node.type, role: node.role,
         outputs: node.outputs, validators: node.validators, next: node.next, onPass: node.onPass, rejectTarget: node.rejectTarget })), cases });
     } catch { packs.push({ ...base, unavailable: '已登记快照缺失或校验不符，未读取可变目录。' }); }
