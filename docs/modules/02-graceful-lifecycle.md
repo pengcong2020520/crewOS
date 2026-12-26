@@ -4,7 +4,9 @@
 
 ## 候选包和标签包的启动前检查
 
-两条发布流水线都用 `node scripts/package-service.mjs <归档路径>` 生成和检查服务包。执行前需要完成构建。打包时明确列入 `config/models.json` 和 `config/bifrost-pricing.json`，两者都是生成网关配置的输入。禁止打入依赖目录、本地密钥、运行数据和工作区。标签发布仍须核对主分支、版本号与校验和。
+两条发布流水线都用 `node scripts/package-service.mjs <归档路径>` 生成和检查服务包。执行前需要完成构建。打包时明确列入 `config/models.json` 和 `config/bifrost-pricing.json`，两者都是生成网关配置的输入。标签发布仍须核对主分支、版本号与校验和。
+
+服务包只接受列入清单的普通文件。打包前跳过 Mermaid 的独立安装目录，拒绝符号链接、其他依赖目录、工作区、本地凭据、数据库及其旁文件和本机导出的团队包。只随包分发根目录的 `.env.local.example` 模板。即使某份文件被 Git 忽略，也要单独检查。校验临时归档的必需输入后才替换目标，失败时删除临时归档、保留原文件。可用 `node --test scripts/package-service.test.mjs` 在合成目录验证。
 
 可把归档解到独立空目录，安装锁定依赖后运行 `node --input-type=module -e "import { expectedGatewayFiles } from './scripts/gateway-config.mjs'; console.log(Object.keys(await expectedGatewayFiles(process.cwd(), {})))"`。应生成三份配置的文件名，过程无需密钥或网络模型请求。
 
