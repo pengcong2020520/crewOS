@@ -4,14 +4,14 @@
 
 ## 2026-12-05 现场执行结果（DeepSeek-V4.1 Flash 接管）
 
-- 执行者与工具：OpenCode worker 实际模型 `opencode-go/deepseek-v4.1-flash`（满足用户“至少 DeepSeek-V4.1 Flash”）。现场为个人测试租户「ai 团队测试」群 `oc_4544b069ed7750afbc44af1563207404`，已登录飞书 pid 699；操作经由 `orca-computer-use` 读取新鲜 UI 并用飞书 UI 完成立项与 `gate_kickoff` 审批。
+- 执行者与工具：OpenCode worker 实际模型 `opencode-go/deepseek-v4.1-flash`（满足用户“至少 DeepSeek-V4.1 Flash”）。现场使用个人测试群，已登录飞书 pid 699；操作经由 `orca-computer-use` 读取新鲜 UI 并用飞书 UI 完成立项与 `gate_kickoff` 审批。
 - 版本化口径：`case_set=f3-complexity-v1`、`acceptance=deterministic-v1`。本轮锁定包为当前 active 的 `studio-native-wiki-20261204` 0.1.0，`pack_hash=d53b0caeeaa0e61f3af962e221c94a04d7c5bbf475fc222b669f5266f245c1a7`；原计划的 `mvp-fullstack-crew` 0.2.7 为 `eval_passed=0` canary，按协调者裁决未采用。F3 结论只代表该 active 包。
 - 兼容性核对（执行前）：包内五角色齐全；三份应用产物为 `app/server.mjs`、`app/public/index.html`、`tests/server.test.mjs`；预览契约固定 `node /work/app/server.mjs`、`HOST/PORT/CREWOS_DATA_DIR`、源码只读挂载与 tmpfs 数据目录；与 medium/complex 题面的页面标记、JSON 接口和 `CREWOS_DATA_DIR` 持久化要求结构兼容，故未在准入阶段停止。
 - 真实执行模型（CrewOS 侧）：provider `opencode-go`，model `gpt-6-luna`（`MODEL_BASE_URL=https://opencode.ai/inference/go/anthropic`）。guest 代码指纹沿用交接值：`feishu-dev.js` sha256 `a0c6444f40d449baa9be2e71c50d6e811ed49637e3ca527c8271026ab7ed9829`，`admin-dev.js` sha256 `47525f232640445cd998ca6a207c57f953becd80c973b128fd1695c914b1ecdb`；guest rootless Docker 29.10.1，执行前无预览容器、无租约网络、无 `crewos-*` 卷。
 
 ### Case M · medium 留言板
 
-- 项目：`P-0024` / `e2d63226-0438-4f90-8e7d-cc5af5d4a0be`，2026-12-05T02:18:02Z 由群主输入框 `/new` 创建；飞书 root `om_x100b7e030b5298a0cf9916c0d61aa84`。范围书与空澄清题已发布，负责人经飞书 UI 在话题内 `/approve P-0024` 通过 `gate_kickoff`。
+- 项目：`P-0024` / `e2d63226-0438-4f90-8e7d-cc5af5d4a0be`，2026-12-05T02:18:02Z 由群主输入框 `/new` 创建；飞书 root `<message-fe7d1f68>`。范围书与空澄清题已发布，负责人经飞书 UI 在话题内 `/approve P-0024` 通过 `gate_kickoff`。
 - 运行与费用（全部 `cost_known=1`，合计 `$0.02983792`，未超单步 `$0.45` 与项目 `$2.50`）：
   - `clarify_scope` · openclaw · `718542af-133d-4980-8d3b-485f5b62f046` · settled · `$0.00347414`
   - `design_contract` 首次 · openclaw · `3476691f-7ca2-45c5-91e9-079c4d616d99` · `GATEWAY_VENDOR_RESPONSE_INCOMPLETE` · `$0.00360186`（基础设施故障，按计划仅一次受控重试）
@@ -28,12 +28,12 @@
 
 ### 现场交还
 
-- 本轮无在途项目、无预览租约、无费用新增于 P-0023。窗口交还 hcn9，F3 后续归 F4 协调；PR #90 保持 OPEN 未合并，文档与逐项结果随本轮提交更新。
+- 本轮无在途项目、无预览租约、无费用新增于 P-0023。窗口交还个人测试租户，F3 后续归 F4 协调；PR #90 保持 OPEN 未合并，文档与逐项结果随本轮提交更新。
 
 ## 前置条件
 
-- F2 完成 hcn9 / P-0023 占用交接，窗口内不与 F2 或其他 Agent 并发使用同一测试应用与租户。
-- 使用已登录的**飞书测试租户**和「ai 团队测试」群；只使用合成数据，不触碰公司租户、P-0018、P-0021 或生产项目。
+- F2 完成个人测试租户 / P-0023 占用交接，窗口内不与 F2 或其他 Agent 并发使用同一测试应用与租户。
+- 使用已登录的**飞书测试租户**和个人测试群；只使用合成数据，不触碰公司租户、P-0018、P-0021 或生产项目。
 - 逐个执行：先 `medium`，完成、取证、确认无残留后再执行 `complex`；不并行发起两个项目。
 - 真实产物只进入既有 Docker 无网、只读、非 root 沙箱或预览容器。禁止把真实 Agent 产物交给 `eval:tiers` 的本机执行器（它要求 `trust: trusted-local-fixtures`，只用于受信任夹具）。
 - 现场 HTTP 验收使用 [`eval:probe`](#容器内-http-探针)，探针容器必须与已批准的预览容器同处一个 `crewos-preview-net-<lease>` 内部网络。未获批准的容器、公网地址或其他 Docker 网络一律拒绝。
@@ -43,7 +43,7 @@
 
 ### Case M · medium 留言板
 
-- 触发：在「ai 团队测试」群结构化 @Bot 创建项目，使用 `mvp-fullstack-crew`。题面必须逐项写明下列接口、字段、响应与页面标记（合成数据，token 仅测试用）：
+- 触发：在个人测试群结构化 @Bot 创建项目，使用 `mvp-fullstack-crew`。题面必须逐项写明下列接口、字段、响应与页面标记（合成数据，token 仅测试用）：
   - 页面 `GET /` 返回 200，且包含 `id="entry-form"`。
   - `POST /api/entries`，JSON 字段 `name`、`message`；成功 201，响应 `{"ok":true}`。
   - 空 `name` 或空 `message` 返回 400，响应 `{"error":"missing_field"}`；非法 JSON 返回 400。

@@ -39,7 +39,7 @@ test('five roles carry a scope rejection through repair, BLOCK, document return 
   const dbFile = path.join(root, 'data/state.sqlite');
   let db = new CrewDb(dbFile);
   t.after(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
-  const project = db.createProject({ title: '合成个人记录', demand: '交付个人记录 Web 应用', chatId: 'hcn9-fixture',
+  const project = db.createProject({ title: '合成个人记录', demand: '交付个人记录 Web 应用', chatId: 'test-fixture',
     rootId: 'root-fixture', ownerId: 'owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
     packHash: await hashPack(pack.dir), entryNodeId: pack.workflow.entry, budgetLimitUsd: 2.5, stepLimitUsd: .45 });
   const calls: string[] = [];
@@ -85,16 +85,16 @@ test('five roles carry a scope rejection through repair, BLOCK, document return 
       current.raw.prepare(`INSERT INTO feishu_doc_bindings(project_id,artifact_id,feishu_doc_id,last_synced_ver,last_doc_rev_id)
         VALUES (?,?,?,?,?) ON CONFLICT(project_id,artifact_id) DO UPDATE SET last_synced_ver=excluded.last_synced_ver,
         last_doc_rev_id=excluded.last_doc_rev_id`).run(target.id, id, 'fixture-doc', docSyncs, docSyncs);
-      return { docId: 'fixture-doc', url: 'https://hcn9zwu8a0fz.feishu.cn/docx/fixture-doc', revision: docSyncs };
+      return { docId: 'fixture-doc', url: 'https://example.feishu.cn/docx/fixture-doc', revision: docSyncs };
     } };
     return new WorkflowRunner(current, root, pack, executor, undefined, sandbox, sink);
   };
   let runner = makeRunner(db);
-  const message = (id: string, text: string): InboundGroupMessage => ({ domain: 'feishu', chatId: 'hcn9-fixture',
+  const message = (id: string, text: string): InboundGroupMessage => ({ domain: 'feishu', chatId: 'test-fixture',
     chatType: 'group', messageId: id, rootId: 'root-fixture', senderUnionId: 'owner', mentionedBusinessBot: false, text });
   const ingest = (id: string, content: string): Extract<IngressResult, { kind: 'slash' }> => {
     const result = ingestBusinessMessage(db, runner.lanes,
-      { allowedGroupChats: new Set(['hcn9-fixture']), pack, packHash: project.pack_hash, runner }, message(id, content));
+      { allowedGroupChats: new Set(['test-fixture']), pack, packHash: project.pack_hash, runner }, message(id, content));
     assert.equal(result.kind, 'slash');
     return result as Extract<IngressResult, { kind: 'slash' }>;
   };
