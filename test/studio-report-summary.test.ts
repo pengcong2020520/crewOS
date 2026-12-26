@@ -71,6 +71,7 @@ test('studio projects a signed historical formal report from the exact registere
     const value = await f.snapshot(), report = value.packs[0].release.report;
     assert.deepEqual(report, { total: 8, passed: 8, failures: 0, errors: 0, evaluatedAt: '2020-01-01T00:00:00.000Z', evaluationScope, signed: true });
     assert.equal(value.packs[0].release.evalPassed, true);
+    assert.equal(value.packs[0].release.admission, 'verified');
     const serialized = JSON.stringify(value);
     assert.doesNotMatch(serialized, /PRIVATE_REPORT_BODY|PRIVATE_PROVIDER_IDENTIFIER|old-formal-summary/);
     assert.equal(serialized.includes(f.report.signature), false);
@@ -118,5 +119,30 @@ test('legacy, oversized and symlinked reports never turn request counts or untru
     await rm(path.join(f.dir, 'crewpack.eval.json')); await symlink(outside, path.join(f.dir, 'crewpack.eval.json'));
     const value = await f.snapshot(); assert.deepEqual(value.packs[0].release.report, { status: 'unavailable' });
     assert.match(value.packs[0].unavailable, /快照缺失或校验不符/); assert.doesNotMatch(JSON.stringify(value), /PRIVATE_REPORT_DO_NOT_READ/);
+  } finally { await f.close(); }
+});
+
+test('a signed report, a runtime candidate and a release flag are separate evidence', async () => {
+  const f = await fixture();
+  try {
+    for (const [status, admitted, checked, admission] of [
+      ['canary', 0, 1, 'candidate'], ['canary', 1, 1, 'candidate'], ['active', 0, 1, 'unverified'],
+      ['active', 1, 0, 'unverified'], ['archived', 1, 1, 'archived'],
+    ] as const) {
+      f.db.raw.prepare('UPDATE crew_packs SET status=?,eval_passed=?,anti_hollow_passed=?').run(status, admitted, checked);
+      const { release } = (await f.snapshot()).packs[0];
+      assert.equal(release.admission, admission);
+      assert.equal(release.report.signed, true);
+      assert.equal(release.registryEvalPassed, admitted === 1);
+      assert.equal(release.evalPassed, false);
+    }
+    f.db.raw.prepare("UPDATE crew_packs SET status='active',eval_passed=1,anti_hollow_passed=1").run();
+    await rm(path.join(f.dir, 'crewpack.eval.json'));
+    await f.refreshHash();
+    const { release } = (await f.snapshot()).packs[0];
+    assert.equal(release.admission, 'unverified');
+    assert.equal(release.registryEvalPassed, true);
+    assert.equal(release.evalPassed, false);
+    assert.equal(release.report.status, 'unavailable');
   } finally { await f.close(); }
 });
