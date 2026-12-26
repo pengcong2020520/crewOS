@@ -2,8 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { Type } from 'typebox';
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
-  type AgentSession, type ToolDefinition } from '@earendil-works/pi-coding-agent';
+import type { AgentSession, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { RoleExecutor, ExecutionResult } from '../engine/workflow.js';
 import type { CrewDb } from '../store/db.js';
 import { redactSandboxFailureExcerpt, type NodeSandbox, type SandboxResult } from '../sandbox/docker-node.js';
@@ -38,7 +37,20 @@ const maxRecoverableToolFailures = 4;
 const maxRecoverableTestFailures = 8;
 const maxTestDiagnosticChars = 4_000;
 
+// Keep invalid configuration and unavailable workspace diagnostics independent of loading
+// the full session SDK. The ESM cache also serves direct (non-service) session callers.
+const loadSessionSdk = () => import('@earendil-works/pi-coding-agent');
+
+export async function preflightPiSdk(runtimes: ReadonlySet<string>): Promise<void> {
+  if (!runtimes.has('pi')) return;
+  const sdk = await loadSessionSdk();
+  if (typeof sdk.createAgentSession !== 'function' || typeof sdk.DefaultResourceLoader !== 'function'
+    || typeof sdk.ModelRuntime?.create !== 'function' || typeof sdk.SessionManager?.inMemory !== 'function'
+    || typeof sdk.SettingsManager?.inMemory !== 'function') throw new Error('PI_SESSION_SDK_UNAVAILABLE');
+}
+
 export async function createPrivateSession(options: FactoryInput): Promise<AgentSession> {
+  const { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } = await loadSessionSdk();
   const runtime = await ModelRuntime.create({ authPath: path.join(options.agentDir, 'auth.json'),
     modelsPath: null, allowModelNetwork: false, refreshOnCreate: false, signal: options.signal });
   await runtime.setRuntimeApiKey(options.providerId, options.apiKey, { signal: options.signal });

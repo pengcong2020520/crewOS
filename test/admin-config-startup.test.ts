@@ -29,3 +29,18 @@ test('admin entry rejects a notification chat outside the operations allowlist b
     assert.equal(existsSync(databasePath), false);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('loading role definitions and an inventory without Pi never loads the session SDK', () => {
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', [
+    "import { registerHooks } from 'node:module';",
+    "import assert from 'node:assert/strict';",
+    "registerHooks({resolve(id, context, next) {",
+    "  if (id === '@earendil-works/pi-coding-agent') throw new Error('SDK_UNAVAILABLE_FIXTURE');",
+    "  return next(id, context);",
+    "}});",
+    "const {preflightPiSdk} = await import('./dist/apps/server/src/agents/pi-agent-executor.js');",
+    "await preflightPiSdk(new Set(['codex']));",
+    "await assert.rejects(preflightPiSdk(new Set(['pi'])), /SDK_UNAVAILABLE_FIXTURE/);",
+  ].join('\n')], { encoding: 'utf8', timeout: 5000, env: { PATH: process.env.PATH } });
+  assert.equal(child.status, 0, child.stderr);
+});
