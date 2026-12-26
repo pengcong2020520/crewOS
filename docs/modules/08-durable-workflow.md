@@ -1,5 +1,11 @@
 # 08-durable-workflow · 持久化工作流
 
+## Codex 输出截断时的续写
+
+Codex App Server 可能把输出触顶报告为失败。只有本轮最后一笔出口回执明确记录 `max_output_tokens`，且请求都已结算、用量完整、没有拒绝、未中断时，才允许在原线程保存草稿并请求分块补齐。不能根据 token 数相等或一条旧回执推断本轮截断。发生截断时不发布本轮草稿。
+
+每次续写占用已有的修复轮次、总请求数、时间和预算，节点不会获得额外额度。出现费用未知、取消、拒绝或达到限制时停止，留下可核对的事件。验收见 `test/codex-app-server-executor.test.ts` 中的模拟 App Server、真实本地计费代理和工作流测试。真实供应商的完成率需另测。
+
 ## Step 7 · Codex App Server 持久 attempt 与重型车道接线（施工契约）
 
 `WorkflowRunner` 对 `role.runtime === 'codex'` 的节点使用 `heavy` 并发车道（`pi` 保持 `standard`），并要求 `codex` 与 `pi` 一样经 `DurableRuntimeExecutor` 持有效 `attemptId` 完成结算与入账。`DurableRuntimeExecutor` 接受 `'pi'` 与 `'codex'` 两种外部持久运行时，`runtimeChargeDelta` 对二者执行同一 `RUNTIME_ATTEMPT_REQUIRED` 与至多一次扣费约束。
