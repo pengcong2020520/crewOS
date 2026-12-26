@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CrewDb } from '../dist/apps/server/src/store/db.js';
 import { startConsoleServer } from '../dist/apps/server/src/web/console-server.js';
+import { loadCrewPack } from '../dist/packages/protocol/src/crew.js';
 import { hashPack } from '../dist/packages/protocol/src/hash.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -53,13 +54,15 @@ async function main() {
   try {
     const packDir = path.join(temporary, 'crews', 'mvp-brief-spec-crew');
     await cp(path.join(repoRoot, 'crews', 'mvp-brief-spec-crew'), packDir, { recursive: true });
+    const { manifest, workflow } = await loadCrewPack(packDir);
     const packHash = await hashPack(packDir);
     db.raw.prepare(`INSERT INTO channels(chat_id,name,default_pack_id,created_at)
-      VALUES ('synthetic-diff','合成版本验收','mvp-brief-spec-crew','now')`).run();
+      VALUES ('synthetic-diff','合成版本验收',?,'now')`).run(manifest.id);
     const createProject = (title, rootId) => db.createProject({
       title, demand: 'synthetic browser acceptance', chatId: 'synthetic-diff', rootId,
-      ownerId: 'synthetic-owner', packId: 'mvp-brief-spec-crew', packVersion: '0.1.1',
-      packHash, entryNodeId: 'clarify_scope', budgetLimitUsd: 2.5, stepLimitUsd: 0.45,
+      ownerId: 'synthetic-owner', packId: manifest.id, packVersion: manifest.version,
+      packHash, entryNodeId: workflow.entry,
+      budgetLimitUsd: manifest.budget.defaultProjectLimitUsd, stepLimitUsd: manifest.budget.defaultStepLimitUsd,
     });
     const comparison = createProject('版本对照项目', 'diff-root');
     const empty = createProject('空白项目', 'empty-root');
