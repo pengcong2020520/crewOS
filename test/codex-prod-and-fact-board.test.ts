@@ -22,7 +22,7 @@ import { durablePiMockExecutor } from './helpers/offline-pi.js';
 
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
 const acceptance = JSON.stringify({ schemaVersion: 1, id: 'probe-acceptance', title: '黑盒验收清单',
-  phases: [{ name: 'initial', requests: [{ id: 'health', description: '健康检查', method: 'GET', path: '/', expect: { status: 200 } }] }] });
+  phases: [{ name: 'initial', requests: [{ id: 'health', description: '健康检查', method: 'GET', path: '/', expect: { status: 200, textIncludes: 'healthy' } }] }] });
 
 async function writeSyntheticPack(root: string): Promise<string> {
   const dir = path.join(root, 'crews', 'fact-board-test-crew');

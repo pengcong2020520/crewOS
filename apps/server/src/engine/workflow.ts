@@ -20,9 +20,9 @@ import { redactSandboxFailureExcerpt, type NodeSandbox } from '../sandbox/docker
 import { runtimeChargeDelta } from '../agents/durable-runtime-executor.js';
 import type { RuntimeUsageProof } from '../agents/runtime-error.js';
 import { syncSharedFactBoard, syncSharedFactBoardSync } from '../agents/shared-fact-board.js';
-import { validateAuditSpec } from '../eval/audit-probe.js';
+import { validateAcceptancePlan, type AcceptancePolicy } from '../eval/audit-spec.js';
 import { type AuditDefect, fallbackBlockSummary, isAuditVerdictPassed, parseAuditVerdict } from './audit-verdict.js';
-import { validateAcceptanceSpec, type AcceptanceRunResult, type AcceptanceSpec } from '../eval/delivery-acceptance.js';
+import type { AcceptanceRunResult, AcceptanceSpec } from '../eval/delivery-acceptance.js';
 import { validateEditPlan } from '../media/edl-schema.js';
 import { validateSelfMediaArtifacts } from '../media/self-media-packager.js';
 
@@ -31,7 +31,7 @@ export interface ExecutionResult { costUsd: number; artifacts: Record<string, st
   usageProof?: RuntimeUsageProof }
 export interface RoleExecutor {
   execute(input: { project: ProjectRow; node: WorkflowNode; workspace: RoleWorkspace; pack: CrewPack; idempotencyKey: string;
-    signal: AbortSignal; runtimeAttempt?: { attemptId: string; markDispatched(): void } }): Promise<ExecutionResult>;
+    signal: AbortSignal; acceptancePolicy?: AcceptancePolicy; runtimeAttempt?: { attemptId: string; markDispatched(): void } }): Promise<ExecutionResult>;
   readonly budgetRestartMode?: 'new-attempt-with-draft';
 }
 export interface DeliveryDocSink {
@@ -62,6 +62,11 @@ export class WorkflowRunner {
   constructor(readonly db: CrewDb, readonly repoRoot: string, readonly pack: CrewPack, readonly executor: RoleExecutor,
     readonly lanes = new Lanes(), readonly sandbox?: NodeSandbox, readonly docSink?: DeliveryDocSink,
     readonly blackBoxProbe?: BlackBoxProbeRunner) {}
+
+  private get acceptancePolicy(): AcceptancePolicy {
+    if (!this.blackBoxProbe) return 'basic';
+    return this.pack.workflow.nodes.some(n => n.releaseEvidence) ? 'release' : 'probe';
+  }
 
   private artifact(id: string) {
     const declaration = this.pack.manifest.artifacts.find((item) => item.id === id);
@@ -191,7 +196,7 @@ export class WorkflowRunner {
       const raw = await readFile(await assertSafePath(artifactsDir, declaration.path));
       specHash = createHash('sha256').update(raw).digest('hex');
       const spec = JSON.parse(raw.toString('utf8')) as AcceptanceSpec;
-      validateAcceptanceSpec(spec);
+      validateAcceptancePlan(spec, this.acceptancePolicy);
       specId = spec.id;
       const producer = this.pack.workflow.nodes.find(n => n.outputs?.includes(declaration.id));
       if (producer) {
@@ -323,7 +328,8 @@ export class WorkflowRunner {
         workspace.artifactsDir, auditSourceHash, signal)) return;
       const lane = role.runtime === 'codex' ? 'heavy' : 'standard';
       result = await this.lanes.runInLane(lane, () => this.executor.execute({
-        project, node, workspace, pack: this.pack, idempotencyKey: `${project.id}:${node.id}:${lineage}`, signal,
+        project, node, workspace, pack: this.pack, acceptancePolicy: this.acceptancePolicy,
+        idempotencyKey: `${project.id}:${node.id}:${lineage}`, signal,
       }), signal);
       if (!Number.isFinite(result.costUsd) || result.costUsd < 0) throw new Error('INVALID_COST');
       if ((role.runtime === 'pi' || role.runtime === 'codex') && !result.attemptId) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
@@ -670,8 +676,7 @@ export class WorkflowRunner {
       let parsed: AcceptanceSpec;
       try { parsed = JSON.parse(raw) as AcceptanceSpec; }
       catch { throw new Error(`ACCEPTANCE_SPEC_INVALID: ${id}`); }
-      if (this.blackBoxProbe) validateAuditSpec(parsed, this.pack.workflow.nodes.some(n => n.releaseEvidence));
-      else validateAcceptanceSpec(parsed);
+      validateAcceptancePlan(parsed, this.acceptancePolicy);
     }
   }
 

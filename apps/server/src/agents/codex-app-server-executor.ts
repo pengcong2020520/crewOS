@@ -15,15 +15,14 @@ import type { CrewDb } from '../store/db.js';
 import { CodexAttemptMeter, codexRequestReserveUsd, readCodexAttemptKnownUsage } from './codex-attempt-meter.js';
 import { CodexJsonRpcClient, resolveCodexBinary } from './codex-jsonrpc-client.js';
 import { inspectBudgetRestartDraft } from './budget-restart-draft.js';
-import { assertExternalReturnChanges, buildExternalRoleContext, readGatewayBaseline,
-  type ExternalRoleWikiContextProvider } from './external-role-context.js';
+import { acceptanceDraftIssue, acceptanceRepairHint, assertExternalReturnChanges,
+  buildExternalRoleContext, readGatewayBaseline, type ExternalRoleWikiContextProvider } from './external-role-context.js';
 import { createExternalRoleWiki } from './external-role-wiki.js';
 import { safePiTimeoutDiagnostic } from './pi-agent-executor.js';
 import type { PiGatewayConfig } from './pi-gateway-client.js';
 import { listSkillReferences, loadRoleProfile, readSkillReferenceBytes } from './role-profile.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { RuntimeExecutionError, type RuntimeUsageProof } from './runtime-error.js';
-import { validateAcceptanceSpec, type AcceptanceSpec } from '../eval/delivery-acceptance.js';
 
 type ExecuteInput = Parameters<RoleExecutor['execute']>[0];
 
@@ -761,18 +760,9 @@ export class CodexAppServerExecutor implements RoleExecutor {
               }));
             })
             .find((item) => item.code);
-          const acceptanceIssue = acceptanceOutput ? (() => {
-            try {
-              validateAcceptanceSpec(JSON.parse(artifacts[acceptanceOutput.id]!) as AcceptanceSpec);
-              return undefined;
-            } catch {
-              return {
-                validator: 'acceptance_spec_json' as const,
-                artifactId: acceptanceOutput.id,
-                code: `ACCEPTANCE_SPEC_INVALID: ${acceptanceOutput.id}`,
-              };
-            }
-          })() : undefined;
+          const acceptanceIssue = acceptanceOutput
+            ? acceptanceDraftIssue(acceptanceOutput.id, artifacts[acceptanceOutput.id]!, input.acceptancePolicy)
+            : undefined;
           const deliveryIssue = node.outputs.filter((id) => {
             const output = pack.manifest.artifacts.find((artifact) => artifact.id === id);
             return output?.syncFeishuDoc && output.path.endsWith('.md');
@@ -785,7 +775,9 @@ export class CodexAppServerExecutor implements RoleExecutor {
               artifactId: contentIssue.artifactId, code: contentIssue.code,
             });
             if (++repairAttempts > this.maxRepairTurns) throw new Error(`CODEX_DRAFT_VALIDATION_LIMIT: ${contentIssue.code}`);
-            nextPrompt = `声明产物 ${contentIssue.artifactId} 未通过 ${contentIssue.validator}（${contentIssue.code}），请修正后结束本轮。`;
+            const hint = contentIssue.validator === 'acceptance_spec_json'
+              ? acceptanceRepairHint(input.acceptancePolicy) : '请修正后结束本轮';
+            nextPrompt = `声明产物 ${contentIssue.artifactId} 未通过 ${contentIssue.validator}（${contentIssue.code}）。${hint}。`;
             continue;
           }
 
