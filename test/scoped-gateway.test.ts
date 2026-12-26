@@ -146,7 +146,7 @@ test('formal pack eval signs exact Bifrost and ledger receipts without a raw sup
     const manifest = YAML.parse(await readFile(path.join(packDir, 'crew.yaml'), 'utf8')) as { id: string };
     manifest.id = 'eval-pi-crew';
     await writeFile(path.join(packDir, 'crew.yaml'), YAML.stringify(manifest));
-    await mkdir(path.join(packDir, 'evals'));
+    await mkdir(path.join(packDir, 'evals'), { recursive: true });
     const nodes = ['clarify_scope', 'design_contract', 'implement_app', 'independent_audit', 'compose_delivery_doc'];
     const kinds = ['normal', 'normal', 'format', 'refusal', 'unauthorized'];
     await writeFile(path.join(packDir, 'evals/promptfooconfig.yaml'), YAML.stringify({

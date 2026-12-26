@@ -101,7 +101,7 @@ function packageInput(patch: Partial<PackageSelfMediaInput> & { hostInputsDir: s
 test('self-media-studio pack loads, hashes stably, and passes the pi doctor', async () => {
   const pack = await loadCrewPack(packDir);
   assert.equal(pack.manifest.id, 'self-media-studio');
-  assert.equal(pack.manifest.version, '0.1.1');
+  assert.equal(pack.manifest.version, '0.1.2');
   assert.equal(pack.manifest.executionMode, 'active');
   assert.equal(pack.manifest.roles.every((role) => role.runtime === 'pi'), true);
   const [first, second] = await Promise.all([hashPack(pack.dir), hashPack(pack.dir)]);

@@ -42,7 +42,7 @@ async function sourcePack(): Promise<{ dir: string; packDir: string }> {
   const dir = await mkdtemp(path.join(tmpdir(), 'crewpack-release-test-'));
   const packDir = path.join(dir, 'pack');
   await cp(path.resolve('crews/mvp-fullstack-crew'), packDir, { recursive: true });
-  await mkdir(path.join(packDir, 'evals'));
+  await mkdir(path.join(packDir, 'evals'), { recursive: true });
   await writeFile(path.join(packDir, 'evals/promptfooconfig.yaml'), YAML.stringify(packAwareConfig()));
   return { dir, packDir };
 }
