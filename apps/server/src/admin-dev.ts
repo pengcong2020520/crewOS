@@ -10,6 +10,7 @@ import { ForgeEvalJobs } from './ops/forge-eval-jobs.js';
 import { resolveForgeStudioPort, startForgeStudioServer, type ForgeStudioHandle } from './web/forge-studio-server.js';
 import type { HostEnvironment } from '../../../packages/cli/src/doctor.js';
 import { fatalStartup } from './ops/fatal-startup.js';
+import { preflightPiSdk } from './agents/pi-agent-executor.js';
 import { createExternalRuntimeAdapters } from './agents/external-runtime-factory.js';
 import { serviceRuntimeCapabilities } from './agents/runtime-admission.js';
 import { piGatewayConfigFromEnv } from './agents/pi-gateway-client.js';
@@ -52,6 +53,7 @@ async function main(): Promise<void> {
   const external = await createExternalRuntimeAdapters(db, { env: runtimeEnv, repoRoot });
   if (!external.piGatewayReady) throw new Error('PI_GATEWAY_CONFIG_MISSING');
   const configured = new Set(external.availableRuntimeIds);
+  await preflightPiSdk(configured);
   console.log(`CrewOS admin admitted runtimes: ${[...serviceRuntimeCapabilities(host,configured)].sort().join(',')}`);
   const forge = new CrewForge(db, repoRoot, createForgeReleaseAdapters(repoRoot, host, configured), unionIds,
     undefined, false, host, configured);

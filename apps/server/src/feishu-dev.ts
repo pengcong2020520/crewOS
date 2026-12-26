@@ -4,6 +4,7 @@ import { CrewDb } from './store/db.js';
 import { Lanes } from './engine/lanes.js';
 import { WorkflowRunner } from './engine/workflow.js';
 import { selectModel } from '../../../packages/protocol/src/model-manifest.js';
+import { preflightPiSdk } from './agents/pi-agent-executor.js';
 import { createExternalRuntimeAdapters } from './agents/external-runtime-factory.js';
 import { RuntimeExecutorRouter } from './agents/runtime-executor-router.js';
 import { serviceRuntimeCapabilities } from './agents/runtime-admission.js';
@@ -91,6 +92,7 @@ async function main(): Promise<void> {
   // Resolve existing channel choices first: a document-only crew must not need
   // Docker merely because the configured default is a fullstack crew.
   await preflightNodeWorkspace(repoRoot, admitted.map(runtime => runtime.pack), sandbox);
+  await preflightPiSdk(availableRuntimes);
   await initial.runner.recoverPendingPublications();
   const sessions = consolePort !== undefined ? new ConsoleSessions(new Set(chatIds)) : undefined;
   const configuration = new ChannelConfiguration(db, runtimes, { allowedChatIds: new Set(chatIds),
