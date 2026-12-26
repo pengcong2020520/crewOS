@@ -39,6 +39,7 @@ interface ThemeStyle {
   ul: string;
   ol: string;
   li: string;
+  liP: string;
   pre: string;
   code: string;
   strong: string;
@@ -87,9 +88,10 @@ function capsuleTheme(c: Capsule): ThemeStyle {
     ul: `margin:0 0 16px;padding-left:1.3em;color:${c.text};`,
     ol: `margin:0 0 16px;padding-left:1.4em;color:${c.text};`,
     li: `margin:0 0 6px;line-height:1.75;color:${c.text};`,
+    liP: `margin:0;font-size:16px;line-height:1.75;color:${c.text};`,
     pre: `margin:0 0 16px;padding:14px 16px;background-color:${c.surface};color:${c.text};border:1px solid ${c.line};font-family:${MONO};font-size:13px;line-height:1.6;`,
     code: `padding:0 4px;background-color:${c.thBg};color:${c.strongColor};font-family:${MONO};font-size:14px;`,
-    strong: `color:${c.strongColor};font-weight:${c.strongWeight};border-bottom:${c.strongRule};`,
+    strong: `display:inline;color:${c.strongColor};font-weight:${c.strongWeight};border-bottom:${c.strongRule};`,
     em: `font-style:italic;color:${c.text};`,
     a: `color:${c.accent};text-decoration:underline;`,
     table: `width:100%;margin:0 0 16px;border-collapse:collapse;background-color:${c.surface};color:${c.text};border:1px solid ${c.line};font-size:14px;`,
@@ -399,7 +401,9 @@ function renderBlocks(blocks: readonly Block[], theme: ThemeStyle, assetsDir: st
     }
     if (block.kind === 'ul' || block.kind === 'ol') {
       const tag = block.kind;
-      const items = block.items.map((item) => `<li style="${theme.li}">${renderInline(item, theme)}</li>`).join('');
+      const items = block.items
+        .map((item) => `<li style="${theme.li}"><p style="${theme.liP}">${renderInline(item, theme)}</p></li>`)
+        .join('');
       return `<${tag} style="${theme[tag]}">${items}</${tag}>`;
     }
     if (block.kind === 'code') {

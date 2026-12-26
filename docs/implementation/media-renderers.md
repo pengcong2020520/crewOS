@@ -61,6 +61,6 @@
 <figure style="..."><img src="..." alt="..." style="..."><figcaption style="...">...</figcaption></figure>
 ```
 
-不产生 `class`、`<style>`、`<script>`、外链样式或事件属性。正文里的 `<` 会转义。`javascript:`、`data:`、`vbscript:`、`file:` 链接只保留文字，同协议的图片不写进 `src`。本地图片路径与 EDL 一样拒绝穿越；`referencedAssets` 是相对 `assetsDir` 的规范化路径。图片要独占一行。`assetsDir` 只作为根目录约束，允许 `.`。
+不产生 `class`、`<style>`、`<script>`、外链样式或事件属性。正文里的 `<` 会转义。`javascript:`、`data:`、`vbscript:`、`file:` 链接只保留文字，同协议的图片不写进 `src`。本地图片路径与 EDL 一样拒绝穿越；`referencedAssets` 是相对 `assetsDir` 的规范化路径。图片要独占一行。`assetsDir` 只作为根目录约束，允许 `.`。有序/无序列表的每个 `<li>` 均用单段 `<p style="margin:0;...">` 包裹行内内容，且 `<strong>` 显式声明 `display:inline;`，避免微信公众平台编辑器在解析裸 `<li>` 子节点时将 `</strong>` 与紧随其后的全角冒号 `：` 拆成独立块级段落而产生异常换行。
 
 `validateWechatArticle` 是 `wechat_article_valid` 闸门，默认至少 200 个非空白字符。它检查非空 `h1`、至少一个标题、每个本地图片都在 `availableAssets`、HTML 中没有原始 script / `javascript:` URL / `on*=` 属性，以及关键容器都带非空内联 `style`。样式必须留在微信白名单内：禁止 `<style>`、`rgba` / `rgb` / `hsl`、渐变、`box-shadow`、`position`、伪元素，以及带透明通道的 hex。违规记为 `WECHAT_STYLE_NOT_WHITELISTED`。`requireImage` 为真时还必须有 `<img>`。渲染函数发现路径穿越会抛错；校验函数对已经生成的坏 HTML 返回 `issues`，不抛错。

@@ -47,6 +47,8 @@ function draftMarkdown(mark: string): string {
     '',
     '没有来源的数字不写进正文。作者栏留空，新草稿成功之后才替换同标题旧稿。',
     '',
+    '1. **判断先于镜头**：先收束反证，再定剪辑节奏。',
+    '',
     '![结构示意](images/body-01.jpg "结构示意")',
     '',
   ].join('\n');
@@ -217,6 +219,7 @@ test('offline workflow reaches done after one outline rejection and one audit bl
     assert.equal(packaged.draftPayload.author, '');
     assert.equal(packaged.draftPayload.replacePolicy, 'create_then_delete_old_same_title');
     assert.equal(packaged.draftPayload.content, packaged.wechatHtml);
+    assert.match(packaged.wechatHtml, /<li style="[^"]+"><p style="margin:0;[^"]+"><strong style="display:inline;[^"]+">判断先于镜头<\/strong>：先收束反证，再定剪辑节奏。<\/p><\/li>/);
     const again = validateWechatArticle({
       markdown: publishedMarkdown, html: packaged.wechatHtml,
       availableAssets: ['images/cover.jpg', 'images/body-01.jpg'],
