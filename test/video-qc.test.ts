@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import type { EdlV2MaskRef } from '../apps/server/src/media/edl-schema.js';
 import type { AsrTranscriber } from '../apps/server/src/media/asr-client.js';
 import { buildMediaSandboxDockerArgs, compileFfmpegArgs, MEDIA_OUTPUT } from '../apps/server/src/media/render-edl.js';
 import {
@@ -46,6 +47,32 @@ test('delivery API rejects a diagnostic subset before a missing transcriber coul
   await assert.rejects(runVideoQc({ editPlan: plan(3), hostInputsDir: '/unused', hostOutputsDir: '/unused',
     inputName: 'cut.mp4', image: `crewos/media-ffmpeg@sha256:${'a'.repeat(64)}`,
     requiredGates: ['spec'], subtitlePolicy: 'none' }), /VIDEO_QC_REQUIRED_GATES/);
+});
+
+function approvedBinding(expected?: EdlV2MaskRef) {
+  const copy = expected && { ...expected };
+  return { verifyApproved(value: Readonly<EdlV2MaskRef>) {
+    return !!copy && copy.sourceSha256 === value.sourceSha256 && copy.derivativeSha256 === value.derivativeSha256
+      && copy.manifestSha256 === value.manifestSha256 && copy.qcSha256 === value.qcSha256;
+  } };
+}
+
+test('masked cut needs a separate owner approval matching all four digests before any I/O', async () => {
+  const binding: EdlV2MaskRef = { sourceSha256: 'a'.repeat(64), derivativeSha256: 'b'.repeat(64),
+    manifestSha256: 'c'.repeat(64), qcSha256: 'd'.repeat(64) };
+  const editPlan = plan(3);
+  (editPlan.sources[1] as Record<string, unknown>).privacy = { requiresMask: true, mask: binding };
+  const options = { editPlan, hostInputsDir: '/unused', hostOutputsDir: '/unused', inputName: 'cut.mp4',
+    image: 'crewos/media-ffmpeg@sha256:' + 'a'.repeat(64), requiredGates: VIDEO_QC_GATE_IDS, subtitlePolicy: 'none' as const,
+    maskEvidence: { moving: { manifestPath: '/unused', qcPath: '/unused', ownerReviewStatus: 'APPROVED' as const } } };
+  await assert.rejects(runVideoQc(options), /VIDEO_QC_MASK_OWNER_REVIEW/);
+  await assert.rejects(runVideoQc({ ...options, approvalVerifier: approvedBinding() }), /VIDEO_QC_MASK_OWNER_REVIEW/);
+  for (const key of Object.keys(binding)) {
+    const approvalVerifier = approvedBinding({ ...binding, [key]: 'f'.repeat(64) });
+    await assert.rejects(runVideoQc({ ...options, approvalVerifier }), /VIDEO_QC_MASK_OWNER_REVIEW/);
+  }
+  const approved = approvedBinding(binding);
+  await assert.rejects(runVideoQc({ ...options, approvalVerifier: approved }), /ENOENT|VIDEO_QC_DIR/);
 });
 
 test('fade black exception is bounded to the declared C5 transition frames', () => {
@@ -134,8 +161,10 @@ function renderFixture(image: string, fixturePlan: ReturnType<typeof plan>, inpu
   mkdirSync(renderDir, { mode: 0o777 }); chmodSync(renderDir, 0o777);
   const stageDir = path.join(renderDir, '.edl-v2-stage');
   mkdirSync(stageDir, { mode: 0o777 }); chmodSync(stageDir, 0o777);
+  const approved = (fixturePlan.sources[1]?.privacy as { mask?: EdlV2MaskRef }).mask;
+  const v2MaskEvidence = { hostInputsDir: inputsDir, records: maskEvidence ?? {}, approvalVerifier: approvedBinding(approved) };
   const compiled = compileFfmpegArgs(fixturePlan as never, { inputsDir: '/inputs', outputsDir: '/outputs',
-    stageDir: '/outputs/.edl-v2-stage', ...(maskEvidence ? { v2MaskEvidence: { hostInputsDir: inputsDir, records: maskEvidence } } : {}) });
+    stageDir: '/outputs/.edl-v2-stage', v2MaskEvidence });
   for (const args of compiled.stageArgs ?? []) execFileSync(DOCKER, buildMediaSandboxDockerArgs({ image,
     inputsDir, outputsDir: renderDir, commandArgs: ['ffmpeg', ...args] }), { timeout: 360_000, stdio: 'pipe' });
   for (const manifest of compiled.manifestFiles ?? []) writeFileSync(path.join(stageDir, path.basename(manifest.path)), manifest.contents);
@@ -243,7 +272,7 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
           paddingPx: 12, confidenceThreshold: 1, segments: [{ startFrame: 0, endFrame: 89,
             startSec: 0, endSec: 3, sourceRect: { x: 100, y: 100, width: 200, height: 200 },
             confidence: 1, reason: 'browser-avatar', source: 'fixed-geometry' }] })}\n`;
-        const qc = `${JSON.stringify({ schemaVersion: 1, status: 'PASS', derivativeSha256 })}\n`;
+        const qc = `${JSON.stringify({ schemaVersion: 1, status: 'PASS', derivativeSha256, framesChecked: 90, ocrRegionsChecked: 1, ocrProviderId: 'fixture' })}\n`;
         const manifestPath = path.join(fixtureRoot, 'mask-manifest-v1.json');
         const qcPath = path.join(fixtureRoot, 'mask-qc-v1.json');
         writeFileSync(manifestPath, manifest); writeFileSync(qcPath, qc);
@@ -284,7 +313,8 @@ test('rootless Lima synthetic cut and fault fixtures exercise every QC gate', { 
         subtitlePolicy: fixture.subtitlePolicy ?? 'none', ...(fixture.subtitleBoxes ? { subtitleBoxes: fixture.subtitleBoxes } : {}),
         dockerBin: DOCKER, expectedNarration: { text: 'hello world', segments: [{ startSec: 0, endSec: 3, text: 'hello world' }] },
         ...(!fixture.noTranscriber ? { transcriber: fixture.transcriber ?? fakeTranscriber('hello world') } : {}),
-        ...(maskEvidence ? { maskEvidence } : {}),
+        ...(maskEvidence ? { maskEvidence, approvalVerifier: approvedBinding(
+          (fixturePlan.sources[1]?.privacy as { mask?: EdlV2MaskRef }).mask) } : {}),
         ...(fixture.breakMastering || fixture.breakFaststart ? { execFileImpl: async (file: string, args: readonly string[], execOptions: { timeout: number; maxBuffer: number }) => {
           const altered = [...args];
           const filterIndex = altered.findIndex((arg) => arg.startsWith('loudnorm=') && arg.includes('measured_I='));
@@ -364,7 +394,7 @@ test('rootless Lima 60-second moving-mask cut inspects 1800 frames with bounded 
         probe: { width: 1080, height: 1920, durationSec: 60, frameCount: 1800, frameRateNum: 30,
           frameRateDen: 1, constantFrameRate: true, displayRotationDeg: 0 },
         paddingPx: 12, confidenceThreshold: 1, segments: maskSegments })}\n`;
-      const qc = `${JSON.stringify({ schemaVersion: 1, status: 'PASS', derivativeSha256 })}\n`;
+      const qc = `${JSON.stringify({ schemaVersion: 1, status: 'PASS', derivativeSha256, framesChecked: 1800, ocrRegionsChecked: 1, ocrProviderId: 'fixture' })}\n`;
       const manifestPath = path.join(root, 'mask-manifest-v1.json');
       const qcPath = path.join(root, 'mask-qc-v1.json');
       writeFileSync(manifestPath, manifest); writeFileSync(qcPath, qc);
@@ -384,7 +414,7 @@ test('rootless Lima 60-second moving-mask cut inspects 1800 frames with bounded 
         report = await runVideoQc({ editPlan: edit, hostInputsDir: inputsDir, hostOutputsDir: outputsDir,
           inputName: 'cut.mp4', image: IMAGE!, requiredGates: VIDEO_QC_GATE_IDS, subtitlePolicy: 'none',
           dockerBin: DOCKER, expectedNarration: { text: 'hello world' }, transcriber: fakeTranscriber('hello world'),
-          maskEvidence });
+          maskEvidence, approvalVerifier: approvedBinding((edit.sources[1]?.privacy as { mask?: EdlV2MaskRef }).mask) });
       } finally { clearInterval(sampler); sampleRss(); }
       const peakRssMiB = Math.ceil(peakRss / (1024 * 1024));
       console.log(`VIDEO_QC_60S_PEAK_RSS_MIB=${peakRssMiB}`);

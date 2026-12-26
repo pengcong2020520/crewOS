@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { editPlanV2DurationSec, edlV2BlurPadForegroundSize, validateEditPlanV2, type EditPlanV2, type EdlV2Rect, type EdlV2VideoSegment } from './edl-schema.js';
+import { editPlanV2DurationSec, edlV2BlurPadForegroundSize, validateEditPlanV2, type EditPlanV2, type EdlV2MaskRef, type EdlV2Rect, type EdlV2VideoSegment } from './edl-schema.js';
 import { buildMediaSandboxDockerArgs, compileFfmpegArgs, MEDIA_OUTPUT } from './render-edl.js';
 import type { AsrTranscript, AsrTranscriber } from './asr-client.js';
 import type { PrivacyMaskManifest, SourceRect } from './privacy-mask.js';
@@ -55,6 +55,8 @@ export interface VideoQcOptions {
   expectedNarration?: VideoQcExpectedNarration;
   transcriber?: AsrTranscriber;
   maskEvidence?: Record<string, VideoQcMaskEvidence>;
+  /** Trusted host dependency, never obtained from the EDL or the evidence JSON. Required for masks. */
+  approvalVerifier?: { verifyApproved(binding: Readonly<EdlV2MaskRef>): boolean };
   /** Actual pixel boxes supplied by C6 once present; current EDL v2 itself contains image overlays only. */
   subtitleBoxes?: readonly EdlV2Rect[];
   subtitlePolicy: 'none' | 'required';
@@ -458,6 +460,20 @@ function overlayGate(plan: EditPlanV2, subtitleBoxes: readonly EdlV2Rect[] | und
   return gate('overlay', invalid.length ? 'FAIL' : 'PASS', { boxes }, invalid.map((box) => timecode(box.startSec, box.endSec)));
 }
 
+function checkedMaskEvidence(plan: EditPlanV2, options: VideoQcOptions, hostInputsDir: string) {
+  const records = options.maskEvidence ?? {};
+  const approvalVerifier = options.approvalVerifier ?? { verifyApproved: () => false };
+  for (const source of plan.sources) {
+    if (!source.privacy.requiresMask) continue;
+    const binding = source.privacy.mask;
+    const evidence = records[source.id];
+    if (!evidence || !binding) throw new Error('VIDEO_QC_MASK_EVIDENCE_MISSING');
+    if (evidence.ownerReviewStatus !== 'APPROVED' || typeof approvalVerifier.verifyApproved !== 'function'
+      || approvalVerifier.verifyApproved(Object.freeze({ ...binding })) !== true) throw new Error('VIDEO_QC_MASK_OWNER_REVIEW');
+  }
+  return { hostInputsDir, records, approvalVerifier };
+}
+
 interface MaskRecord { manifest: PrivacyMaskManifest; sourceId: string }
 async function loadMaskRecords(plan: EditPlanV2, options: VideoQcOptions, inputsDir: string): Promise<MaskRecord[]> {
   const records: MaskRecord[] = [];
@@ -466,7 +482,6 @@ async function loadMaskRecords(plan: EditPlanV2, options: VideoQcOptions, inputs
     const evidence = options.maskEvidence?.[source.id];
     const ref = source.privacy.mask;
     if (!evidence || !ref) throw new Error('VIDEO_QC_MASK_EVIDENCE_MISSING');
-    if (evidence.ownerReviewStatus !== 'APPROVED') throw new Error('VIDEO_QC_MASK_OWNER_REVIEW');
     await ordinaryFile(evidence.manifestPath);
     await ordinaryFile(evidence.qcPath);
     if (await sha256(evidence.manifestPath) !== ref.manifestSha256 || await sha256(evidence.qcPath) !== ref.qcSha256) {
@@ -565,8 +580,7 @@ async function replayFrameProof(plan: EditPlanV2, options: VideoQcOptions, sandb
   await chmod(stageHostDir, 0o777);
   try {
     const compiled = compileFfmpegArgs(plan, { inputsDir: '/inputs', outputsDir: '/outputs',
-      stageDir: `/outputs/${stageName}`, v2MaskEvidence: { hostInputsDir: inputsDir,
-        records: options.maskEvidence ?? {} } });
+      stageDir: `/outputs/${stageName}`, v2MaskEvidence: checkedMaskEvidence(plan, options, inputsDir) });
     if (!compiled.stageArgs || !compiled.manifestFiles) throw new Error('VIDEO_QC_REPLAY_COMPILE');
     for (const args of compiled.stageArgs) await sandbox.run(['ffmpeg', ...args], false);
     for (const manifest of compiled.manifestFiles) {
@@ -702,6 +716,7 @@ export async function runVideoQc(options: VideoQcOptions): Promise<VideoQcReport
   const requiredGates = [...options.requiredGates];
   if (requiredGates.length !== VIDEO_QC_GATE_IDS.length || new Set(requiredGates).size !== requiredGates.length
     || requiredGates.some((id) => !VIDEO_QC_GATE_IDS.includes(id))) throw new Error('VIDEO_QC_REQUIRED_GATES');
+  checkedMaskEvidence(plan, options, options.hostInputsDir);
   const inputName = safeName(options.inputName);
   const inputsInfo = await ordinaryDir(options.hostInputsDir);
   const outputsInfo = await ordinaryDir(options.hostOutputsDir);
