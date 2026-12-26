@@ -258,7 +258,8 @@ CREATE TABLE IF NOT EXISTS incident_alerts (
   sample_project_id   TEXT,
   failed_node_id      TEXT,
   occurrence_count    INTEGER NOT NULL DEFAULT 1,
-  window_start_at     TEXT NOT NULL,                  -- 10 分钟防刷屏滑动窗口起点
+  window_start_at     TEXT NOT NULL,                  -- 一轮告警的固定标识
+  last_occurrence_at  TEXT,                           -- 最后一次实际故障时间
   notify_card_id      TEXT,                           -- 运维群/管家 Bot 原位更新的告警卡 ID
   bundle_path         TEXT NOT NULL,                  -- 自动抓取的黑匣子诊断快照路径
   proposed_patch_json TEXT,                           -- 诊断 Agent 拟定的角色本体热修补丁 Diff

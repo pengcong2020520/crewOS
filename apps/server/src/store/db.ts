@@ -110,6 +110,9 @@ export class CrewDb {
     if (!columns.some((column) => column.name === 'active_card_token')) {
       this.raw.exec('ALTER TABLE projects ADD COLUMN active_card_token TEXT');
     }
+    if (!this.raw.prepare("SELECT 1 FROM pragma_table_info('incident_alerts') WHERE name='last_occurrence_at'").get()) {
+      this.raw.exec('ALTER TABLE incident_alerts ADD COLUMN last_occurrence_at TEXT');
+    }
     const cardColumns = this.raw.prepare('PRAGMA table_info(feishu_gate_cards)').all() as Array<{ name: string }>;
     if (!cardColumns.some((column) => column.name === 'close_state')) {
       this.raw.exec("ALTER TABLE feishu_gate_cards ADD COLUMN close_state TEXT NOT NULL DEFAULT 'none' CHECK(close_state IN ('none','pending','applied','failed'))");
