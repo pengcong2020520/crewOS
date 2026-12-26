@@ -258,6 +258,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     return task;
   };
   const presentationTasks = new Set<Promise<boolean>>();
+  const latestSummary = new Map<string, Promise<boolean>>();
   const presentationRetries = new DocDeliveryRetryTimers(options.deliveryRetryDelaysMs?.initial,
     options.deliveryRetryDelaysMs?.max);
   let discussionDrain: Promise<void> | undefined;
@@ -371,11 +372,17 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   });
   const syncSummary = async (projectId: string): Promise<boolean> => {
     if (!options.businessExperience || stopping) return !stopping;
+    // BusinessExperience serializes card updates per project. A queued update already
+    // covers a failed predecessor; retrying both can keep a slow queue alive forever.
+    presentationRetries.cancelTimer(projectId);
     const task = options.businessExperience.sync(projectId, channel).then(() => true, () => false);
+    latestSummary.set(projectId, task);
     presentationTasks.add(task);
     options.lifecycle?.track(task);
     let success: boolean;
     try { success = await task; } finally { presentationTasks.delete(task); }
+    if (latestSummary.get(projectId) !== task) return success;
+    latestSummary.delete(projectId);
     if (stopping) return success;
     if (success) {
       presentationRetries.reset(projectId);
