@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -69,11 +69,74 @@ test('v2 executor fails closed when the pinned image capability receipt is absen
   const outputs = path.join(root, 'outputs');
   try {
     mkdirSync(inputs); mkdirSync(outputs);
+    for (const source of base().sources) writeFileSync(path.join(inputs, source.path), source.id);
     await assert.rejects(executeEditPlanV2Render({ editPlan: base(), hostInputsDir: inputs,
       hostOutputsDir: outputs, image: `crewos/media-ffmpeg@sha256:${'a'.repeat(64)}`,
       execFileImpl: async () => ({ stdout: '', stderr: '' }),
     }), /MEDIA_TEXT_CAPABILITY_MISSING/);
     assert.equal(existsSync(path.join(outputs, 'cover.jpg')), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('v2 isolates declared sources and publishes only after both probes pass', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'crewos-c6-private-'));
+  const inputs = path.join(root, 'inputs');
+  const outputs = path.join(root, 'outputs');
+  const video = path.join(outputs, 'final-video.mp4');
+  const cover = path.join(outputs, 'cover.jpg');
+  try {
+    mkdirSync(inputs); mkdirSync(outputs);
+    chmodSync(inputs, 0o700); chmodSync(outputs, 0o750);
+    const plan = base();
+    for (const source of plan.sources) writeFileSync(path.join(inputs, source.path), source.id);
+    writeFileSync(path.join(inputs, 'not-declared.txt'), 'private');
+    writeFileSync(video, 'original video'); writeFileSync(cover, 'original cover');
+    let valid = false;
+    const mounts = new Set<string>();
+    const options = { editPlan: plan, hostInputsDir: inputs, hostOutputsDir: outputs,
+      image: 'crewos/media-ffmpeg@sha256:' + 'a'.repeat(64),
+      async execFileImpl(_file: string, args: readonly string[]) {
+        const mount = (target: string) => args.find(a => a.includes('target=/' + target))!.split('source=')[1]!.split(',')[0]!;
+        const src = mount('inputs'), out = mount('outputs');
+        mounts.add(path.dirname(src));
+        assert.equal(path.dirname(src), path.dirname(out));
+        assert.deepEqual(readdirSync(src).sort(), plan.sources.map(s => s.path).sort());
+        assert.equal(readFileSync(video, 'utf8'), 'original video');
+        assert.equal(readFileSync(cover, 'utf8'), 'original cover');
+        if (process.platform !== 'win32') {
+          assert.equal(statSync(inputs).mode & 0o777, 0o700);
+          assert.equal(statSync(outputs).mode & 0o777, 0o750);
+          assert.equal(statSync(path.dirname(out)).mode & 0o777, 0o700);
+        }
+        if (args.includes('capabilities')) return { stdout: 'MEDIA_TEXT_CAPABILITY_OK', stderr: '' };
+        if (args.includes('ffmpeg')) {
+          writeFileSync(path.join(out, 'final-video.mp4'), 'checked video');
+          writeFileSync(path.join(out, 'cover.jpg'), 'checked cover');
+          writeFileSync(path.join(out, 'not-exported'), 'intermediate');
+          return { stdout: '', stderr: '' };
+        }
+        assert.ok(args.includes('ffprobe'));
+        return { stdout: JSON.stringify(args.includes('/outputs/cover.jpg')
+          ? { streams: [{ codec_name: valid ? 'mjpeg' : 'invalid', width: 1080, height: 1920 }] }
+          : { format: { format_name: 'mov,mp4,m4a,3gp,3g2,mj2', duration: '3', size: '204800' },
+            streams: [{ codec_type: 'video', codec_name: 'h264', width: 1080, height: 1920 },
+              { codec_type: 'audio', codec_name: 'aac' }] }), stderr: '' };
+      },
+    };
+    await assert.rejects(executeEditPlanV2Render(options), /MEDIA_RENDER_COVER_INVALID/);
+    assert.equal(readFileSync(video, 'utf8'), 'original video');
+    assert.equal(readFileSync(cover, 'utf8'), 'original cover');
+    valid = true;
+    const result = await executeEditPlanV2Render(options);
+    assert.equal(result.videoPath, video); assert.equal(result.coverPath, cover);
+    assert.equal(readFileSync(video, 'utf8'), 'checked video');
+    assert.equal(readFileSync(cover, 'utf8'), 'checked cover');
+    assert.deepEqual(readdirSync(outputs).sort(), ['cover.jpg', 'final-video.mp4']);
+    assert.equal(mounts.size, 2);
+    for (const stage of mounts) assert.equal(existsSync(stage), false);
+    const wrongRoot = { hostInputsDir: outputs, records: {}, approvalVerifier: { verifyApproved: () => true } };
+    await assert.rejects(executeEditPlanV2Render({ ...options, v2MaskEvidence: wrongRoot }), /EDL_V2_MASK_INPUT_MISMATCH/);
+    assert.equal(mounts.size, 2);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -83,17 +146,16 @@ if (image) assert.equal(image, PINNED_C6_IMAGE);
 test('pinned rootless image exposes Chinese text filters and CJK font', { skip: !image }, () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'crewos-text-capability-'));
   try {
-    chmodSync(root, 0o777);
+    const src = path.join(root, 'inputs'), dst = path.join(root, 'outputs');
+    mkdirSync(src); mkdirSync(dst);
+    chmodSync(src, 0o755); chmodSync(dst, 0o755);
     assert.match(execFileSync('docker', ['info', '--format', '{{json .SecurityOptions}}'], { encoding: 'utf8' }), /rootless/);
-    const argv = buildMediaSandboxDockerArgs({ image: image!, inputsDir: root, outputsDir: root + '-out',
+    const argv = buildMediaSandboxDockerArgs({ image: image!, inputsDir: src, outputsDir: dst,
       commandArgs: ['capabilities', '--check'], outputsReadOnly: true });
-    mkdirSync(root + '-out');
-    chmodSync(root + '-out', 0o777);
     assert.ok(argv.includes('--network=none') && argv.includes('--read-only') && argv.includes('--user=65534:65534'));
     assert.match(execFileSync('docker', argv, { encoding: 'utf8' }), /MEDIA_TEXT_CAPABILITY_OK/);
   } finally {
     rmSync(root, { recursive: true, force: true });
-    rmSync(root + '-out', { recursive: true, force: true });
   }
 });
 
@@ -103,7 +165,7 @@ test('rootless Chinese subtitles and hook render through blur-pad and pan/zoom w
   const outputs = path.join(root, 'outputs');
   try {
     mkdirSync(inputs); mkdirSync(outputs);
-    chmodSync(root, 0o755); chmodSync(inputs, 0o777); chmodSync(outputs, 0o777);
+    chmodSync(root, 0o700); chmodSync(inputs, 0o777); chmodSync(outputs, 0o777);
     const generate = (args: string[]) => execFileSync('docker', [
       'run', '--rm', '--pull=never', '--network=none', '--read-only', '--cap-drop=ALL',
       '--security-opt=no-new-privileges:true', '--user=65534:65534', '--memory=2g', '--cpus=2',
@@ -113,6 +175,8 @@ test('rootless Chinese subtitles and hook render through blur-pad and pan/zoom w
     generate(['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=3.1', '-c:a', 'libmp3lame', '/inputs/voice.mp3']);
     generate(['-f', 'lavfi', '-i', 'color=c=0x234567:s=320x180:r=30:d=3.1', '-an', '-c:v', 'libx264', '/inputs/wide.mp4']);
     generate(['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=3.1', '-an', '-c:v', 'libx264', '/inputs/motion.mp4']);
+    chmodSync(inputs, 0o700);
+    chmodSync(outputs, 0o750);
     const result = await executeEditPlanV2Render({ editPlan: base(), hostInputsDir: inputs,
       hostOutputsDir: outputs, image: image!, timeoutMs: 360_000 });
     assert.equal(result.coverPath, path.join(outputs, 'cover.jpg'));
@@ -120,16 +184,27 @@ test('rootless Chinese subtitles and hook render through blur-pad and pan/zoom w
     assert.equal(result.videoSha256, createHash('sha256').update(readFileSync(result.videoPath)).digest('hex'));
     assert.equal(result.coverSha256, createHash('sha256').update(readFileSync(result.coverPath)).digest('hex'));
     assert.equal(result.coverSizeBytes, statSync(result.coverPath).size);
-    const probe = JSON.parse(execFileSync('docker', buildMediaSandboxDockerArgs({ image: image!, inputsDir: inputs,
-      outputsDir: outputs, outputsReadOnly: true,
+    assert.equal(statSync(result.videoPath).mode & 0o777, 0o600);
+    assert.equal(statSync(result.coverPath).mode & 0o777, 0o600);
+    assert.equal(statSync(inputs).mode & 0o777, 0o700);
+    assert.equal(statSync(outputs).mode & 0o777, 0o750);
+    // Independent probes use a disposable read-only copy, never the private export itself.
+    const check = path.join(root, 'check');
+    const empty = path.join(root, 'empty');
+    mkdirSync(check); mkdirSync(empty);
+    chmodSync(check, 0o755); chmodSync(empty, 0o755);
+    copyFileSync(result.videoPath, path.join(check, 'final-video.mp4'));
+    chmodSync(path.join(check, 'final-video.mp4'), 0o644);
+    const probe = JSON.parse(execFileSync('docker', buildMediaSandboxDockerArgs({ image: image!, inputsDir: empty,
+      outputsDir: check, outputsReadOnly: true,
       commandArgs: ['ffprobe', '-v', 'error', '-show_streams', '-of', 'json', '/outputs/final-video.mp4'],
     }), { encoding: 'utf8' })) as { streams: Array<{ codec_type: string; nb_frames?: string; duration?: string }> };
     const video = probe.streams.find((stream) => stream.codec_type === 'video');
     const audio = probe.streams.find((stream) => stream.codec_type === 'audio');
     assert.equal(video?.nb_frames, '90');
     assert.ok(Math.abs(Number(video?.duration) - Number(audio?.duration)) <= 1 / 30 + 0.002);
-    const rgb = execFileSync('docker', buildMediaSandboxDockerArgs({ image: image!, inputsDir: inputs,
-      outputsDir: outputs, outputsReadOnly: true,
+    const rgb = execFileSync('docker', buildMediaSandboxDockerArgs({ image: image!, inputsDir: empty,
+      outputsDir: check, outputsReadOnly: true,
       commandArgs: ['ffmpeg', '-v', 'error', '-ss', '1', '-i', '/outputs/final-video.mp4', '-frames:v', '1',
         '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
     }), { maxBuffer: 8 * 1024 * 1024 });
@@ -158,7 +233,7 @@ test('rootless small Chinese screen text retains more PSNR with near-lossless in
   const outputs = path.join(root, 'outputs');
   try {
     mkdirSync(inputs); mkdirSync(outputs);
-    chmodSync(root, 0o755); chmodSync(inputs, 0o777); chmodSync(outputs, 0o777);
+    chmodSync(root, 0o700); chmodSync(inputs, 0o777); chmodSync(outputs, 0o777);
     const argv = (args: string[]) => buildMediaSandboxDockerArgs({
       image: image!, inputsDir: inputs, outputsDir: outputs, commandArgs: ['ffmpeg', ...args],
     });
