@@ -4,7 +4,7 @@
 
 ## 新目录暂存与不变量
 
-预检前，guest 的 `/Users/cleverless/Documents/ChatGPT/crewOS/crews/mvp-fullstack-ontology-crew` 不存在，父目录由 UID501 持有。Mac PR 源目录有 **47 个**普通文件、无符号链接；先复制到 guest `crews/` 下新建的隐藏临时目录，使用 guest 自身编译版的 `collectPackFiles`、`packContentHash` 与 `hashPack` 核对，随后以 Linux `renameat2(RENAME_NOREPLACE)` 原子改名到全新 Pack ID 路径并删除空临时目录。不可覆盖旧目录；若目标并发出现，改名会失败。改名前后结果一致：
+预检前，guest 的 `<repo>/crews/mvp-fullstack-ontology-crew` 不存在，父目录由 UID501 持有。Mac PR 源目录有 **47 个**普通文件、无符号链接；先复制到 guest `crews/` 下新建的隐藏临时目录，使用 guest 自身编译版的 `collectPackFiles`、`packContentHash` 与 `hashPack` 核对，随后以 Linux `renameat2(RENAME_NOREPLACE)` 原子改名到全新 Pack ID 路径并删除空临时目录。不可覆盖旧目录；若目标并发出现，改名会失败。改名前后结果一致：
 
 | 锁定口径 | Mac PR 源 | guest 临时目录 | guest 新正式路径 |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@
 
 ## guest 实际宿主静态体检
 
-业务服务从工作目录 `/home/cleverless.guest/crewos` 读取 `CREWOS_HOST_ENVIRONMENT_FILE="data/host-environment.json"`；该工作目录符号链接解析到上述 guest ext4 仓库根。实际宿主清单 SHA-256 是 `4a5248bd3a76adacba72b38e7ffe3471bcfadc19005269e17c8b0661c838a200`，声明 CrewOS `0.2.0-mvp.1`、默认模型 `tool_use/structured_output`、`docker_no_network/feishu_docx` 和 `py-node-calc`，未声明额外运行时。未输出清单以外的凭据或环境变量。
+业务服务从工作目录 `<guest-repo>` 读取 `CREWOS_HOST_ENVIRONMENT_FILE="data/host-environment.json"`；该工作目录符号链接解析到上述 guest ext4 仓库根。实际宿主清单 SHA-256 是 `4a5248bd3a76adacba72b38e7ffe3471bcfadc19005269e17c8b0661c838a200`，声明 CrewOS `0.2.0-mvp.1`、默认模型 `tool_use/structured_output`、`docker_no_network/feishu_docx` 和 `py-node-calc`，未声明额外运行时。未输出清单以外的凭据或环境变量。
 
 以 guest 正在使用的 Node `24.22.3` 和该宿主清单运行 `dist/packages/cli/src/cli.js doctor crews/mvp-fullstack-ontology-crew data/host-environment.json`，结果 `assets.ok=true`、`execution.ok=true`、`evaluation.ok=true`、`environment.ok=true`、`ready=true`，四项 `issues=[]`。这是静态文件和声明能力检查，不会调用模型，也不证明真实 Docker/Docx 工具产物。
 

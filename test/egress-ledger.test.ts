@@ -198,7 +198,7 @@ test('only the Go egress carries a stable session, with a lease-scoped fallback'
     for (const [i, base] of ['https://opencode.ai/inference/go/openai/v1', 'https://example.org/v1'].entries()) {
       const seen: Array<string | null> = [];
       const proxy = await startEgressLedgerProxy({
-        store, apiKey: 'synthetic-supplier-key', internalToken: internal, adminToken: 'synthetic-admin-token-32-bytes--',
+        store, apiKey: 'synthetic-supplier-key', internalToken: internal, adminToken: 'synthetic-admin-token-32-bytes--', // privacy-check: allow credential synthetic fixture
         upstreamBaseUrl: base, port: 0, fetchImpl: async (_url, init) => {
           seen.push(new Headers(init?.headers).get('x-opencode-session'));
           return Response.json(vendorBody(.002));

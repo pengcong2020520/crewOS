@@ -12,7 +12,7 @@ import { Lanes } from '../apps/server/src/engine/lanes.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 
 const baseUrl = 'https://opencode.ai/inference/go/anthropic';
-const config = { baseUrl, apiKey: 'synthetic-fixture-only', model: 'gpt-6-luna' };
+const config = { baseUrl, apiKey: 'synthetic-fixture-only', model: 'gpt-6-luna' }; // privacy-check: allow credential synthetic fixture
 const response = (text = '这是群聊答复。', cost = .001): ChatResult => ({ text, inputTokens: 20, outputTokens: 5,
   cacheReadTokens: 0, cacheWriteTokens: 0, usageKnown: true, model: config.model, estimatedCostUsd: cost });
 async function fixture(t: { after(fn: () => Promise<void>): void }) {

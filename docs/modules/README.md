@@ -1,6 +1,6 @@
 # 20 个模块的独立规格与验收
 
-原始模块表见[第 02 册 §2.2](../source/02-CrewOS-技术架构与施工图深度拆解.md)。每个模块有独立 Spec、Plan/Tasks 和 Harness；状态按实际证据更新。PR57–85 已合入主分支，主线回归为 `692/692`；表中仍按各自真实证据区分部分完成与未验收，不能由测试总数推定全部能力完成。
+原始模块表见[第 02 册 §2.2](../source/02-CrewOS-技术架构与施工图深度拆解.md)。各模块分别记录规格、实施计划和验收证据。下表区分历史现场、当前代码测试与待验收项目。核对最近一次主线与部署边界时，请先看[当前交接](../implementation/current-handoff.md#验证与现场边界)。
 
 | 模块 | 层级 | 批次 | 状态 |
 | --- | --- | --- | --- |
@@ -11,7 +11,7 @@
 | [05-access-guard · 三层角色空间](05-access-guard.md) | L3 | M1 | 部分：路径守卫、符号链接祖先检查、目录准备和声明产物读写校验已测；OS 级隔离未做。 |
 | [06-model-proxy · 模型路由与熔断](06-model-proxy.md) | L3 | M1 | 部分：手写 Messages 执行器与原生编码桥已删除，`pi`、重型 `codex`、群聊与正式评测统一经 Bifrost 与出口账本运行，合成回执核对已测；多提供商治理未做。 |
 | [07-lane-triage · 三车道并发隔离](07-lane-triage.md) | L2 | M1 | 部分：进程内信号量已实现，`pi` 走 `standard`、`codex` 走 `heavy` 车道已离线测；高并发压力测试未做。 |
-| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：既有五角色与生成包的真实飞书项目已验。`pi` 与 `codex` 的 durable attempt 到出口账本、共享事实板、P0/P1 审计收敛、黑盒预探针和 `eval_candidates` 捕获已做离线合成核对；现场链、执行中断电、完整多实例和其它外部 outbox 未验。 |
+| [08-durable-workflow · 持久化工作流](08-durable-workflow.md) | L2 | M1 | 部分：历史五角色与生成包有飞书现场记录。`pi` 与 `codex` 的 durable attempt 到出口账本、共享事实板、P0/P1 审计收敛、黑盒预探针和 `eval_candidates` 捕获已做离线合成核对；现行五角色从立项到同一文档读回和预览取件的连续现场样本、执行中断电、完整多实例和其它外部 outbox 未验。 |
 | [09-budget-telemetry · 双维预算与追踪](09-budget-telemetry.md) | L2 | M1 | 部分：真实模型费用入账、群内 `/budget`、发布前熔断及负责人预算重启后的五角色交付已在测试群实测；服务商账单对账未做。 |
 | [10-feishu-channel · 飞书双 Bot 入站](10-feishu-channel.md) | L1 | M1 | 部分：既有五角色交付与独立管理员造队已实测。新增群聊/显式立项分离、管理员群设置、独立讨论账本及原位摘要，通过自动化和真实卡片 API；新路由/卡片与常驻升级已在登录飞书网页版连续操作；本轮普通群聊引用的无 @ 投递和独立角色账号未验。 |
 | [11-intake-parser · 多模态入站缓存](11-intake-parser.md) | L1 | M2 | 部分：PDF/Word/Excel/图片在真实飞书原话题完成下载、账本及角色引用验收；图片无视觉 provider 时只入 `needs_vision`。现场故障恢复与生产无网隔离待验。 |
@@ -23,4 +23,4 @@
 | [17-incident-healer · 线上故障聚合与热修](17-incident-healer.md) | L2 | M2 | 部分：故障聚合、去敏黑匣子、通知幂等与管理员热修“批准待发布”入口已测，隔离群实证告警卡、审阅和一次性批准；自动补丁评测、版本发布和续跑未完成。 |
 | [18-agent-wiki · 角色专属知识库](18-agent-wiki.md) | L4 | M3 | 部分：P-0019 五角色各有本角色 external_wiki_retrieval 事件，docs 文末 Wiki refId 与自身命中一致；静态索引/锁定包隔离已测。逐个 Skill 文件读取、模型主动 wiki_search、群讨论路径、Vault/向量/热写未整体实测。 |
 | [19-web-console · 指挥台与增量事件](19-web-console.md) | L1 | M3 | 施工中：业务指挥台的飞书配对、页内控制、群配置与完整账单已实测；独立管理员工坊完成编辑、评测、发布及群激活。上一轮 P-0017 的 W-07 同租约交互、负责人停止及 W-06 同版三份纯正文 SHA 核验均已实测；生产 SSO 未做。 |
-| [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：CLI 与隔离管理员四步造队已验；独立 Web 工坊真实走通精确版本克隆、CAS 编辑、doctor、8/8 签名模型评测、固定 ZIP 发布下载及准入群独立激活。自动语义造队、完整热修发布、异机信任与卸载未完成。 |
+| [20-crewpack-forge · 团队包与造队生态](20-crewpack-forge.md) | L5 | M4 | 部分：CLI 与隔离管理员四步造队已验；独立 Web 工坊真实走通精确版本克隆、CAS 编辑、doctor、8/8 签名模型评测、固定 ZIP 发布下载及准入群独立激活。外部 GitHub 团队来源尚未开放。自动语义造队、完整热修发布、异机信任与卸载未完成。 |
