@@ -11,6 +11,8 @@ import type { AgentSession, AgentSessionEvent, ToolDefinition } from '@earendil-
 import { Type } from 'typebox';
 import { validateToolArguments } from '@earendil-works/pi-ai';
 import { createPrivateSession, PiAgentExecutor, safePiTimeoutDiagnostic } from '../apps/server/src/agents/pi-agent-executor.js';
+import { buildExternalRoleContext } from '../apps/server/src/agents/external-role-context.js';
+import { evaluateAcceptanceResponse, validateAcceptanceSpec, type AcceptanceSpec } from '../apps/server/src/eval/delivery-acceptance.js';
 import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
 import type { NodeSandbox, SandboxResult } from '../apps/server/src/sandbox/docker-node.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
@@ -139,6 +141,32 @@ async function prepareAppOutputs(session: FakeSession, server = 'export function
   await session.call('write_file', 'tests', { scope: 'output', artifact_id: 'app_tests',
     content: "import { test } from 'node:test'; test('status', () => {});" });
 }
+
+test('Pi and Codex show architects the same valid acceptance example that detects empty reads after restart', async t => {
+  const state = await fixture(async () => { throw new Error('CAPTURE_PROMPT_ONLY'); },
+    { pack: 'mvp-fullstack-crew', nodeId: 'design_contract' });
+  t.after(() => state.close());
+  const { project, node, workspace, pack, db } = state;
+  const external = await buildExternalRoleContext(db, { project, node, workspace, pack,
+    idempotencyKey: 'inspect-acceptance', signal: state.controller.signal });
+  await failed(state.execute);
+  function example(prompt: string): AcceptanceSpec {
+    const line = prompt.split('\n').find(value => value.startsWith('{"schemaVersion":1,"id":"'));
+    assert.ok(line, 'missing executable acceptance example');
+    const spec = JSON.parse(line) as AcceptanceSpec;
+    validateAcceptanceSpec(spec);
+    return spec;
+  }
+  const spec = example(state.sessions[0]!.prompts[0]!);
+  assert.deepEqual(example(external.prompt), spec);
+  const read = spec.phases.find(phase => phase.restart)?.requests.find(request =>
+    request.method === 'GET' && request.required !== false && request.expect.json?.equals !== undefined);
+  assert.ok(read);
+  const ok = new Response(null, { status: 200 });
+  assert.ok(evaluateAcceptanceResponse(read, ok, ''));
+  assert.ok(evaluateAcceptanceResponse(read, ok, '{"value":"stale"}'));
+  assert.equal(evaluateAcceptanceResponse(read, ok, '{"value":"example"}'), undefined);
+});
 
 test('pinned Pi SDK creates an in-memory private session with only declared tools', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-sdk-'));
