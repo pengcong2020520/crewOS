@@ -639,7 +639,9 @@ export async function executePrivacyMask(input: ExecutePrivacyMaskInput): Promis
     const inputsDir = path.join(runDir, 'inputs');
     const outputsDir = path.join(runDir, 'outputs');
     await mkdir(runDir, { mode: 0o700 });
-    await mkdir(inputsDir, { mode: 0o755 });
+    await mkdir(inputsDir, { mode: 0o700 });
+    // The container opens a known basename. Grant traversal on this mount only, even under umask 077.
+    await chmod(inputsDir, 0o711);
     await mkdir(outputsDir, { mode: 0o777 });
     await chmod(outputsDir, 0o777);
     const stagedSource = path.join(inputsDir, path.basename(source));
