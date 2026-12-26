@@ -7,6 +7,7 @@ import type { CardActionEvent, LarkChannel, NormalizedMessage } from '@larksuite
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { PackRuntimeRegistry } from '../apps/server/src/engine/pack-runtime-registry.js';
 import { WorkflowRunner } from '../apps/server/src/engine/workflow.js';
+import { DocDeliveryRetryTimers } from '../apps/server/src/engine/doc-delivery-outbox.js';
 import { Lanes } from '../apps/server/src/engine/lanes.js';
 import type { RoleDiscussion } from '../apps/server/src/agents/role-discussion.js';
 import type { ChannelDiscussion } from '../apps/server/src/agents/channel-discussion.js';
@@ -197,3 +198,35 @@ test('disconnect drains an accepted configuration callback even when no optional
   assert.match(JSON.stringify(f.cards.get(row.message_id)), /已保存/);
   assert.equal(f.resumes(), 0);
 });
+
+for (const lastFails of [false, true]) {
+  test(`a stale summary failure cannot requeue ahead of a newer ${lastFails ? 'failure' : 'success'}`, async t => {
+    const f = await fixture(t);
+    const first = deferred(), rest = deferred(), overlapping = deferred();
+    const scheduled: string[] = [];
+    let calls = 0;
+    t.mock.method(DocDeliveryRetryTimers.prototype, 'schedule', (id: string) => { scheduled.push(id); return 5; });
+    t.mock.method(f.experience, 'sync', async () => {
+      const index = ++calls;
+      if (index === 2) overlapping.resolve();
+      await (index === 1 ? first : rest).promise;
+      if (index === 1 || lastFails) throw new Error('SUMMARY_UNAVAILABLE');
+    });
+    const delivery = f.receive(message('summary-order', '/new 一次正式派发，多次摘要投递'));
+    try {
+      await within(overlapping.promise);
+      await within(f.resumed.promise);
+      first.resolve();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(scheduled.length, 0, 'the older failure must not enqueue a retry');
+    } finally {
+      first.resolve();
+      rest.resolve();
+      await within(delivery);
+      await within(f.connection.drain());
+    }
+    const project = f.db.getProjectByThread('chat', 'summary-order')!;
+    assert.deepEqual(scheduled, lastFails ? [project.id] : []);
+    assert.equal(f.resumes(), 1);
+  });
+}
