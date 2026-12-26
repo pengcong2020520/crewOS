@@ -1,8 +1,4 @@
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA busy_timeout = 5000;
-PRAGMA foreign_keys = ON;
-PRAGMA auto_vacuum = INCREMENTAL;
+-- Connection options and the version transaction are managed by CrewDb.
 
 -- 1. 常驻业务群配置表（支持国内 feishu 与海外 lark 双域名及管家 Bot 热调预算）
 CREATE TABLE IF NOT EXISTS channels (
