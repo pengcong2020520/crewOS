@@ -490,9 +490,15 @@ async function loadDetail() {
 }
 
 async function loadSnapshot() {
+  const identity = state.auth;
   const response = await fetch('/api/snapshot');
+  if (response.status === 401 && identity === state.auth) {
+    applySession({ enabled: true, paired: false }); renderAccess();
+  }
   if (!response.ok) throw new Error('SNAPSHOT_UNAVAILABLE');
-  return response.json();
+  const data = await response.json();
+  if (identity !== state.auth) throw new Error('STALE_SESSION');
+  return data;
 }
 
 async function applySnapshot(snapshot) {
@@ -511,18 +517,25 @@ async function applySnapshot(snapshot) {
   if (state.projectId) await loadDetail();
 }
 
-const refresh = createRefreshCoordinator(loadSnapshot, applySnapshot);
+let refresh = createRefreshCoordinator(loadSnapshot, applySnapshot);
 
 function connect(seq) {
   state.source?.close();
   const source = new EventSource(`/api/stream?sinceSeq=${seq}`);
   state.source = source;
   source.addEventListener('open', () => { $('connection-dot').classList.add('online'); $('connection-text').textContent = '实时连接'; });
-  source.addEventListener('error', () => { $('connection-dot').classList.remove('online'); $('connection-text').textContent = '正在重连'; });
+  source.addEventListener('error', () => {
+    if (state.source !== source) return;
+    $('connection-dot').classList.remove('online'); $('connection-text').textContent = '正在重连';
+    if (source.readyState === EventSource.CLOSED) {
+      state.source = null;
+      void loadSession().catch(showError);
+    }
+  });
   source.addEventListener('project_event', (event) => { void refresh.request(Number(event.lastEventId)).catch(showError); });
   source.addEventListener('reset', (event) => { void refresh.request(Number(event.lastEventId)).catch(showError); });
   source.addEventListener('lane_snapshot', (event) => {
-    if (!state.snapshot) return;
+    if (source !== state.source || !state.snapshot) return;
     state.latestLanes = JSON.parse(event.data);
     state.snapshot.lanes = state.latestLanes;
     renderLanes(state.snapshot.projects.filter((item) => item.chatId === state.chatId));
@@ -558,7 +571,7 @@ async function postJson(url, value, csrf) {
 }
 function renderAccess() {
   const auth = state.auth;
-  $('access-status').textContent = auth?.paired ? '飞书身份已连接' : '当前为只读浏览';
+  $('access-status').textContent = auth?.paired ? '飞书身份已连接' : auth?.enabled === false ? '当前为只读浏览' : '连接飞书后查看项目';
   $('access-help').textContent = auth?.paired
     ? `本次身份仅能操作确认的业务群；${new Date(auth.expiresAt).toLocaleTimeString('zh-CN')} 到期。`
     : auth?.enabled === false ? '本服务尚未启用身份配对；所有管理操作保持关闭。' : '点击连接后，在飞书业务群发送显示的配对指令。';
@@ -576,7 +589,14 @@ function applySession(auth, { preserveIntent = false } = {}) {
   clearTimeout(state.sessionTimer);
   if (!same) {
     state.studio = null; state.studioKey = null;
-    for (const channel of state.snapshot?.channels || []) channel.context = '';
+    state.source?.close(); state.source = null;
+    refresh = createRefreshCoordinator(loadSnapshot, applySnapshot);
+    state.snapshot = null; state.latestLanes = null; state.projectId = null; state.chatId = null;
+    $('channel-select').replaceChildren(); $('board').replaceChildren(); $('lane-summary').replaceChildren();
+    $('pack-name').textContent = ''; $('board-count').textContent = ''; $('event-seq').textContent = '';
+    $('connection-dot').classList.remove('online'); $('connection-text').textContent = '未连接';
+    $('channel-config').replaceChildren(); state.configKey = null;
+    $('control-result').textContent = '';
     clearDetail(); renderStudio();
   }
   if (auth?.paired && privateState.isCurrent(privateState.capture())) {
@@ -595,16 +615,16 @@ async function loadSession() {
     if (!response.ok) throw new Error('SESSION_UNAVAILABLE');
     auth = await response.json();
   } catch (error) {
-    if (revision === state.authRevision) { applySession({ enabled: false, paired: false }, { preserveIntent: true }); renderAccess(); }
+    if (revision === state.authRevision) { applySession({ enabled: true, paired: false }, { preserveIntent: true }); renderAccess(); }
     throw error;
   }
   if (revision !== state.authRevision) return;
   applySession(auth); renderAccess();
   const ticket = privateState.capture();
-  // Pairing changes which channel context is visible; do not edit an anonymous snapshot.
-  if (state.snapshot) await refresh.request().catch(showError);
-  if (revision !== state.authRevision) return;
-  if (state.projectId) await loadDetail();
+  if (auth.enabled && !auth.paired) return;
+  await refresh.request().catch(showError);
+  if (revision !== state.authRevision || state.auth !== auth) return;
+  if (state.snapshot && !state.source && typeof EventSource === 'function') connect(state.snapshot.seq);
   if (privateState.isCurrent(ticket)) await loadStudio();
 }
 async function pollPairing() {
@@ -638,7 +658,6 @@ $('logout-button').addEventListener('click', async () => {
   applySession({ enabled: true, paired: false }); renderAccess();
   try { const { response } = await postJson('/api/logout', {}, csrf); if (!response.ok) throw new Error('LOGOUT_FAILED'); }
   catch { $('access-help').textContent = '退出尚未确认；私有内容已收起，请重新连接身份后核对。'; return; }
-  void refresh.request().catch(showError);
 });
 async function runControl(command) {
   if (state.controlling || !state.auth?.paired) return;
@@ -798,4 +817,3 @@ function renderChannelConfig() {
 $('studio-refresh').addEventListener('click', () => void loadStudio());
 $('studio-pack').addEventListener('change', (event) => { state.studioKey = event.target.value; renderStudio(); });
 void loadSession().catch(() => {});
-void refresh.request().then(() => connect(state.snapshot.seq)).catch(showError);
