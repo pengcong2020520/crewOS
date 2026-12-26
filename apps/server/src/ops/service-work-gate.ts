@@ -35,7 +35,8 @@ export class DailyMaintenanceScheduler {
     private readonly root: string,
     private readonly gate: ServiceWorkGate,
     private readonly lifecycle: GracefulLifecycle,
-    private readonly maintain: (db: CrewDb, root: string, now: Date) => Promise<MaintenanceResult> = runDailyMaintenance,
+    private readonly maintain: (db: CrewDb, root: string, now: Date) => Promise<MaintenanceResult> =
+      (db, root, now) => runDailyMaintenance(db, root, now, { scheduled: true }),
     private readonly now: () => Date = () => new Date(),
   ) {}
 
@@ -59,9 +60,9 @@ export class DailyMaintenanceScheduler {
       const day = now.toISOString().slice(0, 10);
       if (this.lastSuccessfulDay === day) return false;
       const result = await this.gate.runIfIdle(() => this.lifecycle.run(() => this.maintain(this.db, this.root, now)));
-      if (!result.ran) return false;
+      if (!result.ran || result.result.skipped === 'busy') return false;
       this.lastSuccessfulDay = day;
-      return true;
+      return !result.result.skipped;
     } finally { this.ticking = false; }
   }
 }
