@@ -19,10 +19,10 @@ import { priceOpenCodeGoUsage } from './model-pricing.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { RuntimeExecutionError, type RuntimeUsageProof } from './runtime-error.js';
 import { documentWritingInstructions } from './document-writing.js';
-import { acceptanceWritingInstructions, loadOrBuildSharedFactBoard, readGatewayBaseline } from './external-role-context.js';
+import { acceptanceDraftIssue, acceptanceRepairHint, acceptanceWritingInstructions,
+  loadOrBuildSharedFactBoard, readGatewayBaseline } from './external-role-context.js';
 import { inspectBudgetRestartDraft } from './budget-restart-draft.js';
 import { isAuditVerdictBlocked } from '../engine/audit-verdict.js';
-import { validateAcceptanceSpec, type AcceptanceSpec } from '../eval/delivery-acceptance.js';
 import { PiAttemptMeter, piBrokerRequestReserveUsd, readPiAttemptKnownUsage } from './pi-attempt-meter.js';
 import { compileRoleWiki, searchRoleWiki } from '../memory/agent-wiki.js';
 import type { PiGatewayConfig } from './pi-gateway-client.js';
@@ -851,18 +851,9 @@ export class PiAgentExecutor implements RoleExecutor {
               }));
             })
             .find((item) => item.code);
-          const acceptanceIssue = acceptanceOutput ? (() => {
-            try {
-              validateAcceptanceSpec(JSON.parse(artifacts[acceptanceOutput.id]!) as AcceptanceSpec);
-              return undefined;
-            } catch {
-              return {
-                validator: 'acceptance_spec_json' as const,
-                artifactId: acceptanceOutput.id,
-                code: `ACCEPTANCE_SPEC_INVALID: ${acceptanceOutput.id}`,
-              };
-            }
-          })() : undefined;
+          const acceptanceIssue = acceptanceOutput
+            ? acceptanceDraftIssue(acceptanceOutput.id, artifacts[acceptanceOutput.id]!, input.acceptancePolicy)
+            : undefined;
           const deliveryIssue = node.outputs.filter((id) => {
             const output = pack.manifest.artifacts.find((artifact) => artifact.id === id);
             return output?.syncFeishuDoc && output.path.endsWith('.md');
@@ -876,7 +867,7 @@ export class PiAgentExecutor implements RoleExecutor {
           const guidance = issue.validator === 'doc_delivery_claim'
             ? '删除本角色或下游系统已/未同步、修改或发布外部文档的执行状态自述；只保留业务范围与已核实证据，文档投递由系统另行回执'
             : issue.validator === 'acceptance_spec_json'
-              ? '修正 specs/acceptance.json，使其为合法 UTF-8 JSON 且符合 AcceptanceSpec v1（schemaVersion: 1、非空 id/title、phases 非空且首阶段 restart 不为 true、每条请求含唯一 id、有效 method/path/expect）'
+              ? acceptanceRepairHint(input.acceptancePolicy)
               : issue.validator === 'contains_zod_or_json_schema'
                 ? '补上可执行的 z.object(...) 或 JSON Schema {"type":"object"} 对象约束'
                 : '补上闭合的 ```mermaid 代码块';

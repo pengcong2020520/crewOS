@@ -575,6 +575,51 @@ test('Pi binds an approved workflow gate before exposing upstream input', async 
   } finally { await state.close(); }
 });
 
+test('Pi repairs forbidden GET bodies and status-only coverage before leaving the original session', async t => {
+  const plans = [0, 1, 2].map(i => JSON.stringify({
+    schemaVersion: 1, id: 'roundtrip', title: '合成草稿',
+    phases: [{ name: 'write', requests: [
+      { id: 'save', description: '写入', method: 'POST', path: '/items', body: '{"name":"sample"}', expect: { status: 201 } },
+      { id: 'forbidden', description: '拒绝', method: 'DELETE', path: '/items', expect: { status: 403 } },
+    ] }, { name: 'after_restart', restart: true, requests: [
+      { id: 'durable', description: '读回', method: 'GET', path: '/items',
+        ...(i === 0 ? { body: 'never-echo-draft-body' } : {}),
+        expect: i < 2 ? { status: 200 } : { status: 200, json: { path: 'name', equals: 'sample' } } },
+    ] }],
+  }));
+  let turn = 0;
+  const state = await fixture(async (session, prompt) => {
+    if (!turn) {
+      assert.match(prompt, /GET 必须省略 body/);
+      await session.call('load_skill', 'skill', { skill: 'executable-prd-and-contract' });
+      await session.call('write_file', 'contract', { scope: 'output', artifact_id: 'system_spec',
+        content: '# 系统契约\nconst Item = z.object({ name: z.string() });\n```mermaid\nflowchart TD\nA-->B\n```' });
+      await session.call('write_file', 'initial', { scope: 'output', artifact_id: 'acceptance_spec', content: plans[0] });
+    } else {
+      assert.match(prompt, turn === 1 ? /ACCEPTANCE_SPEC_INVALID/ : /ACCEPTANCE_COVERAGE_MISSING/);
+      assert.match(prompt, /重启后 GET/);
+      assert.doesNotMatch(prompt, /never-echo-draft-body/);
+      await session.call('edit_file', 'repair-' + turn, { scope: 'output', artifact_id: 'acceptance_spec',
+        before: plans[turn - 1], after: plans[turn] });
+    }
+    turn++;
+    session.charge();
+  }, { pack: 'mvp-fullstack-crew', nodeId: 'design_contract' });
+  t.after(() => state.close());
+  const { project, node, workspace, pack, db } = state;
+  const result = await state.executor.execute({ project, node, workspace, pack, acceptancePolicy: 'release',
+    idempotencyKey: 'draft-contract', signal: state.controller.signal });
+  assert.equal(turn, 3);
+  assert.equal(state.sessions.length, 1);
+  assert.equal(result.artifacts.acceptance_spec, plans[2]);
+  assert.equal(result.costUsd, .006);
+  const rows = db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_draft_rejected' ORDER BY seq").all(project.id);
+  assert.deepEqual(rows.map(row => JSON.parse(String(row.payload_json)).code), [
+    'ACCEPTANCE_SPEC_INVALID: acceptance_spec', 'ACCEPTANCE_COVERAGE_MISSING: acceptance_spec',
+  ]);
+  assert.doesNotMatch(JSON.stringify(rows), /never-echo-draft-body/);
+});
+
 test('fullstack architect receives PNG guidance and delivers both declared contracts', async () => {
   const acceptance = JSON.stringify({ schemaVersion: 1, id: 'synthetic-acceptance', title: '合成验收',
     phases: [{ name: 'initial', requests: [

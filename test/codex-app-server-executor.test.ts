@@ -274,9 +274,21 @@ rl.on('line', async (line) => {
 
     const outDir = cwd;
     mkdirSync(path.join(outDir, 'app'), { recursive: true });
-    mkdirSync(path.join(outDir, 'tests'), { recursive: true });
+    if (mode !== 'repair-acceptance') mkdirSync(path.join(outDir, 'tests'), { recursive: true });
 
-    if (mode === 'symlink-output') {
+    if (mode === 'repair-acceptance') {
+      mkdirSync(path.join(outDir, 'specs'), { recursive: true });
+      writeFileSync(path.join(outDir, 'app', 'server.mjs'), 'export const ok = true;');
+      const revised = turnCount > 1 && promptText.includes('ACCEPTANCE_COVERAGE_MISSING')
+        && promptText.includes('具体业务值');
+      writeFileSync(path.join(outDir, 'specs', 'acceptance.json'), JSON.stringify({
+        schemaVersion: 1, id: 'read-value', title: 'Read a value',
+        phases: [{ name: 'read', requests: [{
+          id: 'read', description: 'read value', method: 'GET', path: '/item',
+          expect: { status: 200, ...(revised ? { textIncludes: 'validated' } : {}) },
+        }] }],
+      }));
+    } else if (mode === 'symlink-output') {
       symlinkSync('/etc/hosts', path.join(outDir, 'app', 'server.mjs'));
     } else if (mode === 'undeclared-output') {
       writeFileSync(path.join(outDir, 'app', 'server.mjs'), 'export const ok = true;\\n');
@@ -362,14 +374,14 @@ roles:
     runtime: codex
     skills: [tdd-slice-implementation]
     readDirs: [brief]
-    writeDirs: [app, tests]
+    writeDirs: ${options.mockMode === 'repair-acceptance' ? '[app, specs]' : '[app, tests]'}
 artifacts:
   - id: scope_brief
     path: brief/scope-brief.md
   - id: app_server
     path: app/server.mjs
   - id: app_tests
-    path: tests/server.test.mjs
+    path: ${options.mockMode === 'repair-acceptance' ? 'specs/acceptance.json' : 'tests/server.test.mjs'}
 `, 'utf8');
 
   await writeFile(path.join(packDir, 'workflow.yaml'), `
@@ -610,6 +622,28 @@ function billedTurn(truncated: boolean): Response {
   return Response.json({ id: 'resp_bounded', model: 'gpt-6-luna', output: [], ...supplierUsage(.015),
     ...(truncated ? { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } : {}) });
 }
+
+test('the workflow sends probe requirements to Codex and repairs only inside its billed attempt', async () => {
+  let requests = 0;
+  const f = await createCodexWorkflowFixture({ mockMode: 'repair-acceptance', maxRepairTurns: 1,
+    maxRounds: 2, includeTestsValidator: false, supplier: async () => { requests++; return billedTurn(false); } });
+  try {
+    const runner = new WorkflowRunner(f.db, f.root, f.pack, f.router, f.lanes, undefined, undefined,
+      { async run() { throw new Error('an author cannot invoke the independent audit'); } });
+    const result = await runner.resume(f.project.id);
+    assert.equal(result.status, 'waiting_gate');
+    assert.equal(requests, 2);
+    const attempts = f.db.raw.prepare('SELECT state, cost_known FROM runtime_attempts WHERE project_id=?').all(f.project.id);
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0]!.state, 'settled');
+    assert.equal(attempts[0]!.cost_known, 1);
+    const events = f.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_draft_rejected'").all(f.project.id);
+    assert.equal(events.length, 1);
+    assert.match(String(events[0]!.payload_json), /ACCEPTANCE_COVERAGE_MISSING: app_tests/);
+    const saved = await readFile(path.join(f.root, 'workspace', f.project.id, 'artifacts/specs/acceptance.json'), 'utf8');
+    assert.equal(JSON.parse(saved).phases[0].requests[0].expect.textIncludes, 'validated');
+  } finally { await f.close(); }
+});
 
 test('Codex only continues a settled output truncation within the original turn and cost caps', async () => {
   let calls = 0;

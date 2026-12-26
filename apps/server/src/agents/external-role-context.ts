@@ -5,6 +5,7 @@ import path from 'node:path';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import { isReviewedGate, type CrewPack, type ArtifactDefinition } from '../../../../packages/protocol/src/crew.js';
 import { hashSourceArtifacts } from '../../../../packages/protocol/src/source-hash.js';
+import { validateAcceptancePlan, type AcceptancePolicy } from '../eval/audit-spec.js';
 import type { AcceptanceSpec } from '../eval/delivery-acceptance.js';
 import type { RoleExecutor } from '../engine/workflow.js';
 import type { CrewDb } from '../store/db.js';
@@ -203,11 +204,31 @@ const acceptanceExample: AcceptanceSpec = {
   ],
 };
 
+export function acceptanceDraftIssue(artifactId: string, text: string, policy: AcceptancePolicy = 'basic') {
+  try {
+    validateAcceptancePlan(JSON.parse(text) as AcceptanceSpec, policy);
+    return undefined;
+  } catch (error) {
+    const code = error instanceof Error && error.message === 'ACCEPTANCE_COVERAGE_MISSING'
+      ? 'ACCEPTANCE_COVERAGE_MISSING' : 'ACCEPTANCE_SPEC_INVALID';
+    return { validator: 'acceptance_spec_json' as const, artifactId, code: `${code}: ${artifactId}` };
+  }
+}
+
+export function acceptanceRepairHint(policy: AcceptancePolicy = 'basic'): string {
+  const basic = '修正 AcceptanceSpec v1 的 JSON 结构。首阶段不重启，请求 ID 唯一且期望非空';
+  if (policy === 'basic') return basic;
+  const probe = basic + '。GET 必须省略 body，禁止指定 Host 和连接控制头，必验成功读取要断言具体业务值';
+  return policy === 'release'
+    ? probe + '。补齐必验的成功写入、4xx 拒绝和重启后 GET 业务数据读回，用 expect.json 或 expect.textIncludes 检查写入值'
+    : probe;
+}
+
 export function acceptanceWritingInstructions(output: ArtifactDefinition | undefined): string | undefined {
   if (!output) return undefined;
   return [
     `声明产物 ${output.id}（${output.path}）须为有效 UTF-8 JSON，符合 CrewOS AcceptanceSpec v1。`,
-    '首阶段不得要求重启。每份规格至少有一项必验请求，省略 required 即为必验。每项都写清非空期望，使用唯一的小写英文请求 ID。',
+    '首阶段不得要求重启。每份规格至少有一项必验请求，省略 required 即为必验。每项都写清非空期望，使用唯一的小写英文请求 ID。GET 必须省略 body，包括空字符串和空对象。',
     '按已批准的接口覆盖正常路径、非法输入或越权拒绝。全栈应用至少有必验成功写入、必验 4xx 拒绝、重启后必验 GET 业务接口返回的具体值。每个检查都给出预期状态码。验证返回内容时用 expect.json 或 expect.textIncludes 断言业务值，单凭状态码无法证明内容正确。',
     '要求持久化时，先写入可识别的值，再在 restart 为 true 的阶段读回并核对。以下仅演示格式，请按实际接口、数据和预期改写。',
     JSON.stringify(acceptanceExample),

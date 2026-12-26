@@ -4,11 +4,34 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { DockerAuditProbe, validateAuditSpec } from '../apps/server/src/eval/audit-probe.js';
+import { acceptanceDraftIssue } from '../apps/server/src/agents/external-role-context.js';
+import { publicFailureSummary } from '../apps/server/src/gateway/public-error.js';
+import { validateAcceptancePlan } from '../apps/server/src/eval/audit-spec.js';
 import { tierAcceptance } from '../apps/server/src/eval/complexity-tiers.js';
 import { hashSourceArtifacts } from '../packages/protocol/src/source-hash.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
 import type { ProjectRow } from '../apps/server/src/store/db.js';
 import type { ContainerProbeDockerCommand } from '../apps/server/src/eval/container-acceptance.js';
+
+test('draft and workflow apply the same policy and publish only stable error codes', () => {
+  const readOnly = tierAcceptance('simple');
+  const statusOnly = structuredClone(readOnly);
+  for (const phase of statusOnly.phases) for (const r of phase.requests) r.expect = { status: r.expect.status };
+  const code = (value: unknown, policy: 'basic' | 'probe' | 'release') =>
+    acceptanceDraftIssue('contract', JSON.stringify(value), policy)?.code;
+  assert.equal(code(statusOnly, 'basic'), undefined);
+  assert.equal(code(readOnly, 'probe'), undefined);
+  assert.equal(code(readOnly, 'release'), 'ACCEPTANCE_COVERAGE_MISSING: contract');
+  assert.equal(code(tierAcceptance('medium'), 'release'), undefined);
+  assert.equal(acceptanceDraftIssue('contract', '{', 'release')?.code, 'ACCEPTANCE_SPEC_INVALID: contract');
+  for (const policy of ['probe', 'release'] as const) {
+    assert.equal(code(statusOnly, policy), 'ACCEPTANCE_COVERAGE_MISSING: contract');
+    assert.throws(() => validateAcceptancePlan(statusOnly, policy), /ACCEPTANCE_COVERAGE_MISSING/);
+  }
+  const summary = publicFailureSummary(new Error('ACCEPTANCE_COVERAGE_MISSING: private note'));
+  assert.match(summary, /^ACCEPTANCE_COVERAGE_MISSING/);
+  assert.doesNotMatch(summary, /private note/);
+});
 
 test('release coverage rejects a status-only plan, optional readback, missing denial and unsafe transport', () => {
   const spec = () => structuredClone(tierAcceptance('medium'));
