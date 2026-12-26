@@ -99,6 +99,8 @@ test('registered no-eval tuple clone gets reviewable node cases, reaches ready, 
     const source = path.resolve('crews/mvp-fullstack-crew');
     const snapshot = path.join(root, 'data', 'pack-snapshots', 'registered');
     await cp(source, snapshot, { recursive: true });
+    // Preserve coverage for old registered versions that predate bundled evals.
+    await rm(path.join(snapshot, 'evals'), { recursive: true, force: true });
     assert.equal(await readFile(path.join(snapshot, 'evals/promptfooconfig.yaml'), 'utf8')
       .then(() => 'present', (error: NodeJS.ErrnoException) => error.code), 'ENOENT');
     const pack = await loadCrewPack(snapshot);
