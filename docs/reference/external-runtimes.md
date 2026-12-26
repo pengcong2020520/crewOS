@@ -26,7 +26,7 @@ factory 启动只做**无模型预检**：检查统一网关健康与出口账�
 
 ### 2. 隔离边界
 
-- **Pi（`standard` 车道）**：Pi 1.7.0 每节点使用私有内存会话、显式 CrewOS 工具和本地 capability broker。Pi 会话不持供应商、Bifrost 管理或出口账本管理令牌；broker 的每个出站请求受 lease、模型、工具 schema、请求体及输出上限约束。
+- **Pi（`standard` 车道）**：Pi 1.12.0 每节点使用私有内存会话、显式 CrewOS 工具和本地 capability broker。Pi 会话不持供应商、Bifrost 管理或出口账本管理令牌；broker 的每个出站请求受 lease、模型、工具 schema、请求体及输出上限约束。
 - **Codex App Server（`heavy` 车道）**：`CodexAppServerExecutor` 直接通过 JSON-RPC 2.0 stdio 启动 `@openai/codex@0.172.0` `app-server`（`approvalPolicy: 'never'`、`sandbox_mode: 'workspace-write'`、禁网），工作目录为每 attempt 独立暂存目录（`inputs/`、`skills/`、`wiki/` 只读，`outputs/`、`scratch/` 可写）。子进程环境变量严格白名单清洗，仅暴露父进程本地回环中转地址（`OPENAI_BASE_URL`）与一次性 capability（`OPENAI_API_KEY`），不暴露任何供应商、Bifrost、Egress 或飞书密钥；节点声明 `maxToolCalls` 时静态与运行期均以 `CODEX_TOOL_CALL_LIMIT_UNSUPPORTED` 拒绝。
 - **验收范围**：真实飞书链路上的 Pi / Codex 验收按[当前交接](../implementation/current-handoff.md)记录的边界执行；物理主机故障、跨机恢复及其它供应商另验。
 

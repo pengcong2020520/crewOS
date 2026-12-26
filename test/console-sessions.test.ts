@@ -48,7 +48,28 @@ test('pairing and sessions expire absolutely and do not survive restart', () => 
 test('pending pairings are bounded and expired rows release capacity', () => {
   let now = 0;
   const sessions = new ConsoleSessions(new Set(['chat']), { capacity: 1, now: () => now, pairingTtlMs: 10 });
-  sessions.beginPairing();
+  const first = sessions.beginPairing();
+  const second = sessions.beginPairing();
+  assert.equal(sessions.exchange(first.pollToken).status, 'invalid');
+  assert.equal(sessions.exchange(second.pollToken).status, 'pending');
+  assert.ok(sessions.authorize(second.code, { actorUnionId: 'actor', chatId: 'chat' }));
   assert.throws(() => sessions.beginPairing(), /PAIRING_LIMIT/);
   now = 10; assert.ok(sessions.beginPairing());
+});
+
+test('issuance uses a sliding limit and authorizing an existing code stays possible', () => {
+  let now = 0;
+  const sessions = new ConsoleSessions(new Set(['chat']), { now: () => now });
+  const first = sessions.beginPairing();
+  now = 5_000;
+  for (let i = 0; i < 7; i++) sessions.beginPairing();
+  now = 29_999;
+  assert.throws(() => sessions.beginPairing(), /PAIRING_RATE_LIMIT/);
+  assert.ok(sessions.authorize(first.code, { actorUnionId: 'owner', chatId: 'chat' }));
+  assert.equal(sessions.exchange(first.pollToken).status, 'authorized');
+  now++;
+  assert.ok(sessions.beginPairing());
+  assert.throws(() => sessions.beginPairing(), /PAIRING_RATE_LIMIT/);
+  now = 35_000;
+  assert.ok(sessions.beginPairing());
 });

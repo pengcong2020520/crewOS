@@ -408,11 +408,11 @@ test('activation is a separate exact-target CAS confirmation and does not claim 
 test('activation uses friendly labels consistently while preserving raw chat ids, CSRF and CAS fields', async () => {
   const channels = [
     { chatId: `oc_${'a'.repeat(32)}`, label: '投影显示名', name: '原群名' },
-    { chatId: `oc_${'b'.repeat(32)}`, name: 'AI 团队测试' },
+    { chatId: `oc_${'b'.repeat(32)}`, name: '示例协作群' },
     { chatId: `oc_${'c'.repeat(32)}`, name: `oc_${'c'.repeat(32)}` },
     { chatId: `oc_${'d'.repeat(32)}`, name: '' },
   ].map((channel, index) => ({ ...channel, defaultPackId: 'old-team', configHash: String(index + 1).repeat(64), defaultBudgetCents: 200, stepBudgetCents: 40 }));
-  const labels = ['投影显示名', 'AI 团队测试', '业务群 3', '业务群 4'];
+  const labels = ['投影显示名', '示例协作群', '业务群 3', '业务群 4'];
   const writes: Array<{ body: any; csrf: string | null }> = [];
   const f = await browser((async (url: string, init?: RequestInit) => {
     if (init?.method) {

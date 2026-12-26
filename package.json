@@ -9,7 +9,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-build-assets.mjs",
     "check": "tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/*.test.js scripts/feishu-user-test-core.test.mjs",
+    "privacy": "node scripts/privacy-check.mjs",
+    "test": "npm run privacy && npm run build && node --test dist/test/*.test.js scripts/feishu-user-test-core.test.mjs scripts/privacy-check.test.mjs",
     "feishu:test-user": "node scripts/feishu-user-test.mjs",
     "demo": "npm run build && node dist/apps/server/src/cli.js demo",
     "eval:functional": "npm run build && node dist/apps/server/src/eval/functional-baseline.js",
@@ -44,17 +45,17 @@
     "check:clean-runtimes": "node scripts/check-removed-runtimes.mjs"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-coding-agent": "1.12.0",
     "@larksuiteoapi/node-sdk": "1.77.0",
     "@openai/codex": "0.172.0",
     "@xmldom/xmldom": "0.9.12",
     "fflate": "0.8.3",
     "ipaddr.js": "2.5.0",
     "mammoth": "1.13.0",
-    "node-html-parser": "9.0.7",
+    "node-html-parser": "9.0.23",
     "pdfjs-dist": "6.5.438",
-    "semver": "7.7.3",
+    "semver": "7.8.6",
     "typebox": "1.4.3",
     "yaml": "^2.8.1"
   },

@@ -470,7 +470,7 @@ nodes:
       ownerId: 'owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
       packHash: await hashPack(packDir), entryNodeId: 'build', budgetLimitUsd: 2, stepLimitUsd: 0.5,
     });
-    const longOutput = `${'X'.repeat(6000)}\nAuthorization: Bearer super-secret-value\n/Users/alice/private/file.ts\nAssertionError: expected 42 got 0`;
+    const longOutput = `${'X'.repeat(6000)}\nAuthorization: Bearer super-secret-value\n/Users/alice/private/file.ts\nAssertionError: expected 42 got 0`; // privacy-check: allow home-path synthetic fixture
     const sandbox: NodeSandbox = {
       runTests: async (dir) => {
         const code = await readFile(path.join(dir, 'app/server.mjs'), 'utf8');
@@ -601,7 +601,7 @@ nodes:
       ownerId: 'owner', packId: pack.manifest.id, packVersion: pack.manifest.version,
       packHash: await hashPack(packDir), entryNodeId: 'build', budgetLimitUsd: 2, stepLimitUsd: 0.5,
     });
-    const secretOutput = `${'A'.repeat(5000)}\napi_key=top-secret-key-999\n/home/dev/app.js\n✖ failing test case`;
+    const secretOutput = `${'A'.repeat(5000)}\napi_key=top-secret-key-999\n/home/dev/app.js\n✖ failing test case`; // privacy-check: allow home-path synthetic fixture
     const failingSandbox: NodeSandbox = {
       runTests: async () => ({ exitCode: 1, timedOut: false, output: secretOutput, durationMs: 3, image: 'synthetic' }),
     };

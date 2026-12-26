@@ -1,6 +1,6 @@
 # 原生 Agent、Wiki 与 ACP 真实链路验收 · 2026-12-04
 
-本记录是个人测试租户内的合成项目现场回执，不是原始四册规范的改写。业务群为「ai 团队测试」，业务 Bot 为「AI 产品经理」；管理员 Bot 只在「CrewOS 管家隔离联调」使用。操作通过已登录负责人的官方飞书浏览器入口完成，常驻执行环境是 Lima `crewos-resident` 的原生 ext4、Node 24.22.3、业务／管理员双 WS 与独立预览 UID。Mac 同名目录是另一份冷控制 checkout，未作为活库。
+本记录是个人测试租户内的合成项目现场回执，不是原始四册规范的改写。业务群为个人测试群，业务 Bot 为「AI 产品经理」；管理员 Bot 只在「CrewOS 管家隔离联调」使用。操作通过已登录负责人的官方飞书浏览器入口完成，常驻执行环境是 Lima `crewos-resident` 的原生 ext4、Node 24.22.3、业务／管理员双 WS 与独立预览 UID。Mac 同名目录是另一份冷控制 checkout，未作为活库。
 
 ## 项目与锁定版本
 
@@ -21,7 +21,7 @@
 | 负责人重试 | 同一飞书话题真实 `/retry P-0019`；早期测试路径、页面忙碌状态与根路径方法缺陷分别经 Docker／独立审计暴露并修复，没有采纳近似输出目录。 |
 | 开发与测试 | 最终正式 `app/server.mjs`、`app/public/index.html`、`tests/server.test.mjs` 三文件发布；builder 与独立 audit 对同一 `v2:d3d18f35cd7db4c4eee70d5d1211eadf01e8e74f703e1eb8f4346d816a71f3d5` 源码各自运行 fresh Docker，均 `20/20`、退出码 0、未超时。测试含页面脚本在 DOM 替身中执行并连真实 JSON API；没有把它称为完整真实浏览器测试。 |
 | 独立审计 | `audit/audit-verdict.md` v4 首行为 `VERDICT: PASS`，SHA `8a43438bb950…`，引用 auditor 自己的 Wiki 检索。报告如实注明非法 PORT、既存损坏文件和写盘失败未纳入 20 项动态测试。 |
-| 文档初稿 | docs 角色自己检索 Wiki 并生成有目录、参数表、编号步骤及渲染图像的 Mermaid 数据流图。手册 v1 SHA `3a6a1704…8f3bcdf6`，一次投递至 [同一飞书 Docx](https://hcn9zwu8a0fz.feishu.cn/docx/WyqndCe04ojB9PxAiPSc4Wb9nse)，绑定版本 1／远端 revision 4。真实浏览器核对了目录、表格、图像和正文外观。文档标题沿用截断后的长项目标题，占三行；正文内标题与目录可读。 |
+| 文档初稿 | docs 角色自己检索 Wiki 并生成有目录、参数表、编号步骤及渲染图像的 Mermaid 数据流图。手册 v1 SHA `3a6a1704…8f3bcdf6`，一次投递至 同一飞书 Docx（已移除私有链接），绑定版本 1／远端 revision 4。真实浏览器核对了目录、表格、图像和正文外观。文档标题沿用截断后的长项目标题，占三行；正文内标题与目录可读。 |
 | 终审等待重启 | `waiting_gate/gate_release_accept` 且活动尝试、执行租约、活动预览、Docker 容器均为 0 时，依次重启 admin、business。新 PID `423914/424082`，双 WS ready、三个本机入口 200。重启前后项目、22 次尝试、636 个事件、5 个检查点、16 个修订、Docx 绑定及投递 outbox 七表整行规范化 SHA 完全相等；费用 `$0.15255619`、Docx ID／revision、原终审卡均未变。 |
 | 负责人打回及原位修订 | 原话题真实 `/reject` 指出说明缺少大小写敏感全局去重、已完成便签仍占标题、409 后换标题。Bot 受理后只派发 docs 一次；v2 SHA `64e92060b6e33f35afcb2c5ff53b4b2cf7c2712ad1b949083ecbbf9755bede3f`，同 Docx ID 升到 revision 10，实际飞书页面可见新文字。app 与 audit 哈希不变，docs 新费用 `$0.00705026`。 |
 | 最终批准 | 负责人在新的原话题卡点击「确认交付」，卡片变「✅ 已确认」；事件 `2287 gate_decision approve`、`2290 project_done`。P-0019 进入 `done`，最终本地累计 `$0.15960645`。 |

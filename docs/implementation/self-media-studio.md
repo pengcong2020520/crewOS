@@ -1,6 +1,6 @@
 # 自媒体内容生产包
 
-本变更增加 `crews/self-media-studio`、离线组装器 `apps/server/src/media/self-media-packager.ts`，以及只在本机运行的工作流测试。它不修改工作流引擎、数据库、飞书入口或 `crews/mvp-fullstack-crew`。
+本页记录 PR #115 的初版 `self-media-studio@0.1.0`：当时增加团队包、离线组装器与本机工作流测试，未修改工作流引擎。现行 `0.1.1` 的节点产物前置校验见[持久化工作流](../modules/08-durable-workflow.md#自媒体产物的节点校验)。
 
 维护者要求自媒体场景直接复用开源技能 [wechat-article-publisher-skill](https://github.com/pengcong2020520/wechat-article-publisher-skill)，不另写一套公众号文风、视觉或草稿发布规则。
 
@@ -31,7 +31,7 @@
 
 ## 角色与关口
 
-`schemaVersion` 为 1，`id` 为 `self-media-studio`，`version` 为 `0.1.0`，`executionMode` 为 `active`。四个角色的运行时都是 `pi`。
+初版 `schemaVersion` 为 1，`id` 为 `self-media-studio`，`version` 为 `0.1.0`，`executionMode` 为 `active`。四个角色的运行时都是 `pi`。
 
 | 角色 | 产物 |
 | --- | --- |

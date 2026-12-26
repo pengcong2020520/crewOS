@@ -23,7 +23,7 @@ test('progress text follows the pinned workflow and only reports role handoffs',
 });
 
 test('failure replies stay concise while preserving the actionable error', () => {
-  const privateDetail = 'Error: PI_TOOL_REJECTION_LIMIT: Error: ENOENT open /Users/owner/crewOS/workspace/35eddc6d-f4dc-46cd-96a3-cbfeaaf56763/roles/coordinator/scratch/wiki/WIKI.md';
+  const privateDetail = 'Error: PI_TOOL_REJECTION_LIMIT: Error: ENOENT open /Users/owner/crewOS/workspace/35eddc6d-f4dc-46cd-96a3-cbfeaaf56763/roles/coordinator/scratch/wiki/WIKI.md'; // privacy-check: allow home-path synthetic fixture
   const message = projectFailureSummary(privateDetail);
   assert.equal(message, 'PI_TOOL_REJECTION_LIMIT: 角色已达工具调用上限');
   assert.doesNotMatch(message, /Users|crewOS|35eddc6d|WIKI\.md|ENOENT/);
