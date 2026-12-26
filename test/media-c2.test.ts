@@ -272,7 +272,7 @@ test('absolute paths after Chinese prose and arbitrary mounts are redacted in re
     await writeFile(filePath, 'synthetic-tone');
     const transcript = { ...parseAsrOutput(JSON.stringify({
       segments: [{ start: 0, end: 0.5, text: '原片/mnt/private/account.mp4' }],
-      words: [{ start: 0, end: 0.5, text: '素材/home/owner/account.mp4' }],
+      words: [{ start: 0, end: 0.5, text: '素材/home/owner/account.mp4' }], // privacy-check: allow home-path synthetic ASR redaction fixture
     })), engine: identity };
     const brief = await preprocessMediaAssetForEditing({ filePath, sha256: sha('synthetic-tone'),
       cacheDir: path.join(root, 'cache'), probeFn: async () => ({ kind: 'audio', durationSec: 1 }),

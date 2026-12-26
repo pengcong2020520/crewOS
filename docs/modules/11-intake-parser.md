@@ -87,3 +87,5 @@ PR #118 另以 [`self-media-feishu-wiring.test.ts`](../../test/self-media-feishu
 - [隐私遮挡库](../../apps/server/src/media/privacy-mask.ts)接受本地逐帧 OCR 候选或经回环端点约束的 VisionClient 候选，返回 `BLOCK` 或版本化 manifest；`executePrivacyMask` 只将已通过逐帧覆盖、像素检查及注入的本机 OCR 复扫的无音轨 FFV1 派生件留在私有目录，状态为 `PENDING_OWNER_REVIEW`。它没有飞书、团队或 EDL 接线。
 - [合成夹具测试](../../test/privacy-mask.test.ts)覆盖假浏览器栏、头像、账号名、移动弹窗、低置信／漏帧／断轨阻断、远端视觉端点零请求、本地 307 跨主机重定向零外发、OCR 复扫失败后清理。`npm run check` 与 `npm test` 在本机通过；完整测试数量以本 PR 的 CI 记录为准。
 - 在本机 Lima `crewos-resident` 中以已缓存的 `crewos/media-ffmpeg@sha256:4107eb0dedede2e0bc1b142f73a8f4fc061a58150527f98653263c23bba49c86` 运行合成视频实测：Docker 报告 `rootless`，沙箱 argv 含 `--network=none`；160×96、6 fps、12 帧源片及带 180° 显示矩阵的副本均在源坐标遮挡，显示方向下逐帧 12/12 通过像素检查，抽样区域调用本机 OCR 测试替身。未声明真实旋转的 probe 被阻断；派生件移除显示矩阵，关键帧 PNG 与 2 秒联系表生成。此项证明容器渲染路径，不证明真实 OCR 引擎的识别质量或首件私有素材的遮挡效果；负责人仍需在本机查看预览并确认。
+
+媒体转写的隐私回归同时检查分析结果和缓存。仅在测试用例中标注用于核验脱敏的合成主目录路径，不能把实际目录或原始转写内容写入测试记录。
