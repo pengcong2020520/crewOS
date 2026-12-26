@@ -13,7 +13,8 @@
 | `idempotent_hooks`、`feishu_gate_cards`、`artifact_revisions`、`feishu_doc_bindings`、`doc_delivery_outbox`、`project_execution_leases` | 项目运行与账本历史：不迁 | 旧项目的远端副作用、审批卡、产物、文档同步和执行租约不能在空项目库中重放。 |
 | `source_ledger`、`eval_candidates`、`incident_alerts`、`ontology_tuning_commits` | 项目运行与账本历史：不迁 | 来源账本、打回考题、故障及热调审计反映旧项目或旧包的历史，不是当前群配置。 |
 | `forge_eval_jobs`、`forge_web_requests`、`admin_action_receipts`、`forge_mutation_intents`、`incident_hotfix_approvals` | 项目运行与账本历史：不迁 | 付费评测、管理员请求回执、未完成写入意图和热修审批属于旧操作；不能在新库续跑。 |
-| `preview_leases`、`runtime_attempts`、`runtime_attempt_reconciliations`、旧库的 `runtime_sessions` | 项目运行与账本历史：不迁 | 预览租约、运行尝试及费用补记强依赖旧项目；退役会话表只计入跳过统计，新库不建此表。 |
+| `maintenance_state` | 实例运行状态：不迁 | 定时完成日与临时租约属于旧库。新库按自己的业务数据安排维护。 |
+| `preview_leases`、`runtime_attempts`、旧库的 `runtime_attempt_reconciliations` 和 `runtime_sessions` | 项目运行与账本历史：不迁 | 预览租约、运行尝试及费用补记强依赖旧项目；退役会话表和旧补记表只计入跳过统计，新库不建这两张表。 |
 | `business_action_receipts`、`business_config_cards`、`business_project_summaries`、`business_group_reply_links`（动态） | 项目运行与账本历史：不迁 | 旧群消息和远端卡片的幂等回执、项目摘要不应在换库后触发恢复或占用请求号。群设置本身由 `channels` 保存。 |
 | `preview_stop_requests`、`channel_discussion_turns`（动态） | 项目运行与账本历史：不迁 | 旧预览停止意图、日常群聊正文和费用属于旧执行历史。 |
 | `media_parse_cache`、旧版可能存在的 `media_parse_cache_legacy` | 可重建缓存：不迁 | 解析结果由来源文件、解析器与版本生成；旧项目来源也已留在冷备。 |

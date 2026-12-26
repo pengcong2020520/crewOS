@@ -419,3 +419,11 @@ CREATE TABLE IF NOT EXISTS runtime_attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_runtime_attempt_unsettled ON runtime_attempts(project_id,node_id,state);
 
+
+-- One expiring lease per database. Manual batches do not advance the scheduled day.
+CREATE TABLE IF NOT EXISTS maintenance_state (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  holder TEXT,
+  expires_ms INTEGER NOT NULL DEFAULT 0,
+  completed_day TEXT
+);
