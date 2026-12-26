@@ -82,6 +82,37 @@ export interface CreateProject {
   stepLimitUsd: number;
 }
 
+const CORE_SCHEMA_VERSION = 1;
+
+function readSupportedVersion(db: DatabaseSync): number {
+  const version = Number(db.prepare('PRAGMA user_version').get()!.user_version);
+  if (version !== 0 && version !== CORE_SCHEMA_VERSION) throw new Error('SQLITE_SCHEMA_UNSUPPORTED');
+  return version;
+}
+
+// Two first opens can both hold read locks and need to upgrade to WAL. SQLite
+// returns BUSY immediately in that case, even when a busy timeout is set.
+// Retry only this connection setting, never a migration or a business write.
+function enableWal(db: DatabaseSync): void {
+  const deadline = performance.now() + 5_000;
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  db.exec('PRAGMA busy_timeout = 0');
+  try {
+    for (;;) {
+      try {
+        db.exec('PRAGMA journal_mode = WAL');
+        return;
+      } catch (error) {
+        const left = deadline - performance.now();
+        if ((error as { errcode?: number }).errcode !== 5 || left <= 0) throw error;
+        Atomics.wait(wait, 0, 0, Math.min(20, left));
+      }
+    }
+  } finally {
+    db.exec('PRAGMA busy_timeout = 5000');
+  }
+}
+
 export class CrewDb {
   readonly raw: DatabaseSync;
   private transactionDepth = 0;
@@ -90,7 +121,31 @@ export class CrewDb {
   constructor(private readonly file: string) {
     mkdirSync(dirname(file), { recursive: true });
     this.raw = new DatabaseSync(file);
-    this.raw.exec('PRAGMA busy_timeout = 5000');
+    try {
+      this.raw.exec('PRAGMA busy_timeout = 5000');
+      readSupportedVersion(this.raw);
+      const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
+      // On a fresh file WAL can create the first database page. Set auto_vacuum first.
+      // Existing databases would require a separate, offline VACUUM to change layout.
+      if (this.raw.prepare('PRAGMA page_count').get()!.page_count === 0) {
+        this.raw.exec('PRAGMA auto_vacuum = INCREMENTAL');
+      }
+      enableWal(this.raw);
+      this.raw.exec('PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
+      this.transaction(() => {
+        const version = readSupportedVersion(this.raw);
+        this.ensureBaseline(schema);
+        alignSqliteWalPermissions(file);
+        if (version === 0) this.raw.exec(`PRAGMA user_version = ${CORE_SCHEMA_VERSION}`);
+      });
+    } catch (error) {
+      this.raw.close();
+      throw error;
+    }
+  }
+
+  // Run the idempotent checks even on v1 databases repaired or imported by older tools.
+  private ensureBaseline(schema: string): void {
     // The original SHA-only cache cannot prove which parser produced a row.
     // Keep it for audit, but never reuse it as a versioned parse result.
     if (this.raw.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_parse_cache'").get()) {
@@ -99,9 +154,7 @@ export class CrewDb {
         this.raw.exec('ALTER TABLE media_parse_cache RENAME TO media_parse_cache_legacy');
       }
     }
-    const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
     this.raw.exec(schema);
-    alignSqliteWalPermissions(file);
     // Retire the former external adapter's private session table on every startup.
     this.raw.exec('DROP TABLE IF EXISTS runtime_sessions');
     // Retire the removed runtime's cost top-up records; project cost and audit history stays.
