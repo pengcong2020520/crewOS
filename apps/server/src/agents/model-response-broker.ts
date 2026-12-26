@@ -5,7 +5,7 @@ import path from 'node:path';
 import { isPrivateOrLocalHost, isValidModelName, resolveOpenAiEndpoint,
   type ConfiguredModelRates } from '../../../../packages/protocol/src/model-manifest.js';
 import type { EgressCostSource, EgressReceipt } from '../gateway/egress-lease-store.js';
-import { parseVendorUsage } from '../gateway/egress-ledger-proxy.js';
+import { maxVendorResponseBytes, parseVendorUsage } from '../gateway/egress-ledger-proxy.js';
 
 /** Parent-owned Responses / Chat Completions relay shared by managed external runtimes.
  * Existing ACP_BROKER wire errors and claim contents stay fixed for compatibility with
@@ -28,7 +28,7 @@ const defaultProviderId = 'opencode-go';
 const defaultModelId = 'gpt-6-luna';
 const echoMaxBodyBytes = 57 * 1024;
 const nativeMaxBodyBytes = 256 * 1024;
-const maxResponseBytes = 1024 * 1024;
+const echoMaxResponseBytes = 1024 * 1024;
 /** Matches the protocol's existing maxRounds ceiling. Nodes may only tighten it. */
 export const NATIVE_MAX_REQUESTS = 24;
 export function resolveNativeRequestLimit(hostLimit = NATIVE_MAX_REQUESTS, nodeLimit = hostLimit): number {
@@ -138,15 +138,20 @@ export function modelRequestToolDefinitions(value: Record<string,unknown>, proto
     return value.tools;
   }
   if (protocol === 'pi-responses') {
-    if (value.tools !== undefined || extras.length !== 1 || !Array.isArray(value.input)
-      || value.input[0] !== extras[0] || !record(extras[0]) || !Array.isArray(extras[0].tools)
-      || Object.keys(extras[0]).some(k => !['type', 'role', 'tools'].includes(k))
-      || extras[0].role !== 'developer' || extras[0].tools.length > 32
-      || extras[0].tools.some(tool => !record(tool) || tool.type !== 'function'
-        || !/^[a-zA-Z0-9_-]{1,128}$/.test(String(tool.name)))) {
+    // The Pi SDK chooses one of two encodings based on the model. Both
+    // encodings still go through the same exact definition-hash allowlist.
+    const first = extras[0];
+    const embedded = extras.length === 1 && first !== undefined && Array.isArray(value.input) && value.input[0] === first
+      && first.role === 'developer' && Object.keys(first).every(k => ['type', 'role', 'tools'].includes(k));
+    const definitions = extras.length === 0 ? value.tools
+      : embedded && value.tools === undefined ? first.tools : undefined;
+    if (!Array.isArray(definitions) || definitions.length < 1 || definitions.length > 32
+      || definitions.some(tool => !record(tool) || tool.type !== 'function'
+        || typeof tool.name !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(tool.name))
+      || new Set(definitions.map(tool => tool.name)).size !== definitions.length) {
       throw new Error('ACP_BROKER_ADDITIONAL_TOOLS_DENIED');
     }
-    return extras[0].tools;
+    return definitions;
   }
   if (value.tools !== undefined || extras.length !== 1 || !Array.isArray(value.input)
     || value.input[0] !== extras[0] || !record(extras[0]) || !Array.isArray(extras[0].tools)
@@ -164,6 +169,7 @@ function parseRequest(body: string, policy: ModelBrokerPolicy, maxOutputTokens: 
   let value: unknown;
   try { value = JSON.parse(body); } catch { throw new Error('ACP_BROKER_JSON_INVALID'); }
   if (!record(value)) throw new Error('ACP_BROKER_JSON_SHAPE_INVALID');
+  const maxResponseBytes = policy.mode === 'native-tools' ? maxVendorResponseBytes : echoMaxResponseBytes;
   const protocol: ModelBrokerProtocol = policy.mode === 'native-tools' ? policy.protocol ?? 'responses' : 'responses';
 
   if (protocol === 'chat-completions') {
@@ -286,6 +292,7 @@ export async function startModelResponseBroker(options: {
     leaseToken: string; receipt(ordinal: number): Promise<EgressReceipt | undefined> };
 }): Promise<ModelResponseBroker> {
   const policy = options.policy ?? { mode: 'echo' };
+  const maxResponseBytes = policy.mode === 'native-tools' ? maxVendorResponseBytes : echoMaxResponseBytes;
   const protocol: ModelBrokerProtocol = policy.mode === 'native-tools' ? policy.protocol ?? 'responses' : 'responses';
   const routePath: '/v1/responses' | '/v1/chat/completions' = protocol === 'chat-completions'
     ? '/v1/chat/completions' : '/v1/responses';

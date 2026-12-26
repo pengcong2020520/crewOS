@@ -1,5 +1,15 @@
 # 06-model-proxy · 模型路由与熔断
 
+## Pi 工具格式与出口会话
+
+Pi SDK 会按模型兼容配置，选择请求顶层的 `tools` 或第一条开发者消息内的 `additional_tools`。两种格式必须互斥。两者都只接受本次角色已登记的函数工具，进入供应商前都要核对工具定义哈希。空列表、超过 32 个工具、混用两种格式、重名、未知名称或定义不符均须拒绝。
+
+OpenCode Go 出口只向已配置的官方 HTTPS 地址传递合法会话标识。网关未透传时，以账本租约分配稳定的会话标识，同一租约内复用。其它上游不带该标识。直连聊天和评测桥也按相同的地址规则发送。评测桥对话 ID 先做摘要，避免将原始项目或话题名放入标头。
+
+原生工具调用使用与计费出口相同的 8 MiB 响应上限，覆盖流式事件分片的开销。回显模式仍为 1 MiB。请求大小、最大输出 token、请求次数和费用各自独立约束。
+
+`test/pi-durable-attempt.test.ts` 使用真实 Pi SDK 和模拟响应，验证两种工具格式、两轮计费以及不合法的声明。`test/egress-ledger.test.ts` 用本地回执检查会话范围。供应商实际接受请求和项目交付须单独验证。
+
 ## Phase 1 · PR-1 · 轻量 3 元组模型解耦与 3 级诚实计费（本次实施）
 
 模型层移除对 `opencode-go`、`opencode.ai`、`gpt-6-luna` 与 `usage.opencode.list_cost` 的硬编码锁定，改为以轻量 3 元组（`MODEL_BASE_URL`、`MODEL_API_KEY`、`MODEL_NAME`）加可选角色/用途覆盖（`MODEL_CODING_NAME`、`MODEL_CRITIC_NAME`、`MODEL_VISION_NAME` 或 `config/models.json`）接入任意 OpenAI 兼容端点（含本地 Ollama、vLLM、DashScope、DeepSeek、OpenCode Go 等）。详细设计与实测记录见[轻量 3 元组模型解耦记录](../implementation/lightweight-model-decoupling.md)。
