@@ -2,6 +2,12 @@
 
 状态：部分。停收、在途任务排空、25 秒超时、租约释放与刷盘顺序已测；历史 macOS LaunchAgent 验收后，当前本机 Linux 常驻两个 Bot 的初始化失败退出、systemd 故障重启及受控 VM 冷启自启已实测。整机重启和活动预览租约中的故障恢复未验。
 
+## 候选包和标签包的启动前检查
+
+两条发布流水线都用 `node scripts/package-service.mjs <归档路径>` 生成和检查服务包。执行前需要完成构建。打包时明确列入 `config/models.json` 和 `config/bifrost-pricing.json`，两者都是生成网关配置的输入。禁止打入依赖目录、本地密钥、运行数据和工作区。标签发布仍须核对主分支、版本号与校验和。
+
+可把归档解到独立空目录，安装锁定依赖后运行 `node --input-type=module -e "import { expectedGatewayFiles } from './scripts/gateway-config.mjs'; console.log(Object.keys(await expectedGatewayFiles(process.cwd(), {})))"`。应生成三份配置的文件名，过程无需密钥或网络模型请求。
+
 ## Spec
 
 - **来源**：[技术架构第 2.2 节](../source/02-CrewOS-技术架构与施工图深度拆解.md)；层级 L5，里程碑 M1，目标源码 `ops/graceful-lifecycle.ts`。
@@ -19,6 +25,10 @@
 PR04 接线约定：服务入口仅注册一次 SIGINT/SIGTERM；先拒绝新入站，随后等待已登记的项目任务在 25 秒内完成，最后停止定时维护并关闭 SQLite。若超时仍有任务，不能把数据库当作已安全排空；留下可恢复书签与明确日志，进程退出由 LaunchAgent 重启。每个清理动作幂等，第二次信号不并发关闭同一数据库。
 
 常驻入口的**初始化失败**与运行中 SIGTERM 分开处理：在飞书连接或控制台监听完成前，如果团队包、沙箱预检、配置或恢复步骤失败，关闭已经打开的 SQLite，记录不含凭据的错误码，并明确以非零状态结束进程。不能只设置 `process.exitCode`，因为 SDK 定时器或其他仍引用的句柄会让失败进程继续占着 LaunchAgent 的 PID，`KeepAlive.SuccessfulExit=false` 便无法重启。业务与管理员入口都遵守此约定；正常 SIGTERM 继续走既有停收、排空与刷盘流程，沙箱硬失败门禁不放宽。离线 harness 使用实际编译入口的子进程和预加载的引用定时器制造启动失败，验非零退出、错误码与无超时；真实 LaunchAgent 重启及 Docker 瞬时超时另在常驻环境验收。
+
+## 入口失败时的启动顺序
+
+配置不合法或工作区探针失败时，服务应直接返回对应的诊断。仅在启用了 Pi 时加载完整会话 SDK。业务入口在工作区探针通过后、恢复发布和接入飞书前加载，管理入口在校验配置与运行时后、创建通道前加载。缺少 SDK 或其关键导出时仍停止启动。测试用例保留五秒的进程退出期限。
 
 ## Harness 验收
 

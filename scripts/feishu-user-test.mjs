@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { chmod, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
 import {
   assertExpectedIdentity, assertParentInChat, assertRequiredScopes, buildAuthorizeUrl, createMessageRequest,
-  createOAuthProof, inspectMessageResponse, parseLoopbackRedirect,
+  ACCESS_REFRESH_WINDOW_MS, createOAuthProof, inspectMessageResponse, parseLoopbackRedirect, tokenReadiness,
 } from './feishu-user-test-core.mjs';
 
 // Feishu's v3 token endpoint currently rejects valid S256 PKCE with 20049.
@@ -151,16 +151,20 @@ async function withRefreshLock(fn) {
 
 async function validToken() {
   const appId = env('CREWOS_FEISHU_TEST_APP_ID');
-  let stored = await readTokenFile();
-  if (!stored) throw new Error('TEST_LOGIN_REQUIRED');
-  if (stored.appId !== appId) throw new Error('TEST_TOKEN_APP_MISMATCH');
-  assertRequiredScopes(stored.scope);
-  if (stored.unionId !== env('CREWOS_FEISHU_TEST_OWNER_UNION_ID')) throw new Error('TEST_OWNER_MISMATCH');
-  if (stored.expiresAt > Date.now() + 120_000) return stored.accessToken;
+  const readMatchingToken = async () => {
+    const stored = await readTokenFile();
+    if (!stored) throw new Error('TEST_LOGIN_REQUIRED');
+    if (stored.appId !== appId) throw new Error('TEST_TOKEN_APP_MISMATCH');
+    assertRequiredScopes(stored.scope);
+    if (stored.unionId !== env('CREWOS_FEISHU_TEST_OWNER_UNION_ID')) throw new Error('TEST_OWNER_MISMATCH');
+    return stored;
+  };
+  let stored = await readMatchingToken();
+  if (stored.accessToken && stored.expiresAt > Date.now() + ACCESS_REFRESH_WINDOW_MS) return stored.accessToken;
   return withRefreshLock(async () => {
-    stored = await readTokenFile();
-    if (stored.expiresAt > Date.now() + 120_000) return stored.accessToken;
-    if (!stored.refreshToken || (stored.refreshExpiresAt && stored.refreshExpiresAt <= Date.now())) {
+    stored = await readMatchingToken();
+    if (stored.accessToken && stored.expiresAt > Date.now() + ACCESS_REFRESH_WINDOW_MS) return stored.accessToken;
+    if (!stored.refreshToken || (stored.refreshExpiresAt != null && stored.refreshExpiresAt <= Date.now())) {
       throw new Error('TEST_LOGIN_REQUIRED');
     }
     const payload = await exchangeToken({
@@ -279,10 +283,11 @@ async function run() {
   if (command === 'status') {
     if (args.length) throw new Error('TEST_ARGUMENT_INVALID');
     const stored = await readTokenFile();
-    console.log(JSON.stringify({ authenticated: Boolean(stored), expiresAt: stored?.expiresAt ?? null,
-      hasRefresh: Boolean(stored?.refreshToken), scopesReady: stored ? (() => {
-        try { assertRequiredScopes(stored.scope); return true; } catch { return false; }
-      })() : false }));
+    console.log(JSON.stringify(tokenReadiness(stored, {
+      appId: process.env.CREWOS_FEISHU_TEST_APP_ID?.trim(),
+      ownerUnionId: process.env.CREWOS_FEISHU_TEST_OWNER_UNION_ID?.trim(),
+      hasSecret: Boolean(process.env.CREWOS_FEISHU_TEST_APP_SECRET?.trim()),
+    })));
     return;
   }
   if (command === 'logout') {

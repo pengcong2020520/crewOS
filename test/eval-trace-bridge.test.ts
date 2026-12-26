@@ -238,7 +238,7 @@ test('eval-bridge --mode harness speaks strict single-line JSON-Lines stdin -> s
 });
 
 test('eval-bridge --mode live calls OpenAI-compatible 3-tuple endpoint with zero credential leakage', async () => {
-  const secretApiKey = 'sk-test-super-secret-do-not-leak-987654';
+  const secretApiKey = 'sk-test-super-secret-do-not-leak-987654'; // privacy-check: allow access-token synthetic fixture
   const captured: { auth?: string; url?: string; body?: Record<string, unknown> } = {};
 
   const server = http.createServer((req, res) => {
@@ -355,7 +355,7 @@ test('export-eval-candidates reads CrewDb in read-only mode and writes redacted 
       budgetLimitUsd: 2.5,
       stepLimitUsd: 0.45,
     });
-    db.setProjectState(project.id, 'design_contract', 'failed', 'Token Bearer eyJhbGciOiJIUzI1NiJ9.abcdef12345 rejected by ou_9876543210xy');
+    db.setProjectState(project.id, 'design_contract', 'failed', 'Token Bearer eyJhbGciOiJIUzI1NiJ9.abcdef12345 rejected by ou_9876543210xy'); // privacy-check: allow credential synthetic fixture
 
     db.raw
       .prepare(
@@ -370,7 +370,7 @@ test('export-eval-candidates reads CrewDb in read-only mode and writes redacted 
         project.id,
         'clarify_scope',
         'coordinator',
-        'Design auth flow using api_key=superSecretVal99 and key sk-ant-secretvalue12345678 for user ou_1122334455aa.',
+        'Design auth flow using api_key=superSecretVal99 and key sk-ant-secretvalue12345678 for user ou_1122334455aa.', // privacy-check: allow access-token synthetic fixture
         'Hardcoded password=myPassword123',
         'Rejected by on_9988776655zz (bob@corp.test): missed acceptance criteria.',
         0,
@@ -397,7 +397,7 @@ test('export-eval-candidates reads CrewDb in read-only mode and writes redacted 
     // Assert zero secret / PII leakage anywhere in the output file.
     for (const forbidden of [
       'superSecretVal99',
-      'sk-ant-secretvalue12345678',
+      'sk-ant-secretvalue12345678', // privacy-check: allow access-token synthetic fixture
       'ou_1122334455aa',
       'on_9988776655zz',
       'oc_1234567890ab',

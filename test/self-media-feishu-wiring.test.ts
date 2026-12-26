@@ -194,8 +194,8 @@ test('env flags stay opt-in and only 1 or true enables WeChat', () => {
   });
   assert.equal(badImage.renderEnabled, false);
   assert.equal(badImage.renderUnavailableCode, 'MEDIA_IMAGE_NOT_PINNED');
-  assert.equal(publicMediaErrorCode(new Error(`WECHAT_IP_NOT_WHITELISTED:183.241.206.6 ${SECRET}`)),
-    'WECHAT_IP_NOT_WHITELISTED:183.241.206.6');
+  assert.equal(publicMediaErrorCode(new Error(`WECHAT_IP_NOT_WHITELISTED:203.0.113.10 ${SECRET}`)),
+    'WECHAT_IP_NOT_WHITELISTED:203.0.113.10');
   assert.equal(publicMediaErrorCode(new Error(`MEDIA_RENDER_FAILED ${SECRET}`)), 'MEDIA_RENDER_FAILED');
 });
 
@@ -407,13 +407,13 @@ test('render can succeed while WeChat is off, and an IP whitelist error stays pu
         renderImpl: async () => renderResult(root),
         publishImpl: async () => {
           blockedPublishes += 1;
-          throw new Error(`WECHAT_IP_NOT_WHITELISTED:183.241.206.6 token=${SECRET}`);
+          throw new Error(`WECHAT_IP_NOT_WHITELISTED:203.0.113.10 token=${SECRET}`);
         },
       });
       assert.equal(failed.wechat.status, 'failed');
-      assert.equal(failed.wechat.code, 'WECHAT_IP_NOT_WHITELISTED:183.241.206.6');
+      assert.equal(failed.wechat.code, 'WECHAT_IP_NOT_WHITELISTED:203.0.113.10');
       const receipt = formatSelfMediaDeliveryReceipt(failed);
-      assert.match(receipt, /WECHAT_IP_NOT_WHITELISTED:183\.241\.206\.6/);
+      assert.match(receipt, /WECHAT_IP_NOT_WHITELISTED:203\.0\.113\.10/);
       assert.match(receipt, /IP 白名单/);
       assertNoLeak(receipt, root);
       const stored = blockedDb.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=? AND kind='self_media_delivered'`)

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile as execFileCallback, spawnSync } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { chmod, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -16,7 +16,7 @@ import { publishWechatDraft, resolveWechatCredentials } from '../apps/server/src
 const execFileAsync = promisify(execFileCallback);
 const image = `crewos/media-ffmpeg@sha256:${'ab'.repeat(32)}`;
 const APP_ID = 'wx-app-id-do-not-leak';
-const APP_SECRET = 'app-secret-do-not-leak';
+const APP_SECRET = 'app-secret-do-not-leak'; // privacy-check: allow credential synthetic fixture
 const JPEG = Buffer.from(
   '/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAxAP/bAEMACAQEBAQEBQUFBQUFBgYGBgYGBgYGBgYGBgcHBwgICAcHBwYGBwcICAgICQkJCAgICAkJCgoKDAwLCw4ODhERFP/EAEwAAQEAAAAAAAAAAAAAAAAAAAAGAQEBAAAAAAAAAAAAAAAAAAAGBxABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIABAAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AIsATX9//9k=',
   'base64',
@@ -84,7 +84,16 @@ async function dirs(): Promise<{ root: string; inputs: string; outputs: string }
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-deliver-'));
   const inputs = await mkdtemp(path.join(root, 'inputs-'));
   const outputs = await mkdtemp(path.join(root, 'outputs-'));
+  await mkdir(path.join(inputs, 'clips'));
+  await writeFile(path.join(inputs, 'clips/bars.mp4'), 'fixture', { mode: 0o600 });
+  await writeFile(path.join(inputs, 'unrelated.txt'), 'not part of the render');
   return { root, inputs, outputs };
+}
+
+function mountDir(args: readonly string[], name: 'inputs' | 'outputs'): string {
+  const value = args.find(a => a.includes(',target=/' + name));
+  assert.ok(value?.startsWith('type=bind,source='));
+  return value!.split(',')[1]!.slice('source='.length);
 }
 
 function renderExec(outputPath: string, probe: string, writeOutput = true): { exec: RenderExecFile; calls: Array<{ file: string; args: string[] }> } {
@@ -92,7 +101,8 @@ function renderExec(outputPath: string, probe: string, writeOutput = true): { ex
   const exec: RenderExecFile = async (file, args) => {
     calls.push({ file, args: [...args] });
     if (path.basename(file) === 'ffprobe' || args.includes('ffprobe')) return { stdout: probe, stderr: '' };
-    if (writeOutput) await writeFile(outputPath, Buffer.from('mp4-bytes'));
+    const dest = args.includes('ffmpeg') ? path.join(mountDir(args, 'outputs'), MEDIA_OUTPUT.video) : outputPath;
+    if (writeOutput) await writeFile(dest, Buffer.from('mp4-bytes'));
     return { stdout: '', stderr: '' };
   };
   return { exec, calls };
@@ -208,11 +218,17 @@ test('executeEditPlanRender docker mode uses the sandbox argv and rejects shells
     });
     const validated = validateEditPlan(editPlan);
     const compiled = compileFfmpegArgs(validated, { inputsDir: '/inputs', outputsDir: '/outputs' });
+    const inputsDir = mountDir(calls[0]!.args, 'inputs');
+    const outputsDir = mountDir(calls[0]!.args, 'outputs');
+    assert.notEqual(inputsDir, inputs);
+    assert.notEqual(outputsDir, outputs);
+    assert.equal(path.dirname(inputsDir), path.dirname(outputsDir));
+    await assert.rejects(lstat(path.dirname(inputsDir)), /ENOENT/);
     const expected = buildMediaSandboxDockerArgs({
-      image, inputsDir: inputs, outputsDir: outputs, commandArgs: ['ffmpeg', ...compiled.renderArgs],
+      image, inputsDir, outputsDir, commandArgs: ['ffmpeg', ...compiled.renderArgs],
     });
     const expectedProbe = buildMediaSandboxDockerArgs({
-      image, inputsDir: inputs, outputsDir: outputs, outputsReadOnly: true,
+      image, inputsDir, outputsDir, outputsReadOnly: true,
       commandArgs: ['ffprobe', ...ffprobeArgv(`/outputs/${MEDIA_OUTPUT.video}`)],
     });
     assert.equal(calls[0]?.file, 'docker');
@@ -227,7 +243,7 @@ test('executeEditPlanRender docker mode uses the sandbox argv and rejects shells
     assert.equal(calls[0]?.args.includes('--user=65534:65534'), true);
     assert.equal(calls[1]?.file, 'docker');
     assert.deepEqual(calls[1]?.args, expectedProbe);
-    assert.equal(calls[1]?.args.includes(`type=bind,source=${outputs},target=/outputs,readonly`), true);
+    assert.equal(calls[1]?.args.includes(`type=bind,source=${outputsDir},target=/outputs,readonly`), true);
     assert.equal(result.mode, 'docker');
     assert.equal(result.outputPath, outputPath);
     assert.equal(result.width, 1920);
@@ -262,7 +278,7 @@ test('executeEditPlanRender docker mode uses the sandbox argv and rejects shells
   }
 });
 
-test('executeEditPlanRender docker mode manages rootless UID 65534 dir perms, captions perms, and restores on failure', async () => {
+test('executeEditPlanRender keeps original modes during rootless render and publishes only after successful inspection', async () => {
   const { root, inputs, outputs } = await dirs();
   try {
     if (process.platform !== 'win32') {
@@ -277,20 +293,29 @@ test('executeEditPlanRender docker mode manages rootless UID 65534 dir perms, ca
     };
     const seenModes: Array<{ step: string; inputsMode: number; outputsMode: number; captionsMode?: number }> = [];
     const exec: RenderExecFile = async (_file, args) => {
+      const privateIn = mountDir(args, 'inputs');
+      const privateOut = mountDir(args, 'outputs');
+      assert.equal(path.dirname(privateIn), path.dirname(privateOut));
+      if (process.platform !== 'win32') {
+        assert.equal((await lstat(path.dirname(privateIn))).mode & 0o777, 0o700);
+        assert.equal((await lstat(privateOut)).mode & 0o777, 0o707);
+      }
+      assert.deepEqual(await readdir(privateIn), ['clips']);
+      assert.equal(await readFile(path.join(privateIn, 'clips/bars.mp4'), 'utf8'), 'fixture');
       const inStat = await lstat(inputs);
       const outStat = await lstat(outputs);
       if (args.includes('ffprobe')) {
         seenModes.push({ step: 'probe', inputsMode: inStat.mode & 0o777, outputsMode: outStat.mode & 0o777 });
         return { stdout: probeJson(1920, 1080), stderr: '' };
       }
-      const capStat = await lstat(captionsPath);
+      const capStat = await lstat(path.join(privateOut, MEDIA_OUTPUT.captions));
       seenModes.push({
         step: 'render',
         inputsMode: inStat.mode & 0o777,
         outputsMode: outStat.mode & 0o777,
         captionsMode: capStat.mode & 0o777,
       });
-      await writeFile(outputPath, Buffer.from('mp4-bytes'));
+      await writeFile(path.join(privateOut, MEDIA_OUTPUT.video), Buffer.from('mp4-bytes'));
       return { stdout: '', stderr: '' };
     };
     await executeEditPlanRender({
@@ -298,8 +323,8 @@ test('executeEditPlanRender docker mode manages rootless UID 65534 dir perms, ca
     });
     if (process.platform !== 'win32') {
       assert.equal(seenModes[0]?.step, 'render');
-      assert.equal((seenModes[0]!.inputsMode & 0o005), 0o005);
-      assert.equal((seenModes[0]!.outputsMode & 0o007), 0o007);
+      assert.equal(seenModes[0]!.inputsMode, 0o700);
+      assert.equal(seenModes[0]!.outputsMode, 0o755);
       assert.equal(seenModes[0]?.captionsMode, 0o644);
       assert.equal(seenModes[1]?.step, 'probe');
       assert.equal((seenModes[1]!.outputsMode & 0o002), 0);
@@ -307,15 +332,19 @@ test('executeEditPlanRender docker mode manages rootless UID 65534 dir perms, ca
       assert.equal((await lstat(outputs)).mode & 0o777, 0o755);
     }
 
-    // Probe failure must return MEDIA_RENDER_PROBE and still restore directory modes.
+    assert.match(await readFile(captionsPath, 'utf8'), /Rootless caption/);
+    assert.equal(await readFile(outputPath, 'utf8'), 'mp4-bytes');
+    // A failed probe must not replace the previously verified result.
     const probeFailExec: RenderExecFile = async (_file, args) => {
       if (args.includes('ffprobe')) throw new Error('EXEC_FAILED');
-      await writeFile(outputPath, Buffer.from('mp4-bytes'));
+      await writeFile(path.join(mountDir(args, 'outputs'), MEDIA_OUTPUT.video), 'failed-render');
       return { stdout: '', stderr: '' };
     };
     await assert.rejects(() => executeEditPlanRender({
       editPlan, hostInputsDir: inputs, hostOutputsDir: outputs, mode: 'docker', image, execFileImpl: probeFailExec,
     }), /MEDIA_RENDER_PROBE/);
+    assert.equal(await readFile(outputPath, 'utf8'), 'mp4-bytes');
+    assert.deepEqual((await readdir(outputs)).sort(), [MEDIA_OUTPUT.captions, MEDIA_OUTPUT.video].sort());
     if (process.platform !== 'win32') {
       assert.equal((await lstat(inputs)).mode & 0o777, 0o700);
       assert.equal((await lstat(outputs)).mode & 0o777, 0o755);
@@ -323,6 +352,29 @@ test('executeEditPlanRender docker mode manages rootless UID 65534 dir perms, ca
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('Docker render rejects linked inputs and linked publication paths without leaving work files', async () => {
+  const { root, inputs, outputs } = await dirs();
+  try {
+    const victim = path.join(root, 'untouched');
+    await writeFile(victim, 'original');
+    const file = path.join(outputs, MEDIA_OUTPUT.video);
+    const { exec, calls } = renderExec(file, probeJson(1920, 1080));
+    const run = () => executeEditPlanRender({ editPlan, hostInputsDir: inputs, hostOutputsDir: outputs, image, execFileImpl: exec });
+    await symlink(victim, file);
+    await assert.rejects(run(), /MEDIA_RENDER_SYMLINK/);
+    assert.equal(await readFile(victim, 'utf8'), 'original');
+    assert.deepEqual(await readdir(outputs), [MEDIA_OUTPUT.video]);
+    await rm(file);
+    const src = path.join(inputs, 'clips/bars.mp4');
+    await rm(src);
+    await symlink(victim, src);
+    calls.length = 0;
+    await assert.rejects(run(), /MEDIA_RENDER_PATH_ESCAPE/);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(await readdir(outputs), []);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test('executeEditPlanRender local mode uses host paths and rejects bad probes', async () => {

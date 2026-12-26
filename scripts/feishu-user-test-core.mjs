@@ -45,6 +45,27 @@ export function assertRequiredScopes(scope) {
   if (missing.length) throw new Error(`TEST_SCOPE_MISSING:${missing.join(',')}`);
 }
 
+export const ACCESS_REFRESH_WINDOW_MS = 120_000;
+
+export function tokenReadiness(stored, { appId, ownerUnionId, hasSecret, now = Date.now() }) {
+  let scopesReady = false;
+  if (stored) {
+    try { assertRequiredScopes(stored.scope); scopesReady = true; } catch { /* report missing scopes below */ }
+  }
+  const hasRefresh = Boolean(stored?.refreshToken);
+  let state;
+  if (!stored) state = 'login_required';
+  else if (!appId || !ownerUnionId) state = 'configuration_missing';
+  else if (stored.appId !== appId) state = 'app_mismatch';
+  else if (stored.unionId !== ownerUnionId) state = 'owner_mismatch';
+  else if (!scopesReady) state = 'scopes_missing';
+  else if (stored.accessToken && stored.expiresAt > now + ACCESS_REFRESH_WINDOW_MS) state = 'ready';
+  else if (!hasRefresh || (stored.refreshExpiresAt != null && stored.refreshExpiresAt <= now)) state = 'login_required';
+  else state = hasSecret ? 'refresh_required' : 'configuration_missing';
+  return { state, authenticated: state === 'ready', expiresAt: stored?.expiresAt ?? null,
+    refreshExpiresAt: stored?.refreshExpiresAt ?? null, hasRefresh, scopesReady };
+}
+
 export function assertExpectedIdentity(userInfo, expectedUnionId) {
   if (!/^on_[A-Za-z0-9_-]+$/.test(expectedUnionId ?? '')) throw new Error('TEST_EXPECTED_OWNER_MISSING');
   if (!userInfo || userInfo.union_id !== expectedUnionId) throw new Error('TEST_OWNER_MISMATCH');

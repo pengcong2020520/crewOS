@@ -1,3 +1,5 @@
+import { redactSensitiveText } from '../../protocol/src/redact-sensitive-text.js';
+export { redactSensitiveText };
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -541,26 +543,6 @@ export async function exportEvalBundle(options: ExportEvalBundleOptions): Promis
     skills: bundleSkills.map((skill) => skill.id),
     files: writtenFiles,
   };
-}
-
-/**
- * Strips credentials, API tokens, Feishu/Lark user/chat/message IDs, emails, and phone/ID numbers
- * before exporting dataset rows outside CrewOS.
- */
-export function redactSensitiveText(input: string): string {
-  return input
-    .replace(/-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gi, 'Bearer [REDACTED_TOKEN]')
-    .replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}\b/gi, 'Basic [REDACTED_TOKEN]')
-    .replace(/\b(?:sk-ant-|sk-proj-|sk-|ghp_|gho_|ghu_|ghs_|github_pat_|xox[baprs]-|AIza)[A-Za-z0-9._-]{8,}\b/g, '[REDACTED_SECRET]')
-    .replace(
-      /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|auth(?:orization)?|cookie|app[_-]?secret|client[_-]?secret|encrypt[_-]?key|verification[_-]?token)\s*[:=]\s*["']?)[^\s"'`,;)}\]]{4,}(["']?)/gi,
-      '$1[REDACTED_SECRET]$2',
-    )
-    .replace(/\b(?:ou|on|oc|om|cli)_[A-Za-z0-9]{6,}\b/g, '[REDACTED_FEISHU_ID]')
-    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')
-    .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[REDACTED_PHONE]')
-    .replace(/(?<!\d)\d{17}[\dXx](?!\d)/g, '[REDACTED_GOV_ID]');
 }
 
 function tableExists(db: DatabaseSync, tableName: string): boolean {

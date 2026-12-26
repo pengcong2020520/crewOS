@@ -391,3 +391,38 @@ test('validateWechatArticle reports broken images, short copy, and unsafe html',
     .filter((issue) => issue === 'WECHAT_MISSING_TITLE' || issue === 'WECHAT_MISSING_HEADING').sort(),
   ['WECHAT_MISSING_HEADING', 'WECHAT_MISSING_TITLE']);
 });
+
+test('renderWechatArticle wraps list items in inline paragraphs so bold labels stay inline before colons', () => {
+  const markdown = [
+    '## 关键检验维度',
+    '',
+    BODY,
+    '',
+    '1. **无根容器视频渲染**：在断网、只读根文件系统下完成剪辑与字幕烧录。',
+    '2. **输出探测与规格核验**：确认成片字节数大于零且分辨率符合目标画幅。',
+    '',
+    '- **图文打包**：验证正文图片上传改写与作者留空。',
+  ].join('\n');
+  for (const theme of WECHAT_THEMES) {
+    const rendered = renderWechatArticle({
+      markdown,
+      title: '列表行内校验',
+      author: '测试作者',
+      theme,
+      assetsDir: '.',
+      availableAssets: [],
+    });
+    assert.match(
+      rendered.html,
+      /<ol style="[^"]+"><li style="[^"]+"><p style="margin:0;[^"]+"><strong style="display:inline;[^"]+">无根容器视频渲染<\/strong>：在断网、只读根文件系统下完成剪辑与字幕烧录。<\/p><\/li><li style="[^"]+"><p style="margin:0;[^"]+"><strong style="display:inline;[^"]+">输出探测与规格核验<\/strong>：确认成片字节数大于零且分辨率符合目标画幅。<\/p><\/li><\/ol>/,
+    );
+    assert.match(
+      rendered.html,
+      /<ul style="[^"]+"><li style="[^"]+"><p style="margin:0;[^"]+"><strong style="display:inline;[^"]+">图文打包<\/strong>：验证正文图片上传改写与作者留空。<\/p><\/li><\/ul>/,
+    );
+    assert.equal(/<\/strong>\s*(?:<\/p>|<section|<br)/i.test(rendered.html), false);
+    const gate = validateWechatArticle({ markdown, html: rendered.html, availableAssets: [] });
+    assert.deepEqual(gate.issues, []);
+    assert.equal(gate.ok, true);
+  }
+});

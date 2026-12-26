@@ -124,7 +124,7 @@ test('untrusted labels cannot inject mentions or links, disclose internal identi
   assert.match(body, /&lt;at/);
   assert.ok(Array.from(card.header.title.content).length < 80);
   assert.deepEqual(nodes(card).filter((node) => node.type === 'open_url').map((node) => node.default_url), ['https://example.feishu.cn/docx/safe']);
-  for (const title of ['Error: raw transport failure', '/Users/example/workspace/private.md', 'c2a2e1b1-1234-4321-9876-123456789abc']) {
+  for (const title of ['Error: raw transport failure', '/Users/example/workspace/private.md', 'c2a2e1b1-1234-4321-9876-123456789abc']) { // privacy-check: allow home-path synthetic fixture
     const output = visible(renderProjectSummaryCard({ ...project, title }));
     assert.ok(!output.includes(title));
   }

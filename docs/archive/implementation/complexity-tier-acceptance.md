@@ -67,7 +67,7 @@ CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真�
 
 ## 2026-12-05 真实模型 + 飞书现场结果（部分）
 
-本轮用当前 active 包 `studio-native-wiki-20261204` 0.1.0（`pack_hash=d53b0caeeaa0e61f3af962e221c94a04d7c5bbf475fc222b669f5266f245c1a7`）在个人测试租户「ai 团队测试」群执行 `case_set=f3-complexity-v1`。CrewOS 真实模型路由为 `opencode-go` / `gpt-6-luna`；执行者 OpenCode 模型为 `opencode-go/deepseek-v4.1-flash`。`mvp-fullstack-crew` 0.2.7 因 `eval_passed=0` 未采用，结果只代表该 active 包。
+本轮用当前 active 包 `studio-native-wiki-20261204` 0.1.0（`pack_hash=d53b0caeeaa0e61f3af962e221c94a04d7c5bbf475fc222b669f5266f245c1a7`）在个人测试群执行 `case_set=f3-complexity-v1`。CrewOS 真实模型路由为 `opencode-go` / `gpt-6-luna`；执行者 OpenCode 模型为 `opencode-go/deepseek-v4.1-flash`。`mvp-fullstack-crew` 0.2.7 因 `eval_passed=0` 未采用，结果只代表该 active 包。
 
 | 用例 | 交付应用验收 `deliveryVerdict` | 完整链路 `endToEndVerdict` | 现场观察 |
 | --- | --- | --- | --- |
@@ -83,7 +83,7 @@ CLI 只接受显式 `--trusted-local-fixtures`；缺省拒绝运行并提示真�
 以下在完整链路中不是 `passed`，`endToEndVerdict` 一律为 `unevaluable`：
 
 - 真实模型执行：本结果用确定性夹具执行器，不证明模型能生成这些应用；能力边界与实测计划见 [f3-live-model-feishu-plan.md](f3-live-model-feishu-plan.md)。
-- 真实飞书：已在个人测试租户「ai 团队测试」群创建 `P-0024`，并通过飞书 UI 完成 `/new`、范围书与空澄清题发布、`gate_kickoff` 的 `/approve`；但审计、交付文档同步和负责人终审未触发，卡片自动投递与读回也未验证。
+- 真实飞书：已在个人测试群创建 `P-0024`，并通过飞书 UI 完成 `/new`、范围书与空澄清题发布、`gate_kickoff` 的 `/approve`；但审计、交付文档同步和负责人终审未触发，卡片自动投递与读回也未验证。
 - 真实 Docker 预览：未用 `DockerPreviewManager` 启动交付应用，未验证只读挂载、tmpfs、健康探针和网关路由。
 - 探针机制已在临时合成 fixture 上通过真实 guest rootless daemon 烟测（网络、固定镜像、只读/非 root/caps/NNP/资源限制、事件与清理均核验）；真实生成应用、medium/complex 题面、真实预览网关网络和跨重启持久化仍未验证，见[实测计划](f3-live-model-feishu-plan.md#真实-guest-rootless-探针烟测)。
 - 浏览器与前端交互：只检查服务端返回的 HTML 标记与 API，未执行浏览器脚本或视觉验收。

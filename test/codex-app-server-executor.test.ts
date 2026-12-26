@@ -205,6 +205,10 @@ rl.on('line', async (line) => {
       inputReadOnly,
       hasWikiFile: existsSync(path.join(cwd, 'wiki', 'WIKI.md')),
       hasSkillFile: existsSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'SKILL.md')),
+      hasSkillReference: existsSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'references', 'guide.md')),
+      hasLegacyReference: existsSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'references', 'unread-legacy.md')),
+      stagedGuideHex: readFileSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'references', 'guide.md')).toString('hex'),
+      stagedLegacyHex: readFileSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'references', 'unread-legacy.md')).toString('hex'),
       promptContainsWikiRef: promptText.includes('source SHA-256'),
     });
 
@@ -260,6 +264,14 @@ rl.on('line', async (line) => {
       return;
     }
 
+    const truncated = JSON.parse(modelRes.text).status === 'incomplete';
+    if (truncated || mode === 'turn-fails') {
+      if (mode === 'truncated-then-clean') await callModel();
+      send({ method: 'turn/completed', params: { threadId: msg.params.threadId,
+        turn: { id: turnId, status: mode === 'interrupted' ? 'interrupted' : 'failed', items: [], error: null } } });
+      return;
+    }
+
     const outDir = cwd;
     mkdirSync(path.join(outDir, 'app'), { recursive: true });
     mkdirSync(path.join(outDir, 'tests'), { recursive: true });
@@ -292,6 +304,7 @@ async function createCodexWorkflowFixture(options: {
   mockMode: string;
   sandbox?: NodeSandbox;
   maxRounds?: number;
+  maxRepairTurns?: number;
   maxDurationMs?: number;
   includeTestsValidator?: boolean;
 }) {
@@ -307,6 +320,9 @@ async function createCodexWorkflowFixture(options: {
   await writeFile(path.join(packDir, 'roles/builder/wiki/index.md'), '- WIKI.md\n');
   await writeFile(path.join(packDir, 'roles/builder/skills/tdd-slice-implementation/SKILL.md'),
     `# TDD\n## 触发条件\n研发阶段\n## 执行步骤\n编写实现与测试\n## 正反例对照\n正例通过\n## 交付验收清单\n通过测试\n${'内容说明'.repeat(140)}`);
+  await mkdir(path.join(packDir, 'roles/builder/skills/tdd-slice-implementation/references'));
+  await writeFile(path.join(packDir, 'roles/builder/skills/tdd-slice-implementation/references/guide.md'), 'Scoped skill reference.\n');
+  await writeFile(path.join(packDir, 'roles/builder/skills/tdd-slice-implementation/references/unread-legacy.md'), Buffer.from([0xff]));
 
   const validators = options.includeTestsValidator === false
     ? ['non_empty_outputs']
@@ -420,6 +436,7 @@ nodes:
     sandbox: defaultSandbox,
     command: process.execPath,
     args: [mockScript, options.mockMode, recordPath],
+    maxRepairTurns: options.maxRepairTurns,
   });
   const durable = new DurableRuntimeExecutor(db, 'codex', codexInner);
   const router = new RuntimeExecutorRouter({ codex: durable }, true);
@@ -520,6 +537,10 @@ test('CodexAppServerExecutor runs on heavy lane, scrubs secrets, stages wiki/inp
     assert.equal(turnRecord.inputReadOnly, true, 'staged inputs/ must be read-only');
     assert.equal(turnRecord.hasWikiFile, true, 'staged wiki/ must exist');
     assert.equal(turnRecord.hasSkillFile, true, 'staged skills/ must exist');
+    assert.equal(turnRecord.hasSkillReference, true, 'staged skill references must exist');
+    assert.equal(turnRecord.hasLegacyReference, true, 'staging must not decode an unused locked reference');
+    assert.equal(turnRecord.stagedGuideHex, Buffer.from('Scoped skill reference.\n').toString('hex'));
+    assert.equal(turnRecord.stagedLegacyHex, 'ff', 'staging must preserve non-UTF-8 reference bytes');
     assert.equal(turnRecord.promptContainsWikiRef, true, 'external role wiki citation must be injected');
 
     const wikiEvents = f.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='external_wiki_retrieval'")
@@ -582,6 +603,60 @@ test('CodexAppServerExecutor repairs failed sandbox tests on a follow-up turn an
     assert.match(published, /value = 42/);
   } finally {
     await f.close();
+  }
+});
+
+function billedTurn(truncated: boolean): Response {
+  return Response.json({ id: 'resp_bounded', model: 'gpt-6-luna', output: [], ...supplierUsage(.015),
+    ...(truncated ? { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } : {}) });
+}
+
+test('Codex only continues a settled output truncation within the original turn and cost caps', async () => {
+  let calls = 0;
+  const f = await createCodexWorkflowFixture({
+    mockMode: 'ok', maxRepairTurns: 1, maxRounds: 2, supplier: async () => billedTurn(++calls === 1),
+  });
+  try {
+    const done = await f.runner.resume(f.project.id);
+    assert.equal(done.status, 'waiting_gate');
+    assert.equal(f.gw.counts().bifrostInferences, 2);
+    assert.ok(Math.abs(done.spent_usd - .03) < 1e-9);
+    const attempts = f.db.raw.prepare('SELECT state, cost_known, charged_usd FROM runtime_attempts WHERE project_id=?')
+      .all(f.project.id);
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0]!.state, 'settled');
+    assert.equal(attempts[0]!.cost_known, 1);
+    assert.equal(attempts[0]!.charged_usd, done.spent_usd);
+    const events = f.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='agent_output_truncated'")
+      .all(f.project.id);
+    assert.equal(events.length, 1);
+    assert.equal(JSON.parse(String(events[0]!.payload_json)).runtime, 'codex');
+    assert.match(await readFile(path.join(f.root, 'workspace', f.project.id, 'artifacts/app/server.mjs'), 'utf8'), /codex-built/);
+  } finally { await f.close(); }
+});
+
+test('Codex truncation stops on exhaustion, interruption, normal failure or a later clean receipt', async () => {
+  for (const [mode, repairs, maxRounds, calls, expected] of [
+    ['ok', 1, 4, 2, /CODEX_OUTPUT_TRUNCATED_LIMIT/],
+    ['ok', 0, 4, 1, /CODEX_OUTPUT_TRUNCATED_LIMIT/],
+    ['ok', 2, 1, 1, /CODEX_ROUND_LIMIT/],
+    ['interrupted', 2, 4, 1, /CODEX_ABORTED/],
+    ['turn-fails', 2, 4, 1, /CODEX_TURN_FAILED/],
+    ['truncated-then-clean', 2, 4, 2, /CODEX_TURN_FAILED/],
+  ] as const) {
+    let ordinal = 0;
+    const f = await createCodexWorkflowFixture({
+      mockMode: mode, maxRepairTurns: repairs, maxRounds,
+      supplier: async () => billedTurn(mode !== 'turn-fails' && (mode !== 'truncated-then-clean' || ++ordinal === 1)),
+    });
+    try {
+      await assert.rejects(f.runner.resume(f.project.id), expected);
+      assert.equal(f.gw.counts().bifrostInferences, calls);
+      assert.ok(Math.abs(f.db.getProject(f.project.id)!.spent_usd - calls * .015) < 1e-9);
+      const published = f.db.raw.prepare("SELECT * FROM artifact_revisions WHERE project_id=? AND rel_path='app/server.mjs'")
+        .all(f.project.id);
+      assert.equal(published.length, 0);
+    } finally { await f.close(); }
   }
 });
 

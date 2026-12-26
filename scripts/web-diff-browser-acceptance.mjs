@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CrewDb } from '../dist/apps/server/src/store/db.js';
+import { ConsoleSessions } from '../dist/apps/server/src/web/console-sessions.js';
 import { startConsoleServer } from '../dist/apps/server/src/web/console-server.js';
+import { loadCrewPack } from '../dist/packages/protocol/src/crew.js';
 import { hashPack } from '../dist/packages/protocol/src/hash.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -53,13 +55,15 @@ async function main() {
   try {
     const packDir = path.join(temporary, 'crews', 'mvp-brief-spec-crew');
     await cp(path.join(repoRoot, 'crews', 'mvp-brief-spec-crew'), packDir, { recursive: true });
+    const { manifest, workflow } = await loadCrewPack(packDir);
     const packHash = await hashPack(packDir);
     db.raw.prepare(`INSERT INTO channels(chat_id,name,default_pack_id,created_at)
-      VALUES ('synthetic-diff','合成版本验收','mvp-brief-spec-crew','now')`).run();
+      VALUES ('synthetic-diff','合成版本验收',?,'now')`).run(manifest.id);
     const createProject = (title, rootId) => db.createProject({
       title, demand: 'synthetic browser acceptance', chatId: 'synthetic-diff', rootId,
-      ownerId: 'synthetic-owner', packId: 'mvp-brief-spec-crew', packVersion: '0.1.1',
-      packHash, entryNodeId: 'clarify_scope', budgetLimitUsd: 2.5, stepLimitUsd: 0.45,
+      ownerId: 'synthetic-owner', packId: manifest.id, packVersion: manifest.version,
+      packHash, entryNodeId: workflow.entry,
+      budgetLimitUsd: manifest.budget.defaultProjectLimitUsd, stepLimitUsd: manifest.budget.defaultStepLimitUsd,
     });
     const comparison = createProject('版本对照项目', 'diff-root');
     const empty = createProject('空白项目', 'empty-root');
@@ -73,7 +77,8 @@ async function main() {
       await seedRevision(db, temporary, comparison.id, 2, second),
       await seedRevision(db, temporary, comparison.id, 3, third),
     ];
-    consoleHandle = await startConsoleServer({
+    const sessions = new ConsoleSessions(new Set(['synthetic-diff']));
+    consoleHandle = await startConsoleServer({ sessions,
       db, repoRoot: temporary, allowedChatIds: new Set(['synthetic-diff']), port: 0,
     });
 
@@ -154,6 +159,12 @@ async function main() {
     await send('Page.enable');
     await send('Runtime.enable');
     await send('Page.navigate', { url: consoleHandle.address });
+    await waitFor(() => evaluate("document.getElementById('access-status')?.textContent.includes('连接飞书后')"), 'pairing prompt');
+    assert.equal(await evaluate("document.querySelectorAll('.project-card').length"), 0);
+    assert.equal(await evaluate("fetch('/api/snapshot').then(r => r.status)"), 401);
+    await click("document.getElementById('pair-button')");
+    const code = await waitFor(() => evaluate("document.getElementById('pairing-code').textContent.split(' ')[1]"), 'pairing code');
+    assert.ok(sessions.authorize(code, { actorUnionId: 'synthetic-owner', chatId: 'synthetic-diff' }));
     await waitFor(() => evaluate("document.querySelectorAll('.project-card').length===2"), 'project board');
     await click(projectCard('版本对照项目'));
     await waitFor(() => evaluate("document.querySelectorAll('#artifacts .revision-select').length===2"), 'revision selectors');
@@ -217,6 +228,9 @@ async function main() {
       'tampered snapshot rejection');
     assert.equal(await evaluate("document.querySelectorAll('#artifact-diff .diff-line').length"), 0);
 
+    await evaluate("document.getElementById('logout-button').click()");
+    await waitFor(() => evaluate("document.querySelectorAll('.project-card').length===0 && document.getElementById('artifacts').textContent===''"), 'logout clears project');
+    await waitFor(() => evaluate("fetch('/api/snapshot').then(r => r.status===401)"), 'revocation');
     console.log(JSON.stringify({ status: 'passed', scope: 'synthetic-browser-fixture',
       browser: browserBin, projectId: comparison.id, packHash, wide, narrow: {
         width: narrow.width, bodyWidth: narrow.bodyWidth, diffWidth: narrow.diffWidth,

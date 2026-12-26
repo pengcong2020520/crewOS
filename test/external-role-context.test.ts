@@ -77,6 +77,10 @@ test('external runtimes receive current project decisions, source context, docum
   assert.match(builder.prompt, /待核反馈，不是新需求或授权/);
   assert.match(builder.prompt, /成立缺陷修复复测，不成立用证据说明/);
   assert.match(builder.prompt, /REAL_TAP_FAIL_SENTINEL/);
+  assert.match(builder.prompt, /无网计算沙箱中实际执行类型检查与测试套件/);
+  assert.match(builder.prompt, /真实终端输出摘要记录备查/);
+  assert.match(builder.prompt, /写权限严格限定于 `app\/` 与 `tests\/`/);
+  assert.deepEqual(builder.outputs.map((item) => item.id).sort(), ['app_html', 'app_server', 'app_tests']);
   const review = await buildExternalRoleContext(f.db, await f.input('independent_audit'));
   assert.match(review.prompt, /仅 P0\/P1 缺陷可 BLOCK 并须说明违反的明确条款及可复现行为/);
   assert.match(review.prompt, /保持节点要求的 VERDICT 首行/);

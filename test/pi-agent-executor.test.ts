@@ -9,8 +9,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { AgentSession, AgentSessionEvent, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { validateToolArguments } from '@earendil-works/pi-ai';
+import { type JsonValue, validateToolArguments } from '@earendil-works/pi-ai';
 import { createPrivateSession, PiAgentExecutor, safePiTimeoutDiagnostic } from '../apps/server/src/agents/pi-agent-executor.js';
+import { buildExternalRoleContext } from '../apps/server/src/agents/external-role-context.js';
+import { evaluateAcceptanceResponse, validateAcceptanceSpec, type AcceptanceSpec } from '../apps/server/src/eval/delivery-acceptance.js';
 import { RuntimeExecutionError } from '../apps/server/src/agents/runtime-error.js';
 import type { NodeSandbox, SandboxResult } from '../apps/server/src/sandbox/docker-node.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
@@ -18,6 +20,8 @@ import { prepareRoleWorkspace } from '../packages/core-guard/src/access.js';
 import { hashPack } from '../packages/protocol/src/hash.js';
 import { hashSourceArtifacts } from '../packages/protocol/src/source-hash.js';
 import { loadCrewPack } from '../packages/protocol/src/crew.js';
+import { collectPackFiles } from '../packages/cli/src/pack.js';
+import { validatePackAssets } from '../packages/cli/src/doctor.js';
 
 type Step = (session: FakeSession, prompt: string) => Promise<void>;
 
@@ -140,6 +144,32 @@ async function prepareAppOutputs(session: FakeSession, server = 'export function
     content: "import { test } from 'node:test'; test('status', () => {});" });
 }
 
+test('Pi and Codex show architects the same valid acceptance example that detects empty reads after restart', async t => {
+  const state = await fixture(async () => { throw new Error('CAPTURE_PROMPT_ONLY'); },
+    { pack: 'mvp-fullstack-crew', nodeId: 'design_contract' });
+  t.after(() => state.close());
+  const { project, node, workspace, pack, db } = state;
+  const external = await buildExternalRoleContext(db, { project, node, workspace, pack,
+    idempotencyKey: 'inspect-acceptance', signal: state.controller.signal });
+  await failed(state.execute);
+  function example(prompt: string): AcceptanceSpec {
+    const line = prompt.split('\n').find(value => value.startsWith('{"schemaVersion":1,"id":"'));
+    assert.ok(line, 'missing executable acceptance example');
+    const spec = JSON.parse(line) as AcceptanceSpec;
+    validateAcceptanceSpec(spec);
+    return spec;
+  }
+  const spec = example(state.sessions[0]!.prompts[0]!);
+  assert.deepEqual(example(external.prompt), spec);
+  const read = spec.phases.find(phase => phase.restart)?.requests.find(request =>
+    request.method === 'GET' && request.required !== false && request.expect.json?.equals !== undefined);
+  assert.ok(read);
+  const ok = new Response(null, { status: 200 });
+  assert.ok(evaluateAcceptanceResponse(read, ok, ''));
+  assert.ok(evaluateAcceptanceResponse(read, ok, '{"value":"stale"}'));
+  assert.equal(evaluateAcceptanceResponse(read, ok, '{"value":"example"}'), undefined);
+});
+
 test('pinned Pi SDK creates an in-memory private session with only declared tools', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-sdk-'));
   try {
@@ -230,6 +260,73 @@ test('Pi Wiki search returns pinned citations and audits scoped retrieval withou
   } finally { await state.close(); }
 });
 
+test('Pi reads pinned skill references only after loading the declared skill', async () => {
+  const state = await fixture(async (session, prompt) => {
+    assert.doesNotMatch(prompt, /REFERENCE_ONLY_MARKER/);
+    await assert.rejects(session.call('read_skill_reference', 'early',
+      { skill: 'scope-clarify-and-dispatch', reference: 'scope-guide.md' }), /PI_SKILL_REFERENCE_DENIED/);
+    const skill = await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    assert.match(JSON.stringify(skill), /scope-guide\.md/);
+    const reference = await session.call('read_skill_reference', 'reference',
+      { skill: 'scope-clarify-and-dispatch', reference: 'scope-guide.md' });
+    assert.match(JSON.stringify(reference), /REFERENCE_ONLY_MARKER/);
+    await assert.rejects(session.call('read_skill_reference', 'escape',
+      { skill: 'scope-clarify-and-dispatch', reference: '../scope-guide.md' }), /PI_SKILL_REFERENCE_DENIED/);
+    await assert.rejects(session.call('read_skill_reference', 'other',
+      { skill: 'not-declared', reference: 'scope-guide.md' }), /PI_SKILL_REFERENCE_DENIED/);
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '合法范围' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  }, { mutatePack: async (packDir) => {
+    const refs = path.join(packDir, 'roles/coordinator/skills/scope-clarify-and-dispatch/references');
+    await mkdir(refs, { recursive: true });
+    await writeFile(path.join(refs, 'scope-guide.md'), 'REFERENCE_ONLY_MARKER\n');
+  } });
+  try {
+    assert.equal(state.factoryInputs.length, 0);
+    await state.execute();
+    assert.ok(state.factoryInputs[0]!.tools.some((tool) => tool.name === 'read_skill_reference'));
+  } finally { await state.close(); }
+});
+
+test('pinned Pi project loads a pack with many large references without reading unused content', async () => {
+  const marker = 'UNUSED_REFERENCE_CONTENT_MUST_NOT_BE_LOADED';
+  const state = await fixture(async (session, prompt) => {
+    assert.doesNotMatch(prompt, /UNUSED_REFERENCE_CONTENT_MUST_NOT_BE_LOADED/);
+    const skill = await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    assert.match(JSON.stringify(skill), /large-guide\.md/);
+    assert.doesNotMatch(JSON.stringify(skill), /UNUSED_REFERENCE_CONTENT_MUST_NOT_BE_LOADED/);
+    assert.doesNotMatch(JSON.stringify(skill), /unused-skill-guide\.md/);
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '旧项目仍可交付' });
+    await session.call('submit_questions', 'questions', { questions: [] });
+    session.charge();
+  }, { mutatePack: async (packDir) => {
+    const manifestFile = path.join(packDir, 'crew.yaml');
+    const manifest = await readFile(manifestFile, 'utf8');
+    await writeFile(manifestFile, manifest.replace('skills: [scope-clarify-and-dispatch]',
+      'skills: [scope-clarify-and-dispatch, legacy-skill]'));
+    const refs = path.join(packDir, 'roles/coordinator/skills/scope-clarify-and-dispatch/references');
+    await mkdir(refs, { recursive: true });
+    await Promise.all(Array.from({ length: 16 }, (_, index) =>
+      writeFile(path.join(refs, `ref-${index}.md`), `Reference ${index}\n`)));
+    await writeFile(path.join(refs, 'large-guide.md'), `${marker}\n${'x'.repeat(65_000)}`);
+    await writeFile(path.join(refs, 'unread-legacy.md'), Buffer.from([0xff]));
+    const legacy = path.join(packDir, 'roles/coordinator/skills/legacy-skill');
+    await mkdir(path.join(legacy, 'references'), { recursive: true });
+    await writeFile(path.join(legacy, 'SKILL.md'),
+      `# Legacy skill\n## 触发条件\n其他节点。\n## 执行步骤\n只处理声明任务。\n## 正反例对照\n正例遵守范围；反例拒绝越界。\n## 交付验收清单\n核对产物。\n${'说明'.repeat(260)}`);
+    await writeFile(path.join(legacy, 'references/unused-skill-guide.md'), Buffer.from([0xff]));
+  } });
+  try {
+    const references = (await collectPackFiles(state.pack.dir)).filter((file) => file.path.includes('/references/'));
+    assert.equal(references.length, 19, 'the existing packer permits selected and unselected reference files');
+    assert.deepEqual(await validatePackAssets(state.pack), { ok: true, issues: [] });
+    assert.equal(state.project.pack_hash, await hashPack(state.pack.dir));
+    const result = await state.execute();
+    assert.equal(result.artifacts.scope_brief, '旧项目仍可交付');
+  } finally { await state.close(); }
+});
+
 test('Pi validates Wiki human markers before starting a session', async () => {
   const state = await fixture(async () => { assert.fail('model must not start'); }, { mutatePack: async (packDir) => {
     await writeFile(path.join(packDir, 'roles/coordinator/wiki/WIKI.md'),
@@ -296,6 +393,10 @@ test('the real Pi SDK sends a bounded first request with a large valid Wiki', as
     assert.equal(requests.length, 1);
     assert.ok(Buffer.byteLength(requests[0]!, 'utf8') < 256 * 1024);
     assert.doesNotMatch(requests[0]!, /WIKI_FULL_TEXT_MUST_STAY_OUT_OF_REAL_REQUEST/);
+    const body = JSON.parse(requests[0]!) as { input: Array<{ tools?: Array<{ name: string; parameters: unknown }> }> };
+    const schema = body.input.flatMap(item => item.tools ?? []).find(item => item.name === 'submit_questions')?.parameters;
+    assert.match(JSON.stringify(schema), /"default_option"/);
+    assert.match(JSON.stringify(schema), /"maxItems":3/);
   } finally {
     await state?.close();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -471,6 +572,35 @@ test('Pi binds an approved workflow gate before exposing upstream input', async 
     const result = await state.execute();
     assert.match(result.artifacts.system_spec!, /z.object/);
     assert.match(state.factoryInputs[0]!.systemPrompt, /project_events.gate_decision/);
+  } finally { await state.close(); }
+});
+
+test('fullstack architect receives PNG guidance and delivers both declared contracts', async () => {
+  const acceptance = JSON.stringify({ schemaVersion: 1, id: 'synthetic-acceptance', title: '合成验收',
+    phases: [{ name: 'initial', requests: [
+      { id: 'normal', description: '正常读取', method: 'GET', path: '/items', expect: { status: 200 } },
+      { id: 'forbidden', description: '跨部门拒绝', method: 'GET', path: '/other/items', expect: { status: 403 } },
+    ] }, { name: 'after_restart', restart: true, requests: [
+      { id: 'durable', description: '重启后保持数据', method: 'GET', path: '/items', expect: { status: 200 } },
+    ] }],
+  });
+  const contract = '# 系统契约\nconst Item = z.object({ id: z.string() });\n```mermaid\nflowchart TD\nA-->B\n```\n'
+    + Array.from({ length: 5 }, (_, index) => `Given 用户登录 When 请求场景 ${index + 1} Then 返回契约状态`).join('\n');
+  const state = await fixture(async (session, prompt) => {
+    assert.match(prompt, /飞书交付以 PNG 图片呈现/);
+    assert.match(prompt, /不称为原生画板/);
+    assert.match(prompt, /同时提交当前节点声明的 `system_spec` 与 `acceptance_spec`/);
+    assert.match(prompt, /本节点输出 system_spec → specs\/system-contract\.md；acceptance_spec → specs\/acceptance\.json/);
+    assert.match(prompt, /只写声明输出。/);
+    await session.call('load_skill', 'skill', { skill: 'executable-prd-and-contract' });
+    await session.call('write_file', 'contract', { scope: 'output', artifact_id: 'system_spec', content: contract });
+    await session.call('write_file', 'acceptance', { scope: 'output', artifact_id: 'acceptance_spec', content: acceptance });
+    session.charge();
+  }, { pack: 'mvp-fullstack-crew', nodeId: 'design_contract' });
+  try {
+    const result = await state.execute();
+    assert.equal(result.artifacts.system_spec, contract);
+    assert.equal(result.artifacts.acceptance_spec, acceptance);
   } finally { await state.close(); }
 });
 
@@ -655,6 +785,35 @@ test('Pi gives chunked output guidance after a length stop without publishing a 
   } finally { await state.close(); }
 });
 
+test('Pi declares the clarification contract to the SDK and checks cross-field rules before publishing', async () => {
+  const question = { id: 'access_1', question: '谁能查看记录？', reason: '决定读取权限',
+    options: [{ key: 'A', label: '公开' }, { key: 'B', label: '仅本部门' }], default_option: 'B' };
+  const state = await fixture(async (session) => {
+    const tool = session.tools.find(item => item.name === 'submit_questions')!;
+    const validate = (questions: JsonValue[]) => validateToolArguments(tool,
+      { type: 'toolCall', name: tool.name, id: 'shape', arguments: { questions } });
+    assert.doesNotThrow(() => validate([]));
+    assert.doesNotThrow(() => validate([question]));
+    for (const invalid of [
+      [{}], [{ ...question, id: 'not a valid id' }], [{ ...question, reason: '' }],
+      [{ ...question, options: ['A', 'B'] }], [{ ...question, options: question.options.slice(1) }],
+      [{ ...question, options: [{ key: 'Z', label: 'unknown' }, question.options[0]!] }],
+      [{ ...question, default_option: '0' }], [question, question, question, question],
+    ]) assert.throws(() => validate(invalid), /Validation failed for tool "submit_questions"/);
+    await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    await session.call('write_file', 'scope', { scope: 'output', artifact_id: 'scope_brief', content: '访问范围待确认' });
+    await assert.rejects(session.call(tool.name, 'missing', { questions: [{ ...question, default_option: 'C' }] }),
+      /CLARIFY_QUESTION_DEFAULT_MISSING/);
+    await assert.rejects(session.call(tool.name, 'repeat', { questions: [question, question] }), /CLARIFY_QUESTION_ID_INVALID/);
+    await session.call(tool.name, 'ok', { questions: [question] });
+    session.charge();
+  });
+  try {
+    const result = await state.execute();
+    assert.deepEqual(JSON.parse(result.artifacts.clarify_questions!), [question]);
+  } finally { await state.close(); }
+});
+
 test('Pi tool schema returns a field diagnostic for malformed arguments', async () => {
   const state = await fixture(async (session) => {
     const tool = session.tools.find((item) => item.name === 'write_file')!;
@@ -685,7 +844,7 @@ test('Pi redacts sandbox diagnostics from tool errors and treats Docker CLI exit
     const secret = 'fixture-api-key';
     const sandbox: NodeSandbox = { runTests: async () => ({ exitCode: mode === 'docker-cli' ? 125 : 1,
       timedOut: false, durationMs: 1, image: 'node@sha256:' + 'a'.repeat(64),
-      output: `raw-value ${secret}\nAuthorization: Bearer ${secret}\nsecret=private\nat /Users/alice/work/server.mjs\nℹ tests 8\nℹ pass 0\nℹ fail 8\n` }) };
+      output: `raw-value ${secret}\nAuthorization: Bearer ${secret}\nsecret=private\nat /Users/alice/work/server.mjs\nℹ tests 8\nℹ pass 0\nℹ fail 8\n` }) }; // privacy-check: allow home-path synthetic fixture
     const state = await fixture(async (session) => {
       await prepareAppOutputs(session);
       try { await session.call('test', 'test-failure', {}); assert.fail('test should fail'); }
@@ -853,9 +1012,9 @@ test('Pi carries project chat, parsed attachment and same-source sandbox diagnos
       VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run('fixture-source', state.project.id, 'attachment',
         'fixture:source', 'a'.repeat(64), 'fixture/snapshot', now, 'brief.pdf', 'application/pdf', 'fixture-cache', 'ready');
     state.db.emitEvent(state.project.id, 'sandbox_test', { nodeId: 'implement_app', exitCode: 1,
-      timedOut: false, sourceHash: 'same-source', output: 'secret=private\nERR_ASSERTION\nat /Users/alice/work/server.mjs' });
+      timedOut: false, sourceHash: 'same-source', output: 'secret=private\nERR_ASSERTION\nat /Users/alice/work/server.mjs' }); // privacy-check: allow home-path synthetic fixture
     state.db.emitEvent(state.project.id, 'sandbox_diagnostic', { sourceHash: 'same-source',
-      output: 'ERR_ASSERTION\nat /Users/alice/work/server.mjs' });
+      output: 'ERR_ASSERTION\nat /Users/alice/work/server.mjs' }); // privacy-check: allow home-path synthetic fixture
     assert.equal((await failed(state.execute)).message, 'PI_REQUIRED_WORK_MISSING');
   } finally { await state.close(); }
 });

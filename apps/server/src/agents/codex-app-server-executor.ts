@@ -20,7 +20,7 @@ import { assertExternalReturnChanges, buildExternalRoleContext, readGatewayBasel
 import { createExternalRoleWiki } from './external-role-wiki.js';
 import { safePiTimeoutDiagnostic } from './pi-agent-executor.js';
 import type { PiGatewayConfig } from './pi-gateway-client.js';
-import { loadRoleProfile } from './role-profile.js';
+import { listSkillReferences, loadRoleProfile, readSkillReferenceBytes } from './role-profile.js';
 import { RoleToolWorkspace } from './role-tool-workspace.js';
 import { RuntimeExecutionError, type RuntimeUsageProof } from './runtime-error.js';
 import { validateAcceptanceSpec, type AcceptanceSpec } from '../eval/delivery-acceptance.js';
@@ -505,7 +505,13 @@ export class CodexAppServerExecutor implements RoleExecutor {
         const dest = await assertSafePath(skillsDir, path.join(skillId, 'SKILL.md'));
         await mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
         await writeFile(dest, skill.content, 'utf8');
+        for (const name of await listSkillReferences(pack, role.id, skillId)) {
+          const target = await assertSafePath(skillsDir, path.join(skillId, 'references', name));
+          await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+          await writeFile(target, await readSkillReferenceBytes(pack, role.id, skillId, name));
+        }
       }
+      if (hashPackSync(pack.dir) !== project.pack_hash) throw new Error('CODEX_PACK_PIN_MISMATCH');
       for (const page of profile.wiki) {
         const wikiRel = page.path.replace(/^wiki\//, '');
         const dest = await assertSafePath(wikiDir, wikiRel);
@@ -659,9 +665,10 @@ export class CodexAppServerExecutor implements RoleExecutor {
         }
         threadId = threadObj.id;
 
-        const runTurn = async (promptText: string): Promise<void> => {
+        const runTurn = async (promptText: string): Promise<'completed' | 'truncated'> => {
           if (runSignal.aborted) throw new Error(signal.aborted ? 'CODEX_ABORTED' : 'CODEX_TIME_LIMIT');
           if (++rounds > maxRounds) throw new Error('CODEX_ROUND_LIMIT');
+          const priorRequests = meter!.snapshot().attempted;
           activeTurnId = undefined;
           const turnDone = new Promise<Record<string, unknown>>((resolve, reject) => {
             resolveTurn = resolve;
@@ -687,9 +694,16 @@ export class CodexAppServerExecutor implements RoleExecutor {
           if (snap.lastRejection === 'CODEX_ROUND_LIMIT') throw new Error('CODEX_ROUND_LIMIT');
           if (snap.lastRejection === 'BUDGET_CIRCUIT_OPEN') throw new Error('BUDGET_CIRCUIT_OPEN');
           if (snap.unknown > 0) throw new Error('CODEX_COST_UNKNOWN');
-          if (completed.status !== 'completed') {
-            throw new Error(completed.status === 'interrupted' ? 'CODEX_ABORTED' : 'CODEX_TURN_FAILED');
-          }
+          if (completed.status === 'interrupted') throw new Error('CODEX_ABORTED');
+          // A previous turn or an earlier response in this turn cannot justify a continuation.
+          const last = meter!.receipts.at(-1);
+          if ((completed.status === 'failed' || completed.status === 'completed')
+            && !snap.lastRejection && snap.attempted > priorRequests && snap.attempted === snap.completed
+            && last?.ordinal === snap.attempted && last.status === 'completed' && last.usageComplete
+            && last.ledgerRequestId && last.ledgerRawSha256 && !last.errorCode
+            && last.incompleteReason === 'max_output_tokens') return 'truncated';
+          if (completed.status !== 'completed') throw new Error('CODEX_TURN_FAILED');
+          return 'completed';
         };
 
         const hydrationNotice = hydratedFiles.size > 0
@@ -706,8 +720,16 @@ export class CodexAppServerExecutor implements RoleExecutor {
         const acceptanceOutput = context.outputs.find((artifact) => artifact.path === 'specs/acceptance.json');
 
         while (true) {
-          await runTurn(nextPrompt);
+          const outcome = await runTurn(nextPrompt);
           await persistCodexDraftSnapshot(workDir, context.outputs, toolWorkspace);
+          if (outcome === 'truncated') {
+            this.db.emitEvent(project.id, 'agent_output_truncated', {
+              nodeId: node.id, roleId: role.id, runtime: 'codex', round: rounds,
+            });
+            if (++repairAttempts > this.maxRepairTurns) throw new Error('CODEX_OUTPUT_TRUNCATED_LIMIT');
+            nextPrompt = '上一轮输出已达到单次上限。检查工作区中的文件，保留已完成部分，分文件、分块补齐声明产物后再结束。';
+            continue;
+          }
           const collected = await collectCodexOutputs(workDir, context.outputs);
           if (collected.missing.length > 0) {
             if (++repairAttempts > this.maxRepairTurns) throw new Error('CODEX_REQUIRED_WORK_MISSING');

@@ -189,3 +189,36 @@ test('proxy persists completed receipt before response and closes EOF as unknown
     store.close(); await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('only the Go egress carries a stable session, with a lease-scoped fallback', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'crewos-egress-session-'));
+  const store = new EgressLeaseStore(path.join(dir, 'ledger.sqlite'));
+  const internal = 'synthetic-internal-token-32-bytes';
+  try {
+    for (const [i, base] of ['https://opencode.ai/inference/go/openai/v1', 'https://example.org/v1'].entries()) {
+      const seen: Array<string | null> = [];
+      const proxy = await startEgressLedgerProxy({
+        store, apiKey: 'synthetic-supplier-key', internalToken: internal, adminToken: 'synthetic-admin-token-32-bytes--', // privacy-check: allow credential synthetic fixture
+        upstreamBaseUrl: base, port: 0, fetchImpl: async (_url, init) => {
+          seen.push(new Headers(init?.headers).get('x-opencode-session'));
+          return Response.json(vendorBody(.002));
+        },
+      });
+      try {
+        const lease = store.register(application('sid-' + i, { maxRequests: 4 }));
+        for (const headers of [{ 'x-opencode-session': 'crew-a' }, { 'x-bf-eh-x-opencode-session': 'crew-b' },
+          { 'x-opencode-session': 'invalid value' }, {}] as Record<string, string>[]) {
+          const r = await fetch(proxy.baseUrl + '/v1/responses', { method: 'POST',
+            headers: { authorization: 'Bearer ' + internal, 'content-type': 'application/json',
+              'x-crewos-lease': lease.token, ...headers },
+            body: JSON.stringify({ model: 'gpt-6-luna', input: 'ok' }) });
+          assert.equal(r.status, 200);
+          await r.text();
+        }
+        const fallback = 'crewos-' + lease.id;
+        assert.deepEqual(seen, i === 0 ? ['crew-a', 'crew-b', fallback, fallback] : [null, null, null, null]);
+        assert.equal(store.receipts(lease.id).length, 4);
+      } finally { await proxy.close(); }
+    }
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});

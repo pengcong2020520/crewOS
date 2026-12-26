@@ -1,10 +1,10 @@
 # F4 S01 · 个人测试群现场记录 · 2026-12-05
 
-本页记录 PR #89 候选包进入个人 hcn9 测试群后的真实回执。现场运行的 guest 编译代码是 F2 等工作叠加后的文件集合，**不是** PR #89 的纯 checkout；下列结果只归因于实际编译文件指纹与锁定包哈希。[Case 与判定标准](../../implementation/f4-ontology-site-case.md)、[评测标准](../../implementation/f4-ontology-eval.md)分别定义预期，不能代替本页观察。
+本页记录 PR #89 候选包进入个人测试群后的真实回执。现场运行的 guest 编译代码是 F2 等工作叠加后的文件集合，**不是** PR #89 的纯 checkout；下列结果只归因于实际编译文件指纹与锁定包哈希。[Case 与判定标准](../../implementation/f4-ontology-site-case.md)、[评测标准](../../implementation/f4-ontology-eval.md)分别定义预期，不能代替本页观察。
 
 ## 准入与路由
 
-北京时间约 10:42，Mac 飞书原生客户端可见个人测试群 `ai 团队测试`，Chrome 管理台能连接该群的飞书身份；业务与管理 unit 均为 `active/running`，业务预览 `/healthz` 返回 `ok`，管理台与工坊本机入口 HTTP 200。guest 活库只读 `quick_check=ok`；该群原默认包 `studio-native-wiki-20261204`，项目上限 $2.50、单步 $0.45、背景 167 字，群配置版本 7。全库 24 个既有项目，没有 queued/running/budget_paused 项目、执行租约或切换后新 `unknown` attempt；原有 3 条 `unknown` 均早于本轮，未操作。此处的全库计数用于准入，不把旧项目纳入 F4 结果。
+北京时间约 10:42，Mac 飞书原生客户端可见个人测试群，Chrome 管理台能连接该群的飞书身份；业务与管理 unit 均为 `active/running`，业务预览 `/healthz` 返回 `ok`，管理台与工坊本机入口 HTTP 200。guest 活库只读 `quick_check=ok`；该群原默认包 `studio-native-wiki-20261204`，项目上限 $2.50、单步 $0.45、背景 167 字，群配置版本 7。全库 24 个既有项目，没有 queued/running/budget_paused 项目、执行租约或切换后新 `unknown` attempt；原有 3 条 `unknown` 均早于本轮，未操作。此处的全库计数用于准入，不把旧项目纳入 F4 结果。
 
 guest 新候选目录 `crews/mvp-fullstack-ontology-crew` 仍为 47 个允许文件：`packContentHash=00afe2939f16c858e5a97eab8d5abea8e2be02507042649625983a6a26f820d3`，`hashPack=33a9c2bccf95a0c86c994e2ab120ec7fde121f376ba749be3d436ea3607fbe05`，均与 PR 源一致。实际宿主清单 SHA-256 为 `4a5248bd3a76adacba72b38e7ffe3471bcfadc19005269e17c8b0661c838a200`；此前 guest `crewpack doctor` 的资产、执行、评测和环境四项全过，隔离 SQLite 的注册表加载已过，见[guest 预检](f4-ontology-guest-preflight-2026-12-05.md)。本轮管理台切换后，活库 `crew_packs` 出现相同锁定哈希、`0.2.8`、`canary` 的候选登记；这证明加载与路由准入，不表示签名评测重新执行或正式发布。
 
@@ -46,4 +46,4 @@ Case v1 在这一个项目中的实际覆盖：`C01` 的单题数量/无默认�
 
 ## 恢复与安全停点
 
-在 Chrome 管理台重新核对候选 → `studio-native-wiki-20261204`、$2.50 → $2.50、$0.45 → $0.45、背景 167 → 167 字后，完成第二次确认。guest CAS 回执 `1c86b9eb-075a-44a3-b4da-667a2e3d6e44` 于 **10:59:14 CST** 记录版本 8 → 9；管理台 UI 也显示原默认包及“群配置已保存”。P-0025 仍锁定 F4 候选哈希并停在 `failed`，没有因恢复群默认而变化。收尾只读账本确认：排队/执行中/预算暂停项目 0、执行租约 0、未释放预览租约 0、P-0025 `unknown` attempt 0；hcn9 独占窗口已释放。用户随后要求停止频繁前台切屏，后续证据整理只走本地/远端 CLI，不再操作飞书 UI。
+在 Chrome 管理台重新核对候选 → `studio-native-wiki-20261204`、$2.50 → $2.50、$0.45 → $0.45、背景 167 → 167 字后，完成第二次确认。guest CAS 回执 `1c86b9eb-075a-44a3-b4da-667a2e3d6e44` 于 **10:59:14 CST** 记录版本 8 → 9；管理台 UI 也显示原默认包及“群配置已保存”。P-0025 仍锁定 F4 候选哈希并停在 `failed`，没有因恢复群默认而变化。收尾只读账本确认：排队/执行中/预算暂停项目 0、执行租约 0、未释放预览租约 0、P-0025 `unknown` attempt 0；个人测试租户独占窗口已释放。用户随后要求停止频繁前台切屏，后续证据整理只走本地/远端 CLI，不再操作飞书 UI。

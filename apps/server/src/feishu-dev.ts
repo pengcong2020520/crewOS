@@ -2,8 +2,10 @@ import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { CrewDb } from './store/db.js';
 import { Lanes } from './engine/lanes.js';
+import { DockerAuditProbe } from './eval/audit-probe.js';
 import { WorkflowRunner } from './engine/workflow.js';
 import { selectModel } from '../../../packages/protocol/src/model-manifest.js';
+import { preflightPiSdk } from './agents/pi-agent-executor.js';
 import { createExternalRuntimeAdapters } from './agents/external-runtime-factory.js';
 import { RuntimeExecutorRouter } from './agents/runtime-executor-router.js';
 import { serviceRuntimeCapabilities } from './agents/runtime-admission.js';
@@ -72,7 +74,8 @@ async function main(): Promise<void> {
   const channelDiscussion = new ChannelDiscussion(db, { gateway: chatGateway, model: chatModel, lanes });
   const intake = new IntakeParser(db, { snapshotRoot: path.join(repoRoot, 'data', 'intake') });
   const docSink = new FeishuDocSink(db, appId, appSecret, domain);
-  const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, router, lanes, sandbox, docSink),
+  const probe = new DockerAuditProbe(sandbox.image);
+  const runtimes = new PackRuntimeRegistry(db, repoRoot, (pack) => new WorkflowRunner(db, repoRoot, pack, router, lanes, sandbox, docSink, probe),
     host, availableRuntimes);
   const unconfigured = chatIds.filter((chatId) => !db.raw.prepare('SELECT 1 FROM channels WHERE chat_id=?').get(chatId));
   if (unconfigured.length) {
@@ -91,6 +94,7 @@ async function main(): Promise<void> {
   // Resolve existing channel choices first: a document-only crew must not need
   // Docker merely because the configured default is a fullstack crew.
   await preflightNodeWorkspace(repoRoot, admitted.map(runtime => runtime.pack), sandbox);
+  await preflightPiSdk(availableRuntimes);
   await initial.runner.recoverPendingPublications();
   const sessions = consolePort !== undefined ? new ConsoleSessions(new Set(chatIds)) : undefined;
   const configuration = new ChannelConfiguration(db, runtimes, { allowedChatIds: new Set(chatIds),

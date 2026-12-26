@@ -1,6 +1,6 @@
 # 旧飞书 AI 团队只读调研与 CrewOS 迁移映射
 
-日期：2026-11-29。来源：本机 `/Users/cleverless/飞书agent 团队` 与用户提供的 `crewOS-feishu-handoff/README.md`。旧项目只读，运行服务和历史数据不迁移、不修改。模型凭据只复制到 CrewOS 本机被 Git 忽略的 `.env.local`，不进入文档或仓库。
+日期：2026-11-29。来源：本机 `<legacy-project>` 与用户提供的 `crewOS-feishu-handoff/README.md`。旧项目只读，运行服务和历史数据不迁移、不修改。模型凭据只复制到 CrewOS 本机被 Git 忽略的 `.env.local`，不进入文档或仓库。
 
 ## 已核实的旧项目机制
 

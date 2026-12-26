@@ -1,3 +1,4 @@
+import { modelRequestToolDefinitions } from '../apps/server/src/agents/model-response-broker.js';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -108,7 +109,7 @@ async function fixture(options: { run?: (session: FakePiSession) => Promise<void
   let sessions = 0;
   const inner = new PiAgentExecutor(db, { providerId: 'opencode-go', modelId: 'gpt-6-luna',
     ...(options.gateway ? { gateway: options.gateway }
-      : { apiKey: 'synthetic-parent-only', brokerFetchImpl: options.supplier ?? (async () => supplierResponse()) }),
+      : { apiKey: 'synthetic-parent-only', brokerFetchImpl: options.supplier ?? (async () => supplierResponse()) }), // privacy-check: allow credential synthetic fixture
     ...(options.realSession ? {} : { createSession: async (factory: Factory) => {
       sessions++;
       return new FakePiSession(factory, options.run ?? (async session => {
@@ -130,7 +131,7 @@ async function failed(call: () => Promise<unknown>): Promise<RuntimeExecutionErr
   catch (error) { assert.ok(error instanceof RuntimeExecutionError); return error; }
 }
 
-test('real Pi SDK completes with history over 64 KiB and settles supplier list_cost', async () => {
+async function runPiToolRound(modelId: string, topLevel: boolean) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-real-broker-'));
   const scratch = path.join(root, 'scratch'); await mkdir(scratch);
   let toolCalls = 0;
@@ -145,7 +146,7 @@ test('real Pi SDK completes with history over 64 KiB and settles supplier list_c
       : [{ id: 'msg_fixture', type: 'message', role: 'assistant', status: 'completed',
         content: [{ type: 'output_text', text: 'hello', annotations: [] }] }];
     const response = { id: `resp_${ordinal}`, object: 'response', created_at: 1,
-      model: 'gpt-6-luna', status: 'completed', output, usage };
+      model: modelId, status: 'completed', output, usage };
     return (ordinal === 1
       ? `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added',
         output_index: 0, item: { ...output[0], arguments: '' } })}\n\n`
@@ -157,16 +158,25 @@ test('real Pi SDK completes with history over 64 KiB and settles supplier list_c
   const requestBytes: number[] = [];
   try {
     meter = await PiAttemptMeter.start({ scratchDir: scratch, attemptId: '00000000-0000-0000-0000-000000000001',
-      requestKey: 'a'.repeat(64), tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2,
+      requestKey: 'a'.repeat(64), tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2, // privacy-check: allow credential synthetic fixture
+      modelId, wireApi: 'openai-responses',
       markDispatched: () => { dispatches++; }, fetchImpl: async (_url, init) => {
         requestBytes.push(Buffer.byteLength(String(init?.body), 'utf8'));
-        const body = JSON.parse(String(init?.body)) as { input: Array<{ type: string; tools?: unknown[] }> };
-        assert.equal(body.input[0]?.type, 'additional_tools');
-        assert.equal(body.input[0]?.tools?.length, 1);
+        const body = JSON.parse(String(init?.body)) as {
+          input: Array<{ type: string; tools?: unknown[] }>; tools?: unknown[];
+        };
+        if (topLevel) {
+          assert.equal(body.tools?.length, 1);
+          assert.ok(!body.input.some(entry => entry.type === 'additional_tools'));
+        } else {
+          assert.equal(body.input[0]?.type, 'additional_tools');
+          assert.equal(body.input[0]?.tools?.length, 1);
+          assert.equal(body.tools, undefined);
+        }
         return new Response(sse(dispatches), { headers: { 'content-type': 'text/event-stream' } });
       } });
     session = await createPrivateSession({ cwd: root, agentDir: path.join(root, 'agent'), systemPrompt: 'Synthetic',
-      tools: [tool], providerId: 'opencode-go', modelId: 'gpt-6-luna', apiKey: meter.broker.capability,
+      tools: [tool], providerId: 'opencode-go', modelId, wireApi: 'openai-responses', apiKey: meter.broker.capability,
       baseUrl: meter.broker.baseUrl, signal: AbortSignal.timeout(5_000) });
     let sdkCost: number | undefined;
     session.subscribe(event => { if (event.type === 'message_end' && event.message.role === 'assistant') {
@@ -183,13 +193,36 @@ test('real Pi SDK completes with history over 64 KiB and settles supplier list_c
     assert.equal(meter.totals().inputTokens, 18);
     assert.equal((await meter.settledProof())?.source, 'broker_receipts');
   } finally { session?.dispose(); await meter?.close(); await rm(root, { recursive: true, force: true }); }
+}
+
+test('real Pi SDK completes with history over 64 KiB and settles supplier list_cost', () =>
+  runPiToolRound('gpt-6-luna', false));
+
+test('custom Pi Responses model completes a top-level tool round with the same settlement rules', () =>
+  runPiToolRound('deepseek-v4.1-flash', true));
+
+test('Pi rejects ambiguous, malformed, duplicate and out-of-range tool declarations', () => {
+  const tool = { type: 'function', name: 'read_file' };
+  const additional = { type: 'additional_tools', role: 'developer', tools: [tool] };
+  const extract = (input: unknown[], tools?: unknown) =>
+    modelRequestToolDefinitions({ input, tools }, 'pi-responses');
+  assert.deepEqual(extract([additional]), [tool]);
+  assert.deepEqual(extract([{ role: 'user' }], [tool]), [tool]);
+  assert.throws(() => extract([additional], [tool]), /ADDITIONAL_TOOLS_DENIED/);
+  assert.throws(() => extract([additional, additional]), /ADDITIONAL_TOOLS_DENIED/);
+  assert.throws(() => extract([{ role: 'user' }, additional]), /ADDITIONAL_TOOLS_DENIED/);
+  for (const invalid of [undefined, null, [], [tool, tool], [{ type: 'function' }], [{ type: 'web_search' }],
+    Array.from({ length: 33 }, (_, i) => ({ ...tool, name: 'read_' + i }))]) {
+    assert.throws(() => extract([], invalid), /ADDITIONAL_TOOLS_DENIED/);
+    assert.throws(() => extract([{ ...additional, tools: invalid }]), /ADDITIONAL_TOOLS_DENIED/);
+  }
 });
 
 test('Pi requires a durable runtime attempt before using its real session path', async () => {
   const f = await fixture();
   try {
     const standalone = new PiAgentExecutor(f.db, { providerId: 'unsupported-offline-provider',
-      modelId: 'fixture', apiKey: 'synthetic-parent-only' });
+      modelId: 'fixture', apiKey: 'synthetic-parent-only' }); // privacy-check: allow credential synthetic fixture
     const error = await failed(() => standalone.execute(f.input));
     assert.equal(error.message, 'PI_RUNTIME_ATTEMPT_REQUIRED');
     assert.equal((f.db.raw.prepare('SELECT count(*) AS n FROM runtime_attempts').get() as { n: number }).n, 0);
@@ -490,19 +523,23 @@ test('Pi broker rejects a forged tool schema before supplier dispatch', async ()
   let supplierCalls = 0;
   const meter = await PiAttemptMeter.start({ scratchDir: scratch,
     attemptId: '00000000-0000-0000-0000-000000000002', requestKey: 'b'.repeat(64),
-    tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2,
+    tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2, // privacy-check: allow credential synthetic fixture
     markDispatched: () => { assert.fail('forged tool must not dispatch'); },
     fetchImpl: async () => { supplierCalls++; return supplierResponse(); } });
   try {
     const forged = { type: 'function', name: 'undeclared_shell', description: 'Run shell',
       parameters: { type: 'object', properties: {} } };
-    const response = await fetch(`${meter.broker.baseUrl}/responses`, { method: 'POST',
-      headers: { authorization: `Bearer ${meter.broker.capability}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'gpt-6-luna', input: [
-        { type: 'additional_tools', role: 'developer', tools: [forged] },
-        { type: 'message', role: 'user', content: 'synthetic' }] }) });
-    assert.equal(response.status, 400);
-    assert.equal(meter.broker.snapshot().firstRejection, 'ACP_BROKER_TOOL_SCHEMA_DENIED');
+    const user = { type: 'message', role: 'user', content: 'synthetic' };
+    for (const payload of [
+      { input: [{ type: 'additional_tools', role: 'developer', tools: [forged] }, user] },
+      { input: [user], tools: [forged] },
+    ]) {
+      const response = await fetch(`${meter.broker.baseUrl}/responses`, { method: 'POST',
+        headers: { authorization: `Bearer ${meter.broker.capability}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gpt-6-luna', ...payload }) });
+      assert.equal(response.status, 400);
+      assert.equal((await response.json() as { error: { code: string } }).error.code, 'ACP_BROKER_TOOL_SCHEMA_DENIED');
+    }
     assert.equal(meter.broker.snapshot().attempted, 0);
     assert.equal(supplierCalls, 0);
   } finally { await meter.close(); await rm(root, { recursive: true, force: true }); }
@@ -512,7 +549,7 @@ test('Pi durable attempt settles once, replays without supplier dispatch, and re
   const f = await fixture(); let supplierCalls = 0;
   // Rebuild only the supplier fixture to assert the durable mark is committed before fetch.
   const inner = new PiAgentExecutor(f.db, { providerId: 'opencode-go', modelId: 'gpt-6-luna',
-    apiKey: 'synthetic-parent-only', brokerFetchImpl: async () => {
+    apiKey: 'synthetic-parent-only', brokerFetchImpl: async () => { // privacy-check: allow credential synthetic fixture
       supplierCalls++;
       assert.equal((f.db.raw.prepare('SELECT state FROM runtime_attempts').get() as { state: string }).state, 'running');
       return supplierResponse();
@@ -662,7 +699,7 @@ test('SIGKILL after Pi dispatch leaves a durable unknown that restart never redi
       let supplierCalls = 0;
       const meter = await PiAttemptMeter.start({ scratchDir: workspace.scratchDir,
         attemptId: input.runtimeAttempt.attemptId, requestKey: input.idempotencyKey,
-        tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2,
+        tools: [tool], apiKey: 'synthetic-parent-only', budgetUsd: .2, maxRounds: 2, // privacy-check: allow credential synthetic fixture
         markDispatched: input.runtimeAttempt.markDispatched,
         fetchImpl: async () => {
           if (++supplierCalls === 1) return new Response(JSON.stringify({ status: 'completed', usage: {

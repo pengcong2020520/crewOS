@@ -5,6 +5,7 @@ import path from 'node:path';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import { isReviewedGate, type CrewPack, type ArtifactDefinition } from '../../../../packages/protocol/src/crew.js';
 import { hashSourceArtifacts } from '../../../../packages/protocol/src/source-hash.js';
+import type { AcceptanceSpec } from '../eval/delivery-acceptance.js';
 import type { RoleExecutor } from '../engine/workflow.js';
 import type { CrewDb } from '../store/db.js';
 import { documentWritingInstructions } from './document-writing.js';
@@ -185,6 +186,34 @@ export interface ExternalRoleContextOptions {
 export function assertExternalReturnChanges(context: ExternalRoleContext, artifacts: Readonly<Record<string, string>>): void {
   context.assertChanged(artifacts);
 }
+const acceptanceExample: AcceptanceSpec = {
+  schemaVersion: 1, id: 'store-value', title: '写入与读回',
+  phases: [
+    { name: 'initial', requests: [
+      { id: 'write', description: '写入已知值', method: 'PUT', path: '/item',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ value: 'example' }),
+        expect: { status: 204 } },
+      { id: 'reject_invalid', description: '拒绝缺少值的写入', method: 'PUT', path: '/item',
+        headers: { 'content-type': 'application/json' }, body: '{}', expect: { status: 400 } },
+    ] },
+    { name: 'after_restart', restart: true, requests: [
+      { id: 'read', description: '重启后读回相同值', method: 'GET', path: '/item',
+        expect: { status: 200, json: { path: 'value', equals: 'example' } } },
+    ] },
+  ],
+};
+
+export function acceptanceWritingInstructions(output: ArtifactDefinition | undefined): string | undefined {
+  if (!output) return undefined;
+  return [
+    `声明产物 ${output.id}（${output.path}）须为有效 UTF-8 JSON，符合 CrewOS AcceptanceSpec v1。`,
+    '首阶段不得要求重启。每份规格至少有一项必验请求，省略 required 即为必验。每项都写清非空期望，使用唯一的小写英文请求 ID。',
+    '按已批准的接口覆盖正常路径、非法输入或越权拒绝。全栈应用至少有必验成功写入、必验 4xx 拒绝、重启后必验 GET 业务接口返回的具体值。每个检查都给出预期状态码。验证返回内容时用 expect.json 或 expect.textIncludes 断言业务值，单凭状态码无法证明内容正确。',
+    '要求持久化时，先写入可识别的值，再在 restart 为 true 的阶段读回并核对。以下仅演示格式，请按实际接口、数据和预期改写。',
+    JSON.stringify(acceptanceExample),
+  ].join('\n');
+}
+
 export async function buildExternalRoleContext(db: CrewDb, input: Input,
   options: ExternalRoleContextOptions = {}): Promise<ExternalRoleContext> {
   const { project, node, workspace, pack, signal } = input;
@@ -248,9 +277,7 @@ export async function buildExternalRoleContext(db: CrewDb, input: Input,
   const priorAudit = isAuditVerdictBlocked(rawAudit) ? rawAudit : '';
   const factBoardCtx = await loadOrBuildSharedFactBoard(db, input);
   const acceptanceOutput = outputs.find(artifact => artifact.path === 'specs/acceptance.json');
-  const acceptanceContract = acceptanceOutput
-    ? `声明产物 ${acceptanceOutput.id}（${acceptanceOutput.path}）须为有效 UTF-8 JSON，符合 CrewOS AcceptanceSpec v1：{"schemaVersion":1,"id":"<lowercase-slug>","title":"<非空标题>","phases":[{"name":"initial","requests":[{"id":"<unique-slug>","description":"<验收项>","method":"GET|POST|PUT|PATCH|DELETE","path":"/...","headers":{},"body":"...","expect":{"status":200,"json":{"path":"...","type":"array|object|string|number|boolean"}}}]},{"name":"after_restart","restart":true,"requests":[...]}]}。首阶段 restart 不得为 true；至少覆盖正常路径、越权/非法输入拒绝与持久化验证。`
-    : undefined;
+  const acceptanceContract = acceptanceWritingInstructions(acceptanceOutput);
   const sandbox = latestEvent(db, project.id, 'sandbox_test', node.id);
   const failedSandbox = node.validators?.includes('sandbox_unit_tests_exit_zero') && sandbox && sandbox.exitCode !== 0 ? sandbox : undefined;
   const diagnostic = latestEvent(db, project.id, 'sandbox_diagnostic');

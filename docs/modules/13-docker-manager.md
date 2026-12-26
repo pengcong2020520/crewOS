@@ -51,6 +51,8 @@ PR #98 的双网模板检查是历史结果，不代表本轮单网拓扑。本�
 
 ### 自媒体单片渲染接线（PR #118）
 
+工作流现在先用 EditPlan v1 与离线公众号组装器校验声明产物，再发布到下一节点。渲染入口仍复校同一计划，并由固定镜像探测实际成片；前置校验不等于媒体文件存在、原片时长足够或真实成片质量通过。
+
 完成的 `self-media-studio` 项目须成对配置 `CREWOS_MEDIA_INBOX_DIR` 与 `CREWOS_MEDIA_FFMPEG_IMAGE=<name>@sha256:<digest>`，才从已发布的 v1 `video/edit-plan.json` 渲染**一条** `deliveries/self-media/outputs/final-video.mp4`；只设其中一项不启用飞书媒体钩子。素材 brief 的 ffprobe／静音探测也使用这张固定镜像，避免 guest 缺宿主工具时在工作流前失败。探测只挂载一份已验证源的临时副本，不暴露同目录其他素材；探测与渲染均使用 rootless daemon、非 root UID 65534、无网络、只读根、去权限和资源限额，渲染后由同镜像 `ffprobe` 校验。结果只在飞书文字回执中报告相对路径、尺寸、时长和字节数；微信发布由独立开关控制。
 
 v1 EDL 每段需要音视频流。此接线不支持独立音频主轨配无声 B-roll、不生成三版、不上传 MP4，也不提供中文字体与字幕的成片质量验收。这些能力由后续媒体 PR 分别实现与验证。
@@ -72,6 +74,10 @@ v1 EDL 每段需要音视频流。此接线不支持独立音频主轨配无声 
 若启动预检抛出 `SANDBOX_PREFLIGHT_TIMEOUT` 等硬失败，入口须依[优雅启停契约](02-graceful-lifecycle.md)结束失败进程，让常驻管理器随后重新尝试；不能留下已启动却未监听飞书与 Web 端口的空转进程。重启不改变本节的 Docker 必须可见及预检限时要求。
 
 源码只使用 `--mount type=bind,...,readonly`，不允许缺源时自动造目录。[Docker 官方说明](https://docs.docker.com/engine/storage/bind-mounts/)明确 bind source 位于 daemon 主机，`--volume` 可能将缺失路径建为空目录，而默认 `--mount` 会拒绝缺失来源。宿主目录不可读、探针内容不符、daemon 不可达或探针超时均是基础设施硬失败，不作为业务测试失败交给模型反复重写；已经产生的模型用量仍须结算。正常源码测试仍按固定 `node --test`、20 秒上限及既有只读／无网／取消／诊断规则执行。
+
+### 单片渲染的宿主文件边界
+
+Docker 渲染与只读复核使用一次性私有目录。宿主只拷贝剪辑计划实际声明的素材，拒绝链接和非普通文件。容器的输入只读，写入区位于权限为 0700 的私有父目录下。仅挂载这两个子目录，宿主原有目录从开始到结束都保持原权限。ffprobe 核对视频通过后，逐文件原子替换固定名称的字幕和视频，拒绝目标链接。未通过的输出不会覆盖先前成片。成功或失败都清理本次临时目录。
 
 ## Plan / Tasks
 
@@ -138,6 +144,12 @@ MVP 的 Node 测试应在 20 秒内退出；超时要清理容器并留下完整
 宿主评估使用 `evaluateProbePhase`。对 204/205/304 这类不允许携带响应体的状态码，构造 `Response` 时必须传 `null` body，否则 `new Response(text, { status })` 会抛 `TypeError`，被误记为 `ACCEPTANCE_PROBE_FAILED`，把真实的 required 失败藏成 `unevaluable`。回归用例要求应用对 `DELETE` 返回 204 而题面要求 200 时，结果必须为 `failed` 且 `failedRequired` 含该检查，后续 `deleted` 等检查仍保留。
 
 `restart` 阶段需要宿主提供受控重启；缺少时只把依赖重启的持久化项记 `unevaluable`，同阶段不依赖重启的 required 项继续执行，总体保持 `unevaluable`。预览的 tmpfs 数据目录不满足跨重启持久化。真实 guest rootless daemon 已用合成 fixture 烟测镜像/网络/非 root/只读/资源限制与清理；真实生成应用和真实预览网关网络仍未验收。
+
+### 预览响应的浏览器权限
+
+每个健康租约使用单独的 localhost 子域，与指挥台隔离。网关在转发请求前和发回内容前核对租约，已停止、已过期或核验失败时不再返回应用内容。仅该租约的 HTML 文档可运行脚本、提交表单并访问同源接口。浏览器按 HTTP 响应头执行 CSP，嵌入文档无法更改该响应头。新窗口、子框架、后台 Worker 和跨源连接不在授权范围内。
+
+健康页、网关错误、图片、JSON 及其他非 HTML 响应采用无脚本和无同源授权的沙箱策略。网关拒绝 Service Worker 脚本申请，不允许租约结束后由后台脚本接管原地址。此约束与应用容器的网络隔离分别验收。
 
 ## Harness 验收
 

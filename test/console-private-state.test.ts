@@ -694,3 +694,28 @@ test('the console explains automatic preview attempts and shows only verified fo
   assert.match(f.get('studio-evals').textContent, /暂无可核验的已登记评测摘要/);
   assert.doesNotMatch(f.get('studio-evals').textContent, /报告：8\/8/);
 });
+
+test('unauthenticated bootstrap makes no project reads and late snapshots cannot repopulate the workspace', async () => {
+  const requests: string[] = [];
+  let active = false;
+  const started = deferred<void>();
+  const response = deferred<Response>();
+  const f = await browser((async url => {
+    requests.push(String(url));
+    if (url === '/api/session') return json(active ? auth() : { enabled: true, paired: false });
+    if (url === '/api/snapshot') { started.resolve(); return response.promise; }
+    if (url === '/api/logout') return json({ paired: false });
+    throw new Error('UNEXPECTED_PROJECT_READ');
+  }) as typeof fetch);
+  await f.api.loadSession();
+  assert.deepEqual(requests, ['/api/session']);
+  active = true;
+  const pending = f.api.loadSession();
+  await started.promise;
+  await f.get('logout-button').fire('click');
+  response.resolve(json({ ...emptySnapshot(), channels: [{ chatId: 'chat', name: 'PRIVATE_NAME' }] }));
+  await pending;
+  assert.equal(f.api.state.snapshot, null);
+  assert.equal(f.api.state.chatId, null);
+  assert.doesNotMatch(f.get('channel-select').textContent, /PRIVATE_NAME/);
+});

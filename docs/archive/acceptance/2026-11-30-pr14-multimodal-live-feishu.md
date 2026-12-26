@@ -6,14 +6,14 @@
 
 1. 在群主屏发送 `/new PR14 多模态附件隔离联调…`。候选只创建一个项目，Bot 在原需求话题回复立项确认与范围关口卡。
 2. 在该话题逐件发送四种附件。原生飞书客户端对 PDF、DOCX、XLSX 使用文件单独发送确认，对 PNG 使用话题回复输入框中的图片预览。每件均收到“附件处理中”及终态回执。
-3. 飞书官方 `im.message.get` 逐件读回：四个附件的 `root_id` 和 `parent_id` 均为 `om_x100b7ffa7358ac90b4c1d42e099dc45`，`thread_id` 均为 `omt_18696b10740c1ce0`。同一话题的 `#协调官` 提问也具有相同根与话题 ID；未另建项目。
+3. 飞书官方 `im.message.get` 逐件读回：四个附件的 `root_id` 和 `parent_id` 均为 `<message-1c6c9320>`，`thread_id` 均为 `<thread-00cb01d3>`。同一话题的 `#协调官` 提问也具有相同根与话题 ID；未另建项目。
 
 | 附件 | 飞书消息 ID | `source_ledger` 来源 ID | SHA-256 与本地合成样本 | 终态与定位 |
 | --- | --- | --- | --- | --- |
-| PDF | `om_x100b7ffa0f1cb0bcb0f6ee1963b9ca5` | `src_73b9d356e41645598e4db3fff42cdbf0` | `7879dd8da2c88bf09fe2731be88ba061088ee744ec60d6837cdbd210c1150e5a`，一致 | `ready`；第 1 页 |
-| DOCX | `om_x100b7ffa0356bcb8cd0cc3a11efc24f` | `src_a04543ca68c442a697617be228b99591` | `92728dbb7ac9abada786e3ec08a82c799058d6d31836a6aca0a017c54bf9c907`，一致 | `ready`；标题路径 |
-| XLSX | `om_x100b7ffa1e4c68a8cfdf1577289b046` | `src_868d87933f5841cb98953109cba73c19` | `b790942ec11871cbf15198add31ad4e74de63a13dcd9fd08e22805c0539dd59f`，一致 | `ready`；`Synthetic` 工作表、第 1～2 行、A/B 列 |
-| PNG | `om_x100b7ffa1d5a00a4b4ff4b0b57ce7a2` | `src_f56aee99fa284241b6577b5b0d36e08c` | `b0e8a8eb92c36f8866407013c607f13127ae9f48b7f6750f236851d23426664d`，一致 | `needs_vision`，`INTAKE_VISION_FORBIDDEN`；未生成图片描述 |
+| PDF | `<message-855a7e21>` | `src_73b9d356e41645598e4db3fff42cdbf0` | `7879dd8da2c88bf09fe2731be88ba061088ee744ec60d6837cdbd210c1150e5a`，一致 | `ready`；第 1 页 |
+| DOCX | `<message-f81b7d06>` | `src_a04543ca68c442a697617be228b99591` | `92728dbb7ac9abada786e3ec08a82c799058d6d31836a6aca0a017c54bf9c907`，一致 | `ready`；标题路径 |
+| XLSX | `<message-f99428f3>` | `src_868d87933f5841cb98953109cba73c19` | `b790942ec11871cbf15198add31ad4e74de63a13dcd9fd08e22805c0539dd59f`，一致 | `ready`；`Synthetic` 工作表、第 1～2 行、A/B 列 |
+| PNG | `<message-7eda6649>` | `src_f56aee99fa284241b6577b5b0d36e08c` | `b0e8a8eb92c36f8866407013c607f13127ae9f48b7f6750f236851d23426664d`，一致 | `needs_vision`，`INTAKE_VISION_FORBIDDEN`；未生成图片描述 |
 
 隔离库有 1 个项目、4 条来源、3 条成功解析缓存。四件均有 `attachment_intent` 和 `attachment_reported` 事件；前三件另有 `attachment_ready`。Bot 对 PNG 明示“已保存；当前没有图像理解结果，图片内容未纳入分析”。
 

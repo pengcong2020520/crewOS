@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
 import { CrewDb } from '../apps/server/src/store/db.js';
-import { WorkflowRunner, type DeliveryDocSink, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
+import { tierAcceptance } from '../apps/server/src/eval/complexity-tiers.js';
+import { WorkflowRunner, type BlackBoxProbeRunner, type DeliveryDocSink, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
 import { DockerPreviewManager } from '../apps/server/src/preview/docker-manager.js';
 import { ingestBusinessMessage, type InboundGroupMessage } from '../apps/server/src/gateway/feishu-ingress.js';
 import type { NodeSandbox } from '../apps/server/src/sandbox/docker-node.js';
@@ -25,7 +26,7 @@ const doc = '# 交付说明\n## 1. 结论\n五角色交付。\n```mermaid\nflowc
 const acceptance = JSON.stringify({ schemaVersion: 1, id: 'fullstack-acceptance', title: '全栈验收清单',
   phases: [{ name: 'initial', requests: [{ id: 'health', description: '健康检查', method: 'GET', path: '/', expect: { status: 200 } }] }] });
 
-async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false) {
+async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false, probe?: BlackBoxProbeRunner) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-full-mvp-'));
   await mkdir(path.join(root, 'crews'), { recursive: true });
   await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
@@ -43,7 +44,7 @@ async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false
   const executor: RoleExecutor = durablePiMockExecutor(db, async ({ node }) => {
     calls.push(node.id);
     const artifacts: Record<string, string> = node.id === 'clarify_scope' ? { scope_brief: scope, clarify_questions: questions }
-      : node.id === 'design_contract' ? { system_spec: spec, acceptance_spec: acceptance }
+      : node.id === 'design_contract' ? { system_spec: spec, acceptance_spec: probe ? JSON.stringify(tierAcceptance('medium')) : acceptance }
       : node.id === 'implement_app' ? { app_server: server, app_html: html, app_tests: tests }
       : node.id === 'independent_audit' ? { audit_report: `VERDICT: ${alwaysBlock || (blockFirstAudit && audits++ === 0) ? 'BLOCK' : 'PASS'}\n已读取 ${auditedPaths}；沙箱退出码 0。` }
       : { delivery_handbook: doc };
@@ -61,7 +62,7 @@ async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false
       .run(target.id, id, 'test-doc', docCalls, docCalls);
     return { docId: 'test-doc', url: 'https://feishu.cn/docx/test-doc', revision: docCalls };
   } };
-  const runner = new WorkflowRunner(db, root, pack, executor, undefined, sandbox, docSink);
+  const runner = new WorkflowRunner(db, root, pack, executor, undefined, sandbox, docSink, probe);
   return { root, pack, db, project, runner, calls, sandboxCalls, getDocCalls: () => docCalls };
 }
 
@@ -289,4 +290,80 @@ test('renamed YAML nodes, artifact IDs and paths still pass sandbox, audit and r
   assert.equal((await runner.resume(project.id)).status, 'done');
   assert.match(await readFile(path.join(root, 'workspace', project.id, `artifacts/${paths.audit_report}`), 'utf8'), /VERDICT: PASS/);
   db.close();
+});
+
+function resultProbe(blocks: number): BlackBoxProbeRunner {
+  return { run: async ({ spec, sourceHash }) => {
+    assert.match(sourceHash!, /^v2:[a-f0-9]{64}$/);
+    const block = blocks-- > 0;
+    return { schemaVersion: 1, specId: spec.id, title: spec.title, verdict: block ? 'failed' : 'passed',
+      checks: spec.phases.flatMap(phase => phase.requests.map(r => ({
+        id: r.id, description: r.description, phase: phase.name, required: r.required !== false,
+        status: block && r.id === 'delete_forbidden' ? 'failed' as const : 'passed' as const,
+        reasonCode: block && r.id === 'delete_forbidden' ? 'STATUS_MISMATCH' : 'ACCEPTANCE_CHECK_PASSED',
+        observed: { method: r.method, path: r.path, status: 200, durationMs: 1, sample: 'PRIVATE_RESPONSE' },
+      }))),
+      failedRequired: block ? ['delete_forbidden'] : [],
+      app: { entry: 'app/server.mjs', restarts: 1, stdoutTail: 'PRIVATE_LOG' } };
+  } };
+}
+
+test('a failing external check gates the reviewer, hands off a bound defect, and requires a fresh receipt at release', async t => {
+  const ctx = await setup(false, 8, false, resultProbe(1));
+  t.after(() => ctx.db.close());
+  const id = ctx.project.id;
+  await ctx.runner.resume(id);
+  ctx.runner.submitGate(id, 'owner', 'approve', { delivery: 'B' });
+  assert.equal((await ctx.runner.resume(id)).current_node_id, 'gate_release_accept');
+  assert.deepEqual(ctx.calls, ['clarify_scope', 'design_contract', 'implement_app', 'implement_app',
+    'independent_audit', 'compose_delivery_doc']);
+  const events = ctx.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='blackbox_acceptance_probe' ORDER BY seq").all(id);
+  const receipts = events.map(row => JSON.parse(String(row.payload_json)));
+  assert.deepEqual(receipts.map(r => r.verdict), ['failed', 'passed']);
+  assert.doesNotMatch(JSON.stringify(receipts), /PRIVATE_RESPONSE|PRIVATE_LOG/);
+  const block = ctx.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='audit_blocked'").get(id)!;
+  const defect = JSON.parse(String(block.payload_json));
+  assert.equal(defect.sourceHash, receipts[0].sourceHash);
+  assert.equal(defect.specHash, receipts[0].specHash);
+  assert.equal(defect.defects[0].id, 'delete_forbidden');
+  const specPath = path.join(ctx.root, 'workspace', id, 'artifacts/specs/acceptance.json');
+  const original = await readFile(specPath);
+  await writeFile(specPath, '{}');
+  assert.throws(() => ctx.runner.submitGate(id, 'owner', 'approve'), /RELEASE_ACCEPTANCE_SPEC_CHANGED/);
+  await writeFile(specPath, original);
+  ctx.db.emitEvent(id, 'blackbox_acceptance_probe', { ...receipts[1], sourceHash: 'stale' });
+  assert.throws(() => ctx.runner.submitGate(id, 'owner', 'approve'), /RELEASE_ACCEPTANCE_MISSING/);
+  ctx.db.emitEvent(id, 'blackbox_acceptance_probe', receipts[1]);
+  ctx.runner.submitGate(id, 'owner', 'approve');
+  assert.equal((await ctx.runner.resume(id)).status, 'done');
+});
+
+test('black box and model findings share one bounded retry allowance', async t => {
+  const ctx = await setup(false, 8, true, resultProbe(2));
+  t.after(() => ctx.db.close());
+  await ctx.runner.resume(ctx.project.id);
+  ctx.runner.submitGate(ctx.project.id, 'owner', 'approve', { delivery: 'B' });
+  const result = await ctx.runner.resume(ctx.project.id);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error_message, 'AUDIT_RETRY_EXHAUSTED');
+  assert.equal(ctx.calls.filter(n => n === 'independent_audit').length, 1);
+  assert.equal(ctx.getDocCalls(), 0);
+});
+
+test('probe infrastructure failures and empty pass receipts never authorize review or automatic repair', async t => {
+  for (const empty of [false, true]) {
+    const ctx = await setup(false, 8, false, { run: async input => {
+      if (!empty) throw new Error('SECRET_IN_DOCKER_STDERR');
+      return { ...await resultProbe(0).run(input), checks: [] };
+    } });
+    t.after(() => ctx.db.close());
+    await ctx.runner.resume(ctx.project.id);
+    ctx.runner.submitGate(ctx.project.id, 'owner', 'approve', { delivery: 'B' });
+    await assert.rejects(ctx.runner.resume(ctx.project.id), /ACCEPTANCE_PROBE_FAILED|ACCEPTANCE_RECEIPT_INVALID/);
+    assert.equal(ctx.db.getProject(ctx.project.id)?.status, 'failed');
+    assert.deepEqual(ctx.calls, ['clarify_scope', 'design_contract', 'implement_app']);
+    const event = ctx.db.raw.prepare("SELECT payload_json FROM project_events WHERE project_id=? AND kind='blackbox_acceptance_probe'").get(ctx.project.id)!;
+    assert.equal(JSON.parse(String(event.payload_json)).verdict, 'unevaluable');
+    assert.doesNotMatch(String(event.payload_json), /SECRET_IN_DOCKER_STDERR/);
+  }
 });

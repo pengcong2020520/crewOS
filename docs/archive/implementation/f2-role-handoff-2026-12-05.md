@@ -30,7 +30,7 @@ Messages 与 OpenClaw/ACP 共用的外部角色上下文现在按**所有已声�
 
 ## 真实租户边界
 
-个人 hcn9 测试租户中，经用户明确授权对飞书桌面前台接管，在「ai 团队测试」唯一发送 `/new F2-20261205 ...`，UI 看到 P-0023 回复且 guest 新建项目 `b5abcba5-d5c8-4871-9c94-94b97d0866b8`（事件 2299）。默认锁定团队仍为 `studio-native-wiki-20261204@0.1.0#d53b0cae…`，真实项目预算 `$2.50`、单步 `$0.45`；未操作其它租户、旧项目或 P-0018/P-0021。候选先按 PR `fa404b9` 覆盖本轮三份 `.ts` 与对应编译 `.js`，再按 `1710832` 覆盖澄清题上下文的两份文件；每次先在 guest 私有目录逐文件备份，重启同一业务/admin 服务，双 WS ready 且预览健康。当时 guest 六份被测文件的 SHA-256 与 `1710832` 相同，业务 PID `499802`；guest 是无 `.git` 的历史归档加候选文件覆盖，**不能把整个 guest 或项目 `productVersion=null` 冒称为完整的 `1710832` checkout**。Mac 冷 checkout 与 guest 活库未重置。
+个人测试租户中，经用户明确授权对飞书桌面前台接管，在个人测试群唯一发送 `/new F2-20261205 ...`，UI 看到 P-0023 回复且 guest 新建项目 `b5abcba5-d5c8-4871-9c94-94b97d0866b8`（事件 2299）。默认锁定团队仍为 `studio-native-wiki-20261204@0.1.0#d53b0cae…`，真实项目预算 `$2.50`、单步 `$0.45`；未操作其它租户、旧项目或 P-0018/P-0021。候选先按 PR `fa404b9` 覆盖本轮三份 `.ts` 与对应编译 `.js`，再按 `1710832` 覆盖澄清题上下文的两份文件；每次先在 guest 私有目录逐文件备份，重启同一业务/admin 服务，双 WS ready 且预览健康。当时 guest 六份被测文件的 SHA-256 与 `1710832` 相同，业务 PID `499802`；guest 是无 `.git` 的历史归档加候选文件覆盖，**不能把整个 guest 或项目 `productVersion=null` 冒称为完整的 `1710832` checkout**。Mac 冷 checkout 与 guest 活库未重置。
 
 第一次 OpenClaw host 启动超过 25 秒，`GATEWAY_HOST_START_TIMEOUT`，attempt 为 `not_started`、未派发、费用 0。确认后只重试该新项目一次；真实角色读取 Wiki 并写两份隔离草稿，供应商回执结算 `$0.00318417`，固定校验拦下选项字段 `id`。在原项目话题补充字段要求（事件 2332），再次受控重试；角色重新读取 Wiki 并写草稿，回执结算 `$0.00334444`，固定校验拦下题目字段 `key`。精确契约修复部署后再重试一次，同一团队包产生有效 `csv_export` A/B 题，范围 v1 SHA `fef0286f…05a623e`；累计 `$0.00984702` 到首关（事件 2393）。
 
@@ -59,7 +59,7 @@ Messages 与 OpenClaw/ACP 共用的外部角色上下文现在按**所有已声�
 
 ## `b150a56` 现场单次恢复与新增 BLOCK
 
-PR `b150a56` 的五个 CI/CD candidate 检查全部通过后，仅把 `external-role-context.ts/js` 复制到 guest 正式代码路径，原文件先备份到私有目录；被测文件 SHA-256 分别为 `c07e1b1f…1932bd1`、`8bb0ac86…aa51281`，双飞书 WS ready，正式团队快照仍为 `d53b0cae…245c1a7`。Mac 解锁后，在同一 P-0023 飞书原话题仅发送一次 `/retry P-0023`：Computer Use 的 Return 为 `foreground`、原输入框清空，UI 显示一条新指令与 Bot “从失败节点 independent_audit 重试”；账本事件 2545 的唯一消息 ID `om_x100b7e02efcc44b4cf3473ce6b1178a`，`retry_command_received` 从 4 增至 5，事件 2546 创建唯一新 intent epoch。发送前项目 `failed/independent_audit`、$0.04549218、无运行中/unknown attempt 或租约；发送后审计独立沙箱 11/11、同一 `v2:b3cf3e7b…ddb7fca21`。UI 动作/截图留在本机私有目录；发送时截图 SHA-256 为 `4de01fd0…860329`。没有第二条手动重试。
+PR `b150a56` 的五个 CI/CD candidate 检查全部通过后，仅把 `external-role-context.ts/js` 复制到 guest 正式代码路径，原文件先备份到私有目录；被测文件 SHA-256 分别为 `c07e1b1f…1932bd1`、`8bb0ac86…aa51281`，双飞书 WS ready，正式团队快照仍为 `d53b0cae…245c1a7`。Mac 解锁后，在同一 P-0023 飞书原话题仅发送一次 `/retry P-0023`：Computer Use 的 Return 为 `foreground`、原输入框清空，UI 显示一条新指令与 Bot “从失败节点 independent_audit 重试”；账本事件 2545 的唯一消息 ID `<message-4eb5dd98>`，`retry_command_received` 从 4 增至 5，事件 2546 创建唯一新 intent epoch。发送前项目 `failed/independent_audit`、$0.04549218、无运行中/unknown attempt 或租约；发送后审计独立沙箱 11/11、同一 `v2:b3cf3e7b…ddb7fca21`。UI 动作/截图留在本机私有目录；发送时截图 SHA-256 为 `4de01fd0…860329`。没有第二条手动重试。
 
 | 自动链节点 | 真实结果与证据 | 已知新增费用 |
 | --- | --- | ---: |
@@ -75,9 +75,9 @@ PR `b150a56` 的五个 CI/CD candidate 检查全部通过后，仅把 `external-
 
 ## `a83adee` 现场单次恢复与最终边界
 
-先将 guest 中的旧 `external-role-context.ts/js` 逐份备份到私有 `/home/cleverless.guest/crewos-f2-backup-a83adee/`，旧 SHA-256 分别为 `c07e1b1f…1932bd1`、`8bb0ac86…aa51281`。仅把 PR `a83adee629194622ee09af2958a0c7700c31440a` 的对应 TS/编译 JS 覆盖正式路径，新 SHA-256 分别为 `63bffb9f…752fec`、`ab65264b…b24`；业务与管理服务重新启动，PID `1259054`、`1259053`，均显示飞书 WS ready。guest 仍是历史归档加候选覆盖，不能称为完整 `a83adee` checkout。正式锁定团队快照仍为 `d53b0cae…245c1a7`，Mac 冷 checkout 和 guest 活库未重置。发送前只读核对 P-0023 为 `failed/independent_audit`、`AUDIT_RETRY_EXHAUSTED`、已知 `$0.08196508 / $2.50`、单步 `$0.45`，无活动/unknown attempt 或执行租约。
+先将 guest 中的旧 `external-role-context.ts/js` 逐份备份到私有 `<private-backup>/`，旧 SHA-256 分别为 `c07e1b1f…1932bd1`、`8bb0ac86…aa51281`。仅把 PR `a83adee629194622ee09af2958a0c7700c31440a` 的对应 TS/编译 JS 覆盖正式路径，新 SHA-256 分别为 `63bffb9f…752fec`、`ab65264b…b24`；业务与管理服务重新启动，PID `1259054`、`1259053`，均显示飞书 WS ready。guest 仍是历史归档加候选覆盖，不能称为完整 `a83adee` checkout。正式锁定团队快照仍为 `d53b0cae…245c1a7`，Mac 冷 checkout 和 guest 活库未重置。发送前只读核对 P-0023 为 `failed/independent_audit`、`AUDIT_RETRY_EXHAUSTED`、已知 `$0.08196508 / $2.50`、单步 `$0.45`，无活动/unknown attempt 或执行租约。
 
-在个人 hcn9 的原飞书话题用 Orca Computer Use 输入并只发送一次 `/retry P-0023`，返回 `delivery=background`；动作本身未断言，但 UI 随后显示 09:50 的唯一新消息且输入框清空，guest 账本事件 2707 的唯一 `messageId=om_x100b7e02912704a0b3a79128b84e363`，项目按正式 `onFailRetry` 从 `independent_audit` 返回 `implement_app`。发送前、发送后及最终失败截图保存在本机私有 `/tmp/crewos-f2-live-evidence/`，SHA-256 依次为 `e225a2c2…14c8c`、`cb37d01c…8085f`、`e82c5e79…2d6d1`；UI 原始聊天和凭据不入库。
+在个人测试租户的原飞书话题用 Orca Computer Use 输入并只发送一次 `/retry P-0023`，返回 `delivery=background`；动作本身未断言，但 UI 随后显示 09:50 的唯一新消息且输入框清空，guest 账本事件 2707 的唯一 `messageId=<message-f38508bf>`，项目按正式 `onFailRetry` 从 `independent_audit` 返回 `implement_app`。发送前、发送后及最终失败截图保存在本机私有 `/tmp/crewos-f2-live-evidence/`，SHA-256 依次为 `e225a2c2…14c8c`、`cb37d01c…8085f`、`e82c5e79…2d6d1`；UI 原始聊天和凭据不入库。
 
 | 自动链节点 | 真实结果与证据 | 已知新增费用 |
 | --- | --- | ---: |
@@ -86,4 +86,4 @@ PR `b150a56` 的五个 CI/CD candidate 检查全部通过后，仅把 `external-
 | 研发 4，attempt `8046dda8…9925` | 发布 `app_server` v4 `0aac41a9…ba595`、`app_tests` v5 `a91e7f5f…576a`；研发与独立审计沙箱同为 `v2:e3f768bc…3c12`、16/16、退出 0，新增补充平面 Unicode 持久化和码点上限用例。页面仍为 v1 `ea91231f…07b0af2`。 | `$0.00691978` |
 | 审计 5，attempt `8937e6a9…b870` | 原生 `read` 成功，未 `write`；broker 第 1 个供应商请求完成，第 2 个输出恰为 **4096 tokens** 并以 `ACP_BROKER_VENDOR_INCOMPLETE` 隔离正文，`withheldRequestOrdinals=[2]`，运行时以 `GATEWAY_VENDOR_RESPONSE_INCOMPLETE` 停止。第 2 请求 `22647/4096` 输入/输出、cache read `21521`，两请求费用均完整结算，`unknown=0`；没有审计 v5 或 PASS/BLOCK。原始供应商 `finish_reason` 仍未持久化，不能仅凭 4096 判定确切截断原因。 | `$0.00514532`，末请求 `$0.00240389` |
 
-最终 P-0023 为 `failed/independent_audit`、错误 `RuntimeExecutionError: GATEWAY_VENDOR_RESPONSE_INCOMPLETE`、累计已知 `$0.10845965`（本次 +`$0.02649457`）；本项目 17 个模型 attempt 为 `settled/cost_known=1`，另有 1 个未派发的 `not_started/$0`，无运行中/unknown attempt 或执行租约。最新三文件 SHA 为服务 v4 `0aac41a9…ba595`、页面 v1 `ea91231f…07b0af2`、测试 v5 `a91e7f5f…576a`；正式审计报告停在 v4 BLOCK，没有 Docx、终审或五角色完整通过。审计 v4 不再以缺少 `read_file` 回执打回，并让真实 Unicode 缺陷进入声明返工；这是一条现场观察，不代表所有审计输入都已覆盖。第二次审计供应商响应不完整使整链验收仍失败。已按单次恢复约束停止、释放 hcn9 给 F3/F4，未再发付费请求、未改活库或已发布包。
+最终 P-0023 为 `failed/independent_audit`、错误 `RuntimeExecutionError: GATEWAY_VENDOR_RESPONSE_INCOMPLETE`、累计已知 `$0.10845965`（本次 +`$0.02649457`）；本项目 17 个模型 attempt 为 `settled/cost_known=1`，另有 1 个未派发的 `not_started/$0`，无运行中/unknown attempt 或执行租约。最新三文件 SHA 为服务 v4 `0aac41a9…ba595`、页面 v1 `ea91231f…07b0af2`、测试 v5 `a91e7f5f…576a`；正式审计报告停在 v4 BLOCK，没有 Docx、终审或五角色完整通过。审计 v4 不再以缺少 `read_file` 回执打回，并让真实 Unicode 缺陷进入声明返工；这是一条现场观察，不代表所有审计输入都已覆盖。第二次审计供应商响应不完整使整链验收仍失败。已按单次恢复约束停止、将个人测试租户交给 F3/F4，未再发付费请求、未改活库或已发布包。

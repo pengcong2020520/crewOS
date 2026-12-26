@@ -4,18 +4,21 @@ import type { PreviewLease, PreviewLeaseStore } from './lease-store.js';
 const leaseHostPattern = /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.localhost:(\d{1,5})$/i;
 const maxRequestBytes = 1024 * 1024;
 const maxResponseBytes = 8 * 1024 * 1024;
-function previewCsp(consolePort: number): string {
+function previewCsp(consolePort: number, applicationHtml: boolean): string {
+  const ancestors = `frame-ancestors http://127.0.0.1:${consolePort} http://localhost:${consolePort}`;
+  if (!applicationHtml) return ["default-src 'none'", "worker-src 'none'", "base-uri 'none'", "form-action 'none'",
+    ancestors, 'sandbox'].join('; ');
   return [
     "default-src 'none'", "script-src 'self' 'unsafe-inline'", "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data:", "font-src 'self' data:", "connect-src 'self'", "form-action 'self'",
-    "base-uri 'none'", "object-src 'none'", "frame-src 'none'",
-    `frame-ancestors http://127.0.0.1:${consolePort} http://localhost:${consolePort}`,
+    "base-uri 'none'", "object-src 'none'", "frame-src 'none'", "worker-src 'none'",
+    ancestors,
     'sandbox allow-scripts allow-forms allow-same-origin',
   ].join('; ');
 }
 
-export function setPreviewHeaders(res: ServerResponse, consolePort: number): void {
-  res.setHeader('Content-Security-Policy', previewCsp(consolePort));
+export function setPreviewHeaders(res: ServerResponse, consolePort: number, applicationHtml = false): void {
+  res.setHeader('Content-Security-Policy', previewCsp(consolePort, applicationHtml));
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cache-Control', 'no-store');
@@ -92,6 +95,15 @@ export function createPreviewGateway(store: PreviewLeaseStore, options: PreviewG
       const row = store.get(parsed.leaseId);
       const lease = row && store.resolve(row.project_id, parsed.leaseId);
       if (!lease || lease.container_name !== `crewos-preview-${lease.lease_id}`) return fail(res, 404, 'PREVIEW_NOT_FOUND');
+      if (req.headers['service-worker'] || ['serviceworker', 'sharedworker', 'worker'].includes(String(req.headers['sec-fetch-dest']))) {
+        return fail(res, 403, 'PREVIEW_WORKER_DENIED');
+      }
+      const current = () => {
+        try {
+          const active = store.resolve(lease.project_id, parsed.leaseId);
+          return !!active && active.container_name === lease.container_name;
+        } catch { return false; }
+      };
       const upstreamAddress = options.upstreamForLease?.(lease) ?? { host: lease.container_name, port: 8080 };
       if (req.method === 'POST') {
         const origin = req.headers.origin;
@@ -113,6 +125,7 @@ export function createPreviewGateway(store: PreviewLeaseStore, options: PreviewG
       if (typeof req.headers.accept === 'string') headers.accept = req.headers.accept.slice(0, 256);
       if (req.method === 'POST' && typeof req.headers['content-type'] === 'string') headers['content-type'] = req.headers['content-type'];
       if (input.length) headers['content-length'] = String(input.length);
+      if (!current()) return fail(res, 404, 'PREVIEW_NOT_FOUND');
       const upstream = httpRequest({ hostname: upstreamAddress.host, port: upstreamAddress.port, method: req.method,
         path: parsed.upstreamPath, headers, timeout: timeoutMs }, (received) => {
         const type = String(received.headers['content-type'] ?? '');
@@ -131,6 +144,8 @@ export function createPreviewGateway(store: PreviewLeaseStore, options: PreviewG
         });
         received.on('end', () => {
           if (res.destroyed || res.writableEnded || size > maxResponseBytes) return;
+          if (!current()) return fail(res, 404, 'PREVIEW_NOT_FOUND');
+          if (type.split(';', 1)[0]?.trim().toLowerCase() === 'text/html') setPreviewHeaders(res, consolePort, true);
           res.statusCode = received.statusCode ?? 502;
           res.setHeader('Content-Type', type);
           if (req.method === 'HEAD') res.end();
