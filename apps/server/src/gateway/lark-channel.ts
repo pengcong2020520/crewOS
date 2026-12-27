@@ -4,6 +4,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { CrewDb, ProjectRow } from '../store/db.js';
+import { readUnsettledRuntimeBilling } from '../web/project-billing.js';
 import type { Lanes } from '../engine/lanes.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
 import { DocDeliveryRetryTimers, hasPendingDocDeliveries } from '../engine/doc-delivery-outbox.js';
@@ -353,7 +354,12 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       return projectCompletionText(options.db, project, pack, options.runner.repoRoot);
     }
     if (project.status === 'budget_paused') return `${label}：预算已用尽，本步未发布。用 /budget ${code} 查看。`;
-    if (project.status === 'failed') return `${label}：${project.current_node_id} 执行失败：${projectFailureSummary(project.error_message)}。可用 /retry ${code}。`;
+    if (project.status === 'failed') {
+      const next = readUnsettledRuntimeBilling(options.db, projectId).attempts > 0
+        ? `费用待核对，暂不能重试。用 /budget ${code} 查看。`
+        : `可用 /retry ${code}。`;
+      return `${label}：${project.current_node_id} 执行失败：${projectFailureSummary(project.error_message)}。${next}`;
+    }
     if (project.status === 'stopped') return `${label}：已停止。`;
     return `${label}：${project.status} · ${project.current_node_id}。`;
   };

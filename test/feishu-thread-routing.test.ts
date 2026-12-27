@@ -153,6 +153,53 @@ test('stopped workflow sends only the slash acknowledgement; genuine failure sti
     assert.ok(sent.slice(0, 2).every((reply) => reply.options?.replyTo === 'stop-root' && reply.options.replyInThread));
     assert.ok(sent.slice(0, 2).every((reply) => !/MODEL_ABORTED|工作流未能继续/.test(reply.text)));
     assert.match(sent[3]!.text, /执行失败：MODEL_HTTP_500/);
+    assert.match(sent[3]!.text, /可用 \/retry P-0002/);
     assert.ok(sent.slice(2).every((reply) => reply.options?.replyTo === 'failed-root' && reply.options.replyInThread));
   } finally { await connection.disconnect(); db.close(); }
 });
+
+for (const state of ['unknown', 'running'] as const) {
+  test(`failed thread directs the owner to budget while a runtime attempt is ${state}`, { timeout: 5000 }, async t => {
+    const root = await mkdtemp(path.join(tmpdir(), 'crewos-thread-billing-'));
+    const db = new CrewDb(path.join(root, 'db.sqlite'));
+    t.after(() => db.close());
+    const pack = await loadCrewPack(path.join(process.cwd(), 'crews/harness-crew'));
+    const sent: Array<{ text: string; options?: SendOptions }> = [];
+    let onMessage!: (message: NormalizedMessage) => Promise<void>;
+    let markFailed!: () => void;
+    const failed = new Promise<void>(resolve => { markFailed = resolve; });
+    const channel = {
+      on: (_name: string, handler: typeof onMessage) => { onMessage = handler; return () => {}; },
+      connect: async () => {}, disconnect: async () => {},
+      send: async (_chat: string, input: { text: string }, options?: SendOptions) => {
+        sent.push({ text: input.text, options });
+        if (input.text.includes('执行失败')) markFailed();
+        return { messageId: `reply-${sent.length}` };
+      },
+    } as unknown as LarkChannel;
+    const runner = { repoRoot: root, resume: async (id: string) => {
+      const p = db.getProject(id)!;
+      db.raw.prepare(`INSERT INTO runtime_attempts(attempt_id,project_id,node_id,role_id,runtime_kind,pack_hash,
+        request_key,intent_epoch,owner_instance_id,owner_pid,state,cost_usd,charged_usd,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run('pending', id, p.current_node_id, 'coordinator', 'pi',
+        p.pack_hash, 'private-key', 0, 'private-owner', 123, state, 0, 0, '2026-12-01', '2026-12-01');
+      db.setProjectState(id, p.current_node_id, 'failed', 'PI_COST_UNKNOWN');
+      throw new Error('PI_COST_UNKNOWN');
+    } } as unknown as WorkflowRunner;
+    const connection = await connectBusinessChannel({ appId: 'app', appSecret: 'secret', domain: 'feishu',
+      db, lanes: new Lanes(), runner, ingress: { allowedGroupChats: new Set(['chat']), pack, packHash: await hashPack(pack.dir), runner },
+      channelFactory: (() => channel) as typeof import('@larksuiteoapi/node-sdk').createLarkChannel });
+    try {
+      await onMessage({ messageId: 'billing-root', chatId: 'chat', chatType: 'group', senderId: 'open-owner',
+        content: '/new 值班交接牌', rawContentType: 'text', resources: [], mentions: [], mentionAll: false,
+        mentionedBot: true, createTime: Date.now(), raw: { sender: { sender_id: { union_id: 'owner' } } } });
+      await failed;
+      const reply = sent.at(-1)!;
+      assert.equal(reply.options?.replyTo, 'billing-root');
+      assert.equal(reply.options?.replyInThread, true);
+      assert.match(reply.text, /费用待核对，暂不能重试/);
+      assert.match(reply.text, /\/budget P-0001/);
+      assert.doesNotMatch(reply.text, /\/retry|private-key|private-owner/);
+    } finally { await connection.disconnect(); }
+  });
+}
