@@ -850,12 +850,35 @@ test('Pi declares the clarification contract to the SDK and checks cross-field r
     await assert.rejects(session.call(tool.name, 'missing', { questions: [{ ...question, default_option: 'C' }] }),
       /CLARIFY_QUESTION_DEFAULT_MISSING/);
     await assert.rejects(session.call(tool.name, 'repeat', { questions: [question, question] }), /CLARIFY_QUESTION_ID_INVALID/);
-    await session.call(tool.name, 'ok', { questions: [question] });
+    const submitted = await session.call(tool.name, 'ok', { questions: [question] });
+    assert.equal(submitted.terminate, true);
     session.charge();
   });
   try {
     const result = await state.execute();
     assert.deepEqual(JSON.parse(result.artifacts.clarify_questions!), [question]);
+  } finally { await state.close(); }
+});
+
+test('Pi never ends clarification before the skill and scope are submitted in this attempt', async () => {
+  const state = await fixture(async session => {
+    const early = await session.call('submit_questions', 'early', { questions: [] });
+    assert.notEqual(early.terminate, true);
+    assert.match(JSON.stringify(early.content), /scope_brief/);
+    assert.match(JSON.stringify(early.content), /scope-clarify-and-dispatch/);
+    const wrote = await session.call('write_file', 'scope', {
+      scope: 'output', artifact_id: 'scope_brief', content: '无需新增选项',
+    });
+    assert.notEqual(wrote.terminate, true);
+    const pending = await session.call('submit_questions', 'pending', { questions: [] });
+    assert.notEqual(pending.terminate, true);
+    await session.call('load_skill', 'skill', { skill: 'scope-clarify-and-dispatch' });
+    const complete = await session.call('submit_questions', 'ready', { questions: [] });
+    assert.equal(complete.terminate, true);
+    session.charge();
+  });
+  try {
+    assert.equal((await state.execute()).artifacts.clarify_questions, '[]');
   } finally { await state.close(); }
 });
 
