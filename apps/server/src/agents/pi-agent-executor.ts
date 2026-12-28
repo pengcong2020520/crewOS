@@ -295,14 +295,15 @@ export class PiAgentExecutor implements RoleExecutor {
     const cap = Math.min(project.step_limit_usd, node.agentLimits?.maxCostUsd ?? Infinity);
     const questionId = node.validatorConfig?.max_three_clarify_questions?.artifactId;
     const testConfig = node.validatorConfig?.sandbox_unit_tests_exit_zero;
-    const writingInstructions = await documentWritingInstructions((node.outputs ?? []).map((id) => {
+    const declaredOutputs = node.outputs;
+    const writingInstructions = await documentWritingInstructions(declaredOutputs.map((id) => {
       const artifact = pack.manifest.artifacts.find((item) => item.id === id);
       if (!artifact) throw new Error(`PI_OUTPUT_NOT_DECLARED: ${id}`);
       return artifact;
     }));
     const needsTest = node.validators?.includes('sandbox_unit_tests_exit_zero') ?? false;
     const finishOnQuestions = role.id === pack.workflow.coordinator && node.type === 'task' && !needsTest
-      && node.validators?.includes('max_three_clarify_questions') && questionId && node.outputs.includes(questionId);
+      && node.validators?.includes('max_three_clarify_questions') && questionId && declaredOutputs.includes(questionId);
     if (needsTest && (!testConfig?.testCommand || !this.options.sandbox)) throw new Error('PI_TEST_SANDBOX_NOT_CONFIGURED');
     const loadedSkills = new Set<string>();
     const skillReferenceNames = new Map(await Promise.all((node.skills ?? []).map(async (skill) =>
@@ -376,7 +377,7 @@ export class PiAgentExecutor implements RoleExecutor {
       `pi:${digest(input.idempotencyKey)}:${executionNonce}:${digest(toolId)}:${status}`);
     };
     const missingWork = (artifacts: Record<string, string>) => ({
-      missingOutputs: node.outputs.filter(id => typeof artifacts[id] !== 'string'),
+      missingOutputs: declaredOutputs.filter(id => typeof artifacts[id] !== 'string'),
       missingSkills: (node.skills ?? []).filter(id => !loadedSkills.has(id)),
     });
     const result = (text: string) => ({ content: [{ type: 'text' as const, text }], details: undefined });
