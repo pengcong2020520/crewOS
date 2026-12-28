@@ -54,6 +54,30 @@ async function privateReceiptText(file: string): Promise<string> {
   } finally { await handle.close(); }
 }
 
+// Manual settlement requires one intact local run. In contrast, crash recovery
+// below may report partial fees but is never sufficient to unblock a retry.
+export async function readPiReceiptRun(root: string, projectId: string, roleId: string, attemptId: string) {
+  if (![projectId, roleId, attemptId].every(id => /^[a-zA-Z0-9_-]{1,128}$/.test(id))) {
+    throw new Error('PI_RECEIPT_CONTEXT_INVALID');
+  }
+  const parent = await assertSafePath(root, path.join('workspace', projectId, 'roles', roleId, 'scratch', '.pi-attempts'));
+  await privateDirectory(parent);
+  const dir = await assertSafePath(parent, attemptId);
+  await privateDirectory(dir);
+  const runs = await readdir(dir, { withFileTypes: true });
+  const [run] = runs;
+  if (runs.length !== 1 || !run?.isDirectory() || !/^[a-f0-9-]{36}$/.test(run.name)) throw new Error('PI_RECEIPT_RUN_INVALID');
+  const stage = await assertSafePath(dir, run.name);
+  await privateDirectory(stage);
+  const lease = JSON.parse(await privateReceiptText(path.join(stage, 'lease.json')));
+  const text = await privateReceiptText(path.join(stage, 'receipts.jsonl'));
+  if (!text.endsWith('\n') || !lease || typeof lease.id !== 'string' || !/^[a-f0-9-]{36}$/.test(lease.id)
+    || typeof lease.providerId !== 'string' || !providerPattern.test(lease.providerId)
+    || !isValidModelName(lease.modelId)) throw new Error('PI_RECEIPT_RUN_INVALID');
+  return { id: lease.id as string, model: lease.modelId as string, provider: lease.providerId as string,
+    rows: text.slice(0, -1).split('\n').map(line => JSON.parse(line) as ModelBrokerReceipt) };
+}
+
 /** Parent-owned broker captures durable ledger receipts before a Pi attempt settles. */
 export class PiAttemptMeter {
   private closed = false;

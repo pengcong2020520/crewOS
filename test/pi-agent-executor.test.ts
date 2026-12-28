@@ -1050,6 +1050,8 @@ test('Pi audit review receives the evidence and report correction protocol', asy
     const system = state.factoryInputs[0]!.systemPrompt;
     assert.match(system, /独立审阅严格执行分级收敛规则/);
     assert.match(system, /前后意见冲突时纠正原判断/);
+    assert.match(system, /先用 write_file 提交精简完整的审计报告/);
+    assert.match(system, /不抄录整份源码或日志/);
   } finally { await state.close(); }
 });
 

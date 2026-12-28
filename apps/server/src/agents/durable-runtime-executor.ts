@@ -16,7 +16,7 @@ const digest = (value: string) => createHash('sha256').update(value).digest('hex
 const money = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
 const sourceFor = (_runtime: string): RuntimeUsageProof['source'] => 'broker_receipts';
-const callKeyFor = (requestKey: string, attemptId: string) => digest(`${requestKey}\0${attemptId}`);
+export const callKeyFor = (requestKey: string, attemptId: string) => digest(`${requestKey}\0${attemptId}`);
 
 function usageProof(value: unknown, runtime: string, requestKey: string): RuntimeUsageProof | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
