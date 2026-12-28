@@ -363,9 +363,15 @@ export class CodexAppServerExecutor implements RoleExecutor {
     const resolvedProviderId = selected?.providerId ?? this.defaultProviderId;
     const resolvedModelId = selected?.modelId ?? this.defaultModelId;
 
+    const handoff = needsTest ? [
+      '研发交接：编辑环境只用于读写文件和静态检查。不要在编辑环境启动服务、监听端口或运行测试命令。',
+      '实际测试由执行器在独立无网 Docker 中运行并提供 CREWOS_TEST_TMP。两处仅相对路径一致。不得为绕过环境限制改成模拟测试或放宽断言。',
+      '调度器已提供声明输入和技能。只查需要的片段，避免反复打印全文。写齐声明源码和真实测试后立即结束当前回合，等待执行器验证。',
+      '若执行器返回正式失败回执，按回执修复后再次结束回合。取得回执前不得声称测试通过。',
+    ].join('') : '';
     const context = await buildExternalRoleContext(this.db, input, {
       wikiContext: this.options.wikiContext ?? createExternalRoleWiki(this.db),
-      runtimeInstructions: '当前为 CrewOS 重型 Codex 工作区（与独立测试沙箱 /work 根路径完全对齐）：只读目录为 inputs/、skills/、wiki/、context/（含共享事实板 context/board.json），请直接将声明产物写入工作区根目录下的对应相对路径（如 app/server.mjs、tests/server.test.mjs），临时文件写入 scratch/。不得越出当前工作区、创建符号链接、写入未声明输出或联网。',
+      runtimeInstructions: '当前为 CrewOS Codex 编辑工作区（文件相对路径与独立测试沙箱 /work 对齐）：只读目录为 inputs/、skills/、wiki/、context/（含共享事实板 context/board.json），请直接将声明产物写入工作区根目录下的对应相对路径（如 app/server.mjs、tests/server.test.mjs），临时文件写入 scratch/。不得越出当前工作区、创建符号链接、写入未声明输出或联网。',
       outputPathForArtifact: (artifact) => artifact.path,
       maxOutputTokens: 8192,
     });
@@ -656,7 +662,8 @@ export class CodexAppServerExecutor implements RoleExecutor {
           approvalPolicy: 'never',
           sandbox: 'workspace-write',
           ephemeral: true,
-          baseInstructions: `You are an isolated CrewOS role (${role.id}) running inside Codex App Server. Read-only context is under inputs/, skills/, wiki/, context/ (including context/board.json). Write only declared outputs directly at their workspace-relative paths (matching the /work sandbox root, e.g. app/server.mjs, tests/server.test.mjs). Put temporary files in scratch/. Do not access files outside the workspace or the network.`,
+          baseInstructions: `You are an isolated CrewOS role (${role.id}) running inside Codex App Server. Read-only context is under inputs/, skills/, wiki/, context/ (including context/board.json). Write only declared outputs directly at their workspace-relative paths (matching the /work sandbox root, e.g. app/server.mjs, tests/server.test.mjs). Put temporary files in scratch/. Do not access files outside the workspace or the network.`
+            + (needsTest ? ' End the turn after writing the requested code and tests. CrewOS runs them in isolated Docker, not in this editor.' : ''),
         });
         const threadObj = isRecord(startedThread.thread) ? startedThread.thread : undefined;
         if (typeof threadObj?.id !== 'string' || !threadObj.id) {
@@ -667,7 +674,7 @@ export class CodexAppServerExecutor implements RoleExecutor {
         const runTurn = async (promptText: string): Promise<'completed' | 'truncated'> => {
           if (runSignal.aborted) throw new Error(signal.aborted ? 'CODEX_ABORTED' : 'CODEX_TIME_LIMIT');
           if (++rounds > maxRounds) throw new Error('CODEX_ROUND_LIMIT');
-          const priorRequests = meter!.snapshot().attempted;
+          const beforeTurn = meter!.snapshot();
           activeTurnId = undefined;
           const turnDone = new Promise<Record<string, unknown>>((resolve, reject) => {
             resolveTurn = resolve;
@@ -697,11 +704,17 @@ export class CodexAppServerExecutor implements RoleExecutor {
           // A previous turn or an earlier response in this turn cannot justify a continuation.
           const last = meter!.receipts.at(-1);
           if ((completed.status === 'failed' || completed.status === 'completed')
-            && !snap.lastRejection && snap.attempted > priorRequests && snap.attempted === snap.completed
+            && !snap.lastRejection && snap.attempted > beforeTurn.attempted && snap.attempted === snap.completed
             && last?.ordinal === snap.attempted && last.status === 'completed' && last.usageComplete
             && last.ledgerRequestId && last.ledgerRawSha256 && !last.errorCode
             && last.incompleteReason === 'max_output_tokens') return 'truncated';
-          if (completed.status !== 'completed') throw new Error('CODEX_TURN_FAILED');
+          if (completed.status !== 'completed') {
+            if (snap.lastRejection === 'CODEX_RELAY_BODY_TOO_LARGE' && snap.lastOversizedRequest !== undefined
+              && snap.lastOversizedRequest !== beforeTurn.lastOversizedRequest) {
+              throw new Error('CODEX_RELAY_BODY_TOO_LARGE');
+            }
+            throw new Error('CODEX_TURN_FAILED');
+          }
           return 'completed';
         };
 
@@ -710,7 +723,11 @@ export class CodexAppServerExecutor implements RoleExecutor {
             restart
               ? `负责人已提高预算并重启本节点（上一轮已计费 $${restart.priorAttemptCostUsd.toFixed(4)}）。`
               : '已将本节点上一轮草稿/已发布产物挂载回当前工作区：',
-            `已挂载的既有声明文件：${[...hydratedFiles.values()].map((f) => `${f.path}（${f.bytes} 字节）`).join('；')}。请先检查现有文件内容，在其基础上定点修复缺陷并保留未受影响的既有行为，不要无故推倒重写；完成后重新运行验证。`,
+            `已挂载的既有声明文件：${[...hydratedFiles.values()].map((f) => `${f.path}（${f.bytes} 字节）`).join('；')}。请先检查现有文件内容，在其基础上定点修复缺陷并保留未受影响的既有行为，不要无故推倒重写。`,
+            needsTest && !restart && !context.priorAudit && !context.returnFeedback
+              && context.outputs.every(({ id }) => hydratedFiles.get(id)?.source === 'prior_draft')
+              ? '本轮已挂载全部草稿。核对已有实现与测试，若满足契约可保留原文件直接交给执行器验证。' : '',
+            needsTest ? '' : '完成后重新运行验证。',
           ].join('')
           : '';
         let nextPrompt = hydrationNotice ? `${context.prompt}\n\n${hydrationNotice}` : context.prompt;
@@ -719,7 +736,7 @@ export class CodexAppServerExecutor implements RoleExecutor {
         const acceptanceOutput = context.outputs.find((artifact) => artifact.path === 'specs/acceptance.json');
 
         while (true) {
-          const outcome = await runTurn(nextPrompt);
+          const outcome = await runTurn(handoff ? nextPrompt + '\n\n' + handoff : nextPrompt);
           await persistCodexDraftSnapshot(workDir, context.outputs, toolWorkspace);
           if (outcome === 'truncated') {
             this.db.emitEvent(project.id, 'agent_output_truncated', {

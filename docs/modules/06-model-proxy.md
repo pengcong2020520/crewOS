@@ -32,8 +32,15 @@ OpenCode Go 出口只向已配置的官方 HTTPS 地址传递合法会话标识�
 重型研发运行时 `runtime: codex`（直接驱动精确锁定的 `@openai/codex@0.172.0` `app-server` JSON-RPC 2.0 stdio）与 `pi` 共享同一套 Bifrost（`127.0.0.1:18080`）与出口记账件（`127.0.0.1:18081`）模型网关。
 
 - **零原始供应商密钥**：每次 Codex attempt 启动前通过 `PiGatewayClient.createLease` 领取绑定项目、节点、attempt、请求上限、输出上限与预算的出口 lease（Bifrost 模式同时签发只允许 `gpt-6-luna` 的短期虚拟密钥）。父进程本地回环中转（`CodexAttemptMeter`）仅把本地网关地址（`OPENAI_BASE_URL` 与 `-c model_providers.crewos_gateway.base_url`）与按 attempt 生成的一次性 capability token（`OPENAI_API_KEY`）传给经过严格环境变量清洗的 Codex 子进程；真实供应商密钥仅留在出口记账件，`BIFROST_*`、`CREWOS_EGRESS_*`、`FEISHU_*`、`MODEL_API_KEY` 等宿主凭据及 lease 令牌均不进入子进程或命令行参数。
-- **逐次外发记账与结算**：父进程中转在每次 `POST /v1/responses` 前以 `0o600` + `fsync` 落盘 `started` 意图、同步调用 `runtimeAttempt.markDispatched()`，随后携虚拟密钥与 lease 头转发到统一网关，并逐次与出口账本的 `completed` 回执核对精确 `list_cost`、token 用量与 `rawSha256`。缺终态、断连、超时、取消或回执不匹配时标记 `unknown` 并锁止 lease，阻断不安全的自动重试。
-- **验证边界**：本轮仅以本地合成 JSON-RPC `app-server` 子进程及本地合成 Bifrost/出口记账件做 `$0` 离线验证，不执行任何付费供应商调用，不代表 Linux guest 或飞书现场验收。
+- **逐次外发记账与结算**：父进程中转在每次 `POST /v1/responses` 前以 `0o600` + `fsync` 落盘 `started` 意图、同步调用 `runtimeAttempt.markDispatched()`，随后携虚拟密钥与 lease 头转发到统一网关，并逐次与出口账本的 `completed` 回执核对精确 `list_cost`、token 用量与 `rawSha256`。缺终态、断连、超时、取消或回执不匹配时标记 `unknown` 并锁止 lease，阻断不安全的自动重试。- **验证边界**：本轮仅以本地合成 JSON-RPC `app-server` 子进程及本地合成 Bifrost/出口记账件做 `$0` 离线验证，不执行任何付费供应商调用，不代表 Linux guest 或飞书现场验收。
+
+### Codex 研发与独立沙箱的分工
+
+声明 `sandbox_unit_tests_exit_zero` 的研发节点由 Codex 在工作区编写代码和真实测试。两端只对齐相对路径。编辑环境不保证提供 `CREWOS_TEST_TMP`，也可能禁止监听回环端口。研发应在写齐产物、完成静态检查后结束当轮，由执行器把这批文件送入无网 Docker。收到真实失败摘录后再定点修复。恢复完整草稿时先检查已有代码，无需为提交而改写。审计退回和人工打回的改动要求保持有效。
+
+编辑命令失败不能代替正式测试结果。未成功结束的回合不得发布草稿。中转若在发出请求前明确拒绝超出 256 KiB 的请求体，失败回合保留 `CODEX_RELAY_BODY_TOO_LARGE` 和既有费用，不能靠错误正文猜测原因，也不自动重试。通用回合失败仍报 `CODEX_TURN_FAILED`。出口结算、发布校验、独立审计和人工关口不变。
+
+`test/codex-app-server-executor.test.ts` 在隔离的 JSON-RPC 子进程中检查交接提示、草稿恢复、实际调用沙箱的顺序和超限后的结算。它使用本地模型响应与测试替身，不能证明真实项目已通过。
 
 ## Step 5 · 彻底退场手写 Messages 执行器（施工契约）
 
