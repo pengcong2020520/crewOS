@@ -210,9 +210,13 @@ rl.on('line', async (line) => {
       stagedGuideHex: readFileSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'references', 'guide.md')).toString('hex'),
       stagedLegacyHex: readFileSync(path.join(cwd, 'skills', 'tdd-slice-implementation', 'references', 'unread-legacy.md')).toString('hex'),
       promptContainsWikiRef: promptText.includes('source SHA-256'),
+      dockerHandoff: promptText.includes('CREWOS_TEST_TMP') && promptText.includes('不要在编辑环境')
+        && promptText.includes('结束当前回合') && promptText.includes('Docker'),
+      recovering: promptText.includes('本轮已挂载全部草稿'),
+      obsoleteInstruction: promptText.includes('完成后重新运行验证'),
     });
 
-    const callModel = async () => {
+    const callModel = async (input) => {
       const res = await fetch(process.env.OPENAI_BASE_URL + '/responses', {
         method: 'POST',
         headers: {
@@ -221,12 +225,34 @@ rl.on('line', async (line) => {
         },
         body: JSON.stringify({
           model: 'gpt-6-luna',
-          input: [{ role: 'user', content: 'turn ' + turnCount }],
+          input: [{ role: 'user', content: input ?? 'turn ' + turnCount }],
           max_output_tokens: 512,
         }),
       });
       return { status: res.status, text: await res.text() };
     };
+
+    if (['oversized', 'spoof-limit', 'size-then-valid'].includes(mode)) {
+      await callModel();
+      if (mode !== 'spoof-limit') {
+        const rejected = await callModel('x'.repeat(256 * 1024));
+        record({ event: 'over-limit', status: rejected.status });
+        if (mode === 'size-then-valid') await callModel();
+      }
+      send({ method: 'turn/completed', params: { threadId: msg.params.threadId,
+        turn: { id: turnId, status: 'failed', items: [], error: { message: 'CODEX_RELAY_BODY_TOO_LARGE: private input' } } } });
+      return;
+    }
+
+    if (mode === 'handoff') {
+      const ready = existsSync(path.join(cwd, 'app/server.mjs')) && existsSync(path.join(cwd, 'tests/server.test.mjs'));
+      await callModel();
+      send({ method: 'item/completed', params: { threadId: msg.params.threadId, turnId,
+        item: { type: 'commandExecution', id: 'local-check', command: 'node --test', status: 'failed' } } });
+      send({ method: 'turn/completed', params: { threadId: msg.params.threadId,
+        turn: { id: turnId, status: ready ? 'completed' : 'failed', items: [], error: null } } });
+      return;
+    }
 
     if (mode === 'hang-after-request') {
       await callModel();
@@ -623,6 +649,55 @@ function billedTurn(truncated: boolean): Response {
     ...(truncated ? { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } : {}) });
 }
 
+test('Codex hands restored files to both Docker checks even when an editor command failed', async () => {
+  const files = { 'app/server.mjs': 'export const value = 42;', 'tests/server.test.mjs': 'import "node:test";' };
+  let runs = 0;
+  const f = await createCodexWorkflowFixture({
+    mockMode: 'handoff', supplier: async () => billedTurn(false),
+    sandbox: { runTests: async (dir) => {
+      for (const [relative, expected] of Object.entries(files)) {
+        assert.equal(await readFile(path.join(dir, relative), 'utf8'), expected);
+      }
+      runs++;
+      return { exitCode: 0, timedOut: false, output: 'ℹ tests 1\nℹ pass 1\nℹ fail 0\n', durationMs: 1, image: 'synthetic' };
+    } },
+  });
+  try {
+    const draft = path.join(f.root, 'workspace', f.project.id, 'roles/builder/scratch/.agent-tools/implement_app');
+    for (const [name, value] of Object.entries(files)) {
+      await mkdir(path.dirname(path.join(draft, name)), { recursive: true });
+      await writeFile(path.join(draft, name), value);
+    }
+    assert.equal((await f.runner.resume(f.project.id)).status, 'waiting_gate');
+    assert.equal(runs, 2);
+    assert.equal(f.gw.counts().bifrostInferences, 1);
+    const records = JSON.parse(await readFile(f.recordPath, 'utf8')) as Array<Record<string, unknown>>;
+    const first = records.find((r) => r.event === 'turn/start')!;
+    assert.equal(first.dockerHandoff, true);
+    assert.equal(first.recovering, true);
+    assert.equal(first.obsoleteInstruction, false);
+  } finally { await f.close(); }
+});
+
+test('Codex reports only a locally verified oversized request and settles the earlier call', async () => {
+  for (const mode of ['oversized', 'spoof-limit', 'size-then-valid']) {
+    const f = await createCodexWorkflowFixture({ mockMode: mode, supplier: async () => billedTurn(false) });
+    try {
+      const code = mode === 'oversized' ? 'CODEX_RELAY_BODY_TOO_LARGE' : 'CODEX_TURN_FAILED';
+      await assert.rejects(f.runner.resume(f.project.id), new RegExp(code));
+      const sent = mode === 'size-then-valid' ? 2 : 1;
+      assert.equal(f.gw.counts().bifrostInferences, sent);
+      const row = f.db.raw.prepare('SELECT state, cost_known, charged_usd, error_code FROM runtime_attempts WHERE project_id=?')
+        .get(f.project.id) as Record<string, unknown>;
+      assert.equal(row.error_code, code);
+      assert.equal(row.state, 'settled');
+      assert.equal(row.cost_known, 1);
+      assert.equal(row.charged_usd, sent * .015);
+      assert.equal(f.db.raw.prepare('SELECT 1 FROM artifact_revisions WHERE project_id=?').get(f.project.id), undefined);
+    } finally { await f.close(); }
+  }
+});
+
 test('the workflow sends probe requirements to Codex and repairs only inside its billed attempt', async () => {
   let requests = 0;
   const f = await createCodexWorkflowFixture({ mockMode: 'repair-acceptance', maxRepairTurns: 1,
@@ -632,6 +707,8 @@ test('the workflow sends probe requirements to Codex and repairs only inside its
       { async run() { throw new Error('an author cannot invoke the independent audit'); } });
     const result = await runner.resume(f.project.id);
     assert.equal(result.status, 'waiting_gate');
+    const records = JSON.parse(await readFile(f.recordPath, 'utf8')) as Array<Record<string, unknown>>;
+    assert.equal(records.find((r) => r.event === 'turn/start')?.dockerHandoff, false);
     assert.equal(requests, 2);
     const attempts = f.db.raw.prepare('SELECT state, cost_known FROM runtime_attempts WHERE project_id=?').all(f.project.id);
     assert.equal(attempts.length, 1);
@@ -963,6 +1040,10 @@ test('pack validation, doctor, serviceRuntimeCapabilities, factory, public error
     }), /CODEX_BINARY_UNAVAILABLE/);
 
     // Verify publicFailureSummary maps CODEX_* codes cleanly
+    assert.equal(publicFailureSummary('RuntimeExecutionError: CODEX_RELAY_BODY_TOO_LARGE: private input'),
+      'CODEX_RELAY_BODY_TOO_LARGE: Codex 请求内容超过中转上限');
+    assert.equal(publicFailureSummary('RuntimeExecutionError: CODEX_UNLISTED: private input'),
+      'WORKFLOW_FAILED: 处理未完成');
     assert.match(publicFailureSummary(new Error('CODEX_ROUND_LIMIT')), /^CODEX_ROUND_LIMIT:/);
     assert.match(publicFailureSummary(new Error('CODEX_TIME_LIMIT')), /^CODEX_TIME_LIMIT:/);
     assert.match(publicFailureSummary(new Error('CODEX_ABORTED')), /^CODEX_ABORTED:/);

@@ -86,6 +86,8 @@ export interface CodexAttemptSnapshot {
   unknown: number;
   costUsd: number;
   lastRejection?: string;
+  /** Sequence of the latest request if our pre-dispatch byte checks refused it. */
+  lastOversizedRequest?: number;
 }
 
 /**
@@ -196,6 +198,13 @@ export class CodexAttemptMeter {
     let terminalFailure = false;
     let closing = false;
     let lastRejection: string | undefined;
+    let localRequest = 0;
+    let lastOversizedRequest: number | undefined;
+    const checkRequestSize = (size: number) => {
+      if (size <= maxRequestBytes) return;
+      lastOversizedRequest = localRequest;
+      throw new Error('CODEX_RELAY_BODY_TOO_LARGE');
+    };
     let port = 0;
 
     const recordReceipt = async (receipt: ModelBrokerReceipt): Promise<void> => {
@@ -262,6 +271,8 @@ export class CodexAttemptMeter {
       }
 
       busy = true;
+      localRequest++;
+      lastOversizedRequest = undefined;
       let intent: ModelBrokerReceipt | undefined;
       let sent = false;
       let receiptCompleted = false;
@@ -281,7 +292,7 @@ export class CodexAttemptMeter {
         for await (const chunk of req) {
           const bytes = Buffer.from(chunk as Uint8Array);
           size += bytes.length;
-          if (size > maxRequestBytes) throw new Error('CODEX_RELAY_BODY_TOO_LARGE');
+          checkRequestSize(size);
           chunks.push(bytes);
         }
         let parsed: unknown;
@@ -308,9 +319,7 @@ export class CodexAttemptMeter {
           max_output_tokens: effectiveMaxOutputTokens,
           store: false,
         });
-        if (Buffer.byteLength(forwardedBody, 'utf8') > maxRequestBytes) {
-          throw new Error('CODEX_RELAY_BODY_TOO_LARGE');
-        }
+        checkRequestSize(Buffer.byteLength(forwardedBody, 'utf8'));
 
         intent = {
           requestId: randomUUID(),
@@ -460,7 +469,11 @@ export class CodexAttemptMeter {
       modelId,
       gatewayClient,
       expected,
-      () => ({ attempted, completed, unknown, costUsd, ...(lastRejection ? { lastRejection } : {}) }),
+      () => ({
+        attempted, completed, unknown, costUsd,
+        ...(lastRejection ? { lastRejection } : {}),
+        ...(lastOversizedRequest !== undefined ? { lastOversizedRequest } : {}),
+      }),
       closeServer,
     );
   }

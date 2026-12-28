@@ -29,13 +29,13 @@ const publicCodes = new Set([
   'CODEX_NODE_UNSUPPORTED', 'CODEX_PACK_PIN_MISMATCH', 'CODEX_RUNTIME_ATTEMPT_REQUIRED',
   'CODEX_TOOL_CALL_LIMIT_UNSUPPORTED', 'CODEX_OUTPUT_UNSAFE', 'CODEX_UNDECLARED_OUTPUT',
   'CODEX_OUTPUT_INVALID', 'CODEX_REQUIRED_WORK_MISSING', 'CODEX_RETURN_OUTPUT_UNCHANGED',
-  'CODEX_DRAFT_VALIDATION_LIMIT', 'CODEX_TURN_FAILED', 'CODEX_RUNTIME_FAILED',
+  'CODEX_DRAFT_VALIDATION_LIMIT', 'CODEX_RELAY_BODY_TOO_LARGE', 'CODEX_TURN_FAILED', 'CODEX_RUNTIME_FAILED',
   ...sandboxInfrastructureCodes,
 ]);
 
 export function publicFailureSummary(error: unknown): string {
   const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
-  const candidate = raw.replace(/^(?:(?:Error|SandboxInfrastructureError):\s*)+/, '').match(/^([A-Z][A-Z0-9_]{2,63})(?=[:\s]|$)/)?.[1];
+  const candidate = raw.replace(/^(?:(?:Error|SandboxInfrastructureError|RuntimeExecutionError):\s*)+/, '').match(/^([A-Z][A-Z0-9_]{2,63})(?=[:\s]|$)/)?.[1];
   const code = candidate && (publicCodes.has(candidate) || /^MODEL_(?:GATEWAY_)?HTTP_[1-5]\d\d$/.test(candidate))
     ? candidate : 'WORKFLOW_FAILED';
   const hint = code === 'PI_ROUND_LIMIT' ? '角色已达执行轮数上限'
@@ -47,6 +47,7 @@ export function publicFailureSummary(error: unknown): string {
     : code === 'PI_COST_UNKNOWN' || code === 'PI_USAGE_PROOF_REQUIRED' ? '模型费用尚无法确认'
     : code.startsWith('PI_TEST_SANDBOX_') ? '测试沙箱不可用'
     : code.startsWith('PI_') ? '角色执行未完成'
+    : code === 'CODEX_RELAY_BODY_TOO_LARGE' ? 'Codex 请求内容超过中转上限'
     : code === 'CODEX_ROUND_LIMIT' ? 'Codex 角色已达执行轮数上限'
     : code === 'CODEX_TIME_LIMIT' || code.startsWith('CODEX_TEST_TIMEOUT') ? 'Codex 角色执行超时'
     : code === 'CODEX_ABORTED' ? 'Codex 角色执行已取消'
