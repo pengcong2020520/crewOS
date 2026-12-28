@@ -83,6 +83,38 @@ test('legacy source keys that cannot be indexed roll back earlier DDL and can be
   }
 });
 
+test('WAL setup retries SQLITE_BUSY_RECOVERY and restores the connection timeout', async t => {
+  const file = await fixture(t);
+  const exec = DatabaseSync.prototype.exec;
+  let attempts = 0;
+  t.mock.method(DatabaseSync.prototype, 'exec', function (this: DatabaseSync, sql: string) {
+    if (sql === 'PRAGMA journal_mode = WAL' && ++attempts === 1) {
+      throw Object.assign(new Error('database is locked'), { errcode: 261 });
+    }
+    exec.call(this, sql);
+  });
+  const db = new CrewDb(file);
+  try {
+    assert.equal(attempts, 2);
+    assert.equal(db.raw.prepare('PRAGMA journal_mode').get()!.journal_mode, 'wal');
+    assert.equal(db.raw.prepare('PRAGMA busy_timeout').get()!.timeout, 5000);
+    assert.equal(db.raw.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
+  } finally { db.close(); }
+});
+
+test('WAL setup propagates unrelated extended busy errors without retrying', async t => {
+  const file = await fixture(t);
+  const exec = DatabaseSync.prototype.exec;
+  const snapshot = Object.assign(new Error('database is locked'), { errcode: 517 });
+  let attempts = 0;
+  t.mock.method(DatabaseSync.prototype, 'exec', function (this: DatabaseSync, sql: string) {
+    if (sql === 'PRAGMA journal_mode = WAL' && ++attempts === 1) throw snapshot;
+    exec.call(this, sql);
+  });
+  assert.throws(() => new CrewDb(file), error => error === snapshot);
+  assert.equal(attempts, 1);
+});
+
 test('separate service processes can open the same unversioned cache concurrently', async t => {
   const file = await fixture(t);
   const original = new DatabaseSync(file);

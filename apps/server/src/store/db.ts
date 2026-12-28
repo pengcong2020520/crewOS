@@ -90,10 +90,12 @@ function readSupportedVersion(db: DatabaseSync): number {
   return version;
 }
 
-// Two first opens can both hold read locks and need to upgrade to WAL. SQLite
-// returns BUSY immediately in that case, even when a busy timeout is set.
+// Concurrent opens can race on the WAL transition or on recovery of the WAL.
+// Node exposes the extended recovery code separately from SQLITE_BUSY.
 // Retry only this connection setting, never a migration or a business write.
 function enableWal(db: DatabaseSync): void {
+  const SQLITE_BUSY = 5;
+  const SQLITE_BUSY_RECOVERY = 261;
   const deadline = performance.now() + 5_000;
   const wait = new Int32Array(new SharedArrayBuffer(4));
   db.exec('PRAGMA busy_timeout = 0');
@@ -104,7 +106,8 @@ function enableWal(db: DatabaseSync): void {
         return;
       } catch (error) {
         const left = deadline - performance.now();
-        if ((error as { errcode?: number }).errcode !== 5 || left <= 0) throw error;
+        const code = (error as { errcode?: number }).errcode;
+        if (left <= 0 || (code !== SQLITE_BUSY && code !== SQLITE_BUSY_RECOVERY)) throw error;
         Atomics.wait(wait, 0, 0, Math.min(20, left));
       }
     }
