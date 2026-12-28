@@ -295,12 +295,15 @@ export class PiAgentExecutor implements RoleExecutor {
     const cap = Math.min(project.step_limit_usd, node.agentLimits?.maxCostUsd ?? Infinity);
     const questionId = node.validatorConfig?.max_three_clarify_questions?.artifactId;
     const testConfig = node.validatorConfig?.sandbox_unit_tests_exit_zero;
-    const writingInstructions = await documentWritingInstructions((node.outputs ?? []).map((id) => {
+    const declaredOutputs = node.outputs;
+    const writingInstructions = await documentWritingInstructions(declaredOutputs.map((id) => {
       const artifact = pack.manifest.artifacts.find((item) => item.id === id);
       if (!artifact) throw new Error(`PI_OUTPUT_NOT_DECLARED: ${id}`);
       return artifact;
     }));
     const needsTest = node.validators?.includes('sandbox_unit_tests_exit_zero') ?? false;
+    const finishOnQuestions = role.id === pack.workflow.coordinator && node.type === 'task' && !needsTest
+      && node.validators?.includes('max_three_clarify_questions') && questionId && declaredOutputs.includes(questionId);
     if (needsTest && (!testConfig?.testCommand || !this.options.sandbox)) throw new Error('PI_TEST_SANDBOX_NOT_CONFIGURED');
     const loadedSkills = new Set<string>();
     const skillReferenceNames = new Map(await Promise.all((node.skills ?? []).map(async (skill) =>
@@ -373,16 +376,23 @@ export class PiAgentExecutor implements RoleExecutor {
         tool, toolId, inputHash: digest(JSON.stringify(args)), status, ...extra },
       `pi:${digest(input.idempotencyKey)}:${executionNonce}:${digest(toolId)}:${status}`);
     };
+    const missingWork = (artifacts: Record<string, string>) => ({
+      missingOutputs: declaredOutputs.filter(id => typeof artifacts[id] !== 'string'),
+      missingSkills: (node.skills ?? []).filter(id => !loadedSkills.has(id)),
+    });
     const result = (text: string) => ({ content: [{ type: 'text' as const, text }], details: undefined });
     const guarded = <T extends Record<string, unknown>>(name: string,
-      action: (args: T, toolSignal?: AbortSignal) => Promise<string | { text: string; audit: Record<string, unknown> }>) => async (id: string, args: T, toolSignal?: AbortSignal) => {
+      action: (args: T, toolSignal?: AbortSignal) => Promise<string | {
+        text: string; audit: Record<string, unknown>; terminate?: boolean;
+      }>) => async (id: string, args: T, toolSignal?: AbortSignal) => {
       assertActive();
       toolSignal?.throwIfAborted();
       try {
         const response = await action(args, toolSignal);
         assertActive();
         event(name, id, args, 'succeeded', typeof response === 'string' ? {} : response.audit);
-        return result(typeof response === 'string' ? response : response.text);
+        if (typeof response === 'string') return result(response);
+        return { ...result(response.text), ...(response.terminate ? { terminate: true } : {}) };
       } catch (error) {
         const code = String(error).match(/([A-Z][A-Z0-9_]+)(?::|$)/)?.[1] ?? 'PI_TOOL_FAILED';
         const excerpt = name === 'test' ? lastTestFailureExcerpt : undefined;
@@ -509,7 +519,8 @@ export class PiAgentExecutor implements RoleExecutor {
         }) },
       ...(questionId ? [{ name: 'submit_questions', label: 'submit_questions',
         executionMode: 'sequential',
-        description: 'Submit zero to three clarification questions. Use distinct ids and option keys. '
+        description: (finishOnQuestions ? 'Submit once, in a separate final call after the other outputs. ' : '')
+          + 'Submit zero to three clarification questions. Use distinct ids and option keys. '
           + 'Each default_option must be the key of an option on the same question. Use [] if no clarification is needed.',
         parameters: Type.Object({
           questions: Type.Array(Type.Object({
@@ -526,7 +537,14 @@ export class PiAgentExecutor implements RoleExecutor {
         execute: guarded('submit_questions', async ({ questions }) => {
           const content = JSON.stringify(validateClarifyQuestions(questions), null, 2);
           const proof = await toolWorkspace.writeOutput(questionId, content);
-          return `sha256=${proof.sha256}`;
+          const receipt = `sha256=${proof.sha256}`;
+          if (!finishOnQuestions) return receipt;
+          const { missingOutputs, missingSkills } = missingWork(toolWorkspace.submittedOutputs());
+          if (missingOutputs.length || missingSkills.length) {
+            return `${receipt}。题目已保存，仍需提交产物：${missingOutputs.join(', ') || '无'}；加载技能：${missingSkills.join(', ') || '无'}。请先补齐，勿重复提交相同题目。`;
+          }
+          // Pi stops only if every tool in this batch requests it. Validation and billing still run below.
+          return { text: `${receipt}。澄清题已提交，结束本轮。`, audit: { terminateRequested: true }, terminate: true };
         }) } satisfies ToolDefinition] : []),
       ...(testConfig?.testCommand && this.options.sandbox ? [{ name: 'test', label: 'test',
         executionMode: 'sequential',
@@ -830,8 +848,7 @@ export class PiAgentExecutor implements RoleExecutor {
             continue;
           }
           artifacts = toolWorkspace.submittedOutputs();
-          const missingOutputs = node.outputs.filter((id) => typeof artifacts[id] !== 'string');
-          const missingSkills = (node.skills ?? []).filter((id) => !loadedSkills.has(id));
+          const { missingOutputs, missingSkills } = missingWork(artifacts);
           if (needsTest && !testPassed) throw fail('PI_REQUIRED_WORK_MISSING');
           if (missingOutputs.length || missingSkills.length) {
             if (++missingWorkRepairs > 1) throw fail('PI_REQUIRED_WORK_MISSING');

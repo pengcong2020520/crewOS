@@ -85,7 +85,7 @@ class FakePiSession {
 
 async function fixture(options: { run?: (session: FakePiSession) => Promise<void>;
   supplier?: typeof fetch; gateway?: PiGatewayConfig; realSession?: boolean;
-  sourcePack?: 'mvp-fullstack-crew' } = {}) {
+  sourcePack?: 'mvp-fullstack-crew'; modelId?: string } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-pi-durable-'));
   const packName = options.sourcePack ?? 'harness-crew';
   const packDir = path.join(root, 'crews', packName);
@@ -107,7 +107,7 @@ async function fixture(options: { run?: (session: FakePiSession) => Promise<void
   const input: Input = { project, node, pack, workspace, idempotencyKey: 'stable-pi-lineage',
     signal: new AbortController().signal };
   let sessions = 0;
-  const inner = new PiAgentExecutor(db, { providerId: 'opencode-go', modelId: 'gpt-6-luna',
+  const inner = new PiAgentExecutor(db, { providerId: 'opencode-go', modelId: options.modelId ?? 'gpt-6-luna',
     ...(options.gateway ? { gateway: options.gateway }
       : { apiKey: 'synthetic-parent-only', brokerFetchImpl: options.supplier ?? (async () => supplierResponse()) }), // privacy-check: allow credential synthetic fixture
     ...(options.realSession ? {} : { createSession: async (factory: Factory) => {
@@ -314,6 +314,42 @@ test('default five-role pack runs its first Pi node through the gateway and ledg
       { id: string; caller_type: string };
     assert.equal(lease.caller_type, 'attempt');
     assert.equal(ledger.store.receipts(lease.id)[0]?.costUsd, .0005);
+  } finally { await f.close(); await ledger.close(); }
+});
+
+test('real Pi SDK stops a repeated clarification at the first complete submission and bills only three calls', async () => {
+  const model = 'deepseek-v4.1-flash';
+  const choice = { id: 'title', question: '请选择标题', reason: '决定页面标题',
+    options: [{ key: 'A', label: '交班便签' }, { key: 'B', label: '下一班请看' }], default_option: 'A' };
+  let calls = 0;
+  const ledger = await ledgerFixture(async () => {
+    // An extra request would submit the same question again. Bound the fixture independently.
+    const n = ++calls;
+    const tool = n === 1 ? { name: 'load_skill', arguments: { skill: 'scope-clarify-and-dispatch' } }
+      : n === 2 ? { name: 'write_file', arguments: { scope: 'output', artifact_id: 'scope_brief', content: '标题待选' } }
+        : { name: 'submit_questions', arguments: { questions: [choice] } };
+    const item = { id: 'fc_' + n, type: 'function_call', call_id: 'call_' + n, name: tool.name,
+      arguments: JSON.stringify(tool.arguments), status: 'completed' };
+    const response = { id: 'resp_' + n, object: 'response', created_at: 1, model, ...supplierUsage(.001),
+      output: n <= 4 ? [item] : [] };
+    const event = (type: string, fields: object) => 'event: ' + type + '\ndata: ' + JSON.stringify({ type, ...fields }) + '\n\n';
+    const events = n <= 4 ? event('response.output_item.added', { output_index: 0, item: { ...item, arguments: '' } })
+      + event('response.output_item.done', { output_index: 0, item }) : '';
+    return new Response(events + event('response.completed', { response }), { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const f = await fixture({ sourcePack: 'mvp-fullstack-crew', modelId: model,
+    gateway: { ...ledger.gateway, wireApi: 'responses' }, realSession: true });
+  try {
+    const runner = new WorkflowRunner(f.db, f.root, f.input.pack, f.durable);
+    const project = await runner.resume(f.input.project.id);
+    assert.equal(project.status, 'waiting_gate', project.error_message ?? '');
+    assert.equal(project.current_node_id, 'gate_kickoff');
+    assert.equal(calls, 3);
+    assert.equal(project.spent_usd, .003);
+    const lease = ledger.store.db.prepare('SELECT id FROM egress_leases').get() as { id: string };
+    assert.deepEqual(ledger.store.receipts(lease.id).map(row => row.costUsd), [.001, .001, .001]);
+    const file = f.input.pack.manifest.artifacts.find(a => a.id === 'clarify_questions')!;
+    assert.deepEqual(JSON.parse(await readFile(path.join(f.input.workspace.artifactsDir, file.path), 'utf8')), [choice]);
   } finally { await f.close(); await ledger.close(); }
 });
 
