@@ -163,6 +163,11 @@ export class PiGatewayClient {
   }
 
   async receipts(leaseId: string, expected?: Pick<LeaseApplication, 'callerType' | 'projectId' | 'nodeId' | 'attemptId'>): Promise<EgressReceipt[]> {
+    return (await this.leaseWithReceipts(leaseId, expected)).receipts;
+  }
+
+  async leaseWithReceipts(leaseId: string, expected?: Pick<LeaseApplication, 'callerType' | 'projectId' | 'nodeId' | 'attemptId'>):
+    Promise<EgressLease & { receipts: EgressReceipt[] }> {
     if (!/^[a-f0-9-]{36}$/.test(leaseId)) throw new Error('PI_LEDGER_LEASE_INVALID');
     const state = await json<EgressLease & { receipts: EgressReceipt[] }>(await this.fetcher(
       `${this.config.ledgerUrl}/admin/leases/${leaseId}`, { redirect: 'error', signal: AbortSignal.timeout(5000),
@@ -186,7 +191,7 @@ export class PiGatewayClient {
         sum + (row.status === 'completed' ? row.costUsd! : 0), 0)) > 1e-9) {
       throw new Error('PI_LEDGER_RECEIPTS_INVALID');
     }
-    return state.receipts;
+    return state;
   }
 
   async cancelLease(leaseId: string): Promise<void> {
