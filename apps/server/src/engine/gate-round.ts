@@ -18,13 +18,15 @@ function artifactIdentity(db: CrewDb, root: string, project: ProjectRow, pack: C
   if (gate?.type !== 'human_gate') throw new Error('NODE_NOT_GATE');
   const producer = pack.workflow.nodes.find(node => node.type === 'task' && node.next === gate.id ||
     node.type === 'review' && node.onPass === gate.id);
-  const ids = new Set(producer?.outputs);
+  const ids = new Set([...(producer?.outputs ?? []), ...(producer?.dependsOnArtifacts ?? [])]);
   if (producer?.type === 'review') {
-    for (const id of producer.dependsOnArtifacts ?? []) ids.add(id);
     for (const artifact of pack.manifest.artifacts) if (artifact.syncFeishuDoc) ids.add(artifact.id);
   }
   const release = gate.releaseEvidence;
   if (release) {
+    const review = pack.workflow.nodes.find(node => node.id === release.auditNodeId && node.type === 'review');
+    for (const id of review?.dependsOnArtifacts ?? []) ids.add(id);
+    for (const id of review?.outputs ?? []) ids.add(id);
     ids.add(release.auditArtifactId);
     ids.add(release.documentArtifactId);
     for (const id of release.sourceArtifacts) ids.add(id);

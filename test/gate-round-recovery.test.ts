@@ -131,7 +131,20 @@ test('an expired wait is never renewed or presented as valid by a restart', asyn
   assert.equal(f.settings.executions, 1);
 });
 
-for (const variant of ['conflictingRoot', 'wrongNode', 'duplicate', 'incomplete']) {
+test('a receipt after the first thousand replies is recovered without posting a second card', async t => {
+  const f = await attentionFixture(t);
+  f.settings.loseFirstReceipt = true;
+  f.settings.receiptVariant = 'longThread';
+  await f.connect();
+  await f.send('root', '/new 长话题');
+  await f.connection.drain();
+  await f.restart();
+  assert.deepEqual(openCards(f), ['gate-1']);
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.settings.executions, 1);
+});
+
+for (const variant of ['conflictingRoot', 'wrongNode', 'duplicate', 'incomplete', 'cursorLoop']) {
   test('receipt lookup cannot adopt a mismatched or ambiguous message: ' + variant, async t => {
     const f = await attentionFixture(t);
     f.settings.loseFirstReceipt = true;
@@ -141,6 +154,7 @@ for (const variant of ['conflictingRoot', 'wrongNode', 'duplicate', 'incomplete'
     await f.connection.drain();
     await f.restart();
     assert.deepEqual(openCards(f), []);
+    if (variant === 'cursorLoop') assert.ok(f.settings.lookups <= 4);
     assert.equal(f.sends.length, 1);
     await f.click('gate-1');
     assert.equal(decisions(f).length, 0);

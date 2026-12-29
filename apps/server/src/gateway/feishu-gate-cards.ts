@@ -125,7 +125,8 @@ function rawCardAction(event: CardActionEvent): { unionId?: string; formValue?: 
     ...(formValue && typeof formValue === 'object' && !Array.isArray(formValue) ? { formValue: formValue as Record<string, unknown> } : {}) };
 }
 
-export async function gateAuditEvidence(db: CrewDb, root: string, pack: CrewPack, project: ProjectRow, gate: WorkflowNode) {
+export async function gateAuditEvidence(db: CrewDb, root: string, pack: CrewPack, project: ProjectRow, gate: WorkflowNode,
+  historicalDocument = false) {
   const release = gate.releaseEvidence;
   const review = pack.workflow.nodes.find(item => item.type === 'review' &&
     (release ? item.id === release.auditNodeId : item.onPass === gate.id));
@@ -133,7 +134,17 @@ export async function gateAuditEvidence(db: CrewDb, root: string, pack: CrewPack
   const artifact = pack.manifest.artifacts.find(item => item.id === id);
   if (!review || !id || !artifact) throw new Error('GATE_CARD_REVIEW_NOT_PASSED');
   const dir = path.join(root, 'workspace', project.id, 'artifacts');
-  const bytes = await readFile(await assertSafePath(dir, artifact.path));
+  const file = await assertSafePath(dir, artifact.path);
+  // The old document-only renderer can show an archived link without
+  // asserting an audit pass. No recorded or declared verdict is exempt.
+  const archive = historicalDocument && release && !project.gate_round &&
+    !db.raw.prepare('SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=?').get(project.id, review.id) &&
+    !db.raw.prepare('SELECT 1 FROM artifact_revisions WHERE project_id=? LIMIT 1').get(project.id);
+  const bytes = await readFile(file).catch(error => {
+    if (archive && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  });
+  if (!bytes || archive && !/VERDICT|P[01]|审计结论/i.test(bytes.toString('utf8'))) return;
   return verifyGateAudit(db, pack, project.id, review, id, bytes,
     'GATE_CARD_REVIEW_NOT_PASSED', 'GATE_CARD_REVIEW_TAMPERED');
 }
@@ -202,10 +213,10 @@ export class FeishuGateCards {
         && item.chat_id === project.feishu_chat_id);
       const threadId = rootMessage?.thread_id;
       if (!threadId) return;
-      const matches: string[] = [];
+      const visited = new Set<string>();
+      let match: string | undefined;
       let pageToken: string | undefined;
-      let complete = false;
-      for (let page = 0; page < 20; page++) {
+      while (true) {
         const response = await channel.rawClient.im.message.list({ params: {
           container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeAsc',
           card_msg_content_type: 'user_card_content', page_size: 50, ...(pageToken ? { page_token: pageToken } : {}),
@@ -217,13 +228,16 @@ export class FeishuGateCards {
             || (item.root_id || item.parent_id) !== project.feishu_root_id) continue;
           let content: unknown;
           try { content = JSON.parse(item.body?.content ?? ''); } catch { continue; }
-          if (cardContainsToken(content, row)) matches.push(item.message_id);
+          if (!cardContainsToken(content, row)) continue;
+          if (match && match !== item.message_id) return;
+          match = item.message_id;
         }
-        if (!response?.data?.has_more) { complete = true; break; }
+        if (!response?.data || !Array.isArray(response.data.items)) return;
+        if (!response.data.has_more) return match;
         pageToken = response.data.page_token;
-        if (!pageToken) break;
+        if (!pageToken || visited.has(pageToken)) return;
+        visited.add(pageToken);
       }
-      if (complete && matches.length === 1) return matches[0];
     } catch {
       this.db.emitEvent(project.id, 'gate_card_reconcile_failed',
         { nodeId: row.node_id, reason: 'FEISHU_CARD_RECONCILE_FAILED' },
@@ -297,13 +311,8 @@ export class FeishuGateCards {
     if (!predecessor || !this.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'")
       .get(project.id, predecessor.id)) throw new Error('GATE_CARD_EVIDENCE_MISSING');
     let documentLinks: Array<{ label: string; url: string }> = [];
-    // Old callers can present a historical document without an audit
-    // checkpoint. A live channel and every recorded review must pass proof.
-    const release = node.releaseEvidence;
-    if (predecessor.type === 'review' || release && (typeof summary !== 'string' ||
-      this.db.raw.prepare('SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=?')
-        .get(projectId, release.auditNodeId))) {
-      await gateAuditEvidence(this.db, this.repoRoot, pack, project, node);
+    if (predecessor.type === 'review' || node.releaseEvidence) {
+      await gateAuditEvidence(this.db, this.repoRoot, pack, project, node, typeof summary === 'string');
     }
     if (predecessor.type === 'review') {
       documentLinks = await Promise.all(pack.manifest.artifacts.filter((item) => item.syncFeishuDoc)

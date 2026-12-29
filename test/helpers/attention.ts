@@ -78,13 +78,20 @@ export async function attentionFixture(t: TestContext, executor?: (db: CrewDb) =
       async get({ path }: { path: { message_id: string } }) {
         return { code: 0, data: { items: [{ ...path, chat_id: 'chat', thread_id: 'thread-' + path.message_id }] } };
       },
-      async list({ params }: { params: { container_id: string } }) {
+      async list({ params }: { params: { container_id: string; page_token?: string } }) {
         settings.lookups++;
         const items = sends.filter(send => 'thread-' + send.options?.replyTo === params.container_id).map(send => ({
           message_id: send.id, chat_id: send.chat, root_id: send.options?.replyTo, msg_type: 'interactive',
           sender: { id: appId, sender_type: 'app', id_type: 'app_id' },
           body: { content: JSON.stringify(cards.get(send.id)) },
         }));
+        if (settings.receiptVariant === 'longThread' || settings.receiptVariant === 'cursorLoop') {
+          const page = Number(params.page_token ?? 0);
+          if (page < 21) {
+            return { code: 0, data: { has_more: true, page_token: String(settings.receiptVariant === 'cursorLoop' ? 1 : page + 1),
+              items: Array.from({ length: 50 }, (_, n) => ({ message_id: 'text-' + page + '-' + n, msg_type: 'text' })) } };
+          }
+        }
         const first = items[0];
         if (first && settings.receiptVariant === 'conflictingRoot') {
           Object.assign(first, { parent_id: first.root_id, root_id: 'another-root' });

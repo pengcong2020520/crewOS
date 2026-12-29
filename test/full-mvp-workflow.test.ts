@@ -5,7 +5,8 @@ import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
-import type { LarkChannel } from '@larksuiteoapi/node-sdk';
+import type { CardActionEvent, LarkChannel } from '@larksuiteoapi/node-sdk';
+import { FeishuGateCards } from '../apps/server/src/gateway/feishu-gate-cards.js';
 import { connectBusinessChannel } from '../apps/server/src/gateway/lark-channel.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { tierAcceptance } from '../apps/server/src/eval/complexity-tiers.js';
@@ -388,6 +389,18 @@ async function recoveredCards(ctx: Awaited<ReturnType<typeof setup>>) {
   return cards;
 }
 
+function approveRecoveredCard(ctx: Awaited<ReturnType<typeof setup>>, card: object) {
+  let value: object | undefined;
+  JSON.stringify(card, (_key, item) => {
+    if (item?.action === 'crewos_gate' && item.decision === 'approve') value = item;
+    return item;
+  });
+  assert.ok(value);
+  const event: CardActionEvent = { chatId: 'chat', messageId: 'synthetic-1', operator: { openId: 'open-owner' },
+    action: { tag: 'button', value }, raw: { operator: { union_id: 'owner' } } };
+  return new FeishuGateCards(ctx.db, 'synthetic', ctx.root).handle(event, ctx.runner);
+}
+
 function useDirectReview(ctx: Awaited<ReturnType<typeof setup>>) {
   const { pack } = ctx;
   const review = pack.workflow.nodes.find(node => node.id === 'independent_audit')!;
@@ -414,7 +427,8 @@ for (const topology of ['direct review', 'release document']) {
       assert.match(JSON.stringify(cards), /确认交付/);
       assert.doesNotMatch(JSON.stringify(cards), /请勿批准|证据未齐|缺少文档/);
       if (header.includes('BLOCK')) assert.match(JSON.stringify(cards), /建议/);
-      runner.submitGate(project.id, 'owner', 'approve');
+      assert.equal(approveRecoveredCard(ctx, cards[0]!).accepted, true);
+      assert.equal(approveRecoveredCard(ctx, cards[0]!).accepted, false);
       assert.equal((await runner.resume(project.id)).status, 'done');
     });
   }
@@ -444,3 +458,46 @@ for (const topology of ['direct review', 'release document']) {
     assert.equal(db.raw.prepare("SELECT count(*) AS n FROM feishu_gate_cards WHERE project_id=?").get(project.id)?.n, 0);
   });
 }
+
+test('a release card cannot approve a different reviewed contract even when code, report and document are unchanged', async t => {
+  const ctx = await setup();
+  const { db, runner, project, pack, root } = ctx;
+  t.after(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
+  await runner.resume(project.id);
+  runner.submitGate(project.id, 'owner', 'approve', { delivery: 'B' });
+  await runner.resume(project.id);
+  const cards = await recoveredCards(ctx);
+  assert.equal(cards.length, 1);
+  const item = pack.manifest.artifacts.find(a => a.id === 'system_spec')!;
+  const file = path.join(root, 'workspace', project.id, 'artifacts', item.path);
+  const changed = await readFile(file, 'utf8') + '\n新增接口';
+  await writeFile(file, changed);
+  db.raw.prepare(`INSERT INTO artifact_revisions
+    SELECT project_id,artifact_id,version+1,rel_path,?,snapshot_path,upstream_hashes,created_by_agent,trigger_reason,created_at
+      FROM artifact_revisions WHERE project_id=? AND artifact_id=?`)
+    .run(createHash('sha256').update(changed).digest('hex'), project.id, item.id);
+  assert.equal(approveRecoveredCard(ctx, cards[0]!).accepted, false);
+  assert.equal(db.getProject(project.id)?.status, 'waiting_gate');
+  assert.equal(db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE kind='gate_decision'").get()?.n, 1);
+});
+
+test('a static summary cannot bypass a severe report with missing legacy audit checkpoint', async t => {
+  const ctx = await setup();
+  const { db, runner, project, pack, root } = ctx;
+  t.after(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
+  await runner.resume(project.id);
+  runner.submitGate(project.id, 'owner', 'approve', { delivery: 'B' });
+  await runner.resume(project.id);
+  const report = pack.manifest.artifacts.find(a => a.id === 'audit_report')!;
+  const file = path.join(root, 'workspace', project.id, 'artifacts', report.path);
+  const body = 'VERDICT: PASS\nP0: 合成阻塞缺陷';
+  await writeFile(file, body);
+  db.raw.prepare("DELETE FROM step_checkpoints WHERE node_id='independent_audit'").run();
+  db.raw.prepare("DELETE FROM artifact_revisions WHERE artifact_id='audit_report'").run();
+  db.raw.prepare("UPDATE projects SET gate_round=0,gate_artifact_sha256=NULL WHERE id=?").run(project.id);
+  let sends = 0;
+  const remote = { send: async () => { sends++; return { messageId: 'unexpected' }; } } as Pick<LarkChannel, 'send'>;
+  await assert.rejects(new FeishuGateCards(db, 'synthetic', root).publish(project.id, pack, '请确认交付',
+    remote, { replyTo: 'root', replyInThread: true }), /GATE_CARD_REVIEW_NOT_PASSED/);
+  assert.equal(sends, 0);
+});
