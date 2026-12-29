@@ -34,12 +34,16 @@ function threadIntent(owner: boolean, text: string) {
   return 'discussion';
 }
 
-function noteConfirmation(status: string, intent: string): string | undefined {
+function noteConfirmation(status: string, intent: ReturnType<typeof threadIntent>, text: string): string | undefined {
   if (intent === 'discussion' || status === 'done' || status === 'stopped') return;
   const recorded = intent === 'requirement' ? '已记下这条要求' : '已记下补充';
   if (status === 'waiting_gate') return `${recorded}，供后续步骤读取。本轮内容未改，如需返工请打回并写明修改意见。`;
-  if (status === 'failed' || status === 'budget_paused') return intent === 'requirement'
-    ? `${recorded}，恢复后供后续步骤读取。项目仍暂停。` : undefined;
+  if (status === 'failed' || status === 'budget_paused') {
+    // Keep incidental follow-ups quiet while blocked. A marked supplement
+    // or correction still needs confirmation of when it can be considered.
+    const explicit = intent === 'requirement' || /^(?:重要|务必|必须|补充(?:说明|要求)?\s*[:：])/u.test(text);
+    return explicit ? `${recorded}，恢复后供后续步骤读取。项目仍暂停。` : undefined;
+  }
   return `${recorded}，供后续步骤读取。已开始的步骤不会自动重做。`;
 }
 
@@ -98,7 +102,7 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
     const intent = threadIntent(owner, text);
     const { recorded, overflow } = db.recordThreadMessage(project, { messageId: message.messageId,
       actorUnionId: message.senderUnionId, text, intent });
-    const noteAck = recorded ? overflow ?? noteConfirmation(project.status, intent) : undefined;
+    const noteAck = recorded ? overflow ?? noteConfirmation(project.status, intent, text) : undefined;
     return { kind: 'project', project, isRoot: false, inThread: true,
       shouldReply: recorded && (message.mentionedBusinessBot || owner), ...(noteAck ? { noteAck } : {}) };
   }

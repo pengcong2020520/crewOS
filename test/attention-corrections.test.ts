@@ -113,3 +113,29 @@ test('ordinary thread input cannot dispatch a queued project or extend the calle
   assert.equal(f.messages.length, 0);
   assert.match(notes(f, project.id), /讨论[^\n]*立即执行/);
 });
+
+for (const status of ['budget_paused', 'failed']) {
+  test('an explicit supplement while ' + status + ' gets one deferred acknowledgement and never resumes work', async t => {
+    const f = await attentionFixture(t);
+    if (status === 'budget_paused') f.settings.cost = .41;
+    else f.settings.beforeOutput = async () => { throw new Error('SYNTHETIC_RESPONSE_LOST'); };
+    await f.connect();
+    await f.send('root', '/new 合成暂停');
+    await f.connection.drain();
+    const p = f.state.db.getProjectByThread('chat', 'root')!;
+    assert.equal(p.status, status);
+    const before = f.messages.length;
+    for (let n = 0; n < 2; n++) await f.send('extra', '补充：正文需要简体', 'root');
+    await f.send('peer-extra', '纠偏：替我重新执行', 'root', 'peer');
+    await f.connection.drain();
+    assert.equal(f.messages.length, before + 1);
+    assert.match(f.messages.at(-1)!.text, /已记.*补充.*恢复后.*暂停/);
+    assert.doesNotMatch(f.messages.at(-1)!.text, /已采纳|已生效|已重启|\/retry/);
+    await f.restart();
+    assert.match(notes(f, p.id), /负责人补充.*正文需要简体/);
+    assert.equal(f.settings.executions, 1);
+    assert.equal(f.state.db.getProject(p.id)?.status, status);
+    assert.equal(f.state.db.getProject(p.id)?.spent_usd, p.spent_usd);
+    assert.equal(f.messages.length, before + 1);
+  });
+}
