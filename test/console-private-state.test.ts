@@ -98,6 +98,28 @@ async function browser(fetchImpl: typeof fetch, storage = new MemoryStorage(), n
 function descendants(root: Element): Element[] {
   return [root, ...root.children.flatMap(child => child instanceof Element ? descendants(child) : [])];
 }
+
+test('the shipped board isolates my approvals and keeps stopped projects out of actionable columns', async () => {
+  const f = await browser(async () => json(emptySnapshot()));
+  f.api.state.chatId = 'chat';
+  const row = (title: string, status: string, owner: boolean) => ({
+    title, status, owner, chatId: 'chat', code: 'P-0001', id: title, nodeId: 'gate', spentUsd: 0, budgetUsd: 2,
+  });
+  f.api.state.snapshot = { ...emptySnapshot(), projects: [
+    row('其他人的审批', 'waiting_gate', false), row('我的审批', 'waiting_gate', true),
+    row('已取消的工作', 'stopped', true), row('我的预算', 'budget_paused', true),
+  ] };
+  f.api.renderBoard();
+  const columns = descendants(f.get('board')).filter(item => item.className === 'board-column');
+  const personal = columns.find(item => /等你确认|待我处理|待你处理/.test(item.textContent));
+  assert.ok(personal);
+  assert.match(personal.textContent, /我的审批/);
+  assert.doesNotMatch(personal.textContent, /其他人的审批|已取消的工作/);
+  const peer = columns.find(item => item.textContent.includes('其他人的审批'))!;
+  assert.match(peer.textContent, /负责人确认/);
+  assert.doesNotMatch(peer.textContent, /等你确认|待我处理/);
+  assert.doesNotMatch(columns.find(item => item.textContent.includes('已取消的工作'))!.textContent, /需处理|待我处理/);
+});
 function findButton(root: Element, label: string): Element {
   const found = descendants(root).find(node => node.tagName === 'BUTTON' && node.textContent === label);
   assert.ok(found, `Missing button ${label}`); return found;
@@ -718,4 +740,21 @@ test('unauthenticated bootstrap makes no project reads and late snapshots cannot
   assert.equal(f.api.state.snapshot, null);
   assert.equal(f.api.state.chatId, null);
   assert.doesNotMatch(f.get('channel-select').textContent, /PRIVATE_NAME/);
+});
+
+test('an unsettled charge withdraws the raise form and invalidates open budget confirmation', async () => {
+  const f = await confirmationFixture('budget_paused');
+  const form = descendants(f.get('project-controls')).find(node => node.tagName === 'FORM')!;
+  await form.fire('submit');
+  assert.equal(f.get('control-confirmation').hidden, false);
+  f.api.state.detail = { ...f.api.state.detail, billing: {
+    unsettledRuntime: { attempts: 1, knownPartialUsd: 0, chargedPartialUsd: 0 },
+  } };
+  f.api.renderControls();
+  assert.ok(!descendants(f.get('project-controls')).some(node => node.tagName === 'FORM'));
+  assert.match(f.get('project-controls').textContent, /费用待核对.*管理员/);
+  await f.get('confirmation-accept').fire('click');
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.api.state.confirmation, null);
+  assert.ok(findButton(f.get('project-controls'), '停止项目'));
 });

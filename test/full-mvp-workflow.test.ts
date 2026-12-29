@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
-import { cp, mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
+import type { LarkChannel } from '@larksuiteoapi/node-sdk';
+import { connectBusinessChannel } from '../apps/server/src/gateway/lark-channel.js';
 import { CrewDb } from '../apps/server/src/store/db.js';
 import { tierAcceptance } from '../apps/server/src/eval/complexity-tiers.js';
 import { WorkflowRunner, type BlackBoxProbeRunner, type DeliveryDocSink, type RoleExecutor } from '../apps/server/src/engine/workflow.js';
@@ -26,7 +28,8 @@ const doc = '# 交付说明\n## 1. 结论\n五角色交付。\n```mermaid\nflowc
 const acceptance = JSON.stringify({ schemaVersion: 1, id: 'fullstack-acceptance', title: '全栈验收清单',
   phases: [{ name: 'initial', requests: [{ id: 'health', description: '健康检查', method: 'GET', path: '/', expect: { status: 200 } }] }] });
 
-async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false, probe?: BlackBoxProbeRunner) {
+async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false, probe?: BlackBoxProbeRunner,
+  auditHeader?: string) {
   const root = await mkdtemp(path.join(tmpdir(), 'crewos-full-mvp-'));
   await mkdir(path.join(root, 'crews'), { recursive: true });
   await cp(path.join(process.cwd(), 'crews/mvp-fullstack-crew'), path.join(root, 'crews/mvp-fullstack-crew'), { recursive: true });
@@ -46,7 +49,7 @@ async function setup(blockFirstAudit = false, testCount = 8, alwaysBlock = false
     const artifacts: Record<string, string> = node.id === 'clarify_scope' ? { scope_brief: scope, clarify_questions: questions }
       : node.id === 'design_contract' ? { system_spec: spec, acceptance_spec: probe ? JSON.stringify(tierAcceptance('medium')) : acceptance }
       : node.id === 'implement_app' ? { app_server: server, app_html: html, app_tests: tests }
-      : node.id === 'independent_audit' ? { audit_report: `VERDICT: ${alwaysBlock || (blockFirstAudit && audits++ === 0) ? 'BLOCK' : 'PASS'}\n已读取 ${auditedPaths}；沙箱退出码 0。` }
+      : node.id === 'independent_audit' ? { audit_report: `${auditHeader ?? (alwaysBlock || (blockFirstAudit && audits++ === 0) ? 'VERDICT: BLOCK' : 'VERDICT: PASS')}\n已读取 ${auditedPaths}；沙箱退出码 0。` }
       : { delivery_handbook: doc };
     db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, tool: 'load_skill', status: 'succeeded' });
     for (const [id, content] of Object.entries(artifacts)) db.emitEvent(project.id, 'agent_tool_call', { nodeId: node.id, artifactId: id,
@@ -367,3 +370,77 @@ test('probe infrastructure failures and empty pass receipts never authorize revi
     assert.doesNotMatch(String(event.payload_json), /SECRET_IN_DOCKER_STDERR/);
   }
 });
+
+async function recoveredCards(ctx: Awaited<ReturnType<typeof setup>>) {
+  const { db, pack, runner, project } = ctx;
+  const cards: object[] = [];
+  const channel = {
+    on() {}, async connect() {}, async disconnect() {}, async updateCard() {},
+    async send(_chat: string, input: { card?: object }) {
+      if (input.card) cards.push(input.card);
+      return { messageId: 'synthetic-' + cards.length };
+    },
+  } as unknown as LarkChannel;
+  const session = await connectBusinessChannel({ db, runner, lanes: runner.lanes, gateCardsEnabled: true,
+    appId: 'synthetic', appSecret: 'fixture-only', domain: 'feishu', channelFactory: () => channel,
+    ingress: { allowedGroupChats: new Set(['chat']), pack, packHash: project.pack_hash } });
+  try { await session.drain(); } finally { await session.disconnect(); }
+  return cards;
+}
+
+function useDirectReview(ctx: Awaited<ReturnType<typeof setup>>) {
+  const { pack } = ctx;
+  const review = pack.workflow.nodes.find(node => node.id === 'independent_audit')!;
+  const gate = pack.workflow.nodes.find(node => node.id === 'gate_release_accept')!;
+  review.onPass = gate.id;
+  pack.workflow.nodes.find(node => node.id === 'compose_delivery_doc')!.next = 'done';
+  gate.rejectTarget = review.onFailRetry;
+  delete gate.releaseEvidence;
+  for (const artifact of pack.manifest.artifacts) artifact.syncFeishuDoc = false;
+}
+
+for (const topology of ['direct review', 'release document']) {
+  for (const header of ['VERDICT: PASS', 'VERDICT: BLOCK\n```json\n{"p0Defects":[],"p1Defects":[],"p2Suggestions":["改善命名"]}\n```']) {
+    test(`Feishu and the workflow agree on ${topology} with ${header.includes('BLOCK') ? 'P2 only' : 'plain pass'}`, async t => {
+      const ctx = await setup(false, 8, false, undefined, header);
+      const { db, project, runner } = ctx;
+      t.after(async () => { db.close(); await rm(ctx.root, { recursive: true, force: true }); });
+      if (topology === 'direct review') useDirectReview(ctx);
+      await runner.resume(project.id);
+      runner.submitGate(project.id, 'owner', 'approve', { delivery: 'B' });
+      assert.equal((await runner.resume(project.id)).current_node_id, 'gate_release_accept');
+      const cards = await recoveredCards(ctx);
+      assert.equal(cards.length, 1);
+      assert.match(JSON.stringify(cards), /确认交付/);
+      assert.doesNotMatch(JSON.stringify(cards), /请勿批准|证据未齐|缺少文档/);
+      if (header.includes('BLOCK')) assert.match(JSON.stringify(cards), /建议/);
+      runner.submitGate(project.id, 'owner', 'approve');
+      assert.equal((await runner.resume(project.id)).status, 'done');
+    });
+  }
+
+  test(`Feishu rejects a historical ${topology} wait whose authenticated PASS report has a severe defect`, async t => {
+    const ctx = await setup();
+    const { db, project, runner, pack, root } = ctx;
+    t.after(async () => { db.close(); await rm(ctx.root, { recursive: true, force: true }); });
+    if (topology === 'direct review') useDirectReview(ctx);
+    await runner.resume(project.id);
+    runner.submitGate(project.id, 'owner', 'approve', { delivery: 'B' });
+    assert.equal((await runner.resume(project.id)).current_node_id, 'gate_release_accept');
+    // Replay an old wait from before rounds existed. All byte proofs agree
+    // so that only the normalized severity can prevent issuing the button.
+    const artifact = pack.manifest.artifacts.find(a => a.id === 'audit_report')!;
+    const file = path.join(root, 'workspace', project.id, 'artifacts', artifact.path);
+    const body = await readFile(file, 'utf8') + (topology === 'direct review' ? '\nP0: 越权' : '\nP1: 契约不符');
+    await writeFile(file, body);
+    const hash = createHash('sha256').update(body).digest('hex');
+    db.raw.prepare('UPDATE artifact_revisions SET content_sha256=? WHERE project_id=? AND artifact_id=?')
+      .run(hash, project.id, artifact.id);
+    db.raw.prepare('UPDATE projects SET gate_round=0,gate_artifact_sha256=NULL WHERE id=?').run(project.id);
+    db.emitEvent(project.id, 'agent_tool_call', { nodeId: 'independent_audit', artifactId: artifact.id, sha256: hash });
+    assert.throws(() => runner.submitGate(project.id, 'owner', 'approve'), /AUDIT_NOT_PASSED|REVIEW_NOT_PASSED/);
+    assert.equal((await recoveredCards(ctx)).length, 0);
+    assert.equal(db.getProject(project.id)?.status, 'waiting_gate');
+    assert.equal(db.raw.prepare("SELECT count(*) AS n FROM feishu_gate_cards WHERE project_id=?").get(project.id)?.n, 0);
+  });
+}

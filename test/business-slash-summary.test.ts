@@ -313,3 +313,49 @@ test('startup repairs a confirmed but stale summary after an offline state or no
   assert.equal(f.calls(), 0, 'Recovery only presents durable state and must not execute a model');
   assert.equal(f.uuids.size, 2, 'Each bound project retains its original summary');
 });
+
+for (const outcome of ['local', 'unconfirmed', 'known-overage', 'warning'] as const) {
+  test('project discussion budget visibility distinguishes ' + outcome + ' without extra posts', async t => {
+    const f = await fixture(t, async () => {
+      if (outcome === 'unconfirmed') throw new Error('SYNTHETIC_LOST_RESPONSE');
+      return { text: '合成答复', inputTokens: 11, outputTokens: 6, cacheReadTokens: 0,
+        model: 'gpt-6-luna', estimatedCostUsd: outcome === 'known-overage' ? .5 : .07 };
+    });
+    const p = f.db.createProject({ title: '角色问答预算', demand: '合成需求', chatId: 'chat', rootId: 'ask-root', ownerId: 'owner',
+      packId: f.runtime.pack.manifest.id, packVersion: f.runtime.pack.manifest.version, packHash: f.runtime.packHash,
+      entryNodeId: f.runtime.pack.workflow.entry, budgetLimitUsd: .45, stepLimitUsd: outcome === 'local' ? .0001 : .4 });
+    f.db.setProjectState(p.id, 'gate_kickoff', 'waiting_gate');
+    f.db.addCost(p.id, .30);
+    await f.sync(p.id);
+    const id = f.summary(p.id).message_id;
+    await f.receive(message('ask-budget', '#架构师 如何验收？', 'ask-root'));
+    await eventually(() => f.sent.length > 0, 'Missing discussion reply');
+    await f.drain();
+    assert.equal(f.sent.length, 1);
+    if (outcome === 'local') {
+      assert.match(f.sent[0]!, /未发出/);
+      assert.doesNotMatch(f.sent[0]!, /已计费|费用待核对/);
+    } else if (outcome === 'unconfirmed') {
+      assert.match(f.sent[0]!, /费用待核对.*管理员/);
+      assert.doesNotMatch(f.sent[0]!, /稍后重试|重新提问/);
+    } else if (outcome === 'known-overage') {
+      assert.match(f.sent[0]!, /已入账|已计费/);
+      assert.doesNotMatch(f.sent[0]!, /未发出|费用待核对/);
+    } else {
+      assert.match(f.sent[0]!, /合成答复/);
+      await eventually(() => JSON.stringify(f.cards.get(id)).includes('预算预警'), 'Discussion crossed the warning level');
+    }
+    await f.restart();
+    await f.receive(message('budget-query', '/budget', 'ask-root'));
+    await f.drain();
+    assert.equal(f.sent.length, 2);
+    if (outcome === 'unconfirmed') assert.match(f.sent[1]!, /费用待核对.*管理员/);
+    if (outcome === 'warning') assert.match(f.sent[1]!, /预算预警/);
+    assert.equal(f.roleCalls(), outcome === 'local' ? 0 : 1);
+    assert.equal(f.calls(), 0);
+    assert.equal(f.uuids.size, 1);
+    assert.equal(f.db.getProject(p.id)?.status, 'waiting_gate');
+    assert.equal(f.db.getProject(p.id)?.spent_usd.toFixed(2),
+      outcome === 'known-overage' ? '0.80' : outcome === 'warning' ? '0.37' : '0.30');
+  });
+}

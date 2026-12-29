@@ -69,6 +69,22 @@ export interface RuntimeChargeContext {
   attemptId?: string; costUsd: number;
 }
 
+/** Read-only counterpart to runtimeChargeDelta for an already booked attempt. */
+export function confirmedAttemptOutcome(db: CrewDb, context: Omit<RuntimeChargeContext, 'runtime'>) {
+  if (!context.attemptId) return;
+  const row = db.raw.prepare('SELECT * FROM runtime_attempts WHERE attempt_id=?').get(context.attemptId) as Attempt | undefined;
+  if (!row || row.project_id !== context.projectId || row.node_id !== context.nodeId || row.role_id !== context.roleId ||
+    row.pack_hash !== context.packHash || !money(context.costUsd) || row.cost_usd !== context.costUsd ||
+    row.charged_usd !== row.cost_usd || !['pi', 'codex'].includes(row.runtime_kind)) return;
+  if (row.state === 'not_started' && !row.cost_known && !row.cost_usd && row.dispatched_at === null &&
+    row.usage_proof_json === null) return 'not_started';
+  if (row.state !== 'settled' || row.cost_known !== 1 || !row.dispatched_at || !row.usage_proof_json) return;
+  try {
+    const proof = usageProof(JSON.parse(row.usage_proof_json), row.runtime_kind, callKeyFor(row.request_key, row.attempt_id));
+    if (proof && JSON.stringify(proof) === row.usage_proof_json) return 'settled';
+  } catch { /* Corrupt proof cannot authorize another attempt. */ }
+}
+
 /** Must be called with addCost inside one BEGIN IMMEDIATE transaction. */
 export function runtimeChargeDelta(db: CrewDb, context: RuntimeChargeContext): number {
   const { projectId, nodeId, roleId, runtime, packHash, attemptId, costUsd } = context;

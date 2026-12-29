@@ -12,7 +12,7 @@ export interface BusinessControlResult extends ConsoleControlResult { resumeProj
 export class BusinessActions {
   readonly previewStops: PreviewStopRequests;
   constructor(private readonly db: CrewDb, readonly configuration: ChannelConfiguration<WorkflowRunner>,
-    private readonly runtimes: PackRuntimeRegistry<WorkflowRunner>, private readonly lanes: Lanes) {
+    private readonly runtimes: PackRuntimeRegistry<WorkflowRunner>, readonly lanes: Lanes) {
     db.raw.exec(`CREATE TABLE IF NOT EXISTS business_action_receipts (
       request_id TEXT PRIMARY KEY,actor_union_id TEXT NOT NULL,chat_id TEXT NOT NULL,payload_sha256 TEXT NOT NULL,
       result_json TEXT NOT NULL,created_at TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'complete',command_json TEXT);`);
@@ -108,14 +108,12 @@ export class BusinessActions {
     if (command.action === 'budget_raise' && (!Number.isSafeInteger(command.stepCents) || !Number.isSafeInteger(command.totalCents)
       || command.stepCents < 1 || command.stepCents > 200 || command.totalCents < 1 || command.totalCents > 1000
       || command.stepCents > command.totalCents)) return { ok: false, message: '请填写有效的单步额度与项目总额。' };
-    const { runner, pack } = await this.runtimes.forProject(project.id);
     if (command.action === 'status') {
-      const current = this.db.getProject(project.id)!;
-      const node = pack.workflow.nodes.find(item => item.id === current.current_node_id);
-      const labels: Record<string, string> = { queued: '准备开始', running: '执行中', waiting_gate: '等你确认',
-        budget_paused: '等待调整预算', failed: '需要处理', stopped: '已停止', done: '已完成' };
-      return { ok: true, message: `${this.db.projectLabel(current)}：${labels[current.status] ?? '状态待核对'}${node?.label ? ` · ${node.label}` : ''}。` };
+      const result = handleSlash(this.db, this.lanes, { text: `/status ${project.id}`, chatId: actor.chatId,
+        actorId: actor.actorUnionId });
+      return { ok: true, message: result.text! };
     }
+    const { runner, pack } = await this.runtimes.forProject(project.id);
     const text = command.action === 'budget_raise'
       ? `/budget raise ${project.id} step=${(command.stepCents / 100).toFixed(2)} total=${(command.totalCents / 100).toFixed(2)} restart`
       : `/${command.action} ${project.id}`;

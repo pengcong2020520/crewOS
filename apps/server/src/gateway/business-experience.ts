@@ -3,6 +3,8 @@ import type { CardActionEvent, LarkChannel } from '@larksuiteoapi/node-sdk';
 import type { CrewDb, ProjectRow } from '../store/db.js';
 import type { PackRuntimeRegistry } from '../engine/pack-runtime-registry.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
+import { budgetNotice } from '../engine/budget-state.js';
+import { projectAttention } from '../engine/project-attention.js';
 import type { InboundGroupMessage } from './feishu-ingress.js';
 import { BusinessActions, type BusinessControlResult } from './business-actions.js';
 import { renderBusinessHelpCard, renderChannelConfigCard, renderProjectSummaryCard } from './business-cards.js';
@@ -67,7 +69,9 @@ export class BusinessExperience {
       try { this.actions.configuration.snapshot(row.chat_id); await this.closeConfigCard(row, channel); }
       catch { /* A removed channel is no longer eligible for remote operations. */ }
     }
-    const summaries = this.db.raw.prepare('SELECT project_id FROM business_project_summaries ORDER BY created_at DESC LIMIT 100')
+    const summaries = this.db.raw.prepare(`SELECT s.project_id FROM business_project_summaries s
+      JOIN projects p ON p.id=s.project_id WHERE p.status NOT IN ('stopped','done')
+      OR s.project_id IN (SELECT project_id FROM business_project_summaries ORDER BY created_at DESC LIMIT 100)`)
       .all() as Array<{ project_id: string }>;
     for (const row of summaries) {
       const project = this.db.getProject(row.project_id);
@@ -87,7 +91,7 @@ export class BusinessExperience {
   pendingSummaryIds(): string[] {
     return (this.db.raw.prepare(`SELECT s.project_id,p.feishu_chat_id FROM business_project_summaries s
       JOIN projects p ON p.id=s.project_id WHERE s.render_hash IS NULL OR s.render_hash='sending'
-      OR s.project_status!=p.status OR s.node_id!=p.current_node_id LIMIT 100`)
+      OR s.project_status!=p.status OR s.node_id!=p.current_node_id`)
       .all() as Array<{ project_id: string; feishu_chat_id: string }>).flatMap(row => {
         try { this.actions.configuration.snapshot(row.feishu_chat_id); return [row.project_id]; }
         catch { return []; }
@@ -227,8 +231,8 @@ export class BusinessExperience {
     const { pack } = await this.runtimes.forProject(projectId);
     const node = pack.workflow.nodes.find(item => item.id === project.current_node_id);
     const roleName = node?.role ? (await loadRoleVisual(pack, node.role)).name : undefined;
-    const labels: Record<string, string> = { queued: '准备开始', running: '执行中', waiting_gate: '等你确认',
-      budget_paused: '等待调整预算', failed: '需要处理', stopped: '已停止', done: '已完成' };
+    const labels: Record<string, string> = { queued: '排队中', running: '执行中', waiting_gate: '等待负责人确认',
+      budget_paused: '等待核对费用', failed: '需要处理', stopped: '已停止', done: '已完成' };
     const documents = this.db.raw.prepare('SELECT artifact_id,feishu_doc_id FROM feishu_doc_bindings WHERE project_id=? ORDER BY artifact_id')
       .all(project.id) as Array<{ artifact_id: string; feishu_doc_id: string }>;
     let row = this.db.raw.prepare('SELECT * FROM business_project_summaries WHERE project_id=?').get(projectId) as Summary | undefined;
@@ -239,10 +243,12 @@ export class BusinessExperience {
         .run(project.id, token, randomUUID(), project.status, project.current_node_id, project.pack_hash, new Date().toISOString());
       row = this.db.raw.prepare('SELECT * FROM business_project_summaries WHERE project_id=?').get(projectId) as unknown as Summary;
     }
-    const input = { code: this.db.projectCode(project.id), title: project.title, status: project.status,
+    const runtimeUnsettled = readUnsettledRuntimeBilling(this.db, project.id);
+    const input = { code: this.db.projectCode(project.id), title: project.title, status: projectAttention(project, this.actions.lanes).status,
       stageLabel: node?.label ?? (node?.type === 'human_gate' ? '等待负责人确认' : roleName ? `${roleName}的当前任务` : labels[project.status] ?? '状态待核对'),
       roleName, spentUsd: project.spent_usd, budgetUsd: project.budget_limit_usd,
-      runtimeUnsettled: readUnsettledRuntimeBilling(this.db, project.id),
+      runtimeUnsettled, budgetMessage: budgetNotice(this.db, project, runtimeUnsettled.attempts > 0).message,
+      budgetWarning: Boolean(project.budget_warned_80),
       documents: documents.map(doc => ({ label: pack.manifest.artifacts.find(item => item.id === doc.artifact_id)?.path.split('/').at(-1) ?? '项目文档',
         url: `https://${project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn'}/docx/${doc.feishu_doc_id}` })), token: row.token };
     let card = renderProjectSummaryCard(input);

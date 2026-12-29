@@ -18,6 +18,10 @@
 
 正式试运行仍须经工坊现有的版本锁定、显式确认、逐请求记账和签名报告校验。通过这些题只能证明给定模型的回答符合预设断言。工具调用、证据真实性、飞书文档读回、应用行为和交付质量需要独立现场验收。
 
+## 打回记录导出
+
+团队包维护者按[候选集导出与复核](../implementation/eval-trace-bridge.md#候选集复核)区分可检查的更正与待补业务规则的记录。只有格式和打回原因时，须先补充并复核判分条件。`test/eval-candidate-rules.test.ts` 用隔离数据库核对导出的约束、正确与错误答案、冲突和脱敏边界。此检查不签发团队包评测报告。
+
 ## F4 · 五角色本体表现评测
 
 以[角色标准和 Case v1](../implementation/f4-ontology-eval.md)核查同一复杂任务中的身份、立场、Skill、Wiki、输入权限、声明产物和独立审计。[guest 只读预检](../archive/implementation/f4-ontology-guest-preflight-2026-12-05.md)证明新目录可加载及实际宿主清单 doctor 通过；[单项目现场记录](../archive/implementation/f4-ontology-site-run-2026-12-05.md)记录 P-0025 在个人测试群的实际结果：协调官与架构师正式产物及三角色主动 Skill/Wiki 工具读取可核，研发真实沙箱测试四次退出 1 后到达 `AGENT_ROUND_LIMIT`，审计、Docx 与终审未触发。guest 编译代码含 F2 等工作叠加，不能归因于 F4 PR 的纯 checkout。候选改动只创建新版团队包，旧正式包及其锁定项目保持原样；测试群临时切换后已恢复原默认包。评测分别记录本体装配、模型工具读取与产物职责：自动 `external_wiki_retrieval` 只证明调度器检索，不能证明模型主动 `wiki_search` 或逐个 Skill 文件读取。开放语义判断先用于诊断，未用人工样本校准和确认前不进入发布门禁。

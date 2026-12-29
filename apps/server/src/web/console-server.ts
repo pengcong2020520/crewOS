@@ -6,6 +6,8 @@ import type { CrewDb, ProjectRow } from '../store/db.js';
 import { loadCrewPack, type CrewPack } from '../../../../packages/protocol/src/crew.js';
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import type { Lanes } from '../engine/lanes.js';
+import { budgetNotice } from '../engine/budget-state.js';
+import { compareAttention, elapsedWait, projectAttention, type ProjectAttention } from '../engine/project-attention.js';
 import { PreviewLeaseStore } from '../preview/lease-store.js';
 import { readArtifactRevision } from '../engine/artifact-revisions.js';
 import { ConsoleSessions, type ConsoleActor, type ConsoleCommand, type ConsoleControlResult } from './console-sessions.js';
@@ -23,18 +25,18 @@ interface ChannelView {
   context: string;
 }
 
-interface ProjectView {
+interface ProjectView extends ProjectAttention {
   id: string;
   code: string;
   chatId: string;
   title: string;
-  status: string;
   nodeId: string;
   packId: string;
   packVersion: string;
   spentUsd: number;
   budgetUsd: number;
-  updatedAt: string;
+  waitLabel: string;
+  budgetWarning: boolean;
 }
 
 // Until a real user identity is bound to requests, loopback alone is not authorization.
@@ -100,23 +102,33 @@ function listChannels(options: ConsoleOptions, actor?: ConsoleActor): ChannelVie
   });
 }
 
-function projectView(db: CrewDb, row: Record<string, unknown>): ProjectView {
+type SummaryRow = Pick<ProjectRow, 'id' | 'title' | 'status' | 'current_node_id' | 'feishu_chat_id' | 'owner_union_id'
+  | 'pack_id' | 'pack_version' | 'spent_usd' | 'budget_limit_usd' | 'budget_warned_80' | 'updated_at' | 'waiting_since'>;
+
+function projectView(options: ConsoleOptions, row: SummaryRow, actor?: ConsoleActor): ProjectView {
+  const attention = projectAttention(row, options.lanes, actor?.chatId === row.feishu_chat_id ? actor.actorUnionId : undefined);
   return {
-    id: String(row.id), code: db.projectCode(String(row.id)), chatId: String(row.feishu_chat_id),
-    title: String(row.title), status: String(row.status),
-    nodeId: String(row.current_node_id), packId: String(row.pack_id), packVersion: String(row.pack_version),
-    spentUsd: Number(row.spent_usd), budgetUsd: Number(row.budget_limit_usd), updatedAt: String(row.updated_at),
+    id: row.id, code: options.db.projectCode(row.id), chatId: row.feishu_chat_id, title: row.title,
+    ...attention, waitLabel: attention.waitingSince ? elapsedWait(attention.waitingSince) : '',
+    nodeId: row.current_node_id, packId: row.pack_id, packVersion: row.pack_version,
+    spentUsd: row.spent_usd, budgetUsd: row.budget_limit_usd, budgetWarning: Boolean(row.budget_warned_80),
   };
 }
 
-function listProjects(options: ConsoleOptions): ProjectView[] {
+function listProjects(options: ConsoleOptions, actor?: ConsoleActor): ProjectView[] {
   const chatIds = [...options.allowedChatIds];
   if (!chatIds.length) return [];
   const placeholders = chatIds.map(() => '?').join(',');
-  const rows = options.db.raw.prepare(`SELECT id,title,feishu_chat_id,status,current_node_id,pack_id,pack_version,
-    spent_usd,budget_limit_usd,updated_at FROM projects WHERE feishu_chat_id IN (${placeholders})
-    ORDER BY updated_at DESC LIMIT 200`).all(...chatIds) as Record<string, unknown>[];
-  return rows.map((row) => projectView(options.db, row));
+  // Bound history only. Even a chat with more than 200 open waits must
+  // retain its oldest decisions, scoped to the authenticated pairing.
+  const rows = options.db.raw.prepare(`WITH visible AS (
+      SELECT id,title,feishu_chat_id,owner_union_id,status,current_node_id,pack_id,pack_version,
+        spent_usd,budget_limit_usd,budget_warned_80,updated_at,waiting_since FROM projects WHERE feishu_chat_id IN (${placeholders})
+    ), history AS (
+      SELECT * FROM visible WHERE status IN ('done','stopped') ORDER BY updated_at DESC,id LIMIT 200
+    ) SELECT * FROM visible WHERE status NOT IN ('done','stopped') UNION ALL SELECT * FROM history`)
+    .all(...chatIds) as unknown as SummaryRow[];
+  return rows.map(row => projectView(options, row, actor)).sort(compareAttention);
 }
 
 async function pinnedPack(options: ConsoleOptions, project: ProjectRow): Promise<CrewPack | undefined> {
@@ -141,6 +153,7 @@ async function projectDetail(options: ConsoleOptions, projectId: string, actor?:
   const snapshot = readProjectBillingSnapshot(options.db, projectId);
   if (!snapshot || !options.allowedChatIds.has(snapshot.project.feishu_chat_id)) return undefined;
   const { project, billing } = snapshot;
+  const notice = budgetNotice(options.db, project, billing.unsettledRuntime.attempts > 0);
   const steps = options.db.raw.prepare(`SELECT node_id,status,agent_id,runtime_kind,model_used,input_tokens,cache_read_tokens,
     output_tokens,cost_usd,duration_ms,updated_at FROM step_checkpoints WHERE project_id=? ORDER BY updated_at`)
     .all(projectId);
@@ -163,8 +176,8 @@ async function projectDetail(options: ConsoleOptions, projectId: string, actor?:
     url: `http://${previewLease.lease_id}.localhost:4871/`,
     expiresAt: previewLease.expires_at,
   } : null;
-  return { project: projectView(options.db, project as unknown as Record<string, unknown>),
-    workflow, roles, steps, artifacts, documents, preview, billing, stepBudgetUsd: project.step_limit_usd,
+  return { project: projectView(options, project, actor),
+    workflow, roles, steps, artifacts, documents, preview, billing, budgetNotice: notice, stepBudgetUsd: project.step_limit_usd,
     controls: { available: Boolean(options.executeControl), owner: Boolean(actor && actor.chatId === project.feishu_chat_id
       && actor.actorUnionId === project.owner_union_id) } };
 }
@@ -342,7 +355,7 @@ function stream(options: ConsoleOptions, req: IncomingMessage, res: ServerRespon
   res.on('close', cleanup);
 }
 
-async function route(options: ConsoleOptions, port: number, req: IncomingMessage, res: ServerResponse): Promise<void> {
+export async function routeConsoleRequest(options: ConsoleOptions, port: number, req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (!validOrigin(req, port)) { respond(res, 403, { error: 'LOCAL_ORIGIN_REQUIRED' }); return; }
   const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
   if (req.method === 'POST') { await post(options, req, res, url); return; }
@@ -374,7 +387,7 @@ async function route(options: ConsoleOptions, port: number, req: IncomingMessage
     return;
   }
   if (url.pathname === '/api/snapshot') {
-    respond(res, 200, { seq: maxSeq(options.db), channels: listChannels(options, session), projects: listProjects(options),
+    respond(res, 200, { seq: maxSeq(options.db), channels: listChannels(options, session), projects: listProjects(options, session),
       lanes: options.lanes?.snapshot() ?? null });
     return;
   }
@@ -422,7 +435,7 @@ async function route(options: ConsoleOptions, port: number, req: IncomingMessage
 export async function startConsoleServer(options: ConsoleOptions): Promise<ConsoleHandle> {
   const host = options.host ?? '127.0.0.1';
   const server = createServer((req, res) => {
-    void route(options, Number((server.address() as { port: number }).port), req, res)
+    void routeConsoleRequest(options, Number((server.address() as { port: number }).port), req, res)
       .catch(() => { if (!res.headersSent) respond(res, 500, { error: 'CONSOLE_INTERNAL_ERROR' }); else res.end(); });
   });
   server.listen(options.port ?? 4870, host);

@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS projects (
   current_node_id     TEXT NOT NULL,
   status              TEXT NOT NULL,
   active_card_token   TEXT,
+  gate_round          INTEGER NOT NULL DEFAULT 0,
+  gate_artifact_sha256 TEXT,
+  waiting_since     TEXT,
   budget_limit_usd    REAL NOT NULL DEFAULT 2.00,
   step_limit_usd      REAL NOT NULL DEFAULT 0.40,
   spent_usd           REAL NOT NULL DEFAULT 0.00,
@@ -113,8 +116,8 @@ CREATE TABLE IF NOT EXISTS feishu_user_identities (
   PRIMARY KEY (app_id, open_id)
 );
 
--- A card is reserved before sending. An ambiguous send remains in `sending` and
--- is reconciled manually, preventing a duplicate approval card after a crash.
+-- A waiting round on projects is the durable intent. Reserve a card only
+-- immediately before sending. Unknown sends are reconciled, never replayed.
 CREATE TABLE IF NOT EXISTS feishu_gate_cards (
   card_token TEXT PRIMARY KEY,
   message_id TEXT UNIQUE,
@@ -122,6 +125,9 @@ CREATE TABLE IF NOT EXISTS feishu_gate_cards (
   chat_id TEXT NOT NULL,
   node_id TEXT NOT NULL,
   pack_hash TEXT NOT NULL,
+  app_id TEXT,
+  gate_round INTEGER,
+  artifact_sha256 TEXT,
   state TEXT NOT NULL CHECK(state IN ('sending','open','used','failed')),
   issued_at TEXT NOT NULL,
   decided_at TEXT,

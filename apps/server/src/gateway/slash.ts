@@ -1,11 +1,15 @@
 import type { CrewDb, ProjectRow } from '../store/db.js';
 import type { Lanes } from '../engine/lanes.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
+import { docDeliveryFailureMessage } from '../engine/doc-delivery-outbox.js';
+import { billingHold, budgetNotice, budgetPause } from '../engine/budget-state.js';
+import { compareAttention, elapsedWait, projectAttention } from '../engine/project-attention.js';
+import { gateCardHint } from './feishu-gate-cards.js';
 import { publicFailureSummary } from './public-error.js';
 import { readUnsettledRuntimeBilling } from '../web/project-billing.js';
 import { selfMediaDeliveryAttemptState } from '../media/self-media-feishu-delivery.js';
 
-export interface SlashInput { text: string; chatId: string; rootId?: string; messageId?: string; actorId: string; currentProject?: ProjectRow; roles?: string[];
+export interface SlashInput { text: string; chatId: string; rootId?: string; messageId?: string; createdAtMs?: number; actorId: string; currentProject?: ProjectRow; roles?: string[];
   releaseGateIds?: ReadonlySet<string>;
   selfMediaDeliveryEnabled?: boolean;
   selfMediaDeliveryRequirements?: { render?: boolean; wechat?: boolean };
@@ -20,8 +24,43 @@ const roleAliases: Record<string, string> = {
   文档: 'docs-growth-specialist',
 };
 const projectRef = /^(?:[a-f0-9-]{36}|P-\d{1,12})$/i;
-const statusLabel: Record<string, string> = { queued: '执行中', waiting_gate: '待确认', failed: '失败',
-  budget_paused: '预算暂停', stopped: '已停止', done: '已完成' };
+const statusLabel: Record<string, string> = { queued: '排队中', running: '执行中', waiting_gate: '等待负责人确认',
+  failed: '执行失败', budget_paused: '预算暂停', stopped: '已停止', done: '已完成' };
+
+function statusText(db: CrewDb, lanes: Lanes, input: SlashInput, arg: string): string {
+  if (!input.chatId || !input.actorId) return '请在已接入的业务群查询。';
+  const page = /^[1-9]\d{0,5}$/.test(arg) ? Number(arg) : 1;
+  const explicit = arg && !/^[1-9]\d{0,5}$/.test(arg) ? db.resolveProjectRef(arg) : undefined;
+  const topic = input.rootId ? db.getProjectByThread(input.chatId, input.rootId) : undefined;
+  if (input.rootId && (!topic || arg && explicit?.id !== topic.id)) return '本话题只处理所属项目，请切换到目标项目的话题。';
+  if (arg && !/^[1-9]\d{0,5}$/.test(arg) && (!explicit || explicit.feishu_chat_id !== input.chatId)) {
+    return '未找到本群项目，请检查编号。';
+  }
+  const describe = (project: ProjectRow) => ({ project, ...projectAttention(project, lanes, input.actorId) });
+  const line = ({ project, status, waitingSince, owner }: ReturnType<typeof describe>) => {
+    const label = owner && status === 'waiting_gate' ? '等你确认' : statusLabel[status] ?? '状态待核对';
+    const parts = [db.projectLabel(project), label, owner && status !== 'waiting_gate' && '你负责',
+      waitingSince && elapsedWait(waitingSince)];
+    if (owner && status === 'waiting_gate') parts.push(gateCardHint(db, project) ?? '请在原话题核对范围或交付后确认或打回');
+    if (status === 'budget_paused' || project.budget_warned_80 && status !== 'failed') {
+      const notice = budgetNotice(db, project, false);
+      if (notice.message) parts.push(notice.message);
+      if (owner && status === 'budget_paused') parts.push('在原话题用 /budget 查看');
+    }
+    if (owner && status === 'failed') parts.push(readUnsettledRuntimeBilling(db, project.id).attempts
+      ? '费用待核对，请联系管理员' : docDeliveryFailureMessage(project.error_message) ?? '请在原话题核对后用 /retry 重试');
+    return parts.filter(Boolean).join(' · ');
+  };
+  const target = topic ?? explicit;
+  if (target) return line(describe(target));
+  const projects = db.listActiveProjects(input.chatId).map(describe).sort(compareAttention);
+  const count = projects.filter(item => item.owner && item.waitingSince !== null).length;
+  const size = 20;
+  const start = (page - 1) * size;
+  if (page > 1 && start >= projects.length) return '没有更多项目。用 /status 返回第一页。';
+  return [`${projects.length} 个活动项目 · 你有 ${count} 项待处理`, ...projects.slice(start, start + size).map(line),
+    ...(start + size < projects.length ? [`下一页用 /status ${page + 1}`] : [])].join('\n');
+}
 function unsettledBudgetNote(pending: ReturnType<typeof readUnsettledRuntimeBilling>): string {
   const amount = (value: number) => `$${value > 0 && value < .00005 ? value.toPrecision(3) : value.toFixed(4)}`;
   return pending.attempts
@@ -35,13 +74,8 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
   if (!match) return { handled: false };
   const cmd = match[1]!.toLowerCase();
   const current = input.rootId ? db.getProjectByThread(input.chatId, input.rootId) : input.currentProject;
-  if (cmd === 'help') return { handled: true, text: '/status · /budget [编号] · /budget raise [编号] step=0.80 total=2.50 restart · /approve [编号] [Q1=A] · /reject [编号] [修改意见] · /retry [编号] · /stop [编号] · /new 需求\n话题讨论：#架构师 问题；群主输入框：/ask 编号 架构师 问题。编号如 P-0001，完整项目 ID 也可用。' };
-  if (cmd === 'status') {
-    const projects = db.listActiveProjects(input.chatId);
-    const laneState = lanes.snapshot();
-    const overview = projects.slice(0, 5).map((project) => `${db.projectLabel(project)} · ${statusLabel[project.status] ?? project.status}`).join('\n');
-    return { handled: true, text: `${projects.length} 个活动项目${overview ? `\n${overview}` : ''}${projects.length > 5 ? '\n…其余项目请在对应话题查看' : ''}\n队列：控制 ${laneState.control.active}/${laneState.control.capacity}，标准 ${laneState.standard.active}/${laneState.standard.capacity}，重型 ${laneState.heavy.active}/${laneState.heavy.capacity}` };
-  }
+  if (cmd === 'help') return { handled: true, text: '/status [编号或页码] · /budget [编号] · /budget raise [编号] step=0.80 total=2.50 restart · /approve [编号] [Q1=A] · /reject [编号] [修改意见] · /retry [编号] · /stop [编号] · /new 需求\n话题讨论：#架构师 问题；群主输入框：/ask 编号 架构师 问题。编号如 P-0001，完整项目 ID 也可用。' };
+  if (cmd === 'status') return { handled: true, text: statusText(db, lanes, input, match[2]?.trim() ?? '') };
   if (cmd === 'budget') {
     const args = match[2]?.trim() ?? '';
     if (/^raise(?:\s|$)/i.test(args)) {
@@ -60,15 +94,25 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
       const stepCents = Number(request[2]!.replace('.', ''));
       const totalCents = Number(request[3]!.replace('.', ''));
       try {
+        if (db.raw.prepare("SELECT 1 FROM project_events WHERE project_id=? AND kind='budget_restart_rejected' AND dedup_key=?")
+          .get(target.id, `budget-rejected:${input.messageId}`)) {
+          return { handled: true, text: '这条提额指令已被拒绝。费用核对后请重新确认并发送新指令。' };
+        }
+        const local = budgetPause(db, target).reason === 'local';
         const previousStep = target.step_limit_usd;
         const previousTotal = target.budget_limit_usd;
         const updated = input.runner.restartBudgetPaused(target.id, input.actorId, stepCents, totalCents, input.messageId);
         if (updated.duplicate) return { handled: true, text: '这条预算指令已处理；不会再次提高额度或重新执行。' };
+        const previous = local ? '上次请求未发出，未新增费用' : `上一轮已计费 $${updated.priorAttemptCostUsd.toFixed(4)}`;
         return { handled: true,
-          text: `${db.projectLabel(updated.project)}：单步上限 $${previousStep.toFixed(2)} → $${updated.project.step_limit_usd.toFixed(2)}；项目总额 $${previousTotal.toFixed(2)} → $${updated.project.budget_limit_usd.toFixed(2)}。上一轮已计费 $${updated.priorAttemptCostUsd.toFixed(4)}，项目累计 $${updated.project.spent_usd.toFixed(4)} 均保留。正在重新执行 ${updated.project.current_node_id}，这是一轮新的尝试，可能再次计费。${unsettledBudgetNote(readUnsettledRuntimeBilling(db, updated.project.id))}`,
+          text: `${db.projectLabel(updated.project)}：单步上限 $${previousStep.toFixed(2)} → $${updated.project.step_limit_usd.toFixed(2)}；项目总额 $${previousTotal.toFixed(2)} → $${updated.project.budget_limit_usd.toFixed(2)}。${previous}，项目累计 $${updated.project.spent_usd.toFixed(4)}。已安排重新执行暂停的步骤，可能再次计费。${unsettledBudgetNote(readUnsettledRuntimeBilling(db, updated.project.id))}`,
           resumeProjectId: updated.project.id };
       } catch (error) {
         const code = error instanceof Error ? error.message : String(error);
+        if (code === 'BUDGET_RESTART_COST_UNKNOWN') {
+          db.emitEvent(target.id, 'budget_restart_rejected', { messageId: input.messageId }, `budget-rejected:${input.messageId}`);
+          return { handled: true, text: billingHold };
+        }
         const reason = code === 'BUDGET_RESTART_FORBIDDEN' ? '只有项目负责人可以提高预算。'
           : code === 'BUDGET_RESTART_NOT_PAUSED' ? '项目当前没有预算暂停。'
             : code === 'BUDGET_RESTART_LIMIT_INVALID' ? '单步额度须高于原值、项目总额不能降低且须覆盖已花费用与新单步额度；硬上限为单步 $2.00、项目 $10.00。'
@@ -94,10 +138,14 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
     }
     const usage = db.modelUsage(target.id);
     const pending = readUnsettledRuntimeBilling(db, target.id);
+    const notice = budgetNotice(db, target, pending.attempts > 0);
+    const guidance = notice.canRaise && target.owner_union_id === input.actorId
+      ? '\n如决定重新执行，请在项目话题按需填写美元金额，格式为 /budget raise step=单步额度 total=项目总额 restart。两项均保留两位小数，重新执行可能再次计费。'
+      : '';
     const tokenUsage = pending.attempts
       ? '输入／输出 token 尚未完整核定'
       : `输入 ${usage.inputTokens}、输出 ${usage.outputTokens} token`;
-    return { handled: true, text: `${db.projectLabel(target)}：模型估算费用 $${target.spent_usd.toFixed(4)} / $${target.budget_limit_usd.toFixed(2)}；单步上限 $${target.step_limit_usd.toFixed(2)}；${usage.replies} 次已登记执行/回复，${tokenUsage}。实际费用以服务商账单为准。${unsettledBudgetNote(pending)}` };
+    return { handled: true, text: `${db.projectLabel(target)}：模型估算费用 $${target.spent_usd.toFixed(4)} / $${target.budget_limit_usd.toFixed(2)}；单步上限 $${target.step_limit_usd.toFixed(2)}；${usage.replies} 次已登记执行/回复，${tokenUsage}。实际费用以服务商账单为准。${unsettledBudgetNote(pending)}${notice.message ? `\n${notice.message}` : ''}${guidance}` };
   }
   if (cmd === 'approve' || cmd === 'reject') {
     const arg = match[2]?.trim() ?? '';
@@ -119,8 +167,17 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
       const updated = db.transaction(() => {
         if (input.messageId && !db.emitEvent(target.id, 'gate_command_received',
           { messageId: input.messageId, decision: cmd }, `gate-command:${input.messageId}`)) return undefined;
+        // Bind the original transport timestamp to the current wait, under
+        // the same write lock as deduplication and the decision.
+        const current = db.getProject(target.id);
+        if (input.createdAtMs !== undefined && current?.status === 'waiting_gate') {
+          const started = Date.parse(current.waiting_since ?? current.updated_at ?? '');
+          if (!Number.isSafeInteger(input.createdAtMs) || !Number.isFinite(started) ||
+            input.createdAtMs < started || current.gate_round !== target.gate_round) return 'stale' as const;
+        }
         return input.runner!.submitGate(target.id, input.actorId, cmd === 'approve' ? 'approve' : 'reject', answers);
       });
+      if (updated === 'stale') return { handled: true, text: '这条指令无法对应本轮审批，未执行。请查看最新内容后重新确认。' };
       if (!updated) return { handled: true, text: '这条关口指令已处理。' };
       const releaseGate = input.releaseGateIds?.has(target.current_node_id) ?? false;
       return { handled: true, text: cmd === 'approve'
@@ -174,7 +231,7 @@ export function handleSlash(db: CrewDb, lanes: Lanes, input: SlashInput): SlashR
       if (code === 'RETRY_RUNTIME_UNSETTLED') {
         db.emitEvent(target.id, 'retry_command_rejected',
           { messageId: input.messageId, reason: 'runtime_unsettled' }, `retry-command:${input.messageId}`);
-        return { handled: true, text: '费用待核对，暂不能重试；已入账费用保留。' };
+        return { handled: true, text: '费用待核对，暂不能重试。已入账费用保留，请联系管理员核对回执。' };
       }
       return { handled: true, text: `重试未执行：${publicFailureSummary(error)}。请联系管理员排查。` };
     }

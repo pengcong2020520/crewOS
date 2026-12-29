@@ -35,6 +35,12 @@ async function safeCall<T extends { code?: number; msg?: string }>(operation: st
     if (signal?.aborted) signal.throwIfAborted();
     if (error instanceof Error && error.message.startsWith('FEISHU_DOC_')) throw error;
     const response = error && typeof error === 'object' && 'response' in error ? error.response : undefined;
+    const status = response && typeof response === 'object' && 'status' in response ? response.status : undefined;
+    // A concurrent edit can invalidate document_revision_id between the GET
+    // and the conditional request. Do not lose that signal in an SDK error.
+    if ((status === 409 || status === 412) && ['LIST_BLOCKS', 'INSERT', 'DELETE', 'IMAGE_CREATE', 'IMAGE_PATCH'].includes(operation)) {
+      throw new Error('FEISHU_DOC_REVISION_CONFLICT');
+    }
     const body = response && typeof response === 'object' && 'data' in response ? response.data : undefined;
     const code = body && typeof body === 'object' && 'code' in body ? body.code : 'UNKNOWN';
     throw new Error(`FEISHU_DOC_${operation}_${typeof code === 'number' ? code : 'UNKNOWN'}`);
@@ -518,16 +524,19 @@ export class FeishuDocSink implements DeliveryDocSink {
         state = { version: 2, shared: !!parsed.shared, markerless: true, sections: [] };
         row = this.save(project.id, artifactId, row, state);
       } else {
+        // A retained marker only identifies the previous sync. Unlike an
+        // unacknowledged first write, a later revision may be a human edit.
+        if (remoteRevision !== row.last_doc_rev_id) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
         if (parsed.lastHash !== contentHash) throw new Error('FEISHU_DOC_LEGACY_MAP_REQUIRED');
         const raw = await safeCall('RAW', () => this.client.docx.v1.document.rawContent({ path: { document_id: docId } }), signal);
-        if (!raw.data?.content?.includes(`CrewOS-Sync:${project.id}:${contentHash}`) || remoteRevision > row.last_doc_rev_id + 1) {
+        if (!raw.data?.content?.includes(`CrewOS-Sync:${project.id}:${contentHash}`)) {
           throw new Error('FEISHU_DOC_REVISION_CONFLICT');
         }
-        if (remoteRevision !== row.last_doc_rev_id) row = this.save(project.id, artifactId, row, parsed, remoteRevision);
         return { docId, url, revision: remoteRevision };
       }
     } else state = parsed;
     assertSectionMap(state);
+    if (!state.pending && remoteRevision !== row.last_doc_rev_id) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
     const missingKnownVisuals = desired.some((section) => {
       const mapped = state.sections.find((item) => item.anchorKey === section.anchorKey);
       return section.diagrams.some((diagram, index) => mapped?.diagrams?.[index]?.sha256 !== diagram.sha256);
@@ -546,7 +555,7 @@ export class FeishuDocSink implements DeliveryDocSink {
         ? desired.filter((section) => section.anchorKey === (state.pending as InsertPending).section.anchorKey)
         : desired;
       ({ row, state, revision: remoteRevision } = await this.resume(project.id, artifactId, docId, row, state, remoteRevision, inputs, signal));
-    } else if (remoteRevision !== row.last_doc_rev_id) throw new Error('FEISHU_DOC_REVISION_CONFLICT');
+    }
     if (!state.markerless) {
       ({ row, state, revision: remoteRevision } = await this.cleanupVisibleMarkers(project.id, artifactId,
         docId, row, state, remoteRevision, contentHash, signal));

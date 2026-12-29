@@ -22,13 +22,14 @@ function element(tag, className, text) {
 
 function money(value) { return `$${Number(value || 0).toFixed(4)}`; }
 function pendingMoney(value) { return value > 0 && value < .00005 ? `$${Number(value).toPrecision(3)}` : money(value); }
-function statusLabel(status) {
-  return ({ queued: '排队', running: '执行中', waiting_gate: '待确认', budget_paused: '预算暂停', done: '已完成', failed: '异常', stopped: '已停止' })[status] || status;
+function statusLabel({ status, owner }) {
+  if (status === 'waiting_gate') return owner ? '等你确认' : '等待负责人确认';
+  return ({ queued: '排队', running: '执行中', budget_paused: '预算暂停', done: '已完成', failed: '执行失败', stopped: '已停止' })[status] || '状态待核对';
 }
-function columnFor(status) {
+function columnFor({ status, owner }) {
   if (status === 'queued' || status === 'running') return 0;
-  if (status === 'waiting_gate') return 1;
-  return status === 'done' ? 3 : 2;
+  if (status === 'done' || status === 'stopped') return 3;
+  return owner ? 1 : 2;
 }
 function statusClass(status) {
   return status === 'done' ? 'done' : status === 'failed' || status === 'stopped' ? 'failed'
@@ -52,6 +53,8 @@ function confirmationTarget(action) {
   if (!project || detail?.project.id !== project.id || detail.project.chatId !== state.chatId) return null;
   if (action === 'retry' && (project.status !== 'failed' || detail.project.status !== 'failed'
     || detail.billing?.unsettledRuntime?.attempts)) return null;
+  if (action === 'budget_raise' && (project.status !== 'budget_paused' || detail.project.status !== 'budget_paused'
+    || detail.billing?.unsettledRuntime?.attempts || detail.budgetNotice?.canRaise === false)) return null;
   const fields = item => [item.id, item.chatId, item.title, item.code, item.status, item.nodeId, item.packId,
     item.packVersion, item.budgetUsd, item.spentUsd, item.updatedAt];
   const target = [fields(project), fields(detail.project), detail.stepBudgetUsd, detail.controls];
@@ -262,10 +265,10 @@ function renderBoard() {
   $('board-count').textContent = `${projects.length} 个项目 · 来自服务端实时状态`;
   renderLanes(projects);
   const groups = [[], [], [], []];
-  for (const project of projects) groups[columnFor(project.status)].push(project);
+  for (const project of projects) groups[columnFor(project)].push(project);
   const board = $('board');
   board.replaceChildren();
-  const labels = ['进行中', '等你确认', '需处理', '已完成'];
+  const labels = ['进行中', '待我处理', '等待负责人', '已结束'];
   groups.forEach((group, index) => {
     const column = element('div', 'board-column');
     const heading = element('div', 'board-heading');
@@ -276,9 +279,9 @@ function renderBoard() {
       const button = element('button', `project-card${state.projectId === project.id ? ' selected' : ''}`);
       button.type = 'button';
       button.setAttribute('aria-label', `查看 ${project.title}`);
-      button.append(element('span', 'id', `${shortId(project)} · ${statusLabel(project.status)}`),
-        element('strong', '', project.title), element('span', 'node', `当前步骤：${project.nodeId}`),
-        element('span', 'money', `${money(project.spentUsd)} / ${money(project.budgetUsd)}`));
+      button.append(element('span', 'id', `${shortId(project)} · ${statusLabel(project)}`),
+        element('strong', '', project.title), element('span', 'node', project.waitLabel || (project.owner ? '我负责' : '')),
+        element('span', 'money', `${project.budgetWarning && !['budget_paused', 'done', 'stopped'].includes(project.status) ? '预算预警 · ' : ''}${money(project.spentUsd)} / ${money(project.budgetUsd)}`));
       button.addEventListener('click', () => {
         state.projectId = project.id;
         clearDetail();
@@ -336,7 +339,7 @@ function renderDetail() {
   $('project-meta').textContent = `${project.packId} · ${project.packVersion} · 当前步骤 ${currentStep?.label || project.nodeId} · 最近更新 ${new Date(project.updatedAt).toLocaleString('zh-CN')}`;
   const stateNode = $('project-state');
   stateNode.className = `status-pill ${statusClass(project.status)}`;
-  stateNode.textContent = statusLabel(project.status);
+  stateNode.textContent = statusLabel(project);
 
   const steps = $('workflow');
   steps.className = 'workflow-list';
@@ -360,9 +363,10 @@ function renderDetail() {
   const fill = element('div', 'budget-fill');
   const ratio = project.budgetUsd > 0 ? project.spentUsd / project.budgetUsd : 0;
   fill.style.width = `${Math.min(100, Math.max(0, ratio * 100))}%`;
-  if (ratio >= 1) fill.classList.add('stop'); else if (ratio >= .8) fill.classList.add('warning');
+  if (ratio >= 1) fill.classList.add('stop'); else if (project.budgetWarning ?? ratio >= .8) fill.classList.add('warning');
   track.append(fill);
   budget.append(total, track, element('div', 'muted', `${Math.round(ratio * 100)}% 已使用 · 数据来自项目账本`));
+  if (detail.budgetNotice?.message) budget.append(element('p', 'control-result', detail.budgetNotice.message));
   const traces = $('traces');
   traces.replaceChildren();
   const billing = detail.billing;
@@ -539,6 +543,7 @@ function connect(seq) {
     state.latestLanes = JSON.parse(event.data);
     state.snapshot.lanes = state.latestLanes;
     renderLanes(state.snapshot.projects.filter((item) => item.chatId === state.chatId));
+    void refresh.request().catch(showError);
   });
 }
 
@@ -692,7 +697,7 @@ function renderControls() {
   const detail = state.detail;
   const key = JSON.stringify([detail?.project.id, detail?.project.status, detail?.project.budgetUsd, detail?.stepBudgetUsd,
     detail?.preview?.leaseId, detail?.preview?.url, detail?.preview?.expiresAt,
-    detail?.controls, detail?.billing?.unsettledRuntime?.attempts, state.auth?.paired, state.auth?.chatId,
+    detail?.controls, detail?.billing?.unsettledRuntime?.attempts, detail?.budgetNotice, state.auth?.paired, state.auth?.chatId,
     state.auth?.identityDigest, state.auth?.controlsAvailable, state.controlling,
     state.pendingCommand?.requestId, state.confirmation?.command.requestId]);
   if (key === state.controlsKey) return;
@@ -724,7 +729,9 @@ function renderControls() {
         prepareControl({ action: 'retry', projectId: project.id }, event.currentTarget);
       }, busy, 'retry-control'));
     }
-    if (project.status === 'budget_paused') {
+    if (project.status === 'budget_paused' && detail.billing?.unsettledRuntime?.attempts) {
+      box.append(element('span', 'muted', '费用待核对，暂不能提额。请联系管理员核对回执。'));
+    } else if (project.status === 'budget_paused' && detail.budgetNotice?.canRaise !== false) {
       const form = element('form', 'inline-form');
       const step = input('单步额度（USD）', Math.min(2, (detail.stepBudgetUsd || .4) + .1).toFixed(2), 'number');
       step.control.max = '2';
