@@ -4,15 +4,18 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { CrewDb, ProjectRow } from '../store/db.js';
+import { verifyCommittedArtifact } from '../engine/gate-round.js';
+import { budgetNotice, discussionHold } from '../engine/budget-state.js';
 import { readUnsettledRuntimeBilling } from '../web/project-billing.js';
 import type { Lanes } from '../engine/lanes.js';
 import type { WorkflowRunner } from '../engine/workflow.js';
-import { DocDeliveryRetryTimers, hasPendingDocDeliveries } from '../engine/doc-delivery-outbox.js';
+import { DocDeliveryRetryTimers, hasPendingDocDeliveries, docDeliveryFailureMessage } from '../engine/doc-delivery-outbox.js';
 import type { PackRuntime, PackRuntimeRegistry } from '../engine/pack-runtime-registry.js';
 import type { GracefulLifecycle } from '../ops/graceful-lifecycle.js';
 import type { ServiceWorkGate } from '../ops/service-work-gate.js';
+import type { ClarifyQuestion } from '../../../../packages/protocol/src/questions.js';
 import type { CrewPack } from '../../../../packages/protocol/src/crew.js';
-import { FeishuGateCards, loadRoleVisual } from './feishu-gate-cards.js';
+import { FeishuGateCards, gateAuditEvidence, loadRoleVisual } from './feishu-gate-cards.js';
 import { PreviewNoticeRelay } from './preview-notices.js';
 import { parseRoleChat, resolveRole, type RoleDiscussion } from '../agents/role-discussion.js';
 import { assertSafePath } from '../../../../packages/core-guard/src/access.js';
@@ -30,6 +33,23 @@ import { formatSelfMediaDeliveryReceipt, publicMediaErrorCode, selfMediaDelivery
 import { extractInboxMediaRefs, type SelfMediaInboxHook } from '../media/self-media-inbox-hook.js';
 
 const MAX_MESSAGE_ATTACHMENTS = 8;
+
+function discussionFailureText(db: CrewDb, projectId: string, messageId: string, code: string): string {
+  if (code.startsWith('SOURCE_PARSE_CACHE_UNAVAILABLE')) return '附件解析结果不可用，请重新上传附件后再提问。';
+  if (code === 'CHAT_ALREADY_RUNNING') return '本项目已有一条角色讨论在处理中，请稍后再问。';
+  const hasUsage = db.raw.prepare("SELECT 1 FROM project_events WHERE project_id=? AND kind='role_chat_usage' AND dedup_key=?")
+    .get(projectId, `role-chat-usage:${messageId}`);
+  if (code === 'CHAT_BUDGET_LIMIT') {
+    return hasUsage ? '讨论预算不足，本次费用已入账。用 /budget 查看。' : '讨论预算不足，本次请求未发出。用 /budget 查看余额。';
+  }
+  if (hasUsage || code === 'CHAT_INTERRUPTED_AFTER_USAGE') {
+    return '角色讨论未完成，本次费用已入账。用 /budget 核对，系统不会自动重复提问。';
+  }
+  if (code === 'CHAT_REMOTE_OUTCOME_UNKNOWN' || code === 'CHAT_COST_UNAVAILABLE') {
+    return `本次模型调用结果不确定。${discussionHold}`;
+  }
+  return '角色讨论未完成，请查看项目状态。';
+}
 
 export function messageTextWithoutResources(message: NormalizedMessage): string {
   if (['image', 'file', 'audio', 'video', 'sticker'].includes(message.rawContentType)) return '';
@@ -101,6 +121,7 @@ export function fromLarkMessage(message: NormalizedMessage, domain: 'feishu' | '
     chatId: message.chatId,
     chatType: message.chatType,
     messageId: message.messageId,
+    createdAtMs: message.createTime ?? 0,
     rootId: message.rootId,
     replyToMessageId: message.replyToMessageId,
     senderUnionId: ids.union_id,
@@ -156,7 +177,11 @@ export interface BusinessChannelConnection {
 }
 
 export async function runtimeForInbound(options: BusinessChannelOptions, inbound: InboundGroupMessage): Promise<PackRuntime<WorkflowRunner>> {
-  if (!options.runtimes) return { pack: options.ingress.pack, packHash: options.ingress.packHash, runner: options.runner };
+  // Status reads only the authenticated chat's project ledger. A broken or
+  // missing default pack must not hide a pinned project's waiting decision.
+  if (!options.runtimes || /^\/status(?:\s|$)/i.test(inbound.text.trim())) {
+    return { pack: options.ingress.pack, packHash: options.ingress.packHash, runner: options.runner };
+  }
   const root = inbound.rootId || inbound.replyToMessageId;
   const threadProject = root ? options.db.getProjectByThread(inbound.chatId, root) : undefined;
   const explicitId = inbound.text.trim().match(/^\/budget\s+raise\s+([a-f0-9-]{36}|P-\d{1,12})(?:\s|$)/i)?.[1]
@@ -270,13 +295,30 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
   const roleAttachmentTails = new Map<string, Promise<void>>();
   const deliveryRetries = new DocDeliveryRetryTimers(options.deliveryRetryDelaysMs?.initial,
     options.deliveryRetryDelaysMs?.max);
-  const gateCards = options.gateCardsEnabled ? new FeishuGateCards(options.db, options.appId, options.runner.repoRoot) : undefined;
+  const pendingClosures = new Map<string, number>();
+  function retryMissingReceipt(token: string): void {
+    if (stopping) return;
+    const key = 'retired:' + token;
+    const count = pendingClosures.get(token) ?? 0;
+    // A few read-only checks bridge eventual thread visibility. Only an
+    // exact message match can trigger an edit. A restart can check again.
+    if (count >= 6) { pendingClosures.delete(token); presentationRetries.reset(key); return; }
+    presentationRetries.schedule(key, () => {
+      if (!gateCards || stopping) return;
+      pendingClosures.set(token, count + 1);
+      trackControl(gateCards.closeUsedCard(token, channel).then(closed => {
+        if (closed) { pendingClosures.delete(token); presentationRetries.reset(key); }
+      }));
+    });
+  }
+  const gateCards = options.gateCardsEnabled
+    ? new FeishuGateCards(options.db, options.appId, options.runner.repoRoot, retryMissingReceipt) : undefined;
   let stopping = false;
   const trace = (event: IngressTrace) => {
     try { options.onIngressTrace?.(event); }
     catch { /* diagnostics must never change message routing */ }
   };
-  const projectStatusText = async (projectId: string): Promise<string> => {
+  const projectStatusText = async (projectId: string, forCard = false): Promise<string> => {
     const project = options.db.getProject(projectId);
     if (!project) return '项目不存在。';
     const label = options.db.projectLabel(project);
@@ -285,6 +327,10 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       const pack = options.runtimes ? (await options.runtimes.forProject(projectId)).pack : options.ingress.pack;
       const gate = pack.workflow.nodes.find((node) => node.id === project.current_node_id);
       const release = gate?.releaseEvidence;
+      const incomplete = (reason: string) => {
+        if (forCard) throw new Error('GATE_CARD_EVIDENCE_MISSING');
+        return `${label}：${reason}，请勿批准。`;
+      };
       const artifactPath = (id: string) => pack.manifest.artifacts.find((item) => item.id === id)?.path;
       const artifactsDir = path.join(options.runner.repoRoot, 'workspace', projectId, 'artifacts');
       if (release) {
@@ -294,56 +340,65 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
           .get(projectId, release.sourceNodeId) as { code: number } | undefined;
         const auditSandbox = options.db.raw.prepare("SELECT json_extract(payload_json,'$.exitCode') AS code FROM project_events WHERE project_id=? AND kind='audit_sandbox_test' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1")
           .get(projectId, release.auditNodeId) as { code: number } | undefined;
-        const reportPath = artifactPath(release.auditArtifactId);
-        const audit = reportPath ? await readFile(await assertSafePath(artifactsDir, reportPath), 'utf8').catch(() => '') : '';
-        if (!binding?.feishu_doc_id || sandbox?.code !== 0 || auditSandbox?.code !== 0 || !audit.startsWith('VERDICT: PASS')) {
-          return `${label}：最终关口缺少文档、沙箱或独立审计证据，请勿批准。`;
+        const audit = await gateAuditEvidence(options.db, options.runner.repoRoot, pack, project, gate!).catch(() => undefined);
+        if (!binding?.feishu_doc_id || sandbox?.code !== 0 || auditSandbox?.code !== 0 || !audit) {
+          return incomplete('请联系管理员核对交付文档、测试和审计结果');
         }
+        const note = audit.p2Suggestions.length ? '审计只有轻微建议，可继续验收。' : '';
         const url = `https://${project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn'}/docx/${binding.feishu_doc_id}`;
-        return `${label}：${pack.manifest.roles.length} 个角色的产物、沙箱测试和独立审计已完成。\n交付文档：${url}\n等待负责人验收：/approve ${code} 或 /reject ${code}。`;
+        return `${label}：${pack.manifest.roles.length} 个角色的产物、沙箱测试和独立审计已完成。${note}\n交付文档：${url}\n等待负责人验收：/approve ${code} 或 /reject ${code}。`;
       }
       const review = pack.workflow.nodes.find((item) => item.type === 'review' && item.onPass === gate?.id);
       if (review) {
-        const verdictId = review.validatorConfig?.audit_verdict_pass?.artifactId;
-        if (!verdictId) return `${label}：独立审计证据未齐，请勿批准。`;
-        const verdictPath = verdictId && artifactPath(verdictId);
-        const verdict = verdictPath ? await readFile(await assertSafePath(artifactsDir, verdictPath), 'utf8').catch(() => '') : '';
-        const checkpoint = options.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'")
-          .get(projectId, review.id);
-        const toolEvidence = options.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
-          .get(projectId, review.id, verdictId) as { sha: string } | undefined;
-        if (!checkpoint || !verdict.startsWith('VERDICT: PASS') ||
-          toolEvidence?.sha !== createHash('sha256').update(verdict).digest('hex')) {
-          return `${label}：独立审计证据未齐，请勿批准。`;
-        }
+        const audit = await gateAuditEvidence(options.db, options.runner.repoRoot, pack, project, gate!).catch(() => undefined);
+        if (!audit) return incomplete('请联系管理员核对独立审计结果');
+        const note = audit.p2Suggestions.length ? '审计只有轻微建议，可继续验收。' : '';
         const links: string[] = [];
         for (const artifact of pack.manifest.artifacts.filter((item) => item.syncFeishuDoc)) {
           const docId = verifiedDocumentId(options.db, project, artifact, options.runner.repoRoot);
-          if (!docId) return `${label}：交付文档 ${artifact.id} 尚未确认同步，请勿批准。`;
+          if (!docId) return incomplete('交付文档尚未确认同步');
           links.push(`- ${path.basename(artifact.path)}：https://${project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn'}/docx/${docId}`);
         }
-        return `${label}：独立审计已对本轮文档设计给出 PASS，活动实际执行仍待验证。\n三份工作文档待负责人最终验收：\n${links.join('\n')}\n确认：/approve ${code}；打回：/reject ${code} 修改意见。`;
+        return `${label}：本轮文档设计已通过独立审计，实际执行仍待验证。${note}\n${links.length ? `请负责人验收以下文档。\n${links.join('\n')}` : '请负责人验收。'}\n确认：/approve ${code}；打回：/reject ${code} 修改意见。`;
       }
       const predecessor = pack.workflow.nodes.find((node) => node.type === 'task' && node.next === gate?.id);
       if (!predecessor) return `${label}：等待负责人确认。`;
-      const evidence = options.db.raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=?")
-        .get(projectId, predecessor.id) as { n: number };
-      if (evidence.n < (predecessor.outputs?.length ?? 1)) return `${label}：待确认，但缺少真实工具回执，请勿批准。`;
+      const outputs = new Map<string, string>();
+      const legacy = !options.db.raw.prepare('SELECT 1 FROM artifact_revisions WHERE project_id=? LIMIT 1').get(projectId);
+      try {
+        for (const id of predecessor.outputs ?? []) {
+          const file = artifactPath(id);
+          if (!file) return incomplete('请联系管理员核对范围材料');
+          const bytes = await readFile(await assertSafePath(artifactsDir, file));
+          if (legacy) {
+            // A pre-revision preview needs a distinct tool receipt for each
+            // file. Approval still goes through the runner's full proof checks.
+            const tool = options.db.raw.prepare(`SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events
+              WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=?
+              AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1`).get(projectId, predecessor.id, id);
+            if (!tool || tool.sha !== null && tool.sha !== createHash('sha256').update(bytes).digest('hex')) {
+              return incomplete('请联系管理员核对范围材料');
+            }
+          } else {
+            verifyCommittedArtifact(options.db, pack, projectId, predecessor, id, bytes, 'GATE_ARTIFACT_TAMPERED');
+          }
+          outputs.set(id, bytes.toString('utf8'));
+        }
+      } catch { return incomplete('请联系管理员核对范围材料'); }
       const questionId = predecessor.validatorConfig?.max_three_clarify_questions?.artifactId;
       const briefId = predecessor.outputs?.find((id) => id !== questionId);
-      const briefPath = briefId ? artifactPath(briefId) : undefined;
       const briefArtifact = pack.manifest.artifacts.find((artifact) => artifact.id === briefId);
       const briefDocId = briefArtifact?.syncFeishuDoc
         ? verifiedDocumentId(options.db, project, briefArtifact, options.runner.repoRoot, true) : undefined;
       if (briefArtifact?.syncFeishuDoc && !briefDocId) {
-        return `${label}：范围文档尚未确认同步，请勿批准。`;
+        return incomplete('范围文档尚未确认同步');
       }
-      const questionPath = questionId ? artifactPath(questionId) : undefined;
-      const brief = briefPath ? await readFile(await assertSafePath(artifactsDir, briefPath), 'utf8').catch(() => '范围书读取失败，请勿批准。') : '本关口没有范围书摘录。';
-      const questions = questionPath ? await readFile(await assertSafePath(artifactsDir, questionPath), 'utf8')
-        .then((file) => JSON.parse(file) as Array<{ id: string; question: string; options: Array<{ key: string; label: string }>; default_option: string }>).catch(() => null)
-        : [];
-      if (!questions) return `${label}：范围书或澄清题读取失败，请勿批准。`;
+      const brief = (briefId && outputs.get(briefId)) || '本关口没有范围书摘录。';
+      let questions: ClarifyQuestion[] = [];
+      try {
+        if (questionId) questions = JSON.parse(outputs.get(questionId) ?? '') as ClarifyQuestion[];
+      } catch { return incomplete('范围书或澄清题读取失败'); }
+      if (!Array.isArray(questions)) return incomplete('范围书或澄清题读取失败');
       const questionText = questions.map((item) => `${item.id} ${item.question}\n${item.options.map((option) => `  ${option.key}. ${option.label}`).join('\n')}\n推荐：${item.default_option}`).join('\n\n');
       const example = questions.length ? ` /approve ${questions.map((item) => `${item.id}=${item.default_option}`).join(',')}` : ' /approve';
       const briefUrl = briefDocId ? `\n待确认范围文档：https://${project.feishu_domain === 'lark' ? 'larksuite.com' : 'feishu.cn'}/docx/${briefDocId}` : '';
@@ -353,9 +408,15 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       const pack = options.runtimes ? (await options.runtimes.forProject(projectId)).pack : options.ingress.pack;
       return projectCompletionText(options.db, project, pack, options.runner.repoRoot);
     }
-    if (project.status === 'budget_paused') return `${label}：预算已用尽，本步未发布。用 /budget ${code} 查看。`;
+    if (project.status === 'budget_paused') {
+      const notice = budgetNotice(options.db, project, false);
+      return `${label}：预算暂停，本步未发布。${notice.message}累计已入账 ${project.spent_usd.toFixed(4)}。用 /budget ${code} 查看。`;
+    }
     if (project.status === 'failed') {
-      const next = readUnsettledRuntimeBilling(options.db, projectId).attempts > 0
+      const unsettled = readUnsettledRuntimeBilling(options.db, projectId).attempts > 0;
+      const delivery = docDeliveryFailureMessage(project.error_message);
+      if (delivery && !unsettled) return `${label}：${delivery}。`;
+      const next = unsettled
         ? `费用待核对，暂不能重试。用 /budget ${code} 查看。`
         : `可用 /retry ${code}。`;
       return `${label}：${project.current_node_id} 执行失败：${projectFailureSummary(project.error_message)}。${next}`;
@@ -581,14 +642,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
           }
         } catch (error) {
           const code = error instanceof Error ? error.message : String(error);
-          text = code === 'CHAT_BUDGET_LIMIT' ? '讨论预算不足；用 /budget 查看已登记费用。'
-            : code.startsWith('SOURCE_PARSE_CACHE_UNAVAILABLE')
-              ? '附件解析结果不可用；请重新上传附件后再提问。'
-            : code === 'CHAT_INTERRUPTED_AFTER_USAGE'
-              ? '本次讨论已计费但回复未能保存；请重新提问，系统不会自动重复计费。'
-              : code === 'CHAT_REMOTE_OUTCOME_UNKNOWN'
-                ? '本次模型调用结果不确定，系统不会自动重试以免重复计费；请重新提问。'
-                : '角色讨论未完成；请稍后重试或查看服务状态。';
+          text = discussionFailureText(options.db, projectId, messageId, code);
         }
       }
       options.db.emitEvent(projectId, 'role_attachment_result', { messageId, text }, resultKey);
@@ -620,11 +674,36 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
     options.lifecycle?.track(task);
     return task;
   };
-  const shouldDispatch = (projectId: string): boolean => {
+  const shouldDispatch = (projectId: string): boolean => options.db.getProject(projectId)?.status === 'queued';
+  // Waiting is already committed. Recover only the presentation, without
+  // running a worker, waiting on a lease or touching a paid attempt.
+  const syncGate = async (projectId: string): Promise<boolean> => {
     const project = options.db.getProject(projectId);
-    if (project?.status === 'queued') return true;
-    return Boolean(gateCards && project?.status === 'waiting_gate' && options.db.raw.prepare(`SELECT 1 FROM feishu_gate_cards
-      WHERE project_id=? AND node_id=? AND state='sending'`).get(projectId, project.current_node_id));
+    if (stopping || !gateCards || project?.status !== 'waiting_gate' ||
+      !options.ingress.allowedGroupChats.has(project.feishu_chat_id)) return false;
+    const key = `gate:${projectId}`;
+    const task = (async () => {
+      const pack = options.runtimes ? (await options.runtimes.forProject(projectId)).pack : options.ingress.pack;
+      if (stopping) return false;
+      const result = await gateCards.publish(projectId, pack, () => projectStatusText(projectId, true), channel,
+        { replyTo: project.feishu_root_id, replyInThread: true });
+      return result !== 'ambiguous';
+    })().catch(() => {
+      const current = options.db.getProject(projectId);
+      if (current?.status === 'waiting_gate' && current.current_node_id === project.current_node_id) {
+        options.db.emitEvent(projectId, 'gate_card_pending',
+          { nodeId: current.current_node_id, round: current.gate_round }, `gate-card-pending:${projectId}:${current.gate_round ?? 0}`);
+      }
+      return false;
+    });
+    presentationTasks.add(task);
+    options.lifecycle?.track(task);
+    try {
+      const ok = await task;
+      if (ok) presentationRetries.reset(key);
+      else if (!stopping) presentationRetries.schedule(key, () => { void syncGate(projectId); });
+      return ok;
+    } finally { presentationTasks.delete(task); }
   };
   const prepareSelfMediaInbox = async (projectId: string): Promise<string | undefined> => {
     if (!options.selfMediaInbox) return undefined;
@@ -790,17 +869,8 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       if (stopping || options.db.getProject(projectId)?.status === 'stopped') return;
       const current = options.db.getProject(projectId);
       if (options.businessExperience) void syncSummary(projectId);
-      const status = await projectStatusText(projectId);
-      if (gateCards && current?.status === 'waiting_gate') {
-        try {
-          const pack = options.runtimes ? (await options.runtimes.forProject(projectId)).pack : options.ingress.pack;
-          const outcome = await gateCards.publish(projectId, pack, status, channel, reply as { replyTo: string; replyInThread: true });
-          if (outcome === 'sent' || outcome === 'existing') return;
-        } catch (error) {
-          console.error('CrewOS gate card send failed:', error instanceof Error ? error.message : String(error));
-        }
-      }
-      if (!options.businessExperience) await channel.send(chatId, { text: status }, reply);
+      if (gateCards && current?.status === 'waiting_gate' && await syncGate(projectId)) return;
+      if (!options.businessExperience) await channel.send(chatId, { text: await projectStatusText(projectId) }, reply);
       if (current?.status === 'done' && current.pack_id === 'self-media-studio') {
         try { await deliverCompletedSelfMedia(current); }
         catch { console.error('CrewOS self-media receipt failed: MEDIA_DELIVERY_REPLY_FAILED'); }
@@ -997,11 +1067,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       })().catch(async (error: unknown) => {
           const code = error instanceof Error ? error.message : String(error);
           if (code === 'CHAT_DUPLICATE_MESSAGE' || options.db.getProject(project.id)?.status === 'stopped') return;
-          const replyText = code === 'CHAT_BUDGET_LIMIT' ? '讨论预算不足；用 /budget 查看已登记费用。'
-            : code.startsWith('SOURCE_PARSE_CACHE_UNAVAILABLE')
-              ? '附件解析结果不可用；请重新上传附件后再提问。'
-            : code === 'CHAT_ALREADY_RUNNING' ? '本项目已有一条角色讨论在处理中，请稍后再问。'
-              : '角色讨论未完成；请稍后重试或查看服务状态。';
+          const replyText = discussionFailureText(options.db, project.id, inbound.messageId, code);
           await channel.send(inbound.chatId, { text: replyText }, discussionReply);
         }).finally(() => syncSummary(project.id));
       options.lifecycle?.track(work);
@@ -1048,7 +1114,7 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
             // synchronous slash handler. Presentation must not wait for its ACK.
             if (options.businessExperience) void syncSummary(target.id);
           }
-          if (gateCards) {
+          if (gateCards && summaryProjectId) {
             closeProject = target;
             cardClosing = gateCards.closeAfterSlash(target.id,
               /^\/approve(?:\s|$)/i.test(text) ? 'approve' : /^\/reject(?:\s|$)/i.test(text) ? 'reject' : 'stop', channel);
@@ -1079,15 +1145,17 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
           { text: `${options.db.projectLabel(result.project)} 已接收。${resources.length ? '附件处理中；' : '正在整理范围；'}后续进展会回到此话题。` },
           projectReplyOptions(options.db, message.chatId, result.project.id));
       } else {
-        if ((result.shouldReply || firstIntent) && (!options.businessExperience || resources.length)) await channel.send(message.chatId,
-          { text: `已记入 ${options.db.projectLabel(result.project)}${resources.length ? '，附件处理中；当前步骤若已开始，附件供后续步骤引用。' : '。'}` },
+        if ((result.shouldReply || firstIntent) && (!options.businessExperience || resources.length || result.noteAck)) await channel.send(message.chatId,
+          { text: result.noteAck
+            ? result.noteAck + (resources.length ? '附件单独处理，供后续步骤引用。' : '')
+            : `已记入 ${options.db.projectLabel(result.project)}${resources.length ? '，附件处理中；当前步骤若已开始，附件供后续步骤引用。' : '。'}` },
           projectReplyOptions(options.db, message.chatId, result.project.id));
       }
       if (resources.length && options.intake) queueIntake(result.project.id, message.chatId, inbound.messageId, resources);
       else {
         if (resources.length) await channel.send(message.chatId, { text: '附件解析尚未启用；本次只处理文字需求。' },
           projectReplyOptions(options.db, message.chatId, result.project.id));
-        if ((result.isRoot || result.project.status === 'queued') && !active.has(result.project.id)) {
+        if (result.isRoot && !active.has(result.project.id)) {
           schedule(result.project.id, message.chatId);
         }
       }
@@ -1107,13 +1175,16 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       const task = options.businessExperience.callback(event, actor, channel, (projectId, result, operation) => {
         if (result.ok && operation === 'stop' && options.db.getProject(projectId)?.status === 'stopped') {
           options.roleDiscussion?.abort(projectId); abortIntakes(projectId);
+          if (gateCards) trackControl(gateCards.closeAfterSlash(projectId, 'stop', channel));
         }
         if (result.resumeProjectId) schedule(result.resumeProjectId, event.chatId);
         void syncSummary(projectId);
       }).then(async result => {
         if (!result) return;
         if (!result.ok || action.action === 'crewos_project_control' || result.message.includes('稍后同步')) {
-          await channel.send(event.chatId, { text: result.message });
+          const root = action.action === 'crewos_project_control'
+            ? options.businessExperience!.projectRootForMessage(event.chatId, event.messageId) : undefined;
+          await channel.send(event.chatId, { text: result.message }, root ? { replyTo: root, replyInThread: true } : undefined);
         }
         if (action.action === 'crewos_channel_config') void recoverConfigurationCards();
       }).catch(() => { console.error('CrewOS business card action failed: BUSINESS_ACTION_FAILED'); });
@@ -1270,9 +1341,9 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       if (project.status === 'queued' && (options.runtimes ||
         (project.pack_id === options.ingress.pack.manifest.id && project.pack_hash === options.ingress.packHash))) {
         schedule(project.id, project.feishu_chat_id);
-      } else if (gateCards && project.status === 'waiting_gate' && options.db.raw.prepare(`SELECT 1 FROM feishu_gate_cards
-        WHERE project_id=? AND node_id=? AND state='sending'`).get(project.id, project.current_node_id)) {
-        schedule(project.id, project.feishu_chat_id); // Read-only reconciliation; publish() never resends an ambiguous card.
+      } else if (gateCards && project.status === 'waiting_gate' && (options.runtimes ||
+        (project.pack_id === options.ingress.pack.manifest.id && project.pack_hash === options.ingress.packHash))) {
+        void syncGate(project.id);
       }
     }
   }
@@ -1324,7 +1395,10 @@ export async function connectBusinessChannel(options: BusinessChannelOptions): P
       const result = await options.businessExperience.actions.execute(actor, command);
       if (result.resumeProjectId) schedule(result.resumeProjectId, actor.chatId);
       if (result.ok && 'projectId' in command && options.db.getProject(command.projectId)?.feishu_chat_id === actor.chatId) {
-        if (command.action === 'stop') { options.roleDiscussion?.abort(command.projectId); abortIntakes(command.projectId); }
+        if (command.action === 'stop') {
+          options.roleDiscussion?.abort(command.projectId); abortIntakes(command.projectId);
+          if (gateCards) trackControl(gateCards.closeAfterSlash(command.projectId, 'stop', channel));
+        }
         void syncSummary(command.projectId);
       }
       return result;

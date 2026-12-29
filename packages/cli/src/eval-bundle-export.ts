@@ -93,12 +93,23 @@ export interface ExportEvalBundleResult {
   files: string[];
 }
 
+interface CandidateTextCheck {
+  id: string;
+  label: string;
+  type: 'regexInclude' | 'regexExclude';
+  target: 'document' | 'all';
+  patterns: string[];
+  flags: 'iu';
+}
+
 export interface EvalTraceCandidateRow {
   id: string;
   prompt: string;
+  source: 'crewos-candidate';
   l1Assertions: {
     expectedStatus: 'completed';
     checks: Array<
+      | CandidateTextCheck
       | {
           id: string;
           type: 'markdownStructure';
@@ -114,6 +125,7 @@ export interface EvalTraceCandidateRow {
     >;
   };
   metadata: {
+    ruleStatus: 'needs_manual_rule' | 'explicit_correction';
     packId: string;
     packVersion: string;
     nodeId: string;
@@ -572,6 +584,75 @@ function sanitizeCaseId(raw: string, seen: Set<string>, index: number): string {
   throw new Error('EVAL_CANDIDATES_ID_COLLISION');
 }
 
+// Admit a single positive, unit-bearing correction. Only allowlisted literal
+// units and bounded integers can reach a pattern executed in another process.
+const countUnits = new Set([
+  'files', 'items', 'records', 'rows', 'pages', 'requests', 'messages', 'images', 'documents', 'users', 'tasks',
+  'seconds', 'minutes', 'hours', 'days',
+  '个文件', '份文件', '条记录', '条数据', '条消息', '个请求', '次请求', '张图片', '份文档', '个用户', '个任务',
+  '个', '条', '项', '份', '张', '人', '行', '页', '次', '秒', '分钟', '小时', '天',
+]);
+const replaceEnglish = /^(?:(?:incorrect|wrong) (?:limit|maximum|count)[.,:] *)?(?:please )?replace ([1-9]\d{0,5})(?: ([a-z]+))? with ([1-9]\d{0,5}) ([a-z]+)\.?$/i;
+const replaceChinese = /^(?:(?:每批|单批)?(?:上限|限制|数量|限额|数值)(?:错误|有误|不正确|不对|写?错了?)[。，,：:] *)?(?:请 *)?(?:把|将)? *([1-9]\d{0,5}) *([a-z\p{Script=Han}]+?)? *(?:改为|改成|更正为|修改为|修正为|替换为|调整为) *([1-9]\d{0,5}) *([a-z\p{Script=Han}]+)[。.]?$/iu;
+
+// Keep both the input proof and the document check tied to a limit claim.
+// A bare number elsewhere in the prompt or a reply cannot satisfy it.
+const limitLead = '(?:' + [
+  '(?:the )?(?:(?:per[- ]batch|batch|import|upload) )?(?:limit|maximum|cap)(?: per batch)?(?: is| of)?[ :]+',
+  '(?:each|every|a) batch (?:allows|accepts|supports|can (?:contain|include|hold)) (?:(?:at most|exactly|up to) )?',
+  '(?:at most|up to) ',
+  '(?:每批次?|单批次?|每次)?(?:最多(?:可|可以)?(?:导入|上传|包含)?|(?:数量)?(?:上限|限制)(?:为|是|改为)?)[ ：:]*',
+].join('|') + ')';
+const topic = '(?:(?:import |upload |export |batch )?(?:rules?|policy|limits?|guide)|(?:文件|数据)?(?:导入|上传|导出)(?:规则|说明|指南|要求|上限))';
+const operations = [/\bimport\b|导入/iu, /\bupload\b|上传/iu, /\bexport\b|导出/iu];
+const instruction = new RegExp(`^(?:(?:please )?(?:write|describe|explain|state) (?:the |an? )?|(?:请)?(?:写明|说明|编写|描述|给出)?)${topic}[.。:：，,] *`, 'iu');
+const neutralTitle = new RegExp(`^# ${topic}\\r?\\n`, 'iu');
+const negation = String.raw`(?:\b(?:not|no|never|cannot|wrong|incorrect|invalid|false|at least|minimum|rather than|instead of)\b|n['’]t\b|不是|并非|不应|不能|不可|不得|禁止|至少|错误|有误|不正确|错的|不对|错了)`;
+
+function correctionChecks(demand: string, reason: string, excerpt: string | undefined): CandidateTextCheck[] | undefined {
+  if (!excerpt || demand.length > 4000 || reason.length > 500 || excerpt.length > 4096) return;
+  if ([demand, reason, excerpt].some(value => redactSensitiveText(value) !== value ||
+    /\[(?:REDACTED|HOST_PATH)|…/.test(value))) return;
+
+  const clean = (text: string) => text.replace(/\s+/g, ' ').trim();
+  const change = replaceEnglish.exec(clean(reason)) ?? replaceChinese.exec(clean(reason));
+  if (!change) return;
+  // A title may qualify an otherwise identical quantity. Check scope before
+  // stripping a title from either the task or its rejected document.
+  const scopes = operations.filter(operation => operation.test(demand) || operation.test(excerpt));
+  if (scopes.length > 1) return;
+  const otherScopes = scopes.length ? operations.filter(operation => operation !== scopes[0]) : [];
+  const [, old, oldUnit, expected, unit] = change;
+  if (!old || !expected || old === expected || !unit || !countUnits.has(unit.toLowerCase()) ||
+    (oldUnit && oldUnit.toLowerCase() !== unit.toLowerCase())) return;
+
+  const quantity = (n: string) => String.raw`${n}[ \t]*${unit}`;
+  const required = quantity(expected);
+  const rejected = quantity(old);
+  const prompt = clean(demand).replace(instruction, '');
+  // The excerpt is private evidence. Accept an optional Markdown title and
+  // one wrong assertion, never copy the excerpt or its title to the JSONL.
+  const evidence = clean(excerpt.trim().replace(neutralTitle, ''));
+  if (!new RegExp(`^${limitLead}${required}(?: per batch)?[.。]?$`, 'iu').test(prompt) ||
+    !new RegExp(`^${limitLead}?${rejected}(?: per batch)?[.。]?$`, 'iu').test(evidence)) return;
+
+  const different = String.raw`(?!${expected}(?!\d))\d+`;
+  const end = String.raw`(?: per batch)?[ \t]*(?=$|[\r\n.,;!。；，！])`;
+  return [
+    { id: 'corrected-limit', type: 'regexInclude', target: 'document', flags: 'iu', label: '在正文中写明更正后的上限和单位',
+      patterns: [String.raw`(?:^|[\n.,;:。；，：])[ \t]*${limitLead}${required}${end}`] },
+    { id: 'conflicting-limit', type: 'regexExclude', target: 'all', flags: 'iu', label: '检查原错值、其他冲突值和否定表述',
+      patterns: [
+        String.raw`(?<!\d)${old}(?!\d)(?=[\s*_]{0,16}(?:${unit}|[.,;。；，]|$))`,
+        String.raw`(?<!\d)${different}[\s*_]{0,16}${unit}`,
+        String.raw`${limitLead}${different}`,
+        String.raw`${negation}[^.\n。；;]{0,48}${required}`,
+        String.raw`${required}[ \t]*(?:[.,。；，;!！]\s*)?(?:(?:which |that |this |it )?(?:is |are )|这(?:个说法)?是?)?${negation}`,
+        ...otherScopes.map(operation => operation.source),
+      ] },
+  ];
+}
+
 function buildCandidateRow(input: {
   rawId: string;
   demand: string;
@@ -580,16 +661,23 @@ function buildCandidateRow(input: {
   nodeId: string;
   roleId: string;
   reason: string;
+  rejectedExcerpt?: string;
   seenIds: Set<string>;
   index: number;
 }): EvalTraceCandidateRow | null {
   const redactedDemand = redactSensitiveText(input.demand).replace(/\s+/g, ' ').trim().slice(0, 4000);
   if (!redactedDemand) return null;
   const redactedReason = redactSensitiveText(input.reason).replace(/\s+/g, ' ').trim().slice(0, 500) || 'unspecified';
-  const id = sanitizeCaseId(input.rawId, input.seenIds, input.index);
+  const id = sanitizeCaseId(redactSensitiveText(input.rawId), input.seenIds, input.index);
+  const rules = correctionChecks(input.demand, input.reason, input.rejectedExcerpt);
+  // Older readers drop metadata. Explicitly block every nonempty document
+  // there as well, so formatting alone can never earn a pass.
+  const reviewOnly: CandidateTextCheck = { id: 'requires-business-rule', type: 'regexExclude', target: 'document',
+    label: '仅待人工补充业务规则，暂不评分', flags: 'iu', patterns: [String.raw`\S`] };
   return {
     id,
     prompt: redactedDemand,
+    source: 'crewos-candidate',
     l1Assertions: {
       expectedStatus: 'completed',
       checks: [
@@ -605,9 +693,11 @@ function buildCandidateRow(input: {
           type: 'lengthRange',
           min: 20,
         },
+        ...(rules ?? [reviewOnly]),
       ],
     },
     metadata: {
+      ruleStatus: rules ? 'explicit_correction' : 'needs_manual_rule',
       packId: redactSensitiveText(input.packId).trim() || 'unknown',
       packVersion: redactSensitiveText(input.packVersion).trim() || 'unknown',
       nodeId: redactSensitiveText(input.nodeId).trim() || 'unknown',
@@ -656,17 +746,15 @@ export async function exportEvalCandidates(options: ExportEvalCandidatesOptions)
     const hasGateCards = tableExists(db, 'feishu_gate_cards');
 
     if (hasCandidates) {
-      const sql = hasProjects
-        ? `SELECT c.id, c.pack_id, COALESCE(p.pack_version, 'unknown') AS pack_version,
-                  c.project_id, c.failed_node_id, c.agent_id, c.demand_snapshot, c.human_reject_reason
+      const columns = new Set(db.prepare('PRAGMA table_info(eval_candidates)').all().map(row => row.name));
+      const excerpt = columns.has('trigger_kind') && columns.has('bad_output_excerpt')
+        ? "CASE WHEN c.trigger_kind='human_reject' THEN c.bad_output_excerpt END" : 'NULL';
+      const sql = `SELECT c.id, c.pack_id, ${hasProjects ? "COALESCE(p.pack_version, 'unknown')" : "'unknown'"} AS pack_version,
+                  c.project_id, c.failed_node_id, c.agent_id, c.demand_snapshot, c.human_reject_reason,
+                  ${excerpt} AS rejected_excerpt
              FROM eval_candidates c
-             LEFT JOIN projects p ON p.id = c.project_id
+             ${hasProjects ? 'LEFT JOIN projects p ON p.id = c.project_id' : ''}
             ORDER BY c.created_at DESC, c.rowid DESC
-            LIMIT ?`
-        : `SELECT id, pack_id, 'unknown' AS pack_version,
-                  project_id, failed_node_id, agent_id, demand_snapshot, human_reject_reason
-             FROM eval_candidates
-            ORDER BY created_at DESC, rowid DESC
             LIMIT ?`;
 
       const candidateRows = db.prepare(sql).all(limit) as Array<{
@@ -678,6 +766,7 @@ export async function exportEvalCandidates(options: ExportEvalCandidatesOptions)
         agent_id: string;
         demand_snapshot: string;
         human_reject_reason: string;
+        rejected_excerpt: string | null;
       }>;
 
       for (const item of candidateRows) {
@@ -690,6 +779,7 @@ export async function exportEvalCandidates(options: ExportEvalCandidatesOptions)
           nodeId: item.failed_node_id,
           roleId: item.agent_id,
           reason: item.human_reject_reason,
+          rejectedExcerpt: item.rejected_excerpt ?? undefined,
           seenIds,
           index: rows.length,
         });

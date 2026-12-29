@@ -6,6 +6,7 @@ import type { ArtifactDefinition, CrewPack } from '../../../../packages/protocol
 import { hashPack } from '../../../../packages/protocol/src/hash.js';
 import { assertSafePath, roleAllowsArtifact } from '../../../../packages/core-guard/src/access.js';
 import type { CrewDb, ProjectRow } from '../store/db.js';
+import { warnIfNeeded } from '../engine/budget-state.js';
 import { runRoleChat, RoleChatResponseError, type ChatResult, type ChatTurn } from './model-chat.js';
 import { priceOpenCodeGoUsage } from './model-pricing.js';
 import { loadRoleProfile, type RoleProfile } from './role-profile.js';
@@ -221,7 +222,8 @@ export class RoleDiscussion {
         if (error instanceof RoleChatResponseError && error.usage.usageKnown === true
           && error.usage.estimatedCostUsd !== undefined) {
           this.db.transaction(() => {
-            this.db.addCost(project.id, error.usage.estimatedCostUsd!);
+            const updated = this.db.addCost(project.id, error.usage.estimatedCostUsd!);
+            warnIfNeeded(this.db, updated, pack.manifest.budget.warnThresholdRatio);
             this.db.emitEvent(project.id, 'role_chat_usage', { roleId, model: error.usage.model,
               inputTokens: error.usage.inputTokens, outputTokens: error.usage.outputTokens,
               cacheReadTokens: error.usage.cacheReadTokens, costUsd: error.usage.estimatedCostUsd },
@@ -235,7 +237,8 @@ export class RoleDiscussion {
         throw new Error('CHAT_COST_UNAVAILABLE');
       }
       this.db.transaction(() => {
-        this.db.addCost(project.id, result.estimatedCostUsd!);
+        const updated = this.db.addCost(project.id, result.estimatedCostUsd!);
+        warnIfNeeded(this.db, updated, pack.manifest.budget.warnThresholdRatio);
         this.db.emitEvent(project.id, 'role_chat_usage', { roleId, model: result.model, inputTokens: result.inputTokens,
           outputTokens: result.outputTokens, cacheReadTokens: result.cacheReadTokens, costUsd: result.estimatedCostUsd },
         `role-chat-usage:${messageId}`);

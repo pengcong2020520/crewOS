@@ -20,6 +20,8 @@ export interface ProjectSummaryCardInput {
   roleName?: string;
   spentUsd: number;
   budgetUsd: number;
+  budgetMessage?: string;
+  budgetWarning?: boolean;
   runtimeUnsettled?: { attempts: number; knownPartialUsd: number; chargedPartialUsd: number };
   threadUrl?: string;
   documents?: Array<{ label: string; url: string }>;
@@ -117,10 +119,10 @@ export function renderChannelConfigCard(input: ChannelConfigCardInput): Business
 
 const statuses: Record<string, { label: string; next: string; active?: boolean; color?: string }> = {
   active: { label: '执行中', next: '正在处理当前步骤；可在项目话题里补充信息。', active: true },
-  queued: { label: '执行中', next: '正在处理当前步骤；可在项目话题里补充信息。', active: true },
+  queued: { label: '排队中', next: '等待开始下一步，可在项目话题里补充信息。', active: true },
   running: { label: '执行中', next: '正在处理当前步骤；可在项目话题里补充信息。', active: true },
-  waiting_gate: { label: '等你确认', next: '请打开项目话题，查看关口卡并确认或打回。', active: true, color: 'orange' },
-  budget_paused: { label: '预算暂停', next: '请先查看预算，按项目话题中的说明调整后续跑。', active: true, color: 'orange' },
+  waiting_gate: { label: '等待负责人确认', next: '请负责人打开项目话题，核对最新内容后确认或打回。', active: true, color: 'orange' },
+  budget_paused: { label: '预算暂停', next: '请负责人核对费用和预算上限，再决定如何处理。', active: true, color: 'orange' },
   failed: { label: '需要处理', next: '请先查看项目状态，处理阻塞原因后重试。', color: 'red' },
   stopped: { label: '已停止', next: '本次执行已停止，已有交付仍可查看。', color: 'grey' },
   done: { label: '已完成', next: '请查看交付内容；新需求可用 /new 立项。', color: 'green' },
@@ -145,11 +147,14 @@ export function renderProjectSummaryCard(input: ProjectSummaryCardInput): Busine
   const role = input.roleName ? `｜${display(input.roleName, 28, '负责同事')}` : '';
   const pendingAmount = (value: number) => `$${value > 0 && value < .00005 ? value.toPrecision(3) : value.toFixed(4)}`;
   const unsettled = Boolean(pending?.attempts);
-  const next = input.status === 'failed' && unsettled
-    ? `费用待核对，暂不能重试。${pending!.attempts} 次运行时尝试未结算；已知部分 ${pendingAmount(pending!.knownPartialUsd)}，其中已入账 ${pendingAmount(pending!.chargedPartialUsd)}；未决金额不重复加入项目累计。`
-    : state.next;
+  const onHold = unsettled && !['running', 'queued', 'active'].includes(input.status);
+  const next = onHold
+    ? `费用待核对，暂不能重试或提额。请联系管理员核对回执。${pending!.attempts} 次运行时尝试未结算；已知部分 ${pendingAmount(pending!.knownPartialUsd)}，其中已入账 ${pendingAmount(pending!.chargedPartialUsd)}；未决金额不重复加入项目累计。`
+    : input.status === 'budget_paused' ? input.budgetMessage || state.next
+      : [state.next, input.budgetMessage].filter(Boolean).join('\n');
+  const lookup = input.status === 'waiting_gate' ? ' · 用 /status 查看哪些项目在等你确认' : '';
   const elements: BusinessCardElement[] = [
-    paragraph(`**${state.label}** · ${markdown(display(input.stageLabel, 44, '项目协作') + role)}`),
+    paragraph(`**${state.label}**${lookup} · ${markdown(display(input.stageLabel, 44, '项目协作') + role)}`),
     paragraph(`下一步：${next}\n预算占用：$${input.spentUsd.toFixed(4)} / $${input.budgetUsd.toFixed(2)}`),
   ];
   if (input.token) {
@@ -175,7 +180,8 @@ export function renderProjectSummaryCard(input: ProjectSummaryCardInput): Busine
     if (used.size === 3) break;
   }
   if (links.length) elements.push({ tag: 'hr' }, paragraph('**查看资料**\n下方入口仅跳转，不会确认或推进流程。'), ...links);
-  return card(`${input.code} · ${display(input.title, 54, '项目')}`, elements, state.color ?? 'blue');
+  return card(`${input.code} · ${display(input.title, 54, '项目')}`, elements, onHold ? 'red' : input.budgetWarning && !['failed', 'done', 'stopped'].includes(input.status)
+    ? 'orange' : state.color ?? 'blue');
 }
 
 export function renderBusinessHelpCard(input: BusinessHelpCardInput): BusinessCard {

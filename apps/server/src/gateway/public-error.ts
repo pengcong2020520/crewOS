@@ -1,3 +1,5 @@
+import { docDeliveryFailureMessage } from '../engine/doc-delivery-outbox.js';
+
 // Only stable diagnostic codes cross the group boundary. Full exceptions remain
 // available in server logs and the project ledger for operators.
 const sandboxInfrastructureCodes = new Set([
@@ -36,6 +38,8 @@ const publicCodes = new Set([
 export function publicFailureSummary(error: unknown): string {
   const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   const candidate = raw.replace(/^(?:(?:Error|SandboxInfrastructureError|RuntimeExecutionError):\s*)+/, '').match(/^([A-Z][A-Z0-9_]{2,63})(?=[:\s]|$)/)?.[1];
+  const delivery = docDeliveryFailureMessage(candidate);
+  if (delivery) return delivery;
   const code = candidate && (publicCodes.has(candidate) || /^MODEL_(?:GATEWAY_)?HTTP_[1-5]\d\d$/.test(candidate))
     ? candidate : 'WORKFLOW_FAILED';
   const hint = code === 'PI_ROUND_LIMIT' ? '角色已达执行轮数上限'

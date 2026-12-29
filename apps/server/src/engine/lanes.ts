@@ -6,6 +6,8 @@ export class Lanes {
   private active: Record<LaneName, number> = { control: 0, standard: 0, heavy: 0 };
   private waiting: Record<LaneName, Waiter[]> = { control: [], standard: [], heavy: [] };
   private readonly listeners = new Set<() => void>();
+  private readonly executing = new Set<string>();
+  isExecuting(projectId: string): boolean { return this.executing.has(projectId); }
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -20,7 +22,7 @@ export class Lanes {
       active: this.active[name], waiting: this.waiting[name].length, capacity: capacities[name],
     }])) as Record<LaneName, { active: number; waiting: number; capacity: number }>;
   }
-  async runInLane<T>(name: LaneName, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  async runInLane<T>(name: LaneName, task: () => Promise<T>, signal?: AbortSignal, projectId?: string): Promise<T> {
     signal?.throwIfAborted();
     if (this.active[name] >= capacities[name] || this.waiting[name].length) {
       await new Promise<void>((resolve, reject) => {
@@ -35,9 +37,12 @@ export class Lanes {
         signal?.addEventListener('abort', waiter.onAbort, { once: true });
         if (signal?.aborted) waiter.onAbort();
       });
-    } else { this.active[name]++; this.changed(); }
+    } else this.active[name]++;
+    if (projectId) this.executing.add(projectId);
+    this.changed();
     try { signal?.throwIfAborted(); return await task(); }
     finally {
+      if (projectId) this.executing.delete(projectId);
       const next = this.waiting[name].shift();
       if (next) {
         if (next.signal && next.onAbort) next.signal.removeEventListener('abort', next.onAbort);

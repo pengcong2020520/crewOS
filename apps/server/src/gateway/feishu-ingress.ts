@@ -11,6 +11,7 @@ export interface InboundGroupMessage {
   chatId: string;
   chatType: 'group' | 'p2p';
   messageId: string;
+  createdAtMs?: number;
   rootId?: string;
   replyToMessageId?: string;
   senderUnionId: string;
@@ -22,7 +23,29 @@ export interface InboundGroupMessage {
 export type IngressResult =
   | { kind: 'ignored'; reason: string }
   | { kind: 'slash'; text: string; resumeProjectId?: string; retryDeliveryProjectId?: string }
-  | { kind: 'project'; project: ProjectRow; isRoot: boolean; inThread: boolean; shouldReply: boolean };
+  | { kind: 'project'; project: ProjectRow; isRoot: boolean; inThread: boolean; shouldReply: boolean; noteAck?: string };
+
+// A thread note supplies context only. No wording here grants a capability,
+// advances a gate, changes an approved answer or dispatches a role.
+function threadIntent(owner: boolean, text: string) {
+  if (!owner || /^[\/#]/.test(text)) return 'discussion';
+  if (/^(?:纠偏|确认要求|明确要求|修改意见)\s*[:：]\s*\S/u.test(text)) return 'requirement';
+  if (/^(?:请(?!问)|补充|重要|务必|需要|必须|不要|保留|改为|更正|修正|纠偏)\s*\S/u.test(text) && !/[?？]$/.test(text)) return 'note';
+  return 'discussion';
+}
+
+function noteConfirmation(status: string, intent: ReturnType<typeof threadIntent>, text: string): string | undefined {
+  if (intent === 'discussion' || status === 'done' || status === 'stopped') return;
+  const recorded = intent === 'requirement' ? '已记下这条要求' : '已记下补充';
+  if (status === 'waiting_gate') return `${recorded}，供后续步骤读取。本轮内容未改，如需返工请打回并写明修改意见。`;
+  if (status === 'failed' || status === 'budget_paused') {
+    // Keep incidental follow-ups quiet while blocked. A marked supplement
+    // or correction still needs confirmation of when it can be considered.
+    const explicit = intent === 'requirement' || /^(?:重要|务必|必须|补充(?:说明|要求)?\s*[:：])/u.test(text);
+    return explicit ? `${recorded}，恢复后供后续步骤读取。项目仍暂停。` : undefined;
+  }
+  return `${recorded}，供后续步骤读取。已开始的步骤不会自动重做。`;
+}
 
 export interface IngressConfig {
   allowedGroupChats: ReadonlySet<string>;
@@ -62,7 +85,7 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
   }
   const slash = (message.mentionedBusinessBot || text.startsWith('/') || Boolean(inThread && current))
     ? handleSlash(db, lanes, { text, chatId: message.chatId, rootId: inThread ? threadRoot : undefined, messageId: message.messageId,
-      actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id),
+      createdAtMs: message.createdAtMs, actorId: message.senderUnionId, currentProject: current, roles: config.pack.manifest.roles.map((role) => role.id),
       releaseGateIds: finalReleaseGateIds(config.pack), runner: config.runner,
       selfMediaDeliveryEnabled: config.selfMediaDeliveryEnabled,
       selfMediaDeliveryRequirements: config.selfMediaDeliveryRequirements })
@@ -75,9 +98,13 @@ export function ingestBusinessMessage(db: CrewDb, lanes: Lanes, config: IngressC
   if (inThread) {
     const project = current;
     if (!project) return { kind: 'ignored', reason: 'UNKNOWN_THREAD' };
-    const recorded = db.emitEvent(project.id, 'thread_message', { messageId: message.messageId, actorUnionId: message.senderUnionId, text }, `message:${message.messageId}`);
-    db.touchProject(project.id);
-    return { kind: 'project', project, isRoot: false, inThread: true, shouldReply: recorded && (message.mentionedBusinessBot || project.owner_union_id === message.senderUnionId) };
+    const owner = project.owner_union_id === message.senderUnionId;
+    const intent = threadIntent(owner, text);
+    const { recorded, overflow } = db.recordThreadMessage(project, { messageId: message.messageId,
+      actorUnionId: message.senderUnionId, text, intent });
+    const noteAck = recorded ? overflow ?? noteConfirmation(project.status, intent, text) : undefined;
+    return { kind: 'project', project, isRoot: false, inThread: true,
+      shouldReply: recorded && (message.mentionedBusinessBot || owner), ...(noteAck ? { noteAck } : {}) };
   }
 
   if (!message.mentionedBusinessBot && !/^\/new(?:\s|$)/i.test(text)) return { kind: 'ignored', reason: 'BOT_NOT_MENTIONED' };

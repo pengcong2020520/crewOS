@@ -8,9 +8,9 @@
 ```mermaid
 flowchart LR
   Pack["crews/<packId> (只读)"] -->|crewpack export-eval-bundle| Bundle["eval-trace Agent Pack (agent.json + role.md + skills/)"]
-  DB["CrewOS SQLite DB (readOnly)"] -->|crewpack export-eval-candidates| Jsonl["脱敏评测集 (.jsonl)"]
+  DB["CrewOS SQLite DB (readOnly)"] -->|crewpack export-eval-candidates| Jsonl["脱敏候选集 (.jsonl)"]
   Bundle --> EvalTrace["eval-trace (eval:pack-upgrade / eval:compare)"]
-  Jsonl --> EvalTrace
+  Jsonl -->|复核业务规则| EvalTrace
   EvalTrace -->|EXTERNAL_AGENT_CMD (1 行 JSON stdin)| Bridge["crewpack eval-bridge (--mode harness|live)"]
   Bridge -->|1 行 JSON stdout| EvalTrace
 ```
@@ -45,7 +45,21 @@ flowchart LR
 
 - **只读保障**：使用 Node 24 `DatabaseSync(dbPath, { readOnly: true })`，不执行任何建表、迁移或写入操作，不改变原库内容。
 - **脱敏规则**：剥离 Bearer/Basic 令牌、常见 API Key（`sk-*`、`ghp_*`、`AIza*` 等）、键值对凭据（`api_key`/`token`/`password`/`secret`）、私钥块、飞书 ID（`ou_*`/`on_*`/`oc_*`/`om_*`/`cli_*`）、邮箱、手机号与身份证号。
-- **每行结构**：`{ id, prompt, l1Assertions, metadata: { packId, packVersion, nodeId, roleId, reason } }`，可直接供 `eval-trace` 的 `npm run eval:compare`（原生支持 `.jsonl`）使用，或转为 JSON 数组供 `npm run eval:pack-upgrade` 使用。
+
+## 候选集复核
+
+**团队包维护者先检查判分依据。** 每行的 `source` 为 `crewos-candidate`。`metadata` 保存来源团队的 `packId`、`packVersion`、`nodeId`、`roleId`、脱敏原因 `reason` 和规则状态 `ruleStatus`。错答摘录只在导出时核对，不复制到题面或元数据。
+
+| `metadata.ruleStatus` | 如何使用 |
+| --- | --- |
+| `needs_manual_rule` | 仅待人工补充业务规则。只有理由、项目故障摘要、证据不全、单位不一致、出现歧义或涉及敏感信息时，先隔离这行。在独立副本补齐可验证的业务条件，用正反答案复核后再纳入评测。 |
+| `explicit_correction` | 仅适用于能互相印证的人工打回。原需求明确给出上限，旧稿包含相同单位的错值，反馈明确要求从该错值改成需求值。复核后可做这条具体规则的离线回归。 |
+
+例如，合成题要求每批最多 `500 files`，错稿为 `100 files`，反馈为 `Incorrect limit. Replace 100 with 500 files.`。原有完成状态、Markdown 结构和长度检查继续生效。正文须明确给出正确上限，正文或回复混入原错值、其他冲突上限或否定更正时不能通过。自动识别只覆盖限定的中英文句式、正整数和单位，不能证明全文业务正确。
+
+**Eval Trace 接入维护者**应在数据归一化及执行前检查来源和规则状态。对 CrewOS 候选，只有状态明确且 `l1Assertions.checks` 中确有正文 `regexInclude` 和全输出 `regexExclude` 业务约束时才进入离线评分。缺少状态的旧导出与待补规则行单列，排除在运行、通过率及发布判定之外。保留来源与规则状态供报告复核，不能据此授予人工审核或付费运行资格。
+
+部分读取器会丢弃 `metadata`。待补规则行因此还带有 `requires-business-rule` 检查，阻止任何非空正文仅凭排版通过。看到这项拦截应返回人工复核，不计为模型答错。补好真实约束后再移除拦截。
 
 ## 跨仓库运行 `eval:pack-upgrade` 实操步骤
 
@@ -71,12 +85,23 @@ node dist/packages/cli/src/cli.js export-eval-bundle \
 ### 步骤 2：准备数据集（可从 CrewOS 历史库导出或手工编写）
 
 ```bash
-# 从只读库导出脱敏候选集（.jsonl，可直接用于 eval:compare）
+# 从隔离副本导出，按上文复核候选，原始 JSONL 留在本地
 node dist/packages/cli/src/cli.js export-eval-candidates \
-  ./data/crewos.db /tmp/candidates.jsonl --limit 20
+  /path/to/isolated.sqlite /tmp/candidates.jsonl --limit 20
 
-# 如需交给 eval:pack-upgrade（要求 JSON 数组文件），可将 .jsonl 转为 .json：
-node -e "const fs=require('node:fs');const rows=fs.readFileSync('/tmp/candidates.jsonl','utf8').trim().split('\n').filter(Boolean).map(JSON.parse);fs.writeFileSync('/tmp/cases.json',JSON.stringify(rows,null,2)+'\n');"
+# 只将复核过的明确更正行转换为 eval:pack-upgrade 所需的 JSON 数组
+node --input-type=module <<'JS'
+import { readFileSync, writeFileSync } from 'node:fs';
+const rows = readFileSync('/tmp/candidates.jsonl', 'utf8').split('\n').filter(Boolean).map(JSON.parse);
+const cases = rows.filter(row => row.source === 'crewos-candidate'
+  && row.metadata?.ruleStatus === 'explicit_correction'
+  && row.l1Assertions?.checks?.some(c => c.type === 'regexInclude' && c.target === 'document')
+  && row.l1Assertions.checks.some(c => c.type === 'regexExclude' && c.target === 'all')
+  && !row.l1Assertions.checks.some(c => c.id === 'requires-business-rule'));
+console.log('待复核', rows.length - cases.length, '可供离线检查', cases.length);
+if (!cases.length) throw new Error('请先补充业务规则');
+writeFileSync('/tmp/cases.json', JSON.stringify(cases, null, 2) + '\n', { mode: 0o600 });
+JS
 ```
 
 ### 步骤 3：通过 `EXTERNAL_AGENT_CMD` 运行 `eval-trace` 门禁

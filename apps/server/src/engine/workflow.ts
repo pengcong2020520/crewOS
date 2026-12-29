@@ -10,6 +10,8 @@ import { contentValidationFailure, docDeliveryClaimFailure } from '../../../../p
 import { hashPack, hashPackSync } from '../../../../packages/protocol/src/hash.js';
 import { hashSourceArtifacts } from '../../../../packages/protocol/src/source-hash.js';
 import { Lanes } from './lanes.js';
+import { budgetLimitReason, budgetPause, hasUnsettledAttempts, warnIfNeeded } from './budget-state.js';
+import { ensureGateRound, verifyCommittedArtifact, verifyGateAudit } from './gate-round.js';
 import { Publication, publicationCommitKey, recoverProjectPublications } from './artifact-publication.js';
 import { deliverPendingDocs, enqueueDocDeliveries } from './doc-delivery-outbox.js';
 import { ProjectExecutionLease } from './project-execution-lease.js';
@@ -139,7 +141,17 @@ export class WorkflowRunner {
         return this.db.getProject(projectId)!;
       }
       if (node.type === 'human_gate') {
-        this.db.transaction(() => { this.db.setProjectState(projectId, node.id, 'waiting_gate'); this.db.emitEvent(projectId, 'gate_waiting', { nodeId: node.id }, `gate:${projectId}:${node.id}:waiting`); });
+        this.db.transaction(() => {
+          const current = this.db.getProject(projectId)!;
+          if (current.current_node_id !== node.id || !['queued', 'waiting_gate'].includes(current.status)) return;
+          if (current.status !== 'waiting_gate') {
+            // Replaying a checkpoint after a source change may have left a
+            // previous wait without a human decision. Invalidate its cards
+            // before opening the next round, never while resuming a live wait.
+            this.db.setProjectState(projectId, node.id, 'waiting_gate');
+          }
+          ensureGateRound(this.db, this.repoRoot, this.db.getProject(projectId)!, this.pack);
+        });
         await syncSharedFactBoard(this.db, this.repoRoot, projectId, this.pack).catch(() => {});
         return this.db.getProject(projectId)!;
       }
@@ -207,7 +219,7 @@ export class WorkflowRunner {
       errorCode = 'ACCEPTANCE_PROBE_FAILED';
       const outcome = await this.lanes.runInLane('heavy', () => this.blackBoxProbe!.run({
         project, node, pack: this.pack, artifactsDir, spec, sourceHash, signal,
-      }), signal);
+      }), signal, project.id);
       this.assertRunning(project.id, signal);
       if (sourceHash && sourceHash !== await this.codeSourceHash(artifactsDir,
         this.sourceArtifacts(node, 'auditor_verified_real_files'))) throw new Error('ACCEPTANCE_SOURCE_CHANGED');
@@ -330,7 +342,7 @@ export class WorkflowRunner {
       result = await this.lanes.runInLane(lane, () => this.executor.execute({
         project, node, workspace, pack: this.pack, acceptancePolicy: this.acceptancePolicy,
         idempotencyKey: `${project.id}:${node.id}:${lineage}`, signal,
-      }), signal);
+      }), signal, project.id);
       if (!Number.isFinite(result.costUsd) || result.costUsd < 0) throw new Error('INVALID_COST');
       if ((role.runtime === 'pi' || role.runtime === 'codex') && !result.attemptId) throw new Error('RUNTIME_ATTEMPT_REQUIRED');
     } catch (error) {
@@ -344,13 +356,14 @@ export class WorkflowRunner {
           costUsd: Number.isFinite(known) && known >= 0 ? known : 0 });
         if (Number.isFinite(billed) && billed > 0) this.db.addCost(project.id, billed);
         const cancelled = signal.aborted || this.db.getProject(project.id)?.status === 'stopped';
+        const outcome = error && typeof error === 'object' && 'outcome' in error ? error.outcome : undefined;
         if (error && typeof error === 'object' && 'inputTokens' in error && 'outputTokens' in error) {
           this.db.emitEvent(project.id, cancelled ? 'agent_execution_cancelled'
             : budgetCircuit ? 'agent_execution_budget_paused' : 'agent_execution_failed', { nodeId: node.id, roleId: role.id,
             inputTokens: Number(error.inputTokens) || 0, outputTokens: Number(error.outputTokens) || 0,
             cacheReadTokens: 'cacheReadTokens' in error ? Number(error.cacheReadTokens) || 0 : 0,
             model: 'modelUsed' in error ? error.modelUsed : undefined, costUsd: billed, attemptId,
-            costKnown: !('outcome' in error && error.outcome === 'unknown') });
+            costKnown: outcome !== 'unknown', outcome });
         }
         if (cancelled) {
           this.db.emitEvent(project.id, 'step_cancelled', { nodeId: node.id, incurredCostUsd: billed });
@@ -358,7 +371,10 @@ export class WorkflowRunner {
         }
         if (budgetCircuit) {
           this.db.setProjectState(project.id, node.id, 'budget_paused', 'BUDGET_CIRCUIT_OPEN');
-          this.db.emitEvent(project.id, 'budget_paused', { nodeId: node.id, spentUsd: this.db.getProject(project.id)?.spent_usd });
+          const current = this.db.getProject(project.id)!;
+          const reason = outcome === 'unknown' ? 'unknown' : attemptId && outcome === 'not_started' ? 'local'
+            : budgetLimitReason(current, known, node.agentLimits?.maxCostUsd);
+          this.db.emitEvent(project.id, 'budget_paused', { nodeId: node.id, spentUsd: current.spent_usd, reason, attemptId });
           return;
         }
         this.db.setProjectState(project.id, node.id, 'failed', String(error));
@@ -383,20 +399,18 @@ export class WorkflowRunner {
       const charged = runtimeChargeDelta(this.db, { projectId: project.id, nodeId: node.id, roleId: role.id,
         runtime: role.runtime, packHash: project.pack_hash, attemptId: result.attemptId, costUsd: result.costUsd });
       const updated = this.db.addCost(project.id, charged);
-      this.db.emitEvent(project.id, 'telemetry_span', { nodeId: node.id, durationMs: Math.round(performance.now() - started),
+      this.db.emitEvent(project.id, 'telemetry_span', { nodeId: node.id, roleId: role.id, durationMs: Math.round(performance.now() - started),
         model: result.modelUsed, inputTokens: result.inputTokens ?? 0, outputTokens: result.outputTokens ?? 0,
         cacheReadTokens: result.cacheReadTokens ?? 0, costUsd: charged, totalUsd: updated.spent_usd,
         ...(result.attemptId ? { attemptId: result.attemptId, replayed: result.replayed === true } : {}) });
       if (updated.status === 'stopped') return true;
       if (result.costUsd > updated.step_limit_usd || updated.spent_usd >= updated.budget_limit_usd) {
         this.db.setProjectState(project.id, node.id, 'budget_paused', 'BUDGET_CIRCUIT_OPEN');
-        this.db.emitEvent(project.id, 'budget_paused', { nodeId: node.id, spentUsd: updated.spent_usd });
+        this.db.emitEvent(project.id, 'budget_paused', { nodeId: node.id, spentUsd: updated.spent_usd,
+          reason: budgetLimitReason(updated, result.costUsd), attemptId: result.attemptId });
         return true;
       }
-      if (!updated.budget_warned_80 && updated.spent_usd >= updated.budget_limit_usd * this.pack.manifest.budget.warnThresholdRatio) {
-        this.db.raw.prepare('UPDATE projects SET budget_warned_80=1 WHERE id=?').run(project.id);
-        this.db.emitEvent(project.id, 'budget_warning', { spentUsd: updated.spent_usd });
-      }
+      warnIfNeeded(this.db, updated, this.pack.manifest.budget.warnThresholdRatio);
       return false;
     });
     if (paused) return;
@@ -693,6 +707,8 @@ export class WorkflowRunner {
       if (!project) throw new Error('PROJECT_NOT_FOUND');
       if (project.owner_union_id !== actorId) throw new Error('GATE_FORBIDDEN');
       if (project.status !== 'waiting_gate') throw new Error('GATE_NOT_WAITING');
+      if (project.pack_id !== this.pack.manifest.id || project.pack_version !== this.pack.manifest.version ||
+        project.pack_hash !== hashPackSync(this.pack.dir)) throw new Error('PACK_PIN_MISMATCH');
       const node = nodeById(this.pack, project.current_node_id);
       if (node.type !== 'human_gate') throw new Error('NODE_NOT_GATE');
       const predecessor = this.pack.workflow.nodes.find((item) => item.next === node.id && item.type === 'task');
@@ -712,34 +728,6 @@ export class WorkflowRunner {
         if (!realFile.startsWith(realRoot + path.sep)) throw new Error('GATE_ARTIFACT_PATH_INVALID');
         return realFile;
       };
-      const verifyCommittedArtifact = (producer: WorkflowNode, artifactId: string,
-        bytes: Buffer, failure: string): void => {
-        const runtime = this.pack.manifest.roles.find((role) => role.id === producer.role)?.runtime;
-        const actual = createHash('sha256').update(bytes).digest('hex');
-        const checkpoint = this.db.raw.prepare("SELECT runtime_kind FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'")
-          .get(projectId, producer.id) as { runtime_kind: string } | undefined;
-        const declaration = this.artifact(artifactId);
-        const revision = this.db.raw.prepare(`SELECT content_sha256,rel_path,created_by_agent,trigger_reason FROM artifact_revisions
-          WHERE project_id=? AND artifact_id=? ORDER BY version DESC LIMIT 1`)
-          .get(projectId, artifactId) as { content_sha256: string; rel_path: string; created_by_agent: string;
-            trigger_reason: string } | undefined;
-        if (!checkpoint || checkpoint.runtime_kind !== runtime || !revision || revision.rel_path !== declaration.path
-          || revision.created_by_agent !== producer.role || revision.trigger_reason !== `workflow:${producer.id}`
-          || revision.content_sha256 !== actual) throw new Error(failure);
-      };
-      const verifyAuditArtifact = (review: WorkflowNode, artifactId: string, bytes: Buffer, failure: string): void => {
-        const runtime = this.pack.manifest.roles.find((role) => role.id === review.role)?.runtime;
-        if (runtime && runtime !== 'harness') {
-          // Persisted runtimes publish revisions with the checkpoint. Progress
-          // events are not proof of the bytes currently awaiting approval.
-          verifyCommittedArtifact(review, artifactId, bytes, failure);
-          return;
-        }
-        const actual = createHash('sha256').update(bytes).digest('hex');
-        const event = this.db.raw.prepare("SELECT json_extract(payload_json,'$.sha256') AS sha FROM project_events WHERE project_id=? AND kind='agent_tool_call' AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
-          .get(projectId, review.id, artifactId) as { sha: string } | undefined;
-        if (!event?.sha || event.sha !== actual) throw new Error(failure);
-      };
       if (decision === 'approve' && predecessor) {
         const checkpoint = this.db.raw.prepare("SELECT 1 FROM step_checkpoints WHERE project_id=? AND node_id=? AND status='done'").get(projectId, predecessor.id);
         if (!checkpoint) throw new Error('GATE_UPSTREAM_NOT_COMPLETE');
@@ -748,7 +736,7 @@ export class WorkflowRunner {
           // Any persisted runtime uses the same publication proof as reviews.
           for (const id of predecessor.outputs ?? []) {
             const declaration = this.artifact(id);
-            verifyCommittedArtifact(predecessor, id, readFileSync(safePublished(declaration.path)),
+            verifyCommittedArtifact(this.db, this.pack, projectId, predecessor, id, readFileSync(safePublished(declaration.path)),
               `GATE_ARTIFACT_TAMPERED: ${id}`);
           }
         }
@@ -772,7 +760,7 @@ export class WorkflowRunner {
           if (this.blackBoxProbe && spec) {
             const bytes = readFileSync(safePublished(spec.path));
             const producer = this.pack.workflow.nodes.find(n => n.outputs?.includes(spec.id));
-            if (producer) verifyCommittedArtifact(producer, spec.id, bytes, 'RELEASE_ACCEPTANCE_SPEC_CHANGED');
+            if (producer) verifyCommittedArtifact(this.db, this.pack, projectId, producer, spec.id, bytes, 'RELEASE_ACCEPTANCE_SPEC_CHANGED');
             const digest = createHash('sha256').update(bytes).digest('hex');
             if (!this.hasAcceptanceReceipt(projectId, release.auditNodeId, sourceHash, digest)) {
               throw new Error('RELEASE_ACCEPTANCE_MISSING');
@@ -781,10 +769,9 @@ export class WorkflowRunner {
           const binding = this.db.raw.prepare('SELECT feishu_doc_id,last_synced_ver FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
             .get(projectId, release.documentArtifactId) as { feishu_doc_id: string; last_synced_ver: number } | undefined;
           if (!binding?.feishu_doc_id || binding.last_synced_ver < 1) throw new Error('RELEASE_DOC_NOT_SYNCED');
-          const audit = readFileSync(safePublished(this.artifact(release.auditArtifactId).path), 'utf8');
-          if (!isAuditVerdictPassed(audit)) throw new Error('RELEASE_AUDIT_NOT_PASSED');
-          verifyAuditArtifact(nodeById(this.pack, release.auditNodeId), release.auditArtifactId,
-            Buffer.from(audit), 'RELEASE_AUDIT_TAMPERED');
+          const audit = readFileSync(safePublished(this.artifact(release.auditArtifactId).path));
+          verifyGateAudit(this.db, this.pack, projectId, nodeById(this.pack, release.auditNodeId),
+            release.auditArtifactId, audit, 'RELEASE_AUDIT_NOT_PASSED', 'RELEASE_AUDIT_TAMPERED');
           const doc = readFileSync(safePublished(this.artifact(release.documentArtifactId).path), 'utf8');
           const synced = this.db.raw.prepare("SELECT json_extract(payload_json,'$.contentHash') AS sha FROM project_events WHERE project_id=? AND kind='feishu_doc_synced' AND json_extract(payload_json,'$.artifactId')=? ORDER BY seq DESC LIMIT 1")
             .get(projectId, release.documentArtifactId) as { sha: string } | undefined;
@@ -797,9 +784,9 @@ export class WorkflowRunner {
         if (!checkpoint) throw new Error('GATE_REVIEW_NOT_COMPLETE');
         const verdictId = reviewPredecessor.validatorConfig?.audit_verdict_pass?.artifactId;
         if (!verdictId) throw new Error('GATE_REVIEW_VERDICT_UNDECLARED');
-        const verdict = readFileSync(safePublished(this.artifact(verdictId).path), 'utf8');
-        if (!isAuditVerdictPassed(verdict)) throw new Error('GATE_REVIEW_NOT_PASSED');
-        verifyAuditArtifact(reviewPredecessor, verdictId, Buffer.from(verdict), 'GATE_REVIEW_ARTIFACT_TAMPERED');
+        const verdict = readFileSync(safePublished(this.artifact(verdictId).path));
+        verifyGateAudit(this.db, this.pack, projectId, reviewPredecessor, verdictId,
+          verdict, 'GATE_REVIEW_NOT_PASSED', 'GATE_REVIEW_ARTIFACT_TAMPERED');
         for (const artifact of this.pack.manifest.artifacts.filter((item) => item.syncFeishuDoc)) {
           const currentHash = createHash('sha256').update(readFileSync(safePublished(artifact.path))).digest('hex');
           const binding = this.db.raw.prepare('SELECT feishu_doc_id FROM feishu_doc_bindings WHERE project_id=? AND artifact_id=?')
@@ -815,6 +802,7 @@ export class WorkflowRunner {
           }
         }
       }
+      const identity = ensureGateRound(this.db, this.repoRoot, project, this.pack);
       const next = decision === 'approve' ? node.next : node.rejectTarget;
       if (!next) throw new Error(`NO_GATE_TARGET: ${node.id}`);
       if (decision === 'reject') {
@@ -855,8 +843,8 @@ export class WorkflowRunner {
           this.db.raw.prepare('DELETE FROM step_checkpoints WHERE project_id=? AND node_id=?').run(projectId, next);
         }
       }
-      this.db.setProjectState(projectId, next, 'queued');
-      this.db.emitEvent(projectId, 'gate_decision', { nodeId: node.id, decision, actorId, answers });
+      this.db.setProjectState(projectId, next, 'queued', null, decision);
+      this.db.emitEvent(projectId, 'gate_decision', { ...identity, decision, actorId, answers });
       const updated = this.db.getProject(projectId)!;
       try { syncSharedFactBoardSync(this.db, this.repoRoot, projectId, this.pack); } catch { /* best-effort inside tx */ }
       return updated;
@@ -871,9 +859,7 @@ export class WorkflowRunner {
       if (project.status !== 'failed') throw new Error('RETRY_NOT_FAILED');
       // Cost top-up reconciliation for the retired runtime was removed with it; any attempt
       // whose outcome is not settled keeps blocking a manual retry.
-      const openAttempts = this.db.raw.prepare("SELECT 1 FROM runtime_attempts WHERE project_id=? AND state IN ('running','unknown')")
-        .all(projectId);
-      if (openAttempts.length) {
+      if (hasUnsettledAttempts(this.db, projectId)) {
         throw new Error('RETRY_RUNTIME_UNSETTLED');
       }
       if (project.spent_usd >= project.budget_limit_usd) throw new Error('RETRY_BUDGET_EXHAUSTED');
@@ -917,6 +903,8 @@ export class WorkflowRunner {
     const activeLease = () => Boolean(this.db.raw.prepare(`SELECT 1 FROM project_execution_leases
       WHERE project_id=? AND expires_at_ms>?`).get(projectId, Date.now()));
     if (this.inFlight.has(projectId) || activeLease()) throw new Error('BUDGET_RESTART_IN_FLIGHT');
+    const { priorAttemptCostUsd } = budgetPause(this.db, project);
+    if (priorAttemptCostUsd === undefined) throw new Error('BUDGET_RESTART_COST_UNKNOWN');
     if (this.pack.manifest.executionMode === 'reference-only' || this.executor.budgetRestartMode !== 'new-attempt-with-draft') {
       throw new Error('BUDGET_RESTART_RUNTIME_UNSUPPORTED');
     }
@@ -929,11 +917,6 @@ export class WorkflowRunner {
     if ((node.type !== 'task' && node.type !== 'review') || (role?.runtime !== 'pi' && role?.runtime !== 'codex')) {
       throw new Error('BUDGET_RESTART_RUNTIME_UNSUPPORTED');
     }
-    const paused = this.db.raw.prepare(`SELECT payload_json FROM project_events WHERE project_id=?
-      AND kind='agent_execution_budget_paused' AND json_extract(payload_json,'$.nodeId')=? ORDER BY seq DESC LIMIT 1`)
-      .get(projectId, node.id) as { payload_json: string } | undefined;
-    const priorAttemptCostUsd = paused ? Number((JSON.parse(paused.payload_json) as { costUsd?: number }).costUsd) : NaN;
-    if (!Number.isFinite(priorAttemptCostUsd) || priorAttemptCostUsd < 0) throw new Error('BUDGET_RESTART_COST_UNKNOWN');
     const draft = inspectBudgetRestartDraft(this.repoRoot, project.id, node, this.pack);
     return this.db.transaction(() => {
       const already = this.db.raw.prepare('SELECT project_id,payload_json FROM project_events WHERE dedup_key=?')
@@ -949,8 +932,14 @@ export class WorkflowRunner {
         throw new Error('BUDGET_RESTART_STATE_CHANGED');
       }
       if (!pinnedPackMatches(fresh)) throw new Error('BUDGET_RESTART_PACK_MISMATCH');
-      this.db.raw.prepare('UPDATE projects SET budget_limit_usd=?,step_limit_usd=? WHERE id=?')
-        .run(totalCents / 100, stepCents / 100, projectId);
+      if (fresh.current_node_id !== project.current_node_id || fresh.spent_usd !== project.spent_usd ||
+        fresh.budget_limit_usd !== project.budget_limit_usd || fresh.step_limit_usd !== project.step_limit_usd) {
+        throw new Error('BUDGET_RESTART_STATE_CHANGED');
+      }
+      if (budgetPause(this.db, fresh).priorAttemptCostUsd !== priorAttemptCostUsd) throw new Error('BUDGET_RESTART_COST_UNKNOWN');
+      const warning = fresh.spent_usd >= totalCents / 100 * this.pack.manifest.budget.warnThresholdRatio;
+      this.db.raw.prepare('UPDATE projects SET budget_limit_usd=?,step_limit_usd=?,budget_warned_80=? WHERE id=?')
+        .run(totalCents / 100, stepCents / 100, warning ? 1 : 0, projectId);
       this.db.setProjectState(projectId, node.id, 'queued');
       const audited = this.db.emitEvent(projectId, 'budget_attempt_restarted', {
         nodeId: node.id, actorId, messageId, oldStepUsd: fresh.step_limit_usd,

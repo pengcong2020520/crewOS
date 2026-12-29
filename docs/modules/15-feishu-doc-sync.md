@@ -25,7 +25,9 @@
 - **局部替换**：新章节先插到旧章节首块索引，再删除旧块；删除前必须重新读取一级块列表并确认旧块连续、与本地映射一致。修改第二节时第一、三节一级块 ID 不得变化。支持新增、删除章节；已有章节重排先拒绝，避免块与评论锚点错位。
 - **并发与恢复**：每次外部写入前将 pending 操作、稳定 `client_token`、预期 revision、旧块 ID、转换所得一级块的类型与文本签名和章节块数持久化。Image 创建的 token 包含此次写入的基准 revision；同一 Mermaid 图在后来只改正文时会创建新的章节 Image 块，不会命中飞书上次请求的幂等结果。每次写入均携带 `document_revision_id`；远端 revision 与预期不符则停止，不覆盖人工编辑。创建返回后读回块，确认新增段落数量、类型、文本、原有块 ID 的前后顺序均与 pending 完全一致；进程在调用后、落库前崩溃时，只能在远端 revision 恰为预期的下一版且上述条件完全吻合时恢复，否则 fail closed。一个章节完成后立即持久化新映射，整篇 hash 仅在全部章节完成后更新。
 - **停止边界**：工作流传入的 `AbortSignal` 贯穿章节读写、素材上传和 Mermaid 子进程。停止后不再发起下一次 SDK 调用；已发出的远端写入可能完成，保留本地 binding/pending，由下次按 revision 与块状态恢复。取消异常不得被包装为普通飞书 API 错误。
-- **工作流投递边界**：工作流本地发布事务同时登记文档 outbox，事务成功后才调用本适配器。同步失败时书签和正式产物仍有效，后续节点等待投递；服务启动或项目续跑按原 Markdown/hash 重试。本适配器必须保持同一目标内容的幂等与远端 revision 验真；outbox 确认失败后的重试不能产生第二个可见文档或重复块。`/stop` 不自动清空未投递项。
+- **工作流在本地发布事务中登记文档投递**，提交后才调用适配器。后续节点等待原稿投递和哈希核验成功。远端成功、本地确认失败时，恢复须核验同一目标和修订，避免重复建文档或插块。`/stop` 保留未投递项。
+- **文档冲突时，负责人先与管理员核对两版**。飞书版本变化或无法核对章节时，系统暂停同步，保留飞书上的修改和本地发布稿。处理差异后，由负责人在原话题发送 `/retry`。重试仍检查原文档的版本和块映射。它不会强制覆盖、自动合并或跳过审批。
+- **维护者可从 `feishu_doc_delivery_blocked` 事件核对原因**。版本冲突立即停止自动重试。临时故障按同一投递记录累计，首次尝试后最多自动重试两次，重启不重置。需要人工处理时，排队中的项目在当前书签进入 `failed`，待投递项保留原文和失败原因。重试沿用负责人权限、费用核对与预算检查，已发布的角色步骤不重跑。
 - **旧版绑定**：旧记录若尚未写入正文，可升级为 v2 后继续初次同步；旧记录若只有整篇 `CrewOS-Sync` 标记、无章节块 ID，则必须由[专用迁移命令](../implementation/feishu-doc-legacy-migration.md)提供原次同步的旧 Markdown。迁移前确认本地旧稿 hash、远端 marker、revision、转换后一级块的类型与文本逐块一致，再把旧块 ID 按标题锚点归入 `section_map_json`；任何一项不一致就停止，要求人工选择处理范围。迁移只更新本地映射，不写远端正文。无法取得旧稿时，相同内容可重试，不同内容不能自动改稿。
 - **图表**：官方[文档块概述](https://open.feishu.cn/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/docs)列出创建嵌套块和删除子块接口，并明确 Diagram 块不支持作为新子块插入。[飞书更新日志](https://open.feishu.cn/changelog)说明可创建空白 Board 块，但空白 Board 不等于 Mermaid DSL 已渲染。[Markdown 转块接口](https://open.feishu.cn/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/document-docx/docx-v1/document/convert)说明了图片路径：配置 `CREWOS_MERMAID_CLI_PATH` 指向精确版本 `@mermaid-js/mermaid-cli@12.2.0`，限制外部 URL/指令并以 2 倍比例渲染 PNG；在相应章节末创建 Image 块，以[上传素材接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/drive-v1/media/upload_all)指定 `parent_type=docx_image`、`parent_node=Image BlockID`，再以[更新块接口](https://open.feishu.cn/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/document-docx/docx-v1/document-block/patch)的 `replace_image` 绑定图片 token。每次文档编辑前记录 pending/revision；上传后丢响应可能产生不可见孤儿素材，但不能重复创建可见图片块。未配置渲染器时保留 Mermaid 代码块作为可读降级，不标记为可视验收。图片是栅格图，不是可编辑画板；生产隔离运行环境仍待验证。
 - **常驻渲染运行时**：Mermaid CLI 使用独立的、带 lockfile 的精确版本安装，不进入主服务的 `npm ci` 依赖，也不依赖临时目录。macOS LaunchAgent 在替换旧服务前检查 `.env.local` 中显式配置的 CLI 与 Chrome 绝对路径、可执行性、CLI 版本及固定合成图的 PNG 试渲染；检查失败时保留旧服务。未配置 CLI 时继续按代码块降级。渲染子进程需能在 LaunchAgent 的精简 `PATH` 下找到当前 Node；这项配置只用于测试租户常驻服务，生产无网隔离仍单独验收。
@@ -53,7 +55,8 @@
 - 修改第二节后第一、三节 `sha256` 与一级块 ID 均不变，第二节旧块被替换且不会重复追加。
 - 模拟插入成功后进程崩溃，再调用同步可从远端块数量、类型、文本与旧块位置恢复；模拟删除成功后崩溃亦可恢复，不重复删除。篡改插入块文本或类型必须拒绝恢复。
 - 新旧文档正文不含 `CrewOS-Section`；旧 v2 标记逐块清理且其他块 ID 不变，标记删除丢响应可恢复，人工改标记或增加陌生块则不删除。
-- 远端人工编辑导致 revision 漂移时，任何插入/删除前都停在冲突错误；旧块不连续或出现陌生块也停止。
+- 远端人工编辑导致 revision 漂移时，任何插入/删除前都停在冲突错误；旧块不连续或出现陌生块也停止。负责人稍后用 `/status` 查询时仍能看到冲突原因和处理顺序，其他成员不会收到重试指引。
+- `test/doc-delivery-recovery.test.ts` 用隔离 SQLite、真实工作流和模拟 Docx 检查冲突、重启、有限重试及负责人恢复。模拟十分钟并补充两条话题消息，同一冲突只触发一次版本读取和一次提示。已同步的旧文档即使保留同步标记，修订变化后也不能直接确认交付。
 - 旧版无映射绑定的不同内容明确拒绝自动覆盖，避免损失可能存在的批注。
 - 迁移旧文档时，旧 Markdown/marker/revision/块序任一项不匹配即不写本地映射，远端零编辑；匹配后仅补 map，再改第二节时第一、三节旧块 ID 保持不变。
 - 配置渲染器时，合法 Mermaid fence 在同节生成 PNG Image 块；上传和 `replace_image` 成功后才记入 hash 映射，插入/绑定丢响应重试不重复可见块。未配置时保留代码块且明示降级。只有真实租户验收后才能宣称图片展示完成；原生画板另验。
