@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
+import { verifyC1MaskEvidence, type MaskApprovalVerifier } from './mask-evidence.js';
 import {
   editPlanDurationSec, editPlanV2DurationSec, edlV2BlurPadForegroundSize, validateEditPlan, validateEditPlanV2,
   type EditClip, type EditPlan, type EditPlanV2, type EditTitleCard, type EdlV2Source, type EdlV2VideoSegment,
@@ -27,10 +27,10 @@ export interface CompiledFfmpegArgs {
 /** Host-only evidence supplied by a trusted C9 ledger, never by model-authored EDL JSON. */
 export interface EdlV2MaskEvidence {
   hostInputsDir: string;
+  approvalVerifier: MaskApprovalVerifier;
   records: Record<string, {
     manifestPath: string;
     qcPath: string;
-    ownerReviewStatus: 'APPROVED' | 'PENDING_OWNER_REVIEW' | 'REJECTED';
   }>;
 }
 export interface MediaCompilePaths {
@@ -118,64 +118,12 @@ function containedFile(root: string, relativePath: string): string {
   return full;
 }
 
-function hashedRegularFile(file: string, maxBytes: number, keepBytes = false): { sha256: string; bytes?: Buffer } {
-  try {
-    if (typeof file !== 'string' || !path.isAbsolute(file)) fail('EDL_V2_MASK_EVIDENCE_INVALID');
-    const before = lstatSync(file);
-    if (!before.isFile() || before.isSymbolicLink() || before.size <= 0 || before.size > maxBytes) fail('EDL_V2_MASK_EVIDENCE_INVALID');
-    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
-    try {
-      const opened = fstatSync(fd);
-      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) fail('EDL_V2_MASK_EVIDENCE_INVALID');
-      const hash = createHash('sha256');
-      const buffer = Buffer.allocUnsafe(64 * 1024);
-      const chunks: Buffer[] = [];
-      let total = 0;
-      for (;;) {
-        const count = readSync(fd, buffer, 0, buffer.length, null);
-        if (count === 0) break;
-        total += count;
-        if (total > maxBytes) fail('EDL_V2_MASK_EVIDENCE_INVALID');
-        hash.update(buffer.subarray(0, count));
-        if (keepBytes) chunks.push(Buffer.from(buffer.subarray(0, count)));
-      }
-      if (total !== before.size) fail('EDL_V2_MASK_EVIDENCE_INVALID');
-      return { sha256: hash.digest('hex'), ...(keepBytes ? { bytes: Buffer.concat(chunks) } : {}) };
-    } finally { closeSync(fd); }
-  } catch (error) {
-    if (error instanceof Error && error.message === 'EDL_V2_MASK_EVIDENCE_INVALID') throw error;
-    fail('EDL_V2_MASK_EVIDENCE_INVALID');
-  }
-}
-
-function evidenceJson(file: string, expectedSha: string): Record<string, unknown> {
-  const result = hashedRegularFile(file, 1_000_000, true);
-  if (result.sha256 !== expectedSha) fail('EDL_V2_MASK_MISMATCH');
-  try {
-    const parsed: unknown = JSON.parse(result.bytes!.toString('utf8'));
-    const record = asRecord(parsed);
-    if (!record) fail('EDL_V2_MASK_EVIDENCE_INVALID');
-    return record;
-  } catch (error) {
-    if (error instanceof Error && error.message === 'EDL_V2_MASK_EVIDENCE_INVALID') throw error;
-    fail('EDL_V2_MASK_EVIDENCE_INVALID');
-  }
-}
-
 function verifyV2MaskedSource(source: EdlV2Source, evidence: EdlV2MaskEvidence | undefined): void {
   const mask = source.privacy.mask;
   if (!mask) fail('EDL_V2_MASK_REQUIRED');
   if (!evidence || !Object.hasOwn(evidence.records ?? {}, source.id)) fail('EDL_V2_MASK_VERIFICATION_REQUIRED');
   const record = evidence.records[source.id]!;
   if (!record || typeof record !== 'object') fail('EDL_V2_MASK_VERIFICATION_REQUIRED');
-  if (record.ownerReviewStatus !== 'APPROVED') fail('EDL_V2_MASK_NOT_APPROVED');
-  const manifest = evidenceJson(record.manifestPath, mask.manifestSha256);
-  const qc = evidenceJson(record.qcPath, mask.qcSha256);
-  if (manifest.schemaVersion !== 1 || manifest.sourceSha256 !== mask.sourceSha256
-    || manifest.mask !== 'opaque-black' || !Array.isArray(manifest.segments) || manifest.segments.length === 0
-    || qc.schemaVersion !== 1 || qc.status !== 'PASS' || qc.derivativeSha256 !== mask.derivativeSha256) {
-    fail('EDL_V2_MASK_MISMATCH');
-  }
   try {
     const root = absoluteDir(evidence.hostInputsDir);
     if (!lstatSync(root).isDirectory() || lstatSync(root).isSymbolicLink()) fail('EDL_V2_MASK_EVIDENCE_INVALID');
@@ -185,9 +133,17 @@ function verifyV2MaskedSource(source: EdlV2Source, evidence: EdlV2MaskEvidence |
     if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
       fail('EDL_V2_MASK_EVIDENCE_INVALID');
     }
-    if (hashedRegularFile(actualInput, 2_147_483_648).sha256 !== mask.derivativeSha256) fail('EDL_V2_MASK_INPUT_MISMATCH');
+    verifyC1MaskEvidence({
+      sourceSha256: mask.sourceSha256, derivativePath: actualInput,
+      manifestPath: record.manifestPath, qcPath: record.qcPath,
+      expected: { derivativeSha256: mask.derivativeSha256, manifestSha256: mask.manifestSha256, qcSha256: mask.qcSha256 },
+      approvalVerifier: evidence.approvalVerifier,
+    });
   } catch (error) {
     if (error instanceof Error && /^EDL_V2_MASK_/.test(error.message)) throw error;
+    if (error instanceof Error && error.message === 'MASK_NOT_APPROVED') fail('EDL_V2_MASK_NOT_APPROVED');
+    if (error instanceof Error && error.message === 'MASK_EVIDENCE_INPUT_MISMATCH') fail('EDL_V2_MASK_INPUT_MISMATCH');
+    if (error instanceof Error && error.message === 'MASK_EVIDENCE_MISMATCH') fail('EDL_V2_MASK_MISMATCH');
     fail('EDL_V2_MASK_EVIDENCE_INVALID');
   }
 }
