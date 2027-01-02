@@ -267,6 +267,7 @@ export function buildCodexServerArgs(modelId: string, gatewayBaseUrl: string): s
     '-c', 'sandbox_mode="workspace-write"',
     '-c', 'web_search="disabled"',
     '-c', 'project_doc_max_bytes=0',
+    '-c', 'tool_output_token_limit=2048',
     '-c', 'analytics.enabled=false',
     '-c', 'features.multi_agent=false',
     '-c', 'features.apps=false',
@@ -366,7 +367,7 @@ export class CodexAppServerExecutor implements RoleExecutor {
     const handoff = needsTest ? [
       '研发交接：编辑环境只用于读写文件和静态检查。不要在编辑环境启动服务、监听端口或运行测试命令。',
       '实际测试由执行器在独立无网 Docker 中运行并提供 CREWOS_TEST_TMP。两处仅相对路径一致。不得为绕过环境限制改成模拟测试或放宽断言。',
-      '调度器已提供声明输入和技能。只查需要的片段，避免反复打印全文。写齐声明源码和真实测试后立即结束当前回合，等待执行器验证。',
+      '调度器已提供声明输入和技能。只查需要的片段，避免反复打印全文。分文件写入，成功后不要回显源码或补丁；只用简短命令核对路径与大小。写齐声明源码和真实测试后立即结束当前回合，等待执行器验证。',
       '若执行器返回正式失败回执，按回执修复后再次结束回合。取得回执前不得声称测试通过。',
     ].join('') : '';
     const context = await buildExternalRoleContext(this.db, input, {

@@ -1,3 +1,4 @@
+import { encodeCodexRequest } from './codex-request.js';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir } from 'node:fs/promises';
@@ -18,6 +19,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const providerPattern = /^[a-z][a-z0-9-]*$/;
 
 const maxRequestBytes = 256 * 1024;
+// Only loopback staging gets additional space. The lease and supplier cap do not change.
+const maxLocalBytes = 2 * maxRequestBytes;
 const maxResponseBytes = 8 * 1024 * 1024;
 const maxOutputTokensCap = 8192;
 const receiptMaxBytes = 256_000;
@@ -200,8 +203,8 @@ export class CodexAttemptMeter {
     let lastRejection: string | undefined;
     let localRequest = 0;
     let lastOversizedRequest: number | undefined;
-    const checkRequestSize = (size: number) => {
-      if (size <= maxRequestBytes) return;
+    const checkRequestSize = (size: number, limit: number) => {
+      if (size <= limit) return;
       lastOversizedRequest = localRequest;
       throw new Error('CODEX_RELAY_BODY_TOO_LARGE');
     };
@@ -292,7 +295,7 @@ export class CodexAttemptMeter {
         for await (const chunk of req) {
           const bytes = Buffer.from(chunk as Uint8Array);
           size += bytes.length;
-          checkRequestSize(size);
+          checkRequestSize(size, maxLocalBytes);
           chunks.push(bytes);
         }
         let parsed: unknown;
@@ -313,13 +316,13 @@ export class CodexAttemptMeter {
           : (count(requestedMax) && requestedMax >= 1 ? Math.min(requestedMax, maxOutputTokensCap) : 0);
         if (effectiveMaxOutputTokens < 1) throw new Error('CODEX_RELAY_OUTPUT_LIMIT_DENIED');
 
-        const forwardedBody = JSON.stringify({
+        const forwardedBody = encodeCodexRequest({
           ...parsed,
           model: lease.inferenceModel,
           max_output_tokens: effectiveMaxOutputTokens,
           store: false,
-        });
-        checkRequestSize(Buffer.byteLength(forwardedBody, 'utf8'));
+        }, maxRequestBytes);
+        checkRequestSize(Buffer.byteLength(forwardedBody, 'utf8'), maxRequestBytes);
 
         intent = {
           requestId: randomUUID(),
