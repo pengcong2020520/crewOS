@@ -1,3 +1,5 @@
+import { userInfo } from 'node:os';
+import { verifyBifrostRejection } from './bifrost-rejection.js';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,11 +9,11 @@ import { readPiReceiptRun } from '../agents/pi-attempt-meter.js';
 import { PiGatewayClient, piGatewayConfigFromEnv, type PiGatewayConfig } from '../agents/pi-gateway-client.js';
 import type { RuntimeUsageProof } from '../agents/runtime-error.js';
 
-interface Options { root: string; file: string; ref: string; gateway: PiGatewayConfig; confirm?: string }
+interface Options { root: string; file: string; ref: string; gateway: PiGatewayConfig; confirm?: string; bifrostLog?: string }
 interface FailedAttempt {
   attempt_id: string; project_id: string; node_id: string; role_id: string; pack_hash: string; request_key: string;
   input_tokens: number; output_tokens: number; cache_read_tokens: number; cost_usd: number; charged_usd: number;
-  spent_usd: number; step_limit_usd: number; budget_limit_usd: number; updated_at: string;
+  spent_usd: number; step_limit_usd: number; budget_limit_usd: number; dispatched_at: string; updated_at: string;
 }
 
 function requireMatch(ok: unknown, code: string): asserts ok {
@@ -22,7 +24,7 @@ const sameAmount = (a: number, b: number) => Number.isFinite(a) && Number.isFini
 // Read the existing schema directly. An operator's dry run must not migrate or initialize a database.
 function context(db: DatabaseSync, seq: number) {
   const rows = db.prepare(`SELECT a.attempt_id,a.project_id,a.node_id,a.role_id,a.pack_hash,a.request_key,
-    a.input_tokens,a.output_tokens,a.cache_read_tokens,a.cost_usd,a.charged_usd,a.updated_at,
+    a.input_tokens,a.output_tokens,a.cache_read_tokens,a.cost_usd,a.charged_usd,a.dispatched_at,a.updated_at,
     p.spent_usd,p.step_limit_usd,p.budget_limit_usd
     FROM project_refs r JOIN projects p ON p.id=r.project_id JOIN runtime_attempts a ON a.project_id=p.id
     WHERE r.seq=? AND p.status='failed' AND p.current_node_id=a.node_id AND p.pack_hash=a.pack_hash
@@ -54,18 +56,19 @@ function context(db: DatabaseSync, seq: number) {
   return { a, key, history, model: failed.model as string };
 }
 
-async function verify(root: string, target: ReturnType<typeof context>, gateway: PiGatewayConfig) {
+async function verify(root: string, target: ReturnType<typeof context>, gateway: PiGatewayConfig, bifrostLog?: string) {
   const { a } = target;
   const run = await readPiReceiptRun(root, a.project_id, a.role_id, a.attempt_id);
   const lease = await new PiGatewayClient(gateway).leaseWithReceipts(run.id, {
     callerType: 'attempt', projectId: a.project_id, nodeId: a.node_id, attemptId: a.attempt_id,
   });
   const rows = lease.receipts;
+  const rejected = bifrostLog !== undefined;
   requireMatch(Number.isSafeInteger(lease.expiresAt) && lease.expiresAt > 0 && lease.expiresAt < Date.now()
     && lease.lockedReason === null && lease.allowedModels?.length === 1 && lease.allowedModels[0] === run.model
     && target.model === run.model && Number.isFinite(lease.budgetUsd) && lease.spentUsd <= lease.budgetUsd
     && Number.isSafeInteger(lease.maxRequests) && rows.length <= lease.maxRequests && rows.length > 0
-    && Number.isSafeInteger(lease.maxOutputTokens) && rows.length * 2 === run.rows.length, 'PI_FINAL_LEASE_INVALID');
+    && Number.isSafeInteger(lease.maxOutputTokens) && (rows.length + Number(rejected)) * 2 === run.rows.length, 'PI_FINAL_LEASE_INVALID');
   const seen = new Set<string>();
   let input = 0, output = 0, cache = 0, cost = 0;
   for (const [i, remote] of rows.entries()) {
@@ -81,7 +84,7 @@ async function verify(root: string, target: ReturnType<typeof context>, gateway:
       && Object.keys(start).every(k => ['ordinal', 'requestId', 'provider', 'model', 'status', 'inputTokenSemantics'].includes(k)), 'PI_FINAL_RECEIPT_INVALID');
     seen.add(start.requestId);
     seen.add(remote.requestId);
-    if (i + 1 === rows.length) {
+    if (!rejected && i + 1 === rows.length) {
       // No local success, price, or ledger identity may be overwritten by a different one.
       requireMatch(end.status === 'unknown' && end.errorCode === 'ACP_BROKER_REQUEST_INTERRUPTED'
         && modelToolDefinitionHash(end) === modelToolDefinitionHash({ ...start, status: 'unknown',
@@ -103,22 +106,36 @@ async function verify(root: string, target: ReturnType<typeof context>, gateway:
   requireMatch(sameAmount(cost, a.cost_usd) && sameAmount(cost, lease.spentUsd)
     && input === a.input_tokens && output === a.output_tokens && cache === a.cache_read_tokens
     && [input, output, cache].every(Number.isSafeInteger), 'PI_FINAL_TOTAL_MISMATCH');
-  return { receiptSha256: modelToolDefinitionHash({ run, lease }), requests: rows.length };
+  let evidence;
+  if (rejected) {
+    const start = run.rows.at(-2), end = run.rows.at(-1);
+    requireMatch(gateway.mode === 'bifrost' && (gateway.providerId ?? 'opencode-go') === 'opencode-go'
+      && run.provider === 'opencode-go' && rows.length < lease.maxRequests && lease.maxRequestBytes === 256 * 1024
+      && start && end && typeof start.requestId === 'string' && /^[a-f0-9-]{36}$/.test(start.requestId)
+      && !seen.has(start.requestId) && modelToolDefinitionHash(start) === modelToolDefinitionHash({
+        requestId: start.requestId, ordinal: rows.length + 1, provider: run.provider, model: run.model,
+        status: 'started', inputTokenSemantics: 'provider-inclusive-input' })
+      && modelToolDefinitionHash(end) === modelToolDefinitionHash({ ...start, status: 'unknown',
+        errorCode: 'ACP_BROKER_GATEWAY_UNKNOWN' }), 'PI_FINAL_TAIL_INVALID');
+    evidence = verifyBifrostRejection(bifrostLog, run.id, run.model, rows,
+      a.dispatched_at, a.updated_at, lease.expiresAt);
+  }
+  return { receiptSha256: modelToolDefinitionHash({ run, lease, ...evidence }), requests: rows.length, evidence };
 }
 
 /** Operator-only, two-step confirmation of a failed attempt. Never run from startup or the retry handler. */
-export async function reviewPiFinalReceipts({ root, file, ref, gateway, confirm }: Options) {
+export async function reviewPiFinalReceipts({ root, file, ref, gateway, confirm, bifrostLog }: Options) {
   requireMatch(/^P-\d{4,10}$/.test(ref) && (confirm === undefined || /^[a-f0-9]{64}$/.test(confirm)), 'PI_FINAL_USAGE');
   const seq = Number(ref.slice(2));
   const db = new DatabaseSync(file, { readOnly: true });
   let target;
   try { db.exec('BEGIN'); target = context(db, seq); } finally { db.close(); }
-  const proof = await verify(root, target, gateway);
+  const proof = await verify(root, target, gateway, bifrostLog);
   const { a } = target;
   const digest = modelToolDefinitionHash({ ref, target, proof });
   const summary = { ref, node: a.node_id, role: a.role_id, requests: proof.requests, costUsd: a.cost_usd,
     inputTokens: a.input_tokens, outputTokens: a.output_tokens, cacheReadTokens: a.cache_read_tokens,
-    projectSpentUsd: a.spent_usd, digest };
+    projectSpentUsd: a.spent_usd, ...proof.evidence, digest };
   if (confirm === undefined) return { ...summary, applied: false };
   requireMatch(confirm === digest, 'PI_FINAL_CONFIRM_MISMATCH');
   const writable = new DatabaseSync(file);
@@ -136,7 +153,7 @@ export async function reviewPiFinalReceipts({ root, file, ref, gateway, confirm 
       VALUES(?,?,'pi_attempt_receipts_verified','pi-final-receipts',?,?)`)
       .run(a.project_id, 'pi-final:'+a.attempt_id, JSON.stringify({ attemptId: a.attempt_id, nodeId: a.node_id,
         originalError: 'PI_COST_UNKNOWN', additionalCostUsd: 0, receiptSha256: proof.receiptSha256,
-        requests: proof.requests, digest }), now);
+        requests: proof.requests, ...proof.evidence, digest }), now);
     writable.exec('COMMIT');
     return { ...summary, applied: true };
   } finally { writable.close(); } // Closing rolls back any uncommitted transaction.
@@ -144,11 +161,15 @@ export async function reviewPiFinalReceipts({ root, file, ref, gateway, confirm 
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const [ref, flag, confirm] = process.argv.slice(2);
-    requireMatch(ref && (process.argv.length === 3 || (process.argv.length === 5 && flag === '--confirm' && confirm)),
-      'PI_FINAL_USAGE');
+    const [ref, ...args] = process.argv.slice(2);
+    const rejected = args[0] === '--verify-bifrost-rejection';
+    if (rejected) args.shift();
+    const [flag, confirm] = args;
+    requireMatch(ref && (!args.length || (args.length === 2 && flag === '--confirm' && confirm)), 'PI_FINAL_USAGE');
+    const bifrostLog = rejected ? path.join(userInfo().homedir,
+      '.local/share/docker/volumes/crewos-model-gateway_gateway-data/_data/logs.db') : undefined;
     const result = await reviewPiFinalReceipts({ root: process.cwd(), file: path.resolve(process.env.CREWOS_DB_PATH ?? 'data/crewos.sqlite'),
-      ref, gateway: piGatewayConfigFromEnv(process.env), confirm });
+      ref, gateway: piGatewayConfigFromEnv(process.env), confirm, bifrostLog });
     console.log(JSON.stringify(result));
   } catch (err) {
     const code = err instanceof Error && /^PI_[A-Z_]+$/.test(err.message) ? err.message : 'PI_FINAL_EVIDENCE_UNAVAILABLE';

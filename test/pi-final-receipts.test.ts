@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import { strict as assert } from 'node:assert';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -57,7 +58,7 @@ async function fixture(t: TestContext) {
   const run = (confirm?: string) => reviewPiFinalReceipts({ root, file, ref: 'P-0001', gateway, confirm });
   const row = () => db.raw.prepare('SELECT * FROM runtime_attempts').get()!;
   const events = () => db.raw.prepare('SELECT * FROM project_events ORDER BY seq').all();
-  return { run, state, db, projectId, row, events, local, rewrite, call };
+  return { root, file, gateway, run, state, db, projectId, row, events, local, rewrite, call };
 }
 
 test('Pi late receipt needs explicit confirmation and only settles a fully charged failure, once', async t => {
@@ -138,4 +139,98 @@ test('Pi settlement rolls back if it cannot append its audit event', async t => 
   assert.deepEqual(f.row(), before);
   f.db.raw.exec("DROP TRIGGER deny_verification; DELETE FROM project_events WHERE kind='agent_execution_failed'");
   await assert.rejects(f.run(), /PI_FINAL_HISTORY_MISSING/);
+});
+
+async function rejectedFixture(t: TestContext) {
+  const f = await fixture(t);
+  const local = f.local.trim().split('\n').map(s => JSON.parse(s));
+  const tail = { ...local[2], ordinal: 3, requestId: randomUUID() };
+  const receipt = f.state.receipts[1]!;
+  local[3] = { ...local[1], requestId: local[2].requestId, ordinal: 2, costUsd: receipt.costUsd,
+    ledgerRequestId: receipt.requestId, ledgerRawSha256: receipt.rawSha256 };
+  local.push(tail, { ...tail, status: 'unknown', errorCode: 'ACP_BROKER_GATEWAY_UNKNOWN' });
+  const lines = local.map(r => JSON.stringify(r)).join('\n') + '\n';
+  await f.rewrite(lines);
+  f.gateway.mode = 'bifrost';
+  Object.assign(f.state, { maxRequestBytes: 262144 });
+  const time = Date.now() - 10_000;
+  f.db.raw.prepare('UPDATE runtime_attempts SET dispatched_at=?, updated_at=?')
+    .run(new Date(time).toISOString(), new Date(time + 500).toISOString());
+  const file = path.join(f.root, 'logs.db');
+  const log = new DatabaseSync(file);
+  t.after(() => log.close());
+  log.exec(`CREATE TABLE logs (id, timestamp, virtual_key_id, virtual_key_name, provider, model, object_type,
+    status, number_of_retries, fallback_index, prompt_tokens, completion_tokens, cached_read_tokens, error_details, attempt_trail)`);
+  const key = randomUUID();
+  for (const i of [1, 2, 3]) {
+    const bad = i === 3;
+    const timestamp = new Date(time + i * 100).toISOString().replace('T', ' ').replace('Z', '656485+00:00');
+    log.prepare('INSERT INTO logs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(randomUUID(), timestamp,
+      key, 'attempt-' + f.state.id, 'opencode-go', tail.model, 'responses_stream', bad ? 'error' : 'success',
+      0, 0, bad ? 0 : 10, bad ? 0 : 6, bad ? 0 : 2,
+      bad ? JSON.stringify({ is_bifrost_error: false, status_code: 400,
+        error: { code: 'EGRESS_BODY_TOO_LARGE', message: 'EGRESS_BODY_TOO_LARGE' } }) : '',
+      JSON.stringify([{ attempt: 0, triggered_rotation: false,
+        ...(bad ? { failure_class: 'caller_fault', status_code: 400 } : {}) }]));
+  }
+  const verify = (confirm?: string) => reviewPiFinalReceipts({ root: f.root, file: f.file, ref: 'P-0001',
+    gateway: f.gateway, bifrostLog: file, confirm });
+  return { ...f, log, verify, lines };
+}
+
+test('Pi: confirm one proven pre-dispatch rejection without charging again or restarting the project', async t => {
+  const f = await rejectedFixture(t);
+  const original = f.db.getProject(f.projectId);
+  await assert.rejects(f.run(), /PI_FINAL_LEASE_INVALID/);
+  const plan = await f.verify();
+  assert.equal(plan.applied, false);
+  assert.deepEqual([plan.requests, plan.rejectedOrdinal, plan.costUsd], [2, 3, .03]);
+  assert.equal(f.row().state, 'unknown');
+  f.log.prepare('UPDATE logs SET id=? WHERE rowid=3').run(randomUUID());
+  await assert.rejects(f.verify(plan.digest), /PI_FINAL_CONFIRM_MISMATCH/);
+  const next = await f.verify();
+  assert.equal((await f.verify(next.digest)).applied, true);
+  assert.deepEqual(f.db.getProject(f.projectId), original);
+  assert.deepEqual([f.row().state, f.row().charged_usd, f.row().result_json], ['settled', .03, null]);
+  const event = JSON.parse(String(f.events().at(-1)?.payload_json));
+  assert.equal(event.additionalCostUsd, 0);
+  assert.equal(event.rejection, 'EGRESS_BODY_TOO_LARGE');
+  assert.equal(event.gatewayProofSha256, next.gatewayProofSha256);
+  await assert.rejects(f.verify(next.digest));
+});
+
+test('Pi: missing, ambiguous or non-local gateway errors cannot prove non-dispatch', async t => {
+  const f = await rejectedFixture(t);
+  const plan = await f.verify();
+  for (const sql of [
+    'DELETE FROM logs WHERE rowid=3',
+    'INSERT INTO logs SELECT * FROM logs WHERE rowid=1',
+    "UPDATE logs SET virtual_key_name='other' WHERE rowid=3",
+    "UPDATE logs SET virtual_key_id='other' WHERE rowid=3",
+    "UPDATE logs SET provider='other' WHERE rowid=3",
+    "UPDATE logs SET model='other' WHERE rowid=1",
+    'UPDATE logs SET id=(SELECT id FROM logs WHERE rowid=1) WHERE rowid=2',
+    "UPDATE logs SET timestamp='2001-01-01 01:01:01.123+00:00' WHERE rowid=1",
+    'UPDATE logs SET prompt_tokens=11 WHERE rowid=1',
+    'UPDATE logs SET completion_tokens=1 WHERE rowid=3',
+    'UPDATE logs SET number_of_retries=1 WHERE rowid=3',
+    'UPDATE logs SET fallback_index=1 WHERE rowid=1',
+    "UPDATE logs SET attempt_trail='[]' WHERE rowid=3",
+    "UPDATE logs SET error_details=replace(error_details, '400', '502') WHERE rowid=3",
+    "UPDATE logs SET error_details=replace(error_details, 'EGRESS_BODY_TOO_LARGE', 'EGRESS_VENDOR_FAILED') WHERE rowid=3",
+  ]) {
+    // The operator opens a separate read-only connection and sees committed faults only.
+    f.log.exec('CREATE TEMP TABLE saved AS SELECT * FROM logs; ' + sql);
+    await assert.rejects(f.verify(plan.digest), /PI_FINAL_BIFROST_MISMATCH/, sql);
+    f.log.exec('DELETE FROM logs; INSERT INTO logs SELECT * FROM saved; DROP TABLE saved');
+  }
+  f.gateway.mode = 'direct';
+  await assert.rejects(f.verify(), /PI_FINAL_TAIL_INVALID/);
+  f.gateway.mode = 'bifrost';
+  await f.rewrite(f.lines.replace('ACP_BROKER_GATEWAY_UNKNOWN','ACP_BROKER_REQUEST_INTERRUPTED'));
+  await assert.rejects(f.verify(), /PI_FINAL_TAIL_INVALID/);
+  await f.rewrite(f.lines);
+  f.state.receipts.push({ ...f.state.receipts[0]!, ordinal: 3, status: 'unknown', requestId: randomUUID() });
+  await assert.rejects(f.verify());
+  assert.equal(f.row().state, 'unknown');
 });
