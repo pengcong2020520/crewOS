@@ -225,7 +225,7 @@ rl.on('line', async (line) => {
         },
         body: JSON.stringify({
           model: 'gpt-6-luna',
-          input: [{ role: 'user', content: input ?? 'turn ' + turnCount }],
+          input: Array.isArray(input) ? input : [{ role: 'user', content: input ?? 'turn ' + turnCount }],
           max_output_tokens: 512,
         }),
       });
@@ -284,7 +284,14 @@ rl.on('line', async (line) => {
       return;
     }
 
-    const modelRes = await callModel();
+    const modelRes = mode === 'large-history' ? await callModel([
+        { role: 'developer', content: 'Keep the gate' },
+        { role: 'user', content: '验收要求' },
+        { type: 'function_call', name: 'exec_command', call_id: 'first', arguments: '{"cmd":"cat inputs/spec"}' },
+        { type: 'function_call_output', call_id: 'first', output: 'Process exited with code 0\\nOutput:\\nBEGIN' + '中'.repeat(88000) + 'END' },
+        { type: 'function_call', name: 'exec_command', call_id: 'last', arguments: '{"cmd":"ls"}' },
+        { type: 'function_call_output', call_id: 'last', output: 'recent output' },
+      ]) : await callModel();
     if (modelRes.status !== 200) {
       send({ method: 'turn/completed', params: { threadId: msg.params.threadId, turn: { id: turnId, status: 'failed', items: [], error: { message: modelRes.text } } } });
       return;
@@ -1088,4 +1095,28 @@ test('pack validation, doctor, serviceRuntimeCapabilities, factory, public error
     await gw.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('Codex admits one metered request after bounding a large prior shell result', async () => {
+  let forwarded = '';
+  const f = await createCodexWorkflowFixture({ mockMode: 'large-history', supplier: async (_url, init) => {
+    forwarded = Buffer.from(init!.body as Uint8Array).toString('utf8');
+    return billedTurn(false);
+  } });
+  try {
+    assert.equal((await f.runner.resume(f.project.id)).status, 'waiting_gate');
+    assert.equal(f.gw.counts().bifrostInferences, 1);
+    assert.ok(Buffer.byteLength(forwarded) <= 256 * 1024);
+    const { input } = JSON.parse(forwarded);
+    assert.equal(input.length, 6);
+    assert.equal(input[0].content, 'Keep the gate');
+    assert.equal(input[1].content, '验收要求');
+    assert.equal(input[2].arguments, '{"cmd":"cat inputs/spec"}');
+    assert.equal(input[3].call_id, 'first');
+    assert.match(input[3].output, /BEGIN.*CrewOS.*END/s);
+    assert.equal(input[5].output, 'recent output');
+    const [row] = f.db.raw.prepare('SELECT state, charged_usd FROM runtime_attempts').all();
+    assert.equal(row!.state, 'settled');
+    assert.equal(row!.charged_usd, .015);
+  } finally { await f.close(); }
 });
