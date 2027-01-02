@@ -1,5 +1,7 @@
 /** Declarative edit plan. Callers compile this to ffmpeg argv; they never assemble a shell command. */
 
+import { layoutEdlText, type EdlTextBox } from './text-layout.js';
+
 export const EDL_SCHEMA_VERSION = 1 as const;
 export const EDL_MAX_CLIPS = 100;
 export const EDL_MAX_DURATION_MS = 3_600_000;
@@ -222,6 +224,7 @@ export const EDL_V2_MAX_AUDIO_SEGMENTS = 64;
 export const EDL_V2_MAX_VIDEO_SEGMENTS = 64;
 export const EDL_V2_MAX_VIDEO_TRACKS = 8;
 export const EDL_V2_MAX_OVERLAYS = 16;
+export const EDL_V2_MAX_TEXT_CUES = 400;
 
 export interface EdlV2MaskRef {
   sourceSha256: string;
@@ -267,6 +270,8 @@ export interface EdlV2VideoSegment extends EdlV2Range {
 export interface EdlV2VideoTrack { segments: EdlV2VideoSegment[] }
 export interface EdlV2Hold { outputInSec: number; outputOutSec: number }
 export interface EdlV2Overlay { sourceId: string; outputInSec: number; outputOutSec: number; box: EdlV2Rect }
+export interface EdlV2TextCue extends EdlTextBox { startSec: number; endSec: number }
+export interface EdlV2CoverHook extends EdlTextBox {}
 export interface EditPlanV2 {
   schemaVersion: typeof EDL_V2_SCHEMA_VERSION;
   resolution: { width: 1080; height: 1920 };
@@ -277,7 +282,10 @@ export interface EditPlanV2 {
   videoTracks: EdlV2VideoTrack[];
   videoHolds?: EdlV2Hold[];
   overlays?: EdlV2Overlay[];
+  subtitles?: EdlV2TextCue[];
+  hooks?: EdlV2TextCue[];
   coverFrameSec?: number;
+  coverHook?: EdlV2CoverHook;
 }
 
 const V2_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -459,10 +467,10 @@ function v2OutputRange(value: Record<string, unknown>, durationMs: number, code:
   return { outputInSec: seconds(start), outputOutSec: seconds(end) };
 }
 
-/** Validate v2 without mutating caller data. The compiler separately rejects reserved overlays, covers, and LUT files. */
+/** Validate v2 without mutating caller data. The compiler separately rejects reserved overlays and LUT files. */
 export function validateEditPlanV2(raw: unknown): EditPlanV2 {
   if (!isRecord(raw)) fail('EDL_INVALID_PLAN');
-  exactKeys(raw, ['schemaVersion', 'resolution', 'fps', 'sources', 'audioTrack', 'narrationSeamFadeMs', 'videoTracks', 'videoHolds', 'overlays', 'coverFrameSec'], 'EDL_INVALID_FIELD');
+  exactKeys(raw, ['schemaVersion', 'resolution', 'fps', 'sources', 'audioTrack', 'narrationSeamFadeMs', 'videoTracks', 'videoHolds', 'overlays', 'subtitles', 'hooks', 'coverFrameSec', 'coverHook'], 'EDL_INVALID_FIELD');
   if (raw.schemaVersion !== EDL_V2_SCHEMA_VERSION) fail('EDL_INVALID_SCHEMA_VERSION');
   if (raw.resolution !== undefined) {
     if (!isRecord(raw.resolution)) fail('EDL_INVALID_RESOLUTION');
@@ -541,6 +549,42 @@ export function validateEditPlanV2(raw: unknown): EditPlanV2 {
     const coverMs = millis(raw.coverFrameSec, 'EDL_INVALID_COVER');
     if (coverMs >= audioEndMs) fail('EDL_INVALID_COVER');
     plan.coverFrameSec = seconds(coverMs);
+  }
+  const textCues = (input: unknown, kind: 'subtitle' | 'hook'): EdlV2TextCue[] | undefined => {
+    if (input === undefined) return undefined;
+    if (!Array.isArray(input) || input.length > EDL_V2_MAX_TEXT_CUES) fail('EDL_V2_TEXT_CUES_INVALID');
+    let previousEndFrame = 0;
+    return input.map((entry): EdlV2TextCue => {
+      if (!isRecord(entry)) fail('EDL_V2_TEXT_CUES_INVALID');
+      exactKeys(entry, ['text', 'startSec', 'endSec', 'style', 'box', 'fontSize'], 'EDL_V2_TEXT_CUES_INVALID');
+      const startMs = millis(entry.startSec, 'EDL_V2_TEXT_TIMING_INVALID');
+      const endMs = millis(entry.endSec, 'EDL_V2_TEXT_TIMING_INVALID');
+      const startFrame = Math.round(startMs * 30 / 1000);
+      const endFrame = Math.round(endMs * 30 / 1000);
+      if (endMs <= startMs || endMs > audioEndMs || endFrame <= startFrame || startFrame < previousEndFrame) {
+        fail('EDL_V2_TEXT_TIMING_INVALID');
+      }
+      previousEndFrame = endFrame;
+      return { ...layoutEdlText(entry, kind), startSec: seconds(startMs), endSec: seconds(endMs) };
+    });
+  };
+  const subtitles = textCues(raw.subtitles, 'subtitle');
+  const hooks = textCues(raw.hooks, 'hook');
+  if (subtitles) plan.subtitles = subtitles;
+  if (hooks) plan.hooks = hooks;
+  if (raw.coverHook !== undefined) {
+    if (plan.coverFrameSec === undefined) fail('EDL_V2_COVER_HOOK_WITHOUT_FRAME');
+    if (!isRecord(raw.coverHook)) fail('EDL_V2_TEXT_INVALID');
+    exactKeys(raw.coverHook, ['text', 'style', 'box', 'fontSize'], 'EDL_V2_TEXT_INVALID');
+    plan.coverHook = layoutEdlText(raw.coverHook, 'hook');
+  }
+  for (const subtitle of plan.subtitles ?? []) for (const hook of plan.hooks ?? []) {
+    if (Math.round(subtitle.startSec * 30) < Math.round(hook.endSec * 30)
+      && Math.round(hook.startSec * 30) < Math.round(subtitle.endSec * 30)
+      && subtitle.box.x < hook.box.x + hook.box.w && hook.box.x < subtitle.box.x + subtitle.box.w
+      && subtitle.box.y < hook.box.y + hook.box.h && hook.box.y < subtitle.box.y + subtitle.box.h) {
+      fail('EDL_V2_TEXT_OVERLAP');
+    }
   }
 
   const boundaries = new Set<number>([0, audioEndMs]);

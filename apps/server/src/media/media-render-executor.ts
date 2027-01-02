@@ -1,10 +1,12 @@
 import { privateRenderStage } from './private-render-stage.js';
 import { execFile as execFileCallback } from 'node:child_process';
-import { chmod, lstat, realpath, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { chmod, lstat, mkdtemp, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { generateSrt, validateEditPlan, type AspectRatio, type EditPlan } from './edl-schema.js';
+import { generateSrt, validateEditPlan, validateEditPlanV2, type AspectRatio, type EditPlan, type EditPlanV2 } from './edl-schema.js';
 import { ffprobeArgv, summarizeFfprobe } from './media-preprocessor.js';
-import { MEDIA_OUTPUT, buildMediaSandboxDockerArgs, compileFfmpegArgs, validateMediaProbe } from './render-edl.js';
+import { MEDIA_OUTPUT, buildMediaSandboxDockerArgs, compileFfmpegArgs, validateMediaProbe, type EdlV2MaskEvidence } from './render-edl.js';
 
 export interface RenderExecOptions {
   timeout: number;
@@ -102,12 +104,128 @@ function defaultExec(
       maxBuffer: options.maxBuffer,
     }, (error, stdout, stderr) => {
       if (error) {
-        reject(new Error('EXEC_FAILED'));
+        const capability = /MEDIA_TEXT_CAPABILITY_[A-Za-z_]+/.exec(String(stderr ?? ''))?.[0];
+        reject(new Error(capability ?? 'EXEC_FAILED'));
         return;
       }
       resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
     });
   });
+}
+
+export interface ExecuteEditPlanV2RenderOptions {
+  editPlan: unknown;
+  hostInputsDir: string;
+  hostOutputsDir: string;
+  image: string;
+  v2MaskEvidence?: EdlV2MaskEvidence;
+  dockerBin?: string;
+  execFileImpl?: RenderExecFile;
+  timeoutMs?: number;
+}
+
+export interface EditPlanV2RenderResult {
+  videoPath: string;
+  videoRelativePath: typeof MEDIA_OUTPUT.video;
+  videoSha256: string;
+  videoSizeBytes: number;
+  coverPath: string;
+  coverRelativePath: typeof MEDIA_OUTPUT.cover;
+  coverSha256: string;
+  coverSizeBytes: number;
+  durationSec: number;
+  width: 1080;
+  height: 1920;
+  image: string;
+}
+
+/** Execute the v2 library render, capability check, cover, and probes in one pinned sandbox. */
+export async function executeEditPlanV2Render(options: ExecuteEditPlanV2RenderOptions): Promise<EditPlanV2RenderResult> {
+  const plan: EditPlanV2 = validateEditPlanV2(options.editPlan);
+  if (plan.coverFrameSec === undefined) fail('MEDIA_V2_COVER_TIME_REQUIRED');
+  const input = await assertRealDirectory(options.hostInputsDir, 'MEDIA_RENDER_INPUT_DIR');
+  const output = await assertRealDirectory(options.hostOutputsDir, 'MEDIA_RENDER_OUTPUT_DIR');
+  if (input.path === output.path) fail('MEDIA_RENDER_PATH_ESCAPE');
+  buildMediaSandboxDockerArgs({ image: options.image, inputsDir: input.path,
+    outputsDir: output.path, commandArgs: ['capabilities', '--check'], outputsReadOnly: true });
+  const dockerBin = options.dockerBin ?? process.env.CREWOS_DOCKER_BIN ?? 'docker';
+  assertBinary(dockerBin);
+  const timeout = options.timeoutMs ?? 360_000;
+  if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 30 * 60_000) fail('MEDIA_RENDER_TIMEOUT');
+  const exec = options.execFileImpl ?? defaultExec;
+  const execOptions: RenderExecOptions = { timeout, windowsHide: true, maxBuffer: 16 * 1024 * 1024 };
+  const videoPath = containedOutput(output.path, MEDIA_OUTPUT.video);
+  const coverPath = containedOutput(output.path, MEDIA_OUTPUT.cover);
+  const evidence = options.v2MaskEvidence;
+  if (evidence && (typeof evidence.hostInputsDir !== 'string' || !path.isAbsolute(evidence.hostInputsDir)
+    || path.resolve(evidence.hostInputsDir) !== input.path)) fail('EDL_V2_MASK_INPUT_MISMATCH');
+  const files = await privateRenderStage(input.path, output.path, plan.sources.map(source => source.path));
+  const run = async (commandArgs: string[], outputsReadOnly = false): Promise<{ stdout: string; stderr: string }> => {
+    const argv = buildMediaSandboxDockerArgs({
+      image: options.image, inputsDir: files.inputs, outputsDir: files.outputs,
+      outputsReadOnly, commandArgs,
+    });
+    return exec(dockerBin, argv, execOptions);
+  };
+  const digest = async (file: string): Promise<{ sha256: string; size: number }> => {
+    const stat = await lstat(file).catch(() => fail('MEDIA_RENDER_OUTPUT_MISSING'));
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0) fail('MEDIA_RENDER_OUTPUT_MISSING');
+    const actual = await realpath(file);
+    const root = await realpath(files.outputs);
+    if (path.dirname(actual) !== root) fail('MEDIA_RENDER_PATH_ESCAPE');
+    const hash = createHash('sha256');
+    for await (const chunk of createReadStream(file)) hash.update(chunk);
+    return { sha256: hash.digest('hex'), size: stat.size };
+  };
+  try {
+    try {
+      const capability = await run(['capabilities', '--check'], true);
+      if (!capability.stdout.includes('MEDIA_TEXT_CAPABILITY_OK')) fail('MEDIA_TEXT_CAPABILITY_MISSING');
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('MEDIA_TEXT_CAPABILITY_')) throw error;
+      fail('MEDIA_TEXT_CAPABILITY_MISSING');
+    }
+    const stageHost = await mkdtemp(path.join(files.outputs, '.edl-v2-'));
+    await chmod(stageHost, 0o777);
+    const stage = `/outputs/${path.basename(stageHost)}`;
+    const compiled = compileFfmpegArgs(plan, {
+      inputsDir: '/inputs', outputsDir: '/outputs', stageDir: stage,
+      ...(evidence ? { v2MaskEvidence: { ...evidence, hostInputsDir: files.inputs } } : {}),
+    });
+    if (!compiled.stageArgs || !compiled.manifestFiles || !compiled.coverArgs) fail('MEDIA_V2_COMPILE');
+    for (const manifest of compiled.manifestFiles) {
+      if (path.dirname(manifest.path) !== stage) fail('MEDIA_RENDER_PATH_ESCAPE');
+      await writeFile(path.join(stageHost, path.basename(manifest.path)), manifest.contents, { mode: 0o644 });
+    }
+    for (const args of [...compiled.stageArgs, compiled.renderArgs, compiled.coverArgs]) {
+      try { await run(['ffmpeg', ...args]); }
+      catch { fail('MEDIA_RENDER_FAILED'); }
+    }
+    const video = await digest(path.join(files.outputs, MEDIA_OUTPUT.video));
+    const cover = await digest(path.join(files.outputs, MEDIA_OUTPUT.cover));
+    let videoJson: unknown;
+    let coverJson: unknown;
+    try {
+      videoJson = JSON.parse((await run(['ffprobe', ...ffprobeArgv('/outputs/final-video.mp4')], true)).stdout);
+      coverJson = JSON.parse((await run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name,width,height', '-of', 'json', '/outputs/cover.jpg'], true)).stdout);
+    } catch { fail('MEDIA_RENDER_PROBE'); }
+    const videoReport = validateMediaProbe(videoJson);
+    if (!videoReport.ok || !videoReport.summary || videoReport.summary.width !== 1080
+      || videoReport.summary.height !== 1920 || videoReport.summary.videoCodec !== 'h264'
+      || videoReport.summary.audioCodec !== 'aac') fail('MEDIA_RENDER_PROBE');
+    const coverStream = (coverJson as { streams?: Array<{ codec_name?: string; width?: number; height?: number }> })?.streams?.[0];
+    if (coverStream?.codec_name !== 'mjpeg' || coverStream.width !== 1080 || coverStream.height !== 1920) {
+      fail('MEDIA_RENDER_COVER_INVALID');
+    }
+    await files.publish([MEDIA_OUTPUT.video, MEDIA_OUTPUT.cover]);
+    return {
+      videoPath, videoRelativePath: MEDIA_OUTPUT.video, videoSha256: video.sha256, videoSizeBytes: video.size,
+      coverPath, coverRelativePath: MEDIA_OUTPUT.cover, coverSha256: cover.sha256, coverSizeBytes: cover.size,
+      durationSec: videoReport.summary.durationSec, width: 1080, height: 1920, image: options.image,
+    };
+  } finally {
+    await files.close();
+  }
 }
 
 function propagate(error: unknown, fallback: string): never {
